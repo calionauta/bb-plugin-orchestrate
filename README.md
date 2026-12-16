@@ -5,7 +5,7 @@ A BB plugin for multi-stage orchestration: configurable provider/model/reasoning
 ## What it owns
 
 - **Orchestrate page** in the sidebar (`/plugins/orchestrate/orchestration`, one entry) — two tabs: **Kanvas** (default: board, project and card pickers, Run card) and **Flow** (the execution guide, role profiles, stage bindings and watched threads).
-- **Settings → Plugins → Orchestrate** — the same controls inside BB settings, for editing roles without opening the page.
+- **Settings → Plugins → Orchestrate** — the plugin's scalar config fields (`watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`). Rich editors (Pipeline, Roles, watched threads) live only in the Flow tab; no duplicated controls.
 - **Roles** — named profiles holding a provider, model, reasoning level and optional extra instructions. A role can also be set to `inherit`: use the orchestrating thread's provider/model/reasoning at spawn time.
 - **Stages** — the stops in the orchestration flow. Each stage is bound to a role, so changing the role at a stage changes the next run without editing the delivery skill.
 - **Spawn** — spawn a child thread by role name or by stage (`orchestrate_spawn({role|stage, prompt})`, `bb orchestrate spawn`), with the bound tuple and role instructions applied.
@@ -187,10 +187,12 @@ testing a board outside a project).
   and creates `AGENTS.md` only when missing (existing files are never overwritten; when `AGENTS.md`
   lacks the skill line the toast tells you the line to add). Commit `kanvas.json` and `.agents/`
   with the project, as Kanvas recommends.
-- The Flow tab has a Pipeline section (both lanes, every stage in order with its bound role
-  selectable inline) and Roles / Watchdog editors built from BB's registry components (Card,
-  Badge, Select, Checkbox, Textarea, EmptyState, Button), with inline validation alerts and
-  labelled controls.
+- The Flow tab has a Pipeline section (lanes stacked in execution order, one aligned row per
+  stage with its bound role selectable in a fixed right-hand column) and Roles / Watchdog
+  editors built from BB's registry components (Card, Badge, Select, Checkbox, Textarea,
+  EmptyState, Button). Section actions (Save bindings, Save roles, refresh/stop watchdog) sit
+  in each section heading; the Watchdog section reads `watchdogEnabled`/`maxResumeAttempts`
+  from `orchestrate_config` (single source: Settings → Plugins → Orchestrate).
 - Plan review renders Mermaid with the `pele` dependency (bundled into `dist/app.js`).
 
 ## Tests

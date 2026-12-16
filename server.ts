@@ -137,6 +137,13 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: z.object({ cleared: z.number() }),
   },
+  orchestrate_config: {
+    input: z.null(),
+    output: z.object({
+      watchdogEnabled: z.boolean(),
+      maxResumeAttempts: z.number(),
+    }),
+  },
   kanvas_projects: {
     input: z.null(),
     output: z.object({ projects: z.array(z.object({ id: z.string(), name: z.string() })) }),
@@ -1110,6 +1117,13 @@ export default async function plugin(bb: BbPluginApi) {
           attempts: entry.attempts,
           maxAttempts,
         })),
+      };
+    },
+    orchestrate_config: async () => {
+      const cfg = await settings.get();
+      return {
+        watchdogEnabled: cfg.watchdogEnabled,
+        maxResumeAttempts: maxAttemptsOf(cfg.maxResumeAttempts),
       };
     },
     watch_clear: async () => {

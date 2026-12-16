@@ -145,21 +145,54 @@ function SavedNote({ saved, label }: { saved: boolean; label: string }) {
   );
 }
 
+function SaveButton({
+  busy,
+  label,
+  onClick,
+  disabled = false,
+}: {
+  busy: boolean;
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <Button
+      type="button"
+      size="sm"
+      className="h-8 gap-1.5 text-xs"
+      onClick={onClick}
+      disabled={disabled || busy}
+      aria-busy={busy}
+    >
+      <Icon name="Save" aria-hidden className="size-3.5" />
+      {busy ? "Saving…" : label}
+    </Button>
+  );
+}
+
 function SectionHeading({
   id,
   title,
   children,
+  actions,
 }: {
   id: string;
   title: string;
   children: React.ReactNode;
+  actions?: React.ReactNode;
 }) {
   return (
-    <div className="grid gap-1">
-      <h2 id={id} className="text-sm font-semibold text-foreground">
-        {title}
-      </h2>
-      <p className="max-w-prose text-xs leading-relaxed text-muted-foreground">{children}</p>
+    <div className="grid gap-x-4 gap-y-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
+      <div className="grid min-w-0 gap-1">
+        <h2 id={id} className="text-sm font-semibold text-foreground">
+          {title}
+        </h2>
+        <p className="text-xs leading-relaxed text-muted-foreground">{children}</p>
+      </div>
+      {actions === undefined ? null : (
+        <div className="flex flex-wrap items-center gap-2 sm:justify-end sm:pt-0.5">{actions}</div>
+      )}
     </div>
   );
 }
@@ -304,12 +337,28 @@ function RolesEditor() {
   };
 
   return (
-    <div className="grid gap-3">
+    <section aria-labelledby="flow-roles" className="grid gap-3">
+      <SectionHeading
+        id="flow-roles"
+        title="Roles"
+        actions={
+          <>
+            <SavedNote saved={saved} label="Roles saved" />
+            <SaveButton busy={busy} label="Save roles" onClick={save} disabled={draft === null} />
+          </>
+        }
+      >
+        Each role is a reusable provider/model/reasoning profile. It becomes active when a stage
+        binding points to it; <code className="font-mono">inherit</code> follows the orchestrating
+        thread instead. Roles can also be called directly for ad-hoc spawns.
+      </SectionHeading>
+
       {error === null ? null : <ErrorNote>{error}</ErrorNote>}
+
       {draft === null ? (
-        <EmptyStatePanel>
-          <EmptyState icon="Loader" iconMotion="spin" message="Loading roles…" className="justify-center" />
-        </EmptyStatePanel>
+        <Card className="p-4">
+          <EmptyState icon="Loader" iconMotion="spin" message="Loading roles…" />
+        </Card>
       ) : draft.length === 0 ? (
         <EmptyStatePanel>
           <EmptyState
@@ -327,44 +376,34 @@ function RolesEditor() {
             return (
               <li key={role.name}>
                 <Card className="grid gap-3 p-4">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="grid min-w-0 gap-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <code className="font-mono text-sm font-semibold text-foreground">
-                          {role.name}
-                        </code>
-                        {bound.length === 0 ? (
-                          <Badge variant="outline" className="font-normal text-muted-foreground">
-                            Not bound to a stage
-                          </Badge>
-                        ) : (
-                          bound.map((stage) => {
-                            const meta = stageMeta(stage);
-                            return (
-                              <Badge
-                                key={stage}
-                                variant="secondary"
-                                title={meta.summary}
-                                className="gap-1 font-normal"
-                              >
-                                <span className="tabular-nums text-muted-foreground">{meta.order}</span>
-                                {meta.title}
-                              </Badge>
-                            );
-                          })
-                        )}
-                      </div>
-                      <p className="text-xs leading-relaxed text-muted-foreground">
-                        {bound.length === 0
-                          ? "Ad-hoc spawns only; no orchestration step runs this profile."
-                          : `Runs ${bound.length === 1 ? "one stage" : `${bound.length} stages`} of the flow.`}
-                      </p>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5">
+                      <code className="font-mono text-sm font-semibold text-foreground">
+                        {role.name}
+                      </code>
+                      {bound.length === 0 ? (
+                        <Badge variant="outline" className="font-normal text-muted-foreground">
+                          Not bound to a stage
+                        </Badge>
+                      ) : (
+                        bound.map((stage) => {
+                          const meta = stageMeta(stage);
+                          return (
+                            <Badge key={stage} variant="secondary" className="gap-1 font-normal">
+                              <span className="tabular-nums text-muted-foreground">
+                                {meta.order}
+                              </span>
+                              {meta.title}
+                            </Badge>
+                          );
+                        })
+                      )}
                     </div>
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
-                      className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-destructive"
+                      className="h-7 shrink-0 gap-1.5 px-2 text-xs text-muted-foreground hover:text-destructive"
                       aria-label={`Remove role ${role.name}`}
                       onClick={() => remove(index)}
                     >
@@ -373,15 +412,19 @@ function RolesEditor() {
                     </Button>
                   </div>
 
-                  <div className="grid gap-3 rounded-lg border border-border bg-muted/30 p-3">
+                  <div className="grid gap-3 border-t border-border pt-3">
                     <div className="grid gap-1.5">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-start gap-2">
                         <Checkbox
                           id={inheritId}
+                          className="mt-0.5"
                           checked={role.inherit === true}
                           onCheckedChange={(checked) => toggleInherit(index, checked === true)}
                         />
-                        <label htmlFor={inheritId} className="text-xs leading-relaxed text-foreground">
+                        <label
+                          htmlFor={inheritId}
+                          className="text-xs leading-snug text-foreground"
+                        >
                           Inherit provider, model and reasoning from the orchestrating thread
                         </label>
                       </div>
@@ -417,7 +460,10 @@ function RolesEditor() {
                     </div>
 
                     <div className="grid gap-1.5">
-                      <label htmlFor={instructionsId} className="text-xs font-medium text-foreground">
+                      <label
+                        htmlFor={instructionsId}
+                        className="text-xs font-medium text-foreground"
+                      >
                         Extra instructions
                       </label>
                       <Textarea
@@ -440,44 +486,39 @@ function RolesEditor() {
         </ul>
       )}
 
-      <Card className="border-dashed">
-        <div className="flex flex-wrap items-center gap-2 p-3">
-          <Input
-            value={newName}
-            onChange={(event) => setNewName(event.target.value)}
-            placeholder="new-role-name"
-            aria-label="New role name"
-            className="h-8 max-w-56 text-xs"
-          />
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-8 gap-1.5 text-xs"
-            onClick={add}
-            disabled={busy || newName.trim() === ""}
-          >
-            <Icon name="Plus" aria-hidden className="size-3.5" />
-            Add role
-          </Button>
-          <span className="flex-1" />
-          <SavedNote saved={saved} label="Roles saved" />
-          <Button
-            type="button"
-            size="sm"
-            className="h-8 gap-1.5 text-xs"
-            onClick={save}
-            disabled={busy || draft === null}
-            aria-busy={busy}
-          >
-            <Icon name="Save" aria-hidden className="size-3.5" />
-            {busy ? "Saving…" : "Save roles"}
-          </Button>
-        </div>
-      </Card>
-    </div>
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-dashed border-border p-3">
+        <Input
+          value={newName}
+          onChange={(event) => setNewName(event.target.value)}
+          placeholder="new-role-name"
+          aria-label="New role name"
+          className="h-8 w-56 text-xs"
+        />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          className="h-8 gap-1.5 text-xs"
+          onClick={add}
+          disabled={busy || newName.trim() === ""}
+        >
+          <Icon name="Plus" aria-hidden className="size-3.5" />
+          Add role
+        </Button>
+      </div>
+    </section>
   );
 }
+
+const LANES: Array<{
+  lane: StageLane;
+  title: string;
+  range: string;
+  stages: readonly string[];
+}> = [
+  { lane: "plan", title: "Before implementation", range: "Steps 1–4", stages: PLAN_STAGES },
+  { lane: "worker", title: "Worker output", range: "Steps 5–7", stages: WORKER_STAGES },
+];
 
 /** Pipeline: every stage in execution order with its bound role, editable in place. */
 function PipelineSection() {
@@ -543,59 +584,61 @@ function PipelineSection() {
     const selectedName = draft[stage] ?? "";
     const selectedRole = roles.find((role) => role.name === selectedName);
     return (
-      <li key={stage}>
-        <div className="grid gap-2 rounded-lg border border-border bg-card p-3">
-          <div className="flex items-start gap-2">
-            <span
-              aria-hidden
-              className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-xs font-medium tabular-nums text-muted-foreground"
-            >
-              {meta.order}
-            </span>
-            <div className="grid min-w-0 flex-1 gap-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <h4 className="text-sm font-medium text-foreground">{meta.title}</h4>
-                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                  {stage}
-                </code>
-              </div>
-              <p className="text-xs leading-relaxed text-muted-foreground">{meta.summary}</p>
+      <li
+        key={stage}
+        className="grid gap-3 px-4 py-3.5 md:grid-cols-[minmax(0,1fr)_240px] md:items-start md:gap-6"
+      >
+        <div className="flex min-w-0 items-start gap-3">
+          <span
+            aria-hidden
+            className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-[11px] font-medium tabular-nums text-muted-foreground"
+          >
+            {meta.order}
+          </span>
+          <div className="grid min-w-0 gap-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 className="text-sm font-medium text-foreground">{meta.title}</h4>
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] leading-none text-muted-foreground">
+                {stage}
+              </code>
             </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">{meta.summary}</p>
           </div>
-          <div className="grid gap-1.5 pl-7">
-            <Select
-              value={selectedName === "" ? UNBOUND : selectedName}
-              onValueChange={(next) => {
-                setDraft((current) => ({ ...current, [stage]: next === UNBOUND ? "" : next }));
-                setSaved(false);
-              }}
+        </div>
+
+        <div className="grid gap-1.5 pl-8 md:pl-0">
+          <Select
+            value={selectedName === "" ? UNBOUND : selectedName}
+            onValueChange={(next) => {
+              setDraft((current) => ({ ...current, [stage]: next === UNBOUND ? "" : next }));
+              setSaved(false);
+            }}
+          >
+            <SelectTrigger
+              aria-label={`Role bound to ${meta.title}`}
+              className="h-8 w-full gap-1.5 rounded-lg text-xs"
             >
-              <SelectTrigger
-                aria-label={`Role bound to ${meta.title}`}
-                className="h-8 w-full max-w-60 gap-1.5 rounded-lg text-xs"
-              >
-                <SelectValue placeholder="Unbound" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={UNBOUND} className="text-xs text-muted-foreground">
-                  Unbound
+              <SelectValue placeholder="Unbound" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={UNBOUND} className="text-xs text-muted-foreground">
+                Unbound
+              </SelectItem>
+              {roles.map((role) => (
+                <SelectItem key={role.name} value={role.name} className="font-mono text-xs">
+                  {role.name}
                 </SelectItem>
-                {roles.map((role) => (
-                  <SelectItem key={role.name} value={role.name} className="font-mono text-xs">
-                    {role.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <p
-              className={cn(
-                "text-xs leading-relaxed",
-                selectedRole === undefined ? "text-destructive" : "text-muted-foreground",
-              )}
-            >
-              {stageRoleSummary(selectedRole)}
-            </p>
-          </div>
+              ))}
+            </SelectContent>
+          </Select>
+          <p
+            className={cn(
+              "text-xs leading-snug",
+              selectedRole === undefined ? "text-destructive" : "text-muted-foreground",
+            )}
+          >
+            {stageRoleSummary(selectedRole)}
+          </p>
         </div>
       </li>
     );
@@ -603,62 +646,65 @@ function PipelineSection() {
 
   return (
     <section aria-labelledby="flow-pipeline" className="grid gap-3">
-      <SectionHeading id="flow-pipeline" title="Pipeline">
+      <SectionHeading
+        id="flow-pipeline"
+        title="Pipeline"
+        actions={
+          bindings === null ? undefined : (
+            <>
+              <SavedNote saved={saved} label="Stage bindings saved" />
+              <SaveButton busy={busy} label="Save bindings" onClick={save} />
+            </>
+          )
+        }
+      >
         Roles are reusable provider/model/reasoning profiles; each numbered stage runs the role
         bound to it. Steps 1–4 judge the plan before implementation; steps 5–7 judge the
         worker&apos;s output.
       </SectionHeading>
+
       {error === null ? null : <ErrorNote>{error}</ErrorNote>}
+
       {bindings === null ? (
-        <EmptyStatePanel>
-          <EmptyState icon="Loader" iconMotion="spin" message="Loading stages…" className="justify-center" />
-        </EmptyStatePanel>
+        <Card className="p-4">
+          <EmptyState icon="Loader" iconMotion="spin" message="Loading stages…" />
+        </Card>
       ) : (
-        <>
-          <div className="grid gap-4 lg:grid-cols-2">
-            <div className="grid content-start gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  Before implementation
-                </h3>
-                <Badge variant="outline" className="font-normal text-muted-foreground">
-                  {laneLabel("plan")}
-                </Badge>
+        <div className="grid gap-4">
+          {LANES.map(({ lane, title, range, stages }) => (
+            <div key={lane} className="grid gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    {title}
+                  </h3>
+                  <Badge variant="outline" className="font-normal text-muted-foreground">
+                    {laneLabel(lane)}
+                  </Badge>
+                </div>
+                <span className="text-xs tabular-nums text-muted-foreground">{range}</span>
               </div>
-              <ol className="grid gap-2">{PLAN_STAGES.map(renderStage)}</ol>
+              <Card className="overflow-hidden">
+                <ol className="divide-y divide-border">{stages.map(renderStage)}</ol>
+                {lane === "worker" ? (
+                  <div className="flex items-start gap-2 border-t border-border bg-muted/30 px-4 py-3">
+                    <Icon
+                      name="Info"
+                      aria-hidden
+                      className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                    />
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      After the worker reports, the orchestrating thread verifies the observed
+                      evidence and closes the task. The lite lane runs one planning agent, one
+                      worker and the same batched review, with deterministic lint only (no
+                      interface round or LLM plan review).
+                    </p>
+                  </div>
+                ) : null}
+              </Card>
             </div>
-            <div className="grid content-start gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  Worker output
-                </h3>
-                <Badge variant="secondary" className="font-normal">
-                  {laneLabel("worker")}
-                </Badge>
-              </div>
-              <ol className="grid gap-2">{WORKER_STAGES.map(renderStage)}</ol>
-              <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-                After the worker reports, the orchestrating thread verifies the observed evidence
-                and closes the task. The lite lane runs one planning agent, one worker and the same
-                batched review, with deterministic lint only (no interface round or LLM plan review).
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <SavedNote saved={saved} label="Stage bindings saved" />
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 gap-1.5 text-xs"
-              onClick={save}
-              disabled={busy}
-              aria-busy={busy}
-            >
-              <Icon name="Save" aria-hidden className="size-3.5" />
-              {busy ? "Saving…" : "Save bindings"}
-            </Button>
-          </div>
-        </>
+          ))}
+        </div>
       )}
     </section>
   );
@@ -678,6 +724,10 @@ function WatchList() {
     }>;
     orchestrators: Array<{ threadId: string; attempts: number; maxAttempts: number }>;
   } | null>(null);
+  const [config, setConfig] = useState<{
+    watchdogEnabled: boolean;
+    maxResumeAttempts: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refetch = useCallback(() => {
@@ -692,7 +742,11 @@ function WatchList() {
 
   useEffect(() => {
     refetch();
-  }, [refetch]);
+    rpc.call("orchestrate_config").then(
+      (result) => setConfig(result),
+      () => undefined,
+    );
+  }, [refetch, rpc]);
   useRealtime("orchestrate-changed", refetch);
 
   const clear = () => {
@@ -702,86 +756,122 @@ function WatchList() {
   const total = (state?.watched.length ?? 0) + (state?.orchestrators.length ?? 0);
 
   return (
-    <Card className="grid gap-3 p-4">
+    <section aria-labelledby="flow-watchdog" className="grid gap-3">
+      <SectionHeading
+        id="flow-watchdog"
+        title="Watchdog"
+        actions={
+          <>
+            {config === null ? null : (
+              <Badge
+                variant={config.watchdogEnabled ? "secondary" : "outline"}
+                className="font-normal"
+              >
+                {config.watchdogEnabled
+                  ? `Up to ${config.maxResumeAttempts} resume${config.maxResumeAttempts === 1 ? "" : "s"}`
+                  : "Paused"}
+              </Badge>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-8 rounded-lg"
+              aria-label="Refresh watched threads"
+              onClick={refetch}
+            >
+              <Icon name="RotateCcw" aria-hidden className="size-4" />
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 text-xs"
+              onClick={clear}
+              disabled={total === 0}
+            >
+              <Icon name="Square" aria-hidden className="size-3.5" />
+              Stop watching all
+            </Button>
+          </>
+        }
+      >
+        Resumes a watched thread whose turn ended with no assistant output, up to the configured
+        attempts, then stops and tells the parent.
+      </SectionHeading>
+
       {error === null ? null : <ErrorNote>{error}</ErrorNote>}
-      {state === null ? (
-        <EmptyState icon="Loader" iconMotion="spin" message="Loading watched threads…" />
-      ) : total === 0 ? (
-        <EmptyState
-          icon="Activity"
-          message="Nothing tracked. The watchdog is passive until a thread it spawned goes quiet."
-        />
-      ) : (
-        <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
-          {state.orchestrators.map((entry) => (
-            <li key={`p-${entry.threadId}`} className="flex items-center gap-2 px-3 py-2 text-xs">
-              <Badge variant="outline" className="shrink-0 font-normal text-muted-foreground">
-                orchestrator
-              </Badge>
-              <code className="min-w-0 flex-1 truncate font-mono text-xs" title={entry.threadId}>
-                {entry.threadId}
-              </code>
-              <Badge variant="secondary" className="shrink-0 font-normal tabular-nums">
-                resumes {entry.attempts}/{entry.maxAttempts}
-              </Badge>
-            </li>
-          ))}
-          {state.watched.map((entry) => (
-            <li key={entry.threadId} className="flex items-center gap-2 px-3 py-2 text-xs">
-              <Badge variant="outline" className="shrink-0 font-normal">
-                {entry.role}
-              </Badge>
-              <div className="flex min-w-0 flex-1 items-baseline gap-2">
-                <code className="min-w-0 truncate font-mono text-xs" title={entry.threadId}>
+
+      <Card className="overflow-hidden">
+        {state === null ? (
+          <div className="p-4">
+            <EmptyState icon="Loader" iconMotion="spin" message="Loading watched threads…" />
+          </div>
+        ) : total === 0 ? (
+          <div className="p-4">
+            <EmptyState
+              icon="Activity"
+              message="Nothing tracked. The watchdog is passive until a thread it spawned goes quiet."
+            />
+          </div>
+        ) : (
+          <ul className="divide-y divide-border">
+            {state.orchestrators.map((entry) => (
+              <li
+                key={`p-${entry.threadId}`}
+                className="flex min-w-0 items-center gap-3 px-4 py-2.5 text-xs"
+              >
+                <Badge variant="outline" className="w-20 shrink-0 justify-center font-normal">
+                  orchestrator
+                </Badge>
+                <code className="min-w-0 flex-1 truncate font-mono text-xs" title={entry.threadId}>
                   {entry.threadId}
                 </code>
-                {entry.title !== null && entry.title !== "" ? (
-                  <span className="hidden min-w-0 truncate text-muted-foreground md:inline">
-                    {entry.title}
-                  </span>
-                ) : null}
-              </div>
-              <span
-                className="hidden shrink-0 font-mono text-muted-foreground sm:inline"
-                title="Parent thread"
+                <Badge variant="secondary" className="shrink-0 font-normal tabular-nums">
+                  resumes {entry.attempts}/{entry.maxAttempts}
+                </Badge>
+              </li>
+            ))}
+            {state.watched.map((entry) => (
+              <li
+                key={entry.threadId}
+                className="flex min-w-0 items-center gap-3 px-4 py-2.5 text-xs"
               >
-                {entry.parentThreadId ?? "no parent"}
-              </span>
-              <Badge variant="secondary" className="shrink-0 font-normal tabular-nums">
-                resumes {entry.attempts}/{entry.maxAttempts}
-              </Badge>
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="flex flex-wrap items-center gap-2">
-        <p className="min-w-52 flex-1 text-xs leading-relaxed text-muted-foreground">
-          Limits live in Settings → Plugins → Orchestrate (<code className="font-mono">maxResumeAttempts</code>,{" "}
-          <code className="font-mono">watchdogEnabled</code>, <code className="font-mono">resumePrompt</code>).
-        </p>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="size-8 rounded-lg"
-          aria-label="Refresh watched threads"
-          onClick={refetch}
-        >
-          <Icon name="RotateCcw" aria-hidden className="size-4" />
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-8 gap-1.5 text-xs"
-          onClick={clear}
-          disabled={total === 0}
-        >
-          <Icon name="Square" aria-hidden className="size-3.5" />
-          Stop watching all
-        </Button>
-      </div>
-    </Card>
+                <Badge
+                  variant="outline"
+                  className="w-20 shrink-0 justify-center truncate font-normal"
+                  title={entry.role}
+                >
+                  {entry.role}
+                </Badge>
+                <div className="flex min-w-0 flex-1 items-baseline gap-2">
+                  <code className="min-w-0 truncate font-mono text-xs" title={entry.threadId}>
+                    {entry.threadId}
+                  </code>
+                  {entry.title !== null && entry.title !== "" ? (
+                    <span className="hidden min-w-0 truncate text-muted-foreground md:inline">
+                      {entry.title}
+                    </span>
+                  ) : null}
+                </div>
+                <code
+                  className="hidden shrink-0 font-mono text-xs text-muted-foreground sm:inline"
+                  title="Parent thread"
+                >
+                  {entry.parentThreadId ?? "no parent"}
+                </code>
+                <Badge variant="secondary" className="shrink-0 font-normal tabular-nums">
+                  resumes {entry.attempts}/{entry.maxAttempts}
+                </Badge>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        These limits and the resume prompt are edited in Settings → Plugins → Orchestrate.
+      </p>
+    </section>
   );
 }
 
@@ -789,21 +879,8 @@ function OrchestrationSections() {
   return (
     <div className="grid gap-8">
       <PipelineSection />
-      <section aria-labelledby="flow-roles" className="grid gap-3">
-        <SectionHeading id="flow-roles" title="Roles">
-          Each role is a reusable provider/model/reasoning profile. It becomes active when a stage
-          binding points to it; <code className="font-mono">inherit</code> follows the orchestrating
-          thread instead. Roles can also be called directly for ad-hoc spawns.
-        </SectionHeading>
-        <RolesEditor />
-      </section>
-      <section aria-labelledby="flow-watchdog" className="grid gap-3">
-        <SectionHeading id="flow-watchdog" title="Watchdog">
-          Resumes a watched thread whose turn ended with no assistant output, up to the configured
-          attempts, then stops and tells the parent.
-        </SectionHeading>
-        <WatchList />
-      </section>
+      <RolesEditor />
+      <WatchList />
     </div>
   );
 }
@@ -831,19 +908,10 @@ export function OrchestrationPage() {
         <KanvasBoard kanvas={kanvas} />
       </TabsContent>
       <TabsContent value="flow" className="mt-0 min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto box-border w-full max-w-4xl px-4 pb-10 pt-4 md:px-6 md:pt-5">
+        <div className="mx-auto box-border w-full max-w-3xl px-4 pb-10 pt-5 md:px-6">
           <OrchestrationSections />
         </div>
       </TabsContent>
     </Tabs>
-  );
-}
-
-/** Same content, mounted as a section on the plugin's settings page. */
-export function OrchestrationSettings() {
-  return (
-    <div className="grid gap-5">
-      <OrchestrationSections />
-    </div>
   );
 }

@@ -3,7 +3,7 @@ Keep multi-stage orchestration configurable and quiet. This plugin gives BB role
 ## What you get
 
 - One **Orchestrate** page in the sidebar with two tabs: **Kanvas** (the board, default) and **Flow** (the execution guide, roles, stage bindings and watched threads).
-- The same controls as a settings section under **Settings -> Plugins -> Orchestrate**.
+- **Settings -> Plugins -> Orchestrate** holds only the plugin's scalar config (`watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`); roles, stage bindings and watched threads are edited only in the Flow tab, so nothing is duplicated.
 - Named roles carrying provider, model, reasoning level and optional instructions; a role marked **inherit** follows the orchestrating thread's tuple at spawn time.
 - Stage bindings for **shape, plan, interface, plan-review, worker, review and verify**. Change the role bound to a stage and the next orchestrated run uses it without editing the skill.
 - Role-based spawns from agent tools (`orchestrate_spawn`, `orchestrate_stage`, `orchestrate_roles`, `orchestrate_watch`) and from the `bb orchestrate` CLI.

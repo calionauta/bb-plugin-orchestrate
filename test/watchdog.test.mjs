@@ -258,3 +258,10 @@ test("stage bindings: resolve the bound role (inherit included) and spawn by sta
   assert.equal(sendCalls.length, 0);
   await harness.lifecycle.dispose();
 });
+
+test("orchestrate_config exposes the effective watchdog settings to the Flow tab", async () => {
+  const { harness } = await setup({ watchdogEnabled: false, maxResumeAttempts: 5 });
+  const config = await harness.behavior.callRpc("orchestrate_config");
+  assert.deepEqual(config, { watchdogEnabled: false, maxResumeAttempts: 5 });
+  await harness.lifecycle.dispose();
+});
