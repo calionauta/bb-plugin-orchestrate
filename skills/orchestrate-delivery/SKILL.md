@@ -10,13 +10,14 @@ Use when the user wants THIS thread to own a task end to end: pick the right top
 
 ## Skill files
 
-This skill ships inside the Orchestrate bb plugin. Its reference files sit beside this SKILL.md, and bash calls do not share shell state, so every command block below starts with the same resolution line:
+This skill ships inside the Orchestrate bb plugin. Its reference files sit beside this SKILL.md, and bash calls do not share shell state, so every command block below starts with the same resolution lines:
 
 ```sh
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 ```
 
-If `$SKILL_DIR/references/` is missing, the Orchestrate plugin is not installed or not loaded — report that blocked instead of guessing a path.
+When `bb skill list` reports no plugin-scoped `orchestrate-delivery`, the resolution exits 1 — report that blocked instead of guessing a path.
 
 ## Ultra goal
 
@@ -56,7 +57,7 @@ Provider/model/reasoning for each stage comes from the **Orchestrate plugin stag
 - **Coding standards are a review lens of their own** (KISS, DRY, SOLID, SoC for backend, Locality of Behavior for frontend, Convention over Configuration, Fail Fast — `references/coding-standards.md`), never the same reviewer as UI.
 - **UI is a review lens of its own** when a change reaches what a user sees or interacts with (`references/ui-review.md`). A principle/smell/state with no pointable location is not a finding.
 
-These are a working digest of `~/.agents/workflow.md` and `~/.agents/workflow-ui.md` — do not depend on reading them; `references/` carries the same rules to the workers and reviewers.
+These are a working digest of `~/.agents/workflow.md` and `~/.agents/workflow-ui.md` — do not depend on reading them; `references/` carries the obligations and review rules to the workers and reviewers. The one host file a reviewer still reads is `~/.agents/workflow-ui.md` (the UI vocabulary); where it is absent, the UI lens reports the vocabulary gap in `unverified` instead of guessing.
 
 ## Waiting on a run — never stop it yourself
 
@@ -147,10 +148,11 @@ Agents fanned out in one stage share that stage's model/effort (never mix models
 ### 2. Shape (bb workflow, at the `shape` stage tuple)
 
 ```sh
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$SHAPE_P|" -e "s|__MODEL__|$SHAPE_M|" -e "s|__REASONING__|$SHAPE_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  $SKILL_DIR/references/shape-workflow.js > "$src"
+  "$SKILL_DIR/references/shape-workflow.js" > "$src"
 bb workflows validate --script "$(cat "$src")"
 req=$(mktemp); cat > "$req" <<'REQ'
 <the user's request, verbatim>
@@ -165,10 +167,11 @@ End your turn after starting it; BB wakes you with the shape **draft**: `{scope,
 ### 3. Plan — tasks + the single independent critique (at the `plan` stage tuple)
 
 ```sh
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$PLAN_P|" -e "s|__MODEL__|$PLAN_M|" -e "s|__REASONING__|$PLAN_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  $SKILL_DIR/references/plan-workflow.js > "$src"
+  "$SKILL_DIR/references/plan-workflow.js" > "$src"
 bb workflows validate --script "$(cat "$src")"
 scope=$(mktemp); cat > "$scope" <<'SCOPE'
 <the shape scope>
@@ -207,11 +210,12 @@ BB wakes you with `{issues[], scope, questions[], assumptions[], criteria[], int
 - Write the **plan packet** to `$BB_THREAD_STORAGE/orchestrate-plan.json` with keys `request, scope, questions, assumptions, criteria, interface, risks, tasks, answers, planVersion`. Compute `planVersion` as the sha256 of canonical `.tasks` JSON:
 
 ```sh
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 packet="$BB_THREAD_STORAGE/orchestrate-plan.json"
 planVersion=$(jq -c '.tasks' "$packet" | sha256sum | cut -d' ' -f1)
 jq --arg v "$planVersion" '.planVersion = $v' "$packet" > "$packet.tmp" && mv "$packet.tmp" "$packet"
-bash $SKILL_DIR/references/plan-lint.sh "$packet"
+bash "$SKILL_DIR/references/plan-lint.sh" "$packet"
 ```
 
 `plan-lint.sh` is the deterministic gate (every criterion has non-empty `verify`, is covered by a task, task ids/criterion refs valid). Fix a lint failure by re-planning or correcting the packet and re-running it — never paste the whole plan into prompts later; pass the path and `planVersion`.
@@ -238,10 +242,11 @@ Otherwise alternatives are generated **after** the scope map exists and **before
 Run `references/interface-workflow.js` at the `interface` stage tuple:
 
 ```sh
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$IFACE_P|" -e "s|__MODEL__|$IFACE_M|" -e "s|__REASONING__|$IFACE_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  $SKILL_DIR/references/interface-workflow.js > "$src"
+  "$SKILL_DIR/references/interface-workflow.js" > "$src"
 bb workflows validate --script "$(cat "$src")"
 req=$(mktemp); cat > "$req" <<'REQ'
 <the user's request, verbatim>
@@ -326,11 +331,12 @@ The human owns the pick; an agent receipt is not approval. If the pick departs f
 After step 4/5 the plan packet holds the final `answers` and `interfaceSelection` (receipt path/picked option or reuse receipt), and `planVersion` matches the final `.tasks`. First run the deterministic gate (no LLM):
 
 ```sh
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 packet="$BB_THREAD_STORAGE/orchestrate-plan.json"
 planVersion=$(jq -c '.tasks' "$packet" | sha256sum | cut -d' ' -f1)
 jq --arg v "$planVersion" '.planVersion = $v' "$packet" > "$packet.tmp" && mv "$packet.tmp" "$packet"
-bash $SKILL_DIR/references/plan-lint.sh "$packet"
+bash "$SKILL_DIR/references/plan-lint.sh" "$packet"
 ```
 
 Run the fresh **plan-review workflow** only when judgment is warranted: any irreversible/hard trigger (migration, data deletion, auth/security, money, public contract), `tasks.length > 2`, `criteria.length > 3`, an interface pick was made (comparison or reuse), the scope changed after answers/re-plan, or a `scopeChallenge` had to be resolved. Otherwise record `plan-review: deterministic-lint-only` in the final report and go to step 7.
@@ -338,10 +344,11 @@ Run the fresh **plan-review workflow** only when judgment is warranted: any irre
 When it runs, use one fresh workflow agent at the **`plan-review` stage** (its default role is `inherit`: same provider/model/reasoning as this orchestrator) and pass only the **packet path**:
 
 ```sh
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$PLANREVIEW_P|" -e "s|__MODEL__|$PLANREVIEW_M|" -e "s|__REASONING__|$PLANREVIEW_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  $SKILL_DIR/references/plan-review-workflow.js > "$src"
+  "$SKILL_DIR/references/plan-review-workflow.js" > "$src"
 bb workflows validate --script "$(cat "$src")"
 args=$(mktemp); jq -n --arg planPath "$BB_THREAD_STORAGE/orchestrate-plan.json" '{planPath:$planPath}' > "$args"
 bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
@@ -369,7 +376,8 @@ Worker brief template — fill the placeholders:
 brief=$(mktemp)
 cat > "$brief" <<'BRIEF'
 Resolve the skill directory in every shell call that uses a `$SKILL_DIR` path (bash calls do not share state):
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 
 Task <id>: <title>
 <description: goal, files, constraints>
@@ -410,9 +418,10 @@ REVIEW_MODEL=<REVIEW_M from step 1>
 REVIEW_REASONING=<REVIEW_R from step 1>
 
 src=$(mktemp)
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 sed -e "s|__PROVIDER__|$REVIEW_PROVIDER|" -e "s|__MODEL__|$REVIEW_MODEL|" -e "s|__REASONING__|$REVIEW_REASONING|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  $SKILL_DIR/references/review-workflow.js > "$src"
+  "$SKILL_DIR/references/review-workflow.js" > "$src"
 bb workflows validate --script "$(cat "$src")"
 taskf=$(mktemp); cat > "$taskf" <<'TASK'
 <one-paragraph task summary>
@@ -455,10 +464,11 @@ Use when preflight (or the human) chose **lite**: bounded, reversible work in on
 1. Resolve the stage tuples (step 1). Run `references/lite-plan-workflow.js` at the **`plan` stage tuple**:
 
 ```sh
-SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$PLAN_P|" -e "s|__MODEL__|$PLAN_M|" -e "s|__REASONING__|$PLAN_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  $SKILL_DIR/references/lite-plan-workflow.js > "$src"
+  "$SKILL_DIR/references/lite-plan-workflow.js" > "$src"
 bb workflows validate --script "$(cat "$src")"
 req=$(mktemp); cat > "$req" <<'REQ'
 <the user's request, verbatim>
@@ -474,7 +484,7 @@ BB wakes you with `{scope, questions[], assumptions[], criteria[], tasks[], requ
 
 - `scopeChallenge` non-empty: put it to the human once; if still unresolved, report blocked.
 - `requiresInterfaceDecision` true: lite is the wrong topology — run the full lane from step 2 with this output as context (never invent an interface direction here).
-- Write the plan packet to `$BB_THREAD_STORAGE/orchestrate-plan.json` (keys `request, scope, questions, assumptions, criteria, interface:null, risks, tasks, answers, existingPattern, planVersion`), compute `planVersion` as the sha256 of canonical `.tasks`, and run `plan-lint.sh` on it (resolve `SKILL_DIR` in the same shell as in “Skill files”, then `bash $SKILL_DIR/references/plan-lint.sh "$packet"`). Fix and re-lint before continuing.
+- Write the plan packet to `$BB_THREAD_STORAGE/orchestrate-plan.json` (keys `request, scope, questions, assumptions, criteria, interface:null, risks, tasks, answers, existingPattern, planVersion`), compute `planVersion` as the sha256 of canonical `.tasks`, and run `plan-lint.sh` on it (resolve `SKILL_DIR` in the same shell as in “Skill files”, then `bash "$SKILL_DIR/references/plan-lint.sh" "$packet"`). Fix and re-lint before continuing.
 - If `questions` is non-empty, ask the one batched question round (same rules as step 4, including the first-reaction rule is not needed — no interface direction); fold answers, and if they change scope/tasks/criteria re-run lite-plan-workflow **once** with `answers` and a `challenge` naming the change, rewrite the packet and re-lint. At most one re-plan; then proceed or report blocked. Otherwise no human round is needed when the user already authorized execution: record the assumptions in the final report.
 - No interface comparison, no LLM plan review: the deterministic lint is the gate. Record `plan-review: deterministic-lint-only`.
 - Spawn **one** worker at the `worker` stage for the whole lite scope: write a single brief with all tasks/criteria (same template as step 7; set `ui=true` if any task is `ui`, include `existingPattern` when present), spawn with `orchestrate_spawn({stage:"worker", ...})`, let it implement and run the same review workflow (lightweight by batching and the 2-round cap), then verify and close per step 8.

@@ -3,8 +3,10 @@
 Read this before reviewing any change that affects what a user sees or
 interacts with, together with `~/.agents/workflow-ui.md` (work patterns,
 design smells, interaction states — the vocabulary this checklist audits, not
-restated here). It is the UI lens of `references/review-workflow.js`; the
-general correctness and coding-standards lenses stay separate.
+restated here). If `~/.agents/workflow-ui.md` is missing on the host, do not
+invent the vocabulary — report the gap in `unverified`. It is the UI lens of
+`references/review-workflow.js`; the general correctness and coding-standards
+lenses stay separate.
 
 Compiled from: `~/.agents/workflow-ui.md` (work patterns, design smells,
 interaction states — the vocabulary `~/.agents/workflow.md` §5.4 points at),
@@ -37,7 +39,8 @@ named in the skill's design brief, and the WCAG-level basics from
 ## 1. Pattern, smells and states (vocabulary in `~/.agents/workflow-ui.md`)
 
 The names and thresholds live in `~/.agents/workflow-ui.md`, read alongside
-this checklist. Review rules on top of it:
+this checklist; when that file is missing, report the vocabulary gap in
+`unverified` rather than guessing names. Review rules on top of it:
 
 - The proposal names its **work pattern**, and the changed layout follows it —
   a layout that contradicts the declared pattern is a finding.
