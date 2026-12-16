@@ -4,14 +4,14 @@ A BB plugin for multi-stage orchestration: configurable provider/model/reasoning
 
 ## What it owns
 
-- **Orchestrate page** in the sidebar (`/plugins/orchestrate/orchestration`) — a guide to the execution flow, role profiles, stage bindings and watched threads.
+- **Orchestrate page** in the sidebar (`/plugins/orchestrate/orchestration`, one entry) — two tabs: **Kanvas** (default: board, project and card pickers, Run card) and **Flow** (the execution guide, role profiles, stage bindings and watched threads).
 - **Settings → Plugins → Orchestrate** — the same controls inside BB settings, for editing roles without opening the page.
 - **Roles** — named profiles holding a provider, model, reasoning level and optional extra instructions. A role can also be set to `inherit`: use the orchestrating thread's provider/model/reasoning at spawn time.
 - **Stages** — the stops in the orchestration flow. Each stage is bound to a role, so changing the role at a stage changes the next run without editing the delivery skill.
 - **Spawn** — spawn a child thread by role name or by stage (`orchestrate_spawn({role|stage, prompt})`, `bb orchestrate spawn`), with the bound tuple and role instructions applied.
 - **Watchdog** — event-driven and passive: it resumes a watched thread whose turn ended with no assistant output, up to `maxResumeAttempts`, then stops and notifies the parent.
 - **Plan review** — `orchestrate_plan_review({plan, title?})` opens a pending form in the thread composer: Markdown with Mermaid (pele SVG), contextual annotations, Maximize/Esc, Approve / Request changes / Cancel, and the overlay closes on any verdict. `bb orchestrate plan-review --plan <markdown>` exercises it from the CLI.
-- **Kanvas board** — a Kanvas sidebar page serving the selected project's `kanvas.json` (or the `kanvasBoardPath` override) through host-aware `bb.sdk.files` routes. The board store long-polls `/watch` (local watcher; re-check fallback) instead of a 1 s re-read, and lists `todo` cards with a **Run card** button that spawns a child at the `worker` stage and records `kanvasCardId`.
+- **Kanvas board** — the Kanvas tab serves the selected project's `kanvas.json` (or the `kanvasBoardPath` override) through host-aware `bb.sdk.files` routes. The board store long-polls `/watch` (local watcher; re-check fallback) instead of a 1 s re-read and tells the page when the board changed. The toolbar lists **ready** `todo` cards (unmet dependencies excluded) with a **Run card** button that spawns a child at the `worker` stage and records `kanvasCardId`; the run prompt keeps the card honest (one card, never edit tests, `ask`/`note`/`pause` when blocked).
 - **CLI** — `bb orchestrate roles | stages | role-set | role-remove | stage-set | spawn | watch | watch-clear | plan-review`.
 - **Agent tools** — `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`, `orchestrate_plan_review`.
 
@@ -174,9 +174,11 @@ testing a board outside a project).
 
 ## Kanvas board and plan review
 
-- `assets/kanvas.html` is vendored upstream Kanvas HTML; `lib/kanvas-html.ts` swaps its local Python
-  store for the plugin's `bbStore` (projectId query parameter, `/board`, `/watch`, `/file`). See
-  `assets/README.md` for provenance.
+- `assets/kanvas.html` is vendored upstream Kanvas HTML (its own header, filters and undo bar are upstream
+  UI); `lib/kanvas-html.ts` swaps its local Python store for the plugin's `bbStore` (projectId query
+  parameter, `/board`, `/watch`, `/file`) and posts `orchestrate:kanvas-changed` to the page. The page
+  chrome around it (sidebar entry, Kanvas/Flow tabs, project and card pickers, Run card, refresh) is this
+  plugin, built from BB's vendored shadcn components (`components/ui/`). See `assets/README.md` for provenance.
 - The Kanvas page needs the project's Kanvas files (`kanvas.json` and
   `.agents/skills/kanvas/kanvas.py`, e.g. from `kanvas init`).
 - Plan review renders Mermaid with the `pele` dependency (bundled into `dist/app.js`).

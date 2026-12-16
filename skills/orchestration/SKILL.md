@@ -126,8 +126,9 @@ malformed — so the agent must not implement the plan without approval.
 
 ## Kanvas board
 
-The plugin ships a **Kanvas** sidebar page: it opens the `kanvas.json` from the
-selected project's default source folder (override with
+The Orchestrate page's default **Kanvas** tab (the **Flow** tab holds this
+guide, roles and bindings) opens the `kanvas.json` from the selected project's
+default source folder (override with
 `bb plugin config orchestrate set kanvasBoardPath <dir>`; empty means
 project-resolved) and serves it through the plugin's own routes and
 `bb.sdk.files` (host-aware). The board store long-polls `/watch` instead of
@@ -135,13 +136,22 @@ re-reading the file every second: a local file watcher wakes the request when
 `kanvas.json` changes (PUT or disk), and hosts that cannot be watched locally
 fall back to a short re-check.
 
-Above the board, the page lists the project's `todo` cards and a **Run card**
-button: it spawns a child at the **`worker` stage** (bound role tuple +
-instructions, registered with the watchdog) with the Kanvas start/show/finish
-commands for that card and records `kanvasCardId` in the thread metadata. A
-card that is not `todo`, or one that already has a spawned thread, is refused.
+The toolbar above the board lists **ready** `todo` cards (cards with unmet
+dependencies are hidden) and a **Run card** button: it spawns a child at the
+**`worker` stage** (bound role tuple + instructions, registered with the
+watchdog) with the Kanvas start/show/finish commands for that card and records
+`kanvasCardId` in the thread metadata. A card that is not `todo`, is blocked by
+unfinished dependencies, or one that already has a spawned thread, is refused.
 Projects need Kanvas initialized (`kanvas.json` plus
 `.agents/skills/kanvas/kanvas.py`).
+
+Queue conventions for cards the Run card hands out (from the queue-engineering
+loop): one behavior per card, edge cases in the description, and a `Done when:`
+command that exits 0. The worker works one card at a time, reruns existing
+checks so a card cannot break finished work, and never edits tests to make them
+pass. A card that contradicts finished work or cannot be done honestly is not
+faked: record the conflict and options with `kanvas.py note`, ask the human
+with `kanvas.py ask`, and `kanvas.py pause` it back to `todo`.
 
 ## Settings
 

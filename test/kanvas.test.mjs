@@ -16,6 +16,7 @@ test("buildKanvasHtml injects the bb store and keeps the Kanvas boot", () => {
   assert.match(html, /function bbStore\(\)/);
   assert.ok(!html.includes('await open(serverStore())'));
   assert.match(html, /projectId/);
+  assert.match(html, /orchestrate:kanvas-changed/);
   // Only the store is swapped; the rest of upstream stays intact.
   assert.equal(html.length - upstream.length > 0, true);
 });
@@ -46,8 +47,8 @@ test("parseBoard validates the board shape and boardTasks normalizes tasks", () 
     }),
   );
   assert.deepEqual(boardTasks(board), [
-    { id: "G-01", title: "Do work", state: "todo", group: "ship" },
-    { id: "G-02", title: "Later", state: "doing" },
+    { id: "G-01", title: "Do work", state: "todo", group: "ship", deps: [] },
+    { id: "G-02", title: "Later", state: "doing", deps: [] },
   ]);
 });
 
@@ -143,10 +144,42 @@ test("kanvas_run_card spawns at the worker stage once and refuses a repeat", asy
   assert.match(spawnCalls[0].prompt, /Run the card\./);
   assert.match(spawnCalls[0].prompt, /\/repo\/kanvas\.json/);
   assert.match(spawnCalls[0].prompt, /\/repo\/\.agents\/skills\/kanvas\/kanvas\.py -b \/repo\/kanvas\.json start G-01/);
+  assert.match(spawnCalls[0].prompt, /finish G-01 -m /);
+  assert.match(spawnCalls[0].prompt, /ask G-01/);
 
   await assert.rejects(
     harness.behavior.callRpc("kanvas_run_card", { taskId: "G-01", projectId: "p1" }),
     /refusing to spawn a second one/,
+  );
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_todo skips cards blocked by unfinished dependencies", async () => {
+  const { harness } = await setup({
+    tasks: [
+      { id: "G-01", title: "Blocked todo", state: "todo", deps: ["G-00"] },
+      { id: "G-02", title: "Ready todo", state: "todo", deps: ["G-03"] },
+      { id: "G-03", title: "Done dep", state: "done" },
+      { id: "G-00", title: "Still open dep", state: "review" },
+    ],
+    groups: [],
+  });
+  const { tasks } = await harness.behavior.callRpc("kanvas_todo", { projectId: "p1" });
+  assert.deepEqual(tasks, [{ id: "G-02", title: "Ready todo" }]);
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_run_card refuses a card with unfinished dependencies", async () => {
+  const { harness } = await setup({
+    tasks: [
+      { id: "G-01", title: "Blocked todo", state: "todo", deps: ["G-00"] },
+      { id: "G-00", title: "Open dep", state: "doing" },
+    ],
+    groups: [],
+  });
+  await assert.rejects(
+    harness.behavior.callRpc("kanvas_run_card", { taskId: "G-01", projectId: "p1" }),
+    /blocked by unfinished dependencies \(G-00\) — refusing to spawn/,
   );
   await harness.lifecycle.dispose();
 });

@@ -2,14 +2,14 @@ Keep multi-stage orchestration configurable and quiet. This plugin gives BB role
 
 ## What you get
 
-- An **Orchestrate** page in the sidebar that explains the execution flow and lets you manage roles, stage bindings and watched threads in one place.
+- One **Orchestrate** page in the sidebar with two tabs: **Kanvas** (the board, default) and **Flow** (the execution guide, roles, stage bindings and watched threads).
 - The same controls as a settings section under **Settings -> Plugins -> Orchestrate**.
 - Named roles carrying provider, model, reasoning level and optional instructions; a role marked **inherit** follows the orchestrating thread's tuple at spawn time.
 - Stage bindings for **shape, plan, interface, plan-review, worker, review and verify**. Change the role bound to a stage and the next orchestrated run uses it without editing the skill.
 - Role-based spawns from agent tools (`orchestrate_spawn`, `orchestrate_stage`, `orchestrate_roles`, `orchestrate_watch`) and from the `bb orchestrate` CLI.
 - A passive, event-driven watchdog: it resumes watched threads that settle silently, up to the configured attempt limit, then notifies the parent once. No timers or extra services.
 - **Plan review**: the `orchestrate_plan_review` tool opens a form in the thread composer showing the plan as Markdown with Mermaid diagrams. The human can annotate selected text or leave a general comment, maximize the form (Esc restores), then approve, request changes or cancel; any verdict closes it and returns the result to the agent.
-- **Kanvas board**: a Kanvas sidebar page reads `kanvas.json` from the selected project's default source folder (or a configured folder override). The board store long-polls a watch route instead of re-reading every second, and a **Run card** button spawns a `worker`-stage thread for a `todo` card, registered with the watchdog.
+- **Kanvas board**: the Kanvas tab reads `kanvas.json` from the selected project's default source folder (or a configured folder override). The board store long-polls a watch route instead of re-reading every second, and a **Run card** button spawns a `worker`-stage thread for a ready `todo` card, registered with the watchdog, with instructions to work one card honestly and pause with a conflict instead of faking a pass.
 
 ## How the orchestration flow works
 

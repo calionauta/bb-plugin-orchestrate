@@ -8,6 +8,8 @@ import type { rpcContract, Role } from "../server";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { KanvasBoard, KanvasControls, useKanvas } from "@/components/kanvas-page";
 import { cn } from "@/lib/utils";
 
 const ROLE_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
@@ -776,14 +778,34 @@ function OrchestrationSections() {
   );
 }
 
-/** Sidebar page: roles, flow guide, stage bindings and watchdog state. */
+/** Sidebar page: the Kanvas board and the orchestration flow/roles/stages, behind one header bar. */
 export function OrchestrationPage() {
+  const [tab, setTab] = useState("kanvas");
+  const kanvas = useKanvas();
   return (
-    <div className="h-full min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto box-border w-full max-w-3xl px-4 pb-6 pt-3 md:px-5 md:pt-4">
-        <OrchestrationSections />
-      </div>
-    </div>
+    <Tabs value={tab} onValueChange={setTab} className="flex h-full min-h-0 flex-1 flex-col">
+      <header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-3 py-1.5 md:px-4">
+        <TabsList className="h-8">
+          <TabsTrigger value="kanvas" className="h-6 gap-1.5 px-2.5 text-xs">
+            <Icon name="Columns" aria-hidden className="size-3.5" />
+            Kanvas
+          </TabsTrigger>
+          <TabsTrigger value="flow" className="h-6 gap-1.5 px-2.5 text-xs">
+            <Icon name="Workflow" aria-hidden className="size-3.5" />
+            Flow
+          </TabsTrigger>
+        </TabsList>
+        {tab === "kanvas" ? <KanvasControls kanvas={kanvas} /> : null}
+      </header>
+      <TabsContent value="kanvas" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
+        <KanvasBoard kanvas={kanvas} />
+      </TabsContent>
+      <TabsContent value="flow" className="mt-0 min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto box-border w-full max-w-3xl px-4 pb-6 pt-3 md:px-5 md:pt-4">
+          <OrchestrationSections />
+        </div>
+      </TabsContent>
+    </Tabs>
   );
 }
 

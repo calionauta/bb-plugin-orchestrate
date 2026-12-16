@@ -1,6 +1,6 @@
 // Pure Kanvas board helpers shared by the server routes and the tests.
 
-export type KanvasTask = { id: string; title: string; state: string; group?: string };
+export type KanvasTask = { id: string; title: string; state: string; group?: string; deps: string[] };
 
 export const FILE_REF = /^kanvas-files\/[0-9a-f]{16}\.(png|jpg|gif|webp)$/;
 export const EXT_BY_TYPE: Record<string, string> = {
@@ -50,7 +50,21 @@ export function boardTasks(board: Record<string, unknown>): KanvasTask[] {
       title: task.title,
       state: typeof task.state === "string" ? task.state : "unknown",
       ...(typeof task.group === "string" ? { group: task.group } : {}),
+      deps: Array.isArray(task.deps) ? task.deps.filter((dep): dep is string => typeof dep === "string") : [],
     });
   }
   return tasks;
+}
+
+/** Dependency IDs of a task that are missing or not done yet (Kanvas treats such a todo card as blocked). */
+export function kanvasUnmetDeps(board: Record<string, unknown>, task: KanvasTask): string[] {
+  const byId = new Map(boardTasks(board).map((item) => [item.id.toUpperCase(), item]));
+  return task.deps.filter((dep) => byId.get(dep.toUpperCase())?.state !== "done");
+}
+
+/** Todo cards that can be started now: every dependency is done. */
+export function kanvasReadyTasks(board: Record<string, unknown>): KanvasTask[] {
+  return boardTasks(board).filter(
+    (task) => task.state === "todo" && kanvasUnmetDeps(board, task).length === 0,
+  );
 }

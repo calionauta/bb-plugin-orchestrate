@@ -19,6 +19,10 @@ function bbStore() {
     try { return await fetch(url, opts); }
     catch (e) { throw lostError("the BB plugin cannot be reached"); }
   };
+  const notifyParent = () => {
+    if (parent === window) return;
+    try { parent.postMessage({ type: "orchestrate:kanvas-changed" }, location.origin); } catch (e) {}
+  };
   const detail = (r, text) => { let m = r.statusText; try { m = JSON.parse(text).error || m; } catch (e) {} return m; };
   const fetchBoard = async () => {
     const r = await ask(boardUrl, { cache: "no-store" });
@@ -42,7 +46,7 @@ function bbStore() {
       const text = await r.text();
       if (!r.ok) throw new Error(detail(r, text));
       const fresh = await fetchBoard();
-      return { board: fresh.board, accept: () => { sha = fresh.sha256; } };
+      return { board: fresh.board, accept: () => { sha = fresh.sha256; notifyParent(); } };
     },
     async save(fn, base) {
       for (let attempt = 0; attempt < 6; attempt++) {
@@ -57,7 +61,7 @@ function bbStore() {
         if (r.ok || r.status === 409) {
           const body = JSON.parse(text);
           sha = body.sha256;
-          if (r.ok) return { board: normalize(body.board), base };
+          if (r.ok) { notifyParent(); return { board: normalize(body.board), base }; }
           base = normalize(body.board);
           continue;
         }

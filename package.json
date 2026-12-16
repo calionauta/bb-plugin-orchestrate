@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-orchestrate",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "type": "module",
   "keywords": [
     "bb-plugin",
@@ -15,7 +15,7 @@
     "name": "Orchestrate",
     "description": "Roles, stage bindings, a passive silent-turn watchdog, plan review form and Kanvas board for orchestrated BB work.",
     "branding": {
-      "icon": "ListTodo"
+      "icon": "Workflow"
     },
     "server": "./server.ts",
     "app": "./app.tsx"
@@ -23,6 +23,7 @@
   "bbMarketplace": {},
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.4.2",
+    "@radix-ui/react-tabs": "^1.2.5",
     "@radix-ui/react-slot": "^1.5.1",
     "pele": "^1.13.0",
     "zod": "^4.6.5"

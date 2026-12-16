@@ -22,7 +22,7 @@ import {
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { buildKanvasHtml } from "./lib/kanvas-html.ts";
-import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, parseBoard } from "./lib/kanvas.ts";
+import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
 
 const ROLE_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
@@ -1103,13 +1103,11 @@ export default async function plugin(bb: BbPluginApi) {
     kanvas_todo: async ({ projectId }) => {
       const { board } = await readBoardAt(await boardLocation(projectId));
       return {
-        tasks: boardTasks(board)
-          .filter((task) => task.state === "todo")
-          .map((task) => ({
-            id: task.id,
-            title: task.title,
-            ...(task.group === undefined ? {} : { group: task.group }),
-          })),
+        tasks: kanvasReadyTasks(board).map((task) => ({
+          id: task.id,
+          title: task.title,
+          ...(task.group === undefined ? {} : { group: task.group }),
+        })),
       };
     },
     kanvas_run_card: async ({ taskId, projectId }) => {
@@ -1121,6 +1119,12 @@ export default async function plugin(bb: BbPluginApi) {
       if (task.state !== "todo") {
         throw new Error(`Kanvas card ${task.id} is ${task.state}, not todo — refusing to spawn.`);
       }
+      const unmet = kanvasUnmetDeps(board, task);
+      if (unmet.length > 0) {
+        throw new Error(
+          `Kanvas card ${task.id} is blocked by unfinished dependencies (${unmet.join(", ")}) — refusing to spawn.`,
+        );
+      }
       const key = `${location.hostId ?? ""}|${location.path}:${task.id}`;
       const existing = spawnedCards.get(key);
       if (existing !== undefined) {
@@ -1130,12 +1134,14 @@ export default async function plugin(bb: BbPluginApi) {
       const script = join(location.rootPath, ".agents/skills/kanvas/kanvas.py");
       const kanvas = `python3 ${script} -b ${location.path}`;
       const prompt = [
-        `You are running the Kanvas card ${task.id} — ${task.title}.`,
+        `You are running the Kanvas card ${task.id} — ${task.title}. Work on this card only; do not start other cards.`,
         `Board: ${location.path}`,
-        `Start the card before anything else: ${kanvas} start ${task.id}`,
-        `Read its description and notes: ${kanvas} show ${task.id}`,
+        `Start it before anything else: ${kanvas} start ${task.id}`,
+        `Read its description and every note: ${kanvas} show ${task.id}`,
         `If ${script} does not exist, use python3 ${join(location.rootPath, "kanvas.py")} with the same arguments.`,
-        `Do the work. When done: ${kanvas} finish ${task.id} --summary "<what you did>"`,
+        `The card description is the spec: make its stated acceptance check pass, rerun the checks of existing finished work so it cannot break, and never edit tests to make them pass.`,
+        `If the card contradicts existing work or cannot be done honestly, do not fake it: record the conflict and options with ${kanvas} note ${task.id} "...", ask the human ${kanvas} ask ${task.id} "...", and pause it with ${kanvas} pause ${task.id}.`,
+        `When done: ${kanvas} finish ${task.id} -m "<what changed, how you verified it, what the human should check>"`,
       ].join("\n");
       const thread = await spawnRole({
         stage: "worker",

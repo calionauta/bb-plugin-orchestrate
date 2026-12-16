@@ -1,43 +1,59 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useBbContext, useRpc } from "@get-bb/plugin-sdk/app";
+import { toast } from "sonner";
 import type { rpcContract } from "../server";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/ui/empty-state";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 const KANVAS_URL = "/api/v1/plugins/orchestrate/http/kanvas";
 const PROJECT_KEY = "orchestrate:kanvas-project";
 
-type TodoCard = { id: string; title: string; group?: string };
-type KanvasProject = { id: string; name: string };
+type KanvasTodoResult = { tasks: { id: string; title: string; group?: string }[] };
 
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 
-/** Kanvas board page: board iframe for the selected project plus its todo cards and Run card. */
-export function KanvasPage() {
-  const context = useBbContext();
+function storedProject(): string {
+  try {
+    return localStorage.getItem(PROJECT_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function useKanvas() {
   const rpc = useRpc<typeof rpcContract>();
-  const [projects, setProjects] = useState<KanvasProject[]>([]);
+  const context = useBbContext();
+  const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [projectId, setProjectId] = useState("");
-  const [cards, setCards] = useState<TodoCard[]>([]);
+  const [cards, setCards] = useState<KanvasTodoResult["tasks"]>([]);
+  const [cardsLoaded, setCardsLoaded] = useState(false);
   const [selected, setSelected] = useState("");
   const [running, setRunning] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const projectRef = useRef("");
 
   const refresh = useCallback(
     async (forProject: string) => {
-      if (forProject === "") return;
+      if (forProject === "" || forProject !== projectRef.current) return;
       try {
-        const { tasks } = await rpc.call("kanvas_todo", { projectId: forProject });
-        setCards(tasks);
-        setError(null);
-        setSelected((current) =>
-          tasks.some((task) => task.id === current) ? current : (tasks[0]?.id ?? ""),
+        const result = await rpc.call("kanvas_todo", { projectId: forProject });
+        if (forProject !== projectRef.current) return;
+        setCards(result.tasks);
+        setLoadError(null);
+        setSelected((previous) =>
+          result.tasks.some((task) => task.id === previous) ? previous : (result.tasks[0]?.id ?? ""),
         );
       } catch (cause) {
+        if (forProject !== projectRef.current) return;
         setCards([]);
         setSelected("");
-        setError(errorMessage(cause));
+        setLoadError(errorMessage(cause));
+      } finally {
+        if (forProject === projectRef.current) setCardsLoaded(true);
       }
     },
     [rpc],
@@ -46,111 +62,238 @@ export function KanvasPage() {
   useEffect(() => {
     void (async () => {
       try {
-        const result = await rpc.call("kanvas_projects");
+        const result = await rpc.call("kanvas_projects", null);
         setProjects(result.projects);
-        setProjectId((current) => {
-          if (current !== "") return current;
-          const stored = window.localStorage.getItem(PROJECT_KEY);
-          if (context.projectId !== null) return context.projectId;
-          if (stored !== null && result.projects.some((project) => project.id === stored)) return stored;
-          return result.projects[0]?.id ?? "";
-        });
+        const preferred = storedProject();
+        const initial =
+          result.projects.find((project) => project.id === context.projectId) ??
+          result.projects.find((project) => project.id === preferred) ??
+          result.projects[0];
+        if (initial !== undefined) {
+          projectRef.current = initial.id;
+          setProjectId(initial.id);
+        }
       } catch (cause) {
-        setError(errorMessage(cause));
+        setLoadError(errorMessage(cause));
+      } finally {
+        setProjectsLoaded(true);
       }
     })();
-  }, [rpc, context.projectId]);
+  }, [context.projectId, rpc]);
 
   useEffect(() => {
+    if (projectId === "") return;
+    setCardsLoaded(false);
     void refresh(projectId);
   }, [projectId, refresh]);
 
-  const chooseProject = (next: string) => {
-    setProjectId(next);
-    setNotice(null);
-    window.localStorage.setItem(PROJECT_KEY, next);
-  };
+  const projectIdRef = useRef(projectId);
+  useEffect(() => {
+    projectIdRef.current = projectId;
+  }, [projectId]);
 
-  const runCard = async () => {
-    if (running || selected === "") return;
-    if (projectId === "") {
-      setError("Pick a project before spawning a thread for a card.");
-      return;
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as { type?: unknown } | null;
+      if (data?.type !== "orchestrate:kanvas-changed") return;
+      void refresh(projectIdRef.current);
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [refresh]);
+
+  const chooseProject = useCallback((next: string) => {
+    projectRef.current = next;
+    try {
+      localStorage.setItem(PROJECT_KEY, next);
+    } catch {
+      // localStorage can be unavailable in a sandboxed frame.
     }
+    setProjectId(next);
+    setCards([]);
+    setSelected("");
+    setCardsLoaded(false);
+    setLoadError(null);
+  }, []);
+
+  const runCard = useCallback(async () => {
+    if (projectId === "" || selected === "" || running) return;
     setRunning(true);
-    setNotice(null);
-    setError(null);
     try {
       const result = await rpc.call("kanvas_run_card", { taskId: selected, projectId });
-      setNotice(`Spawned thread ${result.title} (${result.threadId})`);
+      toast.success(`Spawned ${result.title}`, { description: result.threadId });
       await refresh(projectId);
     } catch (cause) {
-      setError(errorMessage(cause));
+      toast.error("Could not run the card", { description: errorMessage(cause) });
     } finally {
       setRunning(false);
     }
+  }, [projectId, refresh, rpc, running, selected]);
+
+  return {
+    projects,
+    projectsLoaded,
+    projectId,
+    projectRef,
+    cards,
+    cardsLoaded,
+    selected,
+    setSelected,
+    running,
+    loadError,
+    chooseProject,
+    refresh,
+    runCard,
   };
+}
+
+export type KanvasState = ReturnType<typeof useKanvas>;
+
+export function KanvasControls({ kanvas }: { kanvas: KanvasState }) {
+  const {
+    projects,
+    projectsLoaded,
+    projectId,
+    chooseProject,
+    cards,
+    cardsLoaded,
+    selected,
+    setSelected,
+    running,
+    loadError,
+    refresh,
+    runCard,
+  } = kanvas;
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-1.5 text-xs text-muted-foreground">
-        <span>Kanvas</span>
-        <select
-          aria-label="Project"
-          value={projectId}
-          disabled={projects.length === 0}
-          onChange={(event) => chooseProject(event.target.value)}
-          className="h-7 max-w-48 rounded-md border border-input bg-background px-1 text-xs text-foreground"
-        >
-          {projects.length === 0 ? <option value="">loading projects…</option> : null}
+    <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+      <Select value={projectId} onValueChange={chooseProject} disabled={projects.length === 0}>
+        <SelectTrigger aria-label="Project" className="h-8 w-[176px] gap-1.5 rounded-lg text-xs">
+          <Icon name="Folder" aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+          <SelectValue placeholder={projectsLoaded ? "No projects" : "Loading projects…"} />
+        </SelectTrigger>
+        <SelectContent>
           {projects.map((project) => (
-            <option key={project.id} value={project.id}>
+            <SelectItem key={project.id} value={project.id} className="text-xs">
               {project.name}
-            </option>
+            </SelectItem>
           ))}
-        </select>
-        <select
-          aria-label="Todo card"
-          value={selected}
-          disabled={cards.length === 0}
-          onChange={(event) => setSelected(event.target.value)}
-          className="h-7 max-w-64 rounded-md border border-input bg-background px-1 text-xs text-foreground"
-        >
-          {cards.length === 0 ? (
-            <option value="">no todo cards</option>
-          ) : (
-            cards.map((card) => (
-              <option key={card.id} value={card.id}>
-                {card.id} — {card.title}
-              </option>
-            ))
-          )}
-        </select>
-        <Button type="button" size="sm" variant="outline" disabled={running || selected === ""} onClick={() => void runCard()}>
-          <Icon name="Play" aria-hidden className="size-3.5" />
-          Run card
-        </Button>
-        <Button type="button" size="sm" variant="ghost" onClick={() => void refresh(projectId)}>
-          <Icon name="RotateCcw" aria-hidden className="size-3.5" />
-          Refresh
-        </Button>
-        {notice !== null ? <span className="text-foreground">{notice}</span> : null}
-        {error !== null ? (
-          <span role="alert" className="text-destructive">
-            {error}
-          </span>
-        ) : null}
-      </div>
-      {projectId === "" ? (
-        <p className="p-4 text-sm text-muted-foreground">Pick a project to open its kanvas.json board.</p>
-      ) : (
-        <iframe
-          key={projectId}
-          title="Kanvas"
-          src={`${KANVAS_URL}?projectId=${encodeURIComponent(projectId)}`}
-          className="min-h-0 w-full flex-1 border-0"
-        />
-      )}
+        </SelectContent>
+      </Select>
+
+      {projectId !== "" && loadError === null ? (
+        cards.length > 0 ? (
+          <>
+            <Select value={selected} onValueChange={setSelected}>
+              <SelectTrigger aria-label="Ready card" className="h-8 w-[228px] gap-1.5 rounded-lg text-xs">
+                <Icon name="CircleDot" aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                <SelectValue placeholder="Select a card" />
+              </SelectTrigger>
+              <SelectContent>
+                {cards.map((card) => (
+                  <SelectItem key={card.id} value={card.id} className="text-xs">
+                    <span className="font-mono text-muted-foreground">{card.id}</span>
+                    <span className="truncate">{card.title}</span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 gap-1.5 rounded-lg px-3 text-xs"
+              disabled={running || selected === ""}
+              onClick={() => void runCard()}
+            >
+              <Icon name="Play" aria-hidden className="size-3.5" />
+              {running ? "Spawning…" : "Run card"}
+            </Button>
+          </>
+        ) : (
+          <Badge
+            variant="outline"
+            className="h-8 gap-1.5 rounded-lg border-dashed px-2.5 text-xs font-normal text-muted-foreground"
+          >
+            <Icon
+              name={cardsLoaded ? "CircleCheck" : "Loader"}
+              aria-hidden
+              className={`size-3.5 ${cardsLoaded ? "" : "animate-spin"}`}
+            />
+            {cardsLoaded ? "No ready todo cards" : "Loading cards…"}
+          </Badge>
+        )
+      ) : null}
+
+      <Button
+        type="button"
+        size="icon"
+        variant="ghost"
+        className="size-8 rounded-lg"
+        aria-label="Refresh board"
+        disabled={projectId === ""}
+        onClick={() => void refresh(projectId)}
+      >
+        <Icon name="RotateCcw" aria-hidden className="size-4" />
+      </Button>
     </div>
+  );
+}
+
+export function KanvasBoard({ kanvas }: { kanvas: KanvasState }) {
+  const { projects, projectsLoaded, projectId, loadError, refresh } = kanvas;
+
+  if (projectId === "") {
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+        <EmptyState
+          icon={projectsLoaded ? "Folder" : "Loader"}
+          iconMotion={projectsLoaded ? undefined : "spin"}
+          message={
+            !projectsLoaded
+              ? "Loading projects…"
+              : projects.length === 0
+                ? "No projects available."
+                : "Pick a project to open its Kanvas board."
+          }
+        />
+      </div>
+    );
+  }
+
+  if (loadError !== null) {
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+        <div className="grid max-w-md gap-3 rounded-xl border border-border bg-card p-4">
+          <EmptyState
+            icon="AlertTriangle"
+            message={loadError}
+            className="items-start"
+            messageClassName="text-xs leading-relaxed text-foreground"
+          />
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1.5 rounded-lg text-xs"
+              onClick={() => void refresh(projectId)}
+            >
+              <Icon name="RotateCcw" aria-hidden className="size-3.5" />
+              Try again
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <iframe
+      key={projectId}
+      title="Kanvas board"
+      src={`${KANVAS_URL}?projectId=${encodeURIComponent(projectId)}`}
+      className="min-h-0 w-full flex-1 border-0"
+    />
   );
 }
