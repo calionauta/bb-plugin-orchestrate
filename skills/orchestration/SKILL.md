@@ -53,11 +53,14 @@ A role is a spawn profile keyed by name; the `orchestrate-delivery` skill consum
 **stage bindings**, so switching a stage's role changes the next run without
 editing the skill:
 
-- **Workflow agents** (`shape`, `plan`, `interface`, `review`): the skill runs
+- **Workflow agents** (`shape`, `plan` including the lite-plan workflow, `interface`, `review`, and `plan-review` when its conditional gate runs): the skill runs
   `bb orchestrate stages --json`, takes the stage's resolved tuple and substitutes
   it into `__PROVIDER__` / `__MODEL__` / `__REASONING__` before validating and
   running the script.
-- **Pre-implementation plan review:** `orchestrate_spawn({stage: "plan-review", prompt})`.
+- **Pre-implementation plan review:** deterministic `plan-lint.sh` always; when
+  judgment is warranted, `plan-review-workflow.js` runs one fresh workflow agent at
+  the `plan-review` stage tuple reading `$BB_THREAD_STORAGE/orchestrate-plan.json`
+  by path (no full spawned thread).
 - **Implementation workers:** `orchestrate_spawn({stage: "worker", prompt})` —
   spawned with the bound role's tuple/instructions and registered with the watchdog.
 - `orchestrate_spawn({role: "<name>", prompt})` / `bb orchestrate spawn <name>`
@@ -72,9 +75,9 @@ without duplicating the config. Calling such a role with no parent thread
 errors with `inherit_no_thread`.
 
 Recommended bindings shipped by experience: `shape/plan/interface -> planning`
-(medium reasoning), `worker -> worker` (medium), `plan-review/review/verify ->
-review` or `plan-review` (inherit, same provider/model/reasoning as the
-orchestrator).
+(medium reasoning), `worker -> worker` (medium), `plan-review -> plan-review`
+(inherit), `review/verify -> review` (inherit, same provider/model/reasoning as
+the orchestrator).
 
 ## Stage -> role bindings
 
@@ -92,9 +95,12 @@ Consumption points:
   resolves the spawning thread's provider/model/reasoning at spawn time).
 - `orchestrate_stage({stage: "plan-review"})` — returns
   `{stage, role, inherit, providerId, model, reasoningLevel, instructions}` for
-  workflow scripts (`shape/plan/interface/review`) or any other caller that
-  needs the numbers.
-- CLI: `bb orchestrate stages --json`, `bb orchestrate spawn --stage plan-review --prompt ...`.
+  workflow scripts (`shape/plan/interface/review/plan-review`) or any other caller
+  that needs the numbers.
+- CLI: `bb orchestrate stages --json`, `bb orchestrate spawn --stage worker --prompt ...`.
+- `plan-review` is resolved as a stage tuple for its conditional workflow; the
+  `spawn --stage plan-review` path remains for ad-hoc threads but the delivery
+  skill no longer spawns a thread for plan review.
 
 The workflow still has to name the stage (not the role): rename or swap a role in
 the binding and the next run follows the new role without editing the skill.
