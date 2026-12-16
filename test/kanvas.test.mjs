@@ -52,9 +52,10 @@ test("parseBoard validates the board shape and boardTasks normalizes tasks", () 
   ]);
 });
 
-async function setup(board) {
+async function setup(board, extraFiles = {}) {
   const spawnCalls = [];
-  const files = new Map([["/repo/kanvas.json", JSON.stringify(board)]]);
+  const files = new Map(Object.entries(extraFiles));
+  if (board !== null) files.set("/repo/kanvas.json", JSON.stringify(board));
   const { bb, harness } = createFakePluginHost({
     pluginId: "orchestrate",
     settings: { watchdogEnabled: true, maxResumeAttempts: 2, resumePrompt: "Continue." },
@@ -70,7 +71,7 @@ async function setup(board) {
       files: {
         read: async ({ path }) => {
           const content = files.get(path);
-          if (content === undefined) throw new Error(`no file at ${path}`);
+          if (content === undefined) throw new Error(`HTTP 404: Path does not exist: ${path}`);
           return {
             content,
             contentEncoding: "utf8",
@@ -79,7 +80,12 @@ async function setup(board) {
             sizeBytes: content.length,
           };
         },
-        write: async () => ({ outcome: "written", sha256: "x", sizeBytes: 0 }),
+        write: async ({ path, content, contentEncoding }) => {
+          const text =
+            contentEncoding === "base64" ? Buffer.from(content, "base64").toString("utf8") : content;
+          files.set(path, text);
+          return { outcome: "written", sha256: createHash("sha256").update(text).digest("hex"), sizeBytes: text.length };
+        },
       },
       threads: {
         spawn: async (args) => {
@@ -111,7 +117,7 @@ async function setup(board) {
   await harness.behavior.callRpc("stages_save", {
     bindings: [{ stage: "worker", role: "worker" }],
   });
-  return { harness, spawnCalls };
+  return { harness, spawnCalls, files };
 }
 
 test("kanvas_todo reads the project's default source board", async () => {
@@ -122,8 +128,10 @@ test("kanvas_todo reads the project's default source board", async () => {
     ],
     groups: [],
   });
-  const { tasks } = await harness.behavior.callRpc("kanvas_todo", { projectId: "p1" });
-  assert.deepEqual(tasks, [{ id: "G-01", title: "Todo card" }]);
+  const result = await harness.behavior.callRpc("kanvas_todo", { projectId: "p1" });
+  assert.equal(result.initialized, true);
+  assert.equal(result.boardPath, "/repo/kanvas.json");
+  assert.deepEqual(result.tasks, [{ id: "G-01", title: "Todo card" }]);
   await harness.lifecycle.dispose();
 });
 
@@ -193,5 +201,65 @@ test("kanvas_run_card refuses a card that is not todo", async () => {
     harness.behavior.callRpc("kanvas_run_card", { taskId: "G-02", projectId: "p1" }),
     /not todo — refusing to spawn/,
   );
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_todo reports an uninitialized project instead of failing", async () => {
+  const { harness } = await setup(null);
+  const result = await harness.behavior.callRpc("kanvas_todo", { projectId: "p1" });
+  assert.deepEqual(result, { initialized: false, boardPath: "/repo/kanvas.json", tasks: [] });
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_init writes the Kanvas template, skill files and AGENTS.md on a fresh project", async () => {
+  const { harness, files } = await setup(null);
+  const result = await harness.behavior.callRpc("kanvas_init", { projectId: "p1" });
+  assert.equal(result.created, true);
+  assert.equal(result.agentsCreated, true);
+  assert.equal(result.agentsHint, null);
+  assert.equal(result.boardPath, "/repo/kanvas.json");
+  assert.deepEqual(JSON.parse(files.get("/repo/kanvas.json")), {
+    kanvas: 1,
+    title: "repo",
+    groups: [],
+    tasks: [],
+  });
+  assert.equal(files.get("/repo/.agents/skills/kanvas/kanvas.py"), readFileSync(fileURLToPath(new URL("../assets/kanvas.py", import.meta.url)), "utf8"));
+  assert.equal(files.get("/repo/.agents/skills/kanvas/kanvas.html"), upstream);
+  assert.ok(!files.get("/repo/.agents/skills/kanvas/kanvas.html").includes("bbStore()"));
+  assert.match(files.get("/repo/.agents/skills/kanvas/SKILL.md"), /Kanvas/);
+  assert.equal(
+    files.get("/repo/.claude/skills/kanvas/SKILL.md"),
+    files.get("/repo/.agents/skills/kanvas/SKILL.md"),
+  );
+  assert.match(files.get("/repo/AGENTS.md"), /\.agents\/skills\/kanvas\/SKILL\.md/);
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_init keeps an existing board and AGENTS.md, and hints the missing line", async () => {
+  const existingBoard = JSON.stringify({ kanvas: 1, title: "Repo", groups: [], tasks: [{ id: "X-1", title: "T", state: "todo" }] });
+  const existingAgents = "# Repo rules\n\n- keep me\n";
+  const { harness, files } = await setup(null, {
+    "/repo/kanvas.json": existingBoard,
+    "/repo/AGENTS.md": existingAgents,
+  });
+  const result = await harness.behavior.callRpc("kanvas_init", { projectId: "p1" });
+  assert.equal(result.created, false);
+  assert.equal(result.agentsCreated, false);
+  assert.match(result.agentsHint, /Plan and track work on the Kanvas board/);
+  assert.equal(files.get("/repo/kanvas.json"), existingBoard);
+  assert.equal(files.get("/repo/AGENTS.md"), existingAgents);
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_init stays quiet when AGENTS.md already points at the skill", async () => {
+  const { harness } = await setup(
+    { tasks: [], groups: [] },
+    { "/repo/AGENTS.md": "# Rules\n\nFollow .agents/skills/kanvas/SKILL.md.\n" },
+  );
+  const result = await harness.behavior.callRpc("kanvas_init", { projectId: "p1" });
+  assert.equal(result.created, false);
+  assert.equal(result.agentsCreated, false);
+  assert.equal(result.agentsHint, null);
   await harness.lifecycle.dispose();
 });

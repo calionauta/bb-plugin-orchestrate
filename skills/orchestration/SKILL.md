@@ -143,7 +143,18 @@ watchdog) with the Kanvas start/show/finish commands for that card and records
 `kanvasCardId` in the thread metadata. A card that is not `todo`, is blocked by
 unfinished dependencies, or one that already has a spawned thread, is refused.
 Projects need Kanvas initialized (`kanvas.json` plus
-`.agents/skills/kanvas/kanvas.py`).
+`.agents/skills/kanvas/kanvas.py`). When the selected project has no `kanvas.json`, the tab
+shows **Create Kanvas board** instead of the board: it writes the `kanvas init` template
+(`kanvas.json` with `{kanvas:1, title:<folder>, groups:[], tasks:[]}`), installs the vendored
+`kanvas.py`/`kanvas.html`/`SKILL.md` under `.agents/skills/kanvas/` (and `SKILL.md` under
+`.claude/skills/kanvas/`), and creates `AGENTS.md` only if the project has none; existing
+`kanvas.json` and `AGENTS.md` are never overwritten (when `AGENTS.md` lacks the skill line the
+toast shows the line to add). Kanvas recommends committing `kanvas.json` and `.agents/` with the
+project.
+
+The **Flow** tab shows the pipeline (both lanes in execution order, each stage with its bound
+role and inline role selector), the Roles editor (provider/model/reasoning, inherit checkbox,
+extra instructions) and the Watchdog list.
 
 Queue conventions for cards the Run card hands out (from the queue-engineering
 loop): one behavior per card, edge cases in the description, and a `Done when:`

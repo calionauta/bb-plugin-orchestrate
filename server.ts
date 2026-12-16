@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   PluginCliError,
   cliCommand,
@@ -144,9 +144,21 @@ export const rpcContract = defineRpcContract({
   kanvas_todo: {
     input: z.object({ projectId: z.string().trim().min(1).max(128) }),
     output: z.object({
+      initialized: z.boolean(),
+      boardPath: z.string(),
       tasks: z.array(
         z.object({ id: z.string(), title: z.string(), group: z.string().optional() }),
       ),
+    }),
+  },
+  kanvas_init: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({
+      created: z.boolean(),
+      boardPath: z.string(),
+      installed: z.array(z.string()),
+      agentsCreated: z.boolean(),
+      agentsHint: z.string().nullable(),
     }),
   },
   kanvas_run_card: {
@@ -190,6 +202,11 @@ const planArgsSchema = z.object({
   plan: z.string().trim().min(1).max(28000),
   title: z.string().trim().min(1).max(120).optional(),
 });
+
+const KANVAS_AGENTS_LINE =
+  "Plan and track work on the Kanvas board; follow .agents/skills/kanvas/SKILL.md.";
+const KANVAS_SKILL_MARKER = ".agents/skills/kanvas/SKILL.md";
+const KANVAS_BOARD_FORMAT = 1;
 
 const PLAN_REVIEW_RENDERER_ID = "plan-review";
 const PLAN_REVIEW_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -406,35 +423,45 @@ export default async function plugin(bb: BbPluginApi) {
   const WATCH_HOLD_MS = 25_000;
   const spawnedCards = new Map<string, string>();
 
+  async function readPluginAsset(name: string): Promise<string> {
+    let lastError: unknown;
+    for (const candidate of [
+      new URL(`./assets/${name}`, import.meta.url),
+      new URL(`../assets/${name}`, import.meta.url),
+    ]) {
+      try {
+        return await readFile(candidate, "utf8");
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw new Error(`${name} asset could not be loaded near ${import.meta.url}: ${errorText(lastError)}`);
+  }
+
   let kanvasHtmlPromise: Promise<string> | null = null;
   function kanvasHtml(): Promise<string> {
-    kanvasHtmlPromise ??= (async () => {
-      // Path installs run with import.meta.url at the plugin root; artifact copies may sit one level deeper.
-      let raw: string | null = null;
-      let lastError: unknown;
-      for (const candidate of [
-        new URL("./assets/kanvas.html", import.meta.url),
-        new URL("../assets/kanvas.html", import.meta.url),
-      ]) {
-        try {
-          raw = await readFile(candidate, "utf8");
-          break;
-        } catch (error) {
-          lastError = error;
-        }
-      }
-      if (raw === null) {
-        kanvasHtmlPromise = null;
-        throw new Error(`kanvas.html asset could not be loaded near ${import.meta.url}: ${errorText(lastError)}`);
-      }
-      try {
-        return buildKanvasHtml(raw);
-      } catch (error) {
+    kanvasHtmlPromise ??= readPluginAsset("kanvas.html")
+      .then(buildKanvasHtml)
+      .catch((error: unknown) => {
         kanvasHtmlPromise = null;
         throw error;
-      }
-    })();
+      });
     return kanvasHtmlPromise;
+  }
+
+  const locationArgs = (location: BoardLocation, relativePath: string) => ({
+    ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
+    path: join(location.rootPath, relativePath),
+    rootPath: location.rootPath,
+  });
+
+  async function readTextMaybe(location: BoardLocation, relativePath: string): Promise<string | null> {
+    try {
+      const file = await bb.sdk.files.read(locationArgs(location, relativePath));
+      return file.contentEncoding === "utf8" ? file.content : Buffer.from(file.content, "base64").toString("utf8");
+    } catch {
+      return null;
+    }
   }
 
   const projectIdFrom = (c: { req: { query(name: string): string | undefined } }): string => {
@@ -1101,13 +1128,71 @@ export default async function plugin(bb: BbPluginApi) {
       })),
     }),
     kanvas_todo: async ({ projectId }) => {
-      const { board } = await readBoardAt(await boardLocation(projectId));
+      const location = await boardLocation(projectId);
+      let board: ReturnType<typeof parseBoard>;
+      try {
+        ({ board } = await readBoardAt(location));
+      } catch (error) {
+        if (!errorText(error).startsWith("No kanvas.json at ")) throw error;
+        return { initialized: false, boardPath: location.path, tasks: [] };
+      }
       return {
+        initialized: true,
+        boardPath: location.path,
         tasks: kanvasReadyTasks(board).map((task) => ({
           id: task.id,
           title: task.title,
           ...(task.group === undefined ? {} : { group: task.group }),
         })),
+      };
+    },
+    kanvas_init: async ({ projectId }) => {
+      const location = await boardLocation(projectId);
+      const [html, kanvasPy, skill] = await Promise.all([
+        readPluginAsset("kanvas.html"),
+        readPluginAsset("kanvas.py"),
+        readPluginAsset("SKILL.md"),
+      ]);
+      const write = (relativePath: string, content: string) =>
+        bb.sdk.files.write({ ...locationArgs(location, relativePath), content, createParents: true });
+      await Promise.all([
+        write(".agents/skills/kanvas/kanvas.py", kanvasPy),
+        write(".agents/skills/kanvas/kanvas.html", html),
+        write(".agents/skills/kanvas/SKILL.md", skill),
+        write(".claude/skills/kanvas/SKILL.md", skill),
+      ]);
+      let created = false;
+      if ((await readTextMaybe(location, "kanvas.json")) === null) {
+        const template = {
+          kanvas: KANVAS_BOARD_FORMAT,
+          title: basename(location.rootPath),
+          groups: [],
+          tasks: [],
+        };
+        await write("kanvas.json", `${JSON.stringify(template, null, 2)}\n`);
+        created = true;
+      }
+      let agentsCreated = false;
+      let agentsHint: string | null = null;
+      const agents = await readTextMaybe(location, "AGENTS.md");
+      if (agents === null) {
+        await write("AGENTS.md", `# Agent instructions\n\n${KANVAS_AGENTS_LINE}\n`);
+        agentsCreated = true;
+      } else if (!agents.includes(KANVAS_SKILL_MARKER)) {
+        const claude = await readTextMaybe(location, "CLAUDE.md");
+        if (claude === null || !claude.includes(KANVAS_SKILL_MARKER)) agentsHint = KANVAS_AGENTS_LINE;
+      }
+      return {
+        created,
+        boardPath: location.path,
+        installed: [
+          ".agents/skills/kanvas/kanvas.py",
+          ".agents/skills/kanvas/kanvas.html",
+          ".agents/skills/kanvas/SKILL.md",
+          ".claude/skills/kanvas/SKILL.md",
+        ],
+        agentsCreated,
+        agentsHint,
       };
     },
     kanvas_run_card: async ({ taskId, projectId }) => {

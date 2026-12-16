@@ -180,7 +180,17 @@ testing a board outside a project).
   chrome around it (sidebar entry, Kanvas/Flow tabs, project and card pickers, Run card, refresh) is this
   plugin, built from BB's vendored shadcn components (`components/ui/`). See `assets/README.md` for provenance.
 - The Kanvas page needs the project's Kanvas files (`kanvas.json` and
-  `.agents/skills/kanvas/kanvas.py`, e.g. from `kanvas init`).
+  `.agents/skills/kanvas/kanvas.py`, e.g. from `kanvas init`). When a project has no
+  `kanvas.json`, the tab offers **Create Kanvas board**: it writes the same template as
+  `kanvas init` (`kanvas.json` with `{kanvas:1, title:<folder>, groups:[], tasks:[]}`), installs
+  `.agents/skills/kanvas/{kanvas.py,kanvas.html,SKILL.md}` plus `.claude/skills/kanvas/SKILL.md`,
+  and creates `AGENTS.md` only when missing (existing files are never overwritten; when `AGENTS.md`
+  lacks the skill line the toast tells you the line to add). Commit `kanvas.json` and `.agents/`
+  with the project, as Kanvas recommends.
+- The Flow tab has a Pipeline section (both lanes, every stage in order with its bound role
+  selectable inline) and Roles / Watchdog editors built from BB's registry components (Card,
+  Badge, Select, Checkbox, Textarea, EmptyState, Button), with inline validation alerts and
+  labelled controls.
 - Plan review renders Mermaid with the `pele` dependency (bundled into `dist/app.js`).
 
 ## Tests
