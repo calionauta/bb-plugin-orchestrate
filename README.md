@@ -5,6 +5,14 @@ A BB plugin for multi-stage orchestration: configurable provider/model/reasoning
 ## What it owns
 
 - **Orchestrate page** in the sidebar (`/plugins/orchestrate/orchestration`, one entry) — two tabs: **Kanvas** (default: board, project and card pickers, Run card) and **Flow** (the execution guide, role profiles, stage bindings and watched threads).
+- **Goal mode** — in a project with a Kanvas board, the toolbar **Goal** button takes one
+  objective (plus optional `--doneWhen` check command and limits), spawns a `plan`-stage thread to
+  decompose it into Kanvas cards, shows the plan in the plan-review dialog (Mermaid included)
+  for approval or change comments, then runs the cards sequentially, verifying each card's
+  `Done when` command plus the commands of already-green cards (regression) and restoring any
+  protected files a worker touched. A compact Goal bar above the board shows status and actions
+  (Review plan, Pause/Resume, Retry blocked, Stop, Dismiss). State lives in plugin kv `goals`,
+  cards live in the project's `kanvas.json`.
 - **Settings → Plugins → Orchestrate** — the plugin's scalar config fields (`watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`). Rich editors (Pipeline, Roles, watched threads) live only in the Flow tab; no duplicated controls.
 - **Roles** — named profiles holding a provider, model, reasoning level and optional extra instructions. A role can also be set to `inherit`: use the orchestrating thread's provider/model/reasoning at spawn time.
 - **Stages** — the stops in the orchestration flow. Each stage is bound to a role, so changing the role at a stage changes the next run without editing the delivery skill.
@@ -14,10 +22,11 @@ A BB plugin for multi-stage orchestration: configurable provider/model/reasoning
 - **Kanvas board** — the Kanvas tab serves the selected project's `kanvas.json` (or the `kanvasBoardPath` override) through host-aware `bb.sdk.files` routes. The board store long-polls `/watch` (local watcher; re-check fallback) instead of a 1 s re-read and tells the page when the board changed. The toolbar lists **ready** `todo` cards (unmet dependencies excluded) with a **Run card** button that spawns a child at the `worker` stage and records `kanvasCardId`; the run prompt keeps the card honest (one card, never edit tests, `ask`/`note`/`pause` when blocked).
 - **CLI** — `bb orchestrate roles | stages | role-set | role-remove | stage-set | spawn | watch | watch-clear | plan-review`.
 - **Agent tools** — `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`, `orchestrate_plan_review`.
+- **Bundled skill** — `skills/orchestrate-delivery/` ships with the plugin (BB reads `skills/`, scope `plugin`): the delivery procedure that consumes the bindings — `SKILL.md` plus `references/` (workflow scripts, `plan-lint.sh`, coding-standards and UI review checklists). The skill resolves its own directory at runtime (`bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath'`). For the UI lens it also reads the host's `~/.agents/workflow-ui.md` when present (work patterns / smells / interaction states vocabulary, installed by the host's stelow workflow-reference sync) and reports the vocabulary gap in `unverified` when absent.
 
 ## Roles vs stages
 
-Roles are reusable profiles, not autonomous steps. Stage bindings choose which role runs at each stop. The bundled `orchestrate-delivery` skill consumes the bindings: workflow scripts get the resolved tuple for a stage (`__PROVIDER__` / `__MODEL__` / `__REASONING__` are substituted before validation), while spawned threads get the bound role's tuple and instructions.
+Roles are reusable profiles, not autonomous steps. Stage bindings choose which role runs at each stop. The bundled `orchestrate-delivery` skill consumes the bindings: workflow scripts get the resolved tuple for a stage (`__PROVIDER__` / `__MODEL__` / `__REASONING__` and `__SKILL_DIR__` are substituted before validation), while spawned threads get the bound role's tuple and instructions.
 
 Execution order in a full run:
 
@@ -194,6 +203,18 @@ testing a board outside a project).
   in each section heading; the Watchdog section reads `watchdogEnabled`/`maxResumeAttempts`
   from `orchestrate_config` (single source: Settings → Plugins → Orchestrate).
 - Plan review renders Mermaid with the `pele` dependency (bundled into `dist/app.js`).
+- **Goal mode** details: `goal_create` initializes Kanvas when the project has no board, spawns
+  a `plan`-stage thread, and stores the goal until the planner calls
+  `orchestrate_goal_packet`. Approval materializes cards on the board (group `Goal: <objective>`,
+  leaves get `yolo: true`), snapshots protected files, and starts the sequential runner:
+  workers are `worker`-stage threads with no watchdog entry; after each worker settles, the runner
+  re-reads protected files (restoring the approved baseline or failing), runs the card's
+  `Done when` and the `Done when` of every green card via `bb.sdk.terminals` on the project host,
+  retries the same worker once on failure, then blocks the card and continues independent cards.
+  Blocked goals can be retried with `goal_retry_blocked`; final checks (`doneWhen` plus
+  `verifyDone`) run once all cards are green. On plugin restart, a running worker becomes paused
+  (the stale thread is stopped) and can be resumed; a planner that never started is respawned.
+  The Goal bar uses the same plan renderer as the plan-review form.
 
 ## Tests
 

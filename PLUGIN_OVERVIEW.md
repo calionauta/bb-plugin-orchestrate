@@ -3,6 +3,7 @@ Keep multi-stage orchestration configurable and quiet. This plugin gives BB role
 ## What you get
 
 - One **Orchestrate** page in the sidebar with two tabs: **Kanvas** (the board, default) and **Flow** (the execution guide, roles, stage bindings and watched threads).
+- **Goal mode**: a Goal button on the Kanvas toolbar (and `bb orchestrate goal` / `orchestrate_goal`) takes one objective, has a `plan`-stage thread decompose it into cards through `orchestrate_goal_packet`, shows the plan in a review dialog (Mermaid, approve or request changes), then runs cards sequentially with deterministic verification via `bb.sdk.terminals` (card check + regression checks of finished cards + protected-file guard, one retry, blocked cards, independent cards continue, final checks). A Goal bar above the board shows progress and pause/resume/retry/stop; state is stored in plugin kv.
 - **Settings -> Plugins -> Orchestrate** holds only the plugin's scalar config (`watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`); roles, stage bindings and watched threads are edited only in the Flow tab, so nothing is duplicated.
 - Named roles carrying provider, model, reasoning level and optional instructions; a role marked **inherit** follows the orchestrating thread's tuple at spawn time.
 - Stage bindings for **shape, plan, interface, plan-review, worker, review and verify**. Change the role bound to a stage and the next orchestrated run uses it without editing the skill.

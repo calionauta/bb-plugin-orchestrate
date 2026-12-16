@@ -1,6 +1,6 @@
 ---
 name: orchestration
-description: Configure orchestration roles (provider/model/reasoning per role) and spawn child threads with them through the Orchestrate plugin — `bb orchestrate` CLI, `orchestrate_spawn` / `orchestrate_roles` / `orchestrate_watch` agent tools, and the Orchestrate sidebar page. Use when spawning worker or review threads that should use a configured provider/model/reasoning instead of the hardcoded default, or when checking the silent-turn watchdog.
+description: Configure orchestration roles (provider/model/reasoning per role), spawn child threads with them, and run verified goals through the Orchestrate plugin — `bb orchestrate` CLI, `orchestrate_spawn` / `orchestrate_roles` / `orchestrate_watch` / `orchestrate_goal` agent tools, and the Orchestrate sidebar page. Use when spawning worker or review threads that should use a configured provider/model/reasoning instead of the hardcoded default, checking the silent-turn watchdog, or decomposing a goal into verified Kanvas cards.
 ---
 
 # Orchestration roles and watchdog (experiment)
@@ -24,10 +24,17 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate watch [--json]` | List threads tracked by the watchdog with resume attempt counts. |
 | `bb orchestrate watch-clear [--json]` | Stop watching every tracked thread. |
 | `bb orchestrate plan-review --plan <markdown> [--title <t>]` | Open the plan review form in this thread and print the submitted verdict. |
+| `bb orchestrate goal <objective> [--doneWhen <cmd>] [--limits <text>] [--project <id>] [--json]` | Start a Goal: a `plan`-stage thread decomposes it into Kanvas cards and waits for approval. |
+| `bb orchestrate goal-status [--project <id>] [--json]` | Show the project's goal (status, progress, cards, plan). |
+| `bb orchestrate goal-approve [--project <id>] [--json]` | Approve the pending goal plan: materialize Kanvas cards and start the verified runner. |
+| `bb orchestrate goal-request-changes <comment> [--project <id>] [--json]` | Send the plan back to a fresh planner with feedback. |
+| `bb orchestrate goal-pause` / `goal-resume` / `goal-stop` / `goal-retry-blocked` / `goal-clear` | Control the project's goal (`goal-clear` only after it is complete, failed or cancelled). |
 
 Agent tools (preferred inside a thread — they get the thread/project from context):
 `orchestrate_roles`, `orchestrate_spawn({role|stage, prompt, title?, projectId?})`,
-`orchestrate_stage({stage})`, `orchestrate_watch`, `orchestrate_plan_review({plan, title?})`.
+`orchestrate_stage({stage})`, `orchestrate_watch`, `orchestrate_plan_review({plan, title?})`,
+`orchestrate_goal({objective, doneWhen?, limits?, projectId?})`,
+`orchestrate_goal_packet({goalId, cards, protectedPaths?, verifyDone?, notes?})` (planner only).
 
 ## Watchdog
 
@@ -38,6 +45,34 @@ On the cap it stops tracking and tells the parent thread once. Successful
 completions, failures, archives and deletions drop the record immediately. No
 timer or background service runs: with zero watched threads the handler is a
 single map lookup.
+
+## Goals (goal mode)
+
+A goal is one objective run to completion without a human in the loop per card. Start it from
+the **Goal** button on the Kanvas toolbar or `bb orchestrate goal <objective>` (project needs or
+gets Kanvas initialized automatically).
+
+1. A `plan`-stage thread reads the repo and calls `orchestrate_goal_packet` with cards
+   (`key`, `title`, `desc`, `deps`, `doneWhen`) plus `protectedPaths` and optional `verifyDone`.
+2. The Goal bar opens the plan-review dialog (same Mermaid renderer as plan review). Approve or
+   request changes; requesting changes respawns a fresh planner with the previous plan and your
+   comment.
+3. Approval writes the cards into `kanvas.json` under a `Goal: <objective>` group (leaves get
+   `yolo: true`), snapshots protected files, and runs ready cards one at a time as `worker`
+   stage threads (not registered in the watchdog). The runner updates board states
+   (`todo -> doing -> done` for non-leaf, `review` for leaves; `todo` with notes when blocked).
+4. Verification after each worker settles: protected files unchanged (otherwise restored and
+   the attempt fails), then the card's `doneWhen` plus the `doneWhen` of every green card (to
+   catch regressions), run from the project root through `bb.sdk.terminals`. A failed attempt is
+   sent back to the same worker; a second failure blocks the card with a note/question and the
+   runner continues other independent cards. When all cards are green, final checks (`doneWhen`
+   passed to goal create plus `verifyDone`) run; a failure blocks the goal.
+5. Retry blocked re-queues blocked cards and re-runs final checks. Pause stops the current
+   worker and resumes with a fresh worker. A plugin reload pauses a running goal (stopping the
+   stale worker) so it can be resumed; a planner that never started is respawned.
+
+Goal state is stored in plugin kv (`goals`); cards and notes live in `kanvas.json`. The runner
+never edits tests or checks; protected paths must be explicit files (no globs).
 
 ## Settings
 
@@ -163,6 +198,34 @@ checks so a card cannot break finished work, and never edits tests to make them
 pass. A card that contradicts finished work or cannot be done honestly is not
 faked: record the conflict and options with `kanvas.py note`, ask the human
 with `kanvas.py ask`, and `kanvas.py pause` it back to `todo`.
+
+## Goals (goal mode)
+
+A goal is one objective run to completion without a human in the loop per card. Start it from
+the **Goal** button on the Kanvas toolbar or `bb orchestrate goal <objective>` (project needs or
+gets Kanvas initialized automatically).
+
+1. A `plan`-stage thread reads the repo and calls `orchestrate_goal_packet` with cards
+   (`key`, `title`, `desc`, `deps`, `doneWhen`) plus `protectedPaths` and optional `verifyDone`.
+2. The Goal bar opens the plan-review dialog (same Mermaid renderer as plan review). Approve or
+   request changes; requesting changes respawns a fresh planner with the previous plan and your
+   comment.
+3. Approval writes the cards into `kanvas.json` under a `Goal: <objective>` group (leaves get
+   `yolo: true`), snapshots protected files, and runs ready cards one at a time as `worker`
+   stage threads (not registered in the watchdog). The runner updates board states
+   (`todo -> doing -> done` for non-leaf, `review` for leaves; `todo` with notes when blocked).
+4. Verification after each worker settles: protected files unchanged (otherwise restored and
+   the attempt fails), then the card's `doneWhen` plus the `doneWhen` of every green card (to
+   catch regressions), run from the project root through `bb.sdk.terminals`. A failed attempt is
+   sent back to the same worker; a second failure blocks the card with a note/question and the
+   runner continues other independent cards. When all cards are green, final checks (`doneWhen`
+   passed to goal create plus `verifyDone`) run; a failure blocks the goal.
+5. Retry blocked re-queues blocked cards and re-runs final checks. Pause stops the current
+   worker and resumes with a fresh worker. A plugin reload pauses a running goal (stopping the
+   stale worker) so it can be resumed; a planner that never started is respawned.
+
+Goal state is stored in plugin kv (`goals`); cards and notes live in `kanvas.json`. The runner
+never edits tests or checks; protected paths must be explicit files (no globs).
 
 ## Settings
 

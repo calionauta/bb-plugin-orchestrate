@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { GoalLayer, type GoalState } from "@/components/goal-ui";
 
 const KANVAS_URL = "/api/v1/plugins/orchestrate/http/kanvas";
 const PROJECT_KEY = "orchestrate:kanvas-project";
@@ -186,7 +187,7 @@ export function useKanvas() {
 
 export type KanvasState = ReturnType<typeof useKanvas>;
 
-export function KanvasControls({ kanvas }: { kanvas: KanvasState }) {
+export function KanvasControls({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState }) {
   const {
     projects,
     projectsLoaded,
@@ -220,7 +221,24 @@ export function KanvasControls({ kanvas }: { kanvas: KanvasState }) {
       </Select>
 
       {projectId !== "" && loadError === null && initialized === true ? (
-        cards.length > 0 ? (
+        <>
+          {goal.loaded &&
+          (goal.goal === null ||
+            goal.goal.status === "complete" ||
+            goal.goal.status === "failed" ||
+            goal.goal.status === "cancelled") ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5 rounded-lg px-3 text-xs"
+              onClick={() => goal.setCreateOpen(true)}
+            >
+              <Icon name="Target" aria-hidden className="size-3.5" />
+              Goal
+            </Button>
+          ) : null}
+          {cards.length > 0 ? (
           <>
             <Select value={selected} onValueChange={setSelected}>
               <SelectTrigger aria-label="Ready card" className="h-8 w-[228px] gap-1.5 rounded-lg text-xs">
@@ -259,7 +277,8 @@ export function KanvasControls({ kanvas }: { kanvas: KanvasState }) {
             />
             {cardsLoaded ? "No ready todo cards" : "Loading cards…"}
           </Badge>
-        )
+          )}
+        </>
       ) : null}
 
       <Button
@@ -277,7 +296,7 @@ export function KanvasControls({ kanvas }: { kanvas: KanvasState }) {
   );
 }
 
-export function KanvasBoard({ kanvas }: { kanvas: KanvasState }) {
+export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState }) {
   const {
     projects,
     projectsLoaded,
@@ -399,11 +418,14 @@ export function KanvasBoard({ kanvas }: { kanvas: KanvasState }) {
   }
 
   return (
-    <iframe
-      key={projectId}
-      title="Kanvas board"
-      src={`${KANVAS_URL}?projectId=${encodeURIComponent(projectId)}`}
-      className="min-h-0 w-full flex-1 border-0"
-    />
+    <>
+      <GoalLayer goal={goal} />
+      <iframe
+        key={projectId}
+        title="Kanvas board"
+        src={`${KANVAS_URL}?projectId=${encodeURIComponent(projectId)}`}
+        className="min-h-0 w-full flex-1 border-0"
+      />
+    </>
   );
 }

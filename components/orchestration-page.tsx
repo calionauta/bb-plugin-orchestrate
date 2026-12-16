@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { KanvasBoard, KanvasControls, useKanvas } from "@/components/kanvas-page";
+import { useGoal } from "@/components/goal-ui";
 import { cn } from "@/lib/utils";
 
 const ROLE_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
@@ -901,6 +902,12 @@ function OrchestrationSections() {
 export function OrchestrationPage() {
   const [tab, setTab] = useState("kanvas");
   const kanvas = useKanvas();
+  const goal = useGoal(kanvas.projectId);
+
+  useEffect(() => {
+    if (kanvas.projectId !== "" && goal.goal !== null) void kanvas.refresh(kanvas.projectId);
+  }, [goal.goal?.updatedAt, kanvas.projectId, kanvas.refresh]);
+
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex h-full min-h-0 flex-1 flex-col">
       <header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-3 py-1.5 md:px-4">
@@ -914,10 +921,10 @@ export function OrchestrationPage() {
             Flow
           </TabsTrigger>
         </TabsList>
-        {tab === "kanvas" ? <KanvasControls kanvas={kanvas} /> : null}
+        {tab === "kanvas" ? <KanvasControls kanvas={kanvas} goal={goal} /> : null}
       </header>
       <TabsContent value="kanvas" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
-        <KanvasBoard kanvas={kanvas} />
+        <KanvasBoard kanvas={kanvas} goal={goal} />
       </TabsContent>
       <TabsContent value="flow" className="mt-0 min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto box-border w-full max-w-3xl px-4 pb-10 pt-5 md:px-6">

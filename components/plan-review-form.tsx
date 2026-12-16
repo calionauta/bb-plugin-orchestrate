@@ -113,7 +113,7 @@ function MermaidDiagram({ source }: { source: string }) {
   );
 }
 
-function PlanBody({ plan }: { plan: string }) {
+export function PlanBody({ plan }: { plan: string }) {
   const segments = useMemo(() => splitMermaid(plan), [plan]);
   return (
     <>

@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   PluginCliError,
   cliCommand,
@@ -23,6 +24,26 @@ import {
 import { z } from "zod";
 import { buildKanvasHtml } from "./lib/kanvas-html.ts";
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
+import {
+  TRAILING_ISO,
+  buildPlanMarkdown,
+  finalChecksFor,
+  goalCardIsLeaf,
+  goalReadyCard,
+  goalSummary,
+  goalView,
+  materializeGoalCards,
+  normalizeGoalPacket,
+  serializeBoard,
+  tailText,
+  type GoalCardSpec,
+  type GoalCardState,
+  type GoalLocation,
+  type GoalPacket,
+  type GoalProtectedFile,
+  type GoalRecord,
+  type GoalStatus,
+} from "./lib/goal.ts";
 
 const ROLE_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
@@ -89,6 +110,102 @@ const orchestratorsSchema = z.record(
 );
 type OrchestratorRecord = z.infer<typeof orchestratorsSchema>[string];
 type WatchedRecord = z.infer<typeof watchedSchema>[string];
+
+const goalLocationSchema = z.object({
+  hostId: z.string().nullable(),
+  rootPath: z.string(),
+  path: z.string(),
+});
+const goalCardSpecSchema = z.object({
+  key: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,23}$/, "Use lowercase letters, digits and dashes (max 24 chars)"),
+  title: z.string().trim().min(1).max(160),
+  desc: z.string().trim().min(1).max(4000),
+  deps: z.array(z.string().trim().min(1).max(32)).max(40).default([]),
+  doneWhen: z.string().trim().min(1).max(2000),
+});
+const goalPacketSchema = z.object({
+  notes: z.string().trim().max(4000).default(""),
+  cards: z.array(goalCardSpecSchema).min(1).max(40),
+  protectedPaths: z.array(z.string().max(300)).max(60).default([]),
+  verifyDone: z.array(z.string().trim().min(1).max(2000)).max(20).default([]),
+});
+const goalStatusSchema = z.enum([
+  "planning",
+  "awaiting_approval",
+  "running",
+  "paused",
+  "blocked",
+  "complete",
+  "failed",
+  "cancelled",
+]);
+const goalCardStateSchema = goalCardSpecSchema.extend({
+  key: z.string(),
+  id: z.string(),
+  status: z.enum(["pending", "running", "green", "blocked"]),
+  attempts: z.number(),
+  threadId: z.string().nullable(),
+  lastError: z.string().nullable(),
+  evidence: z.string().nullable(),
+});
+const goalProtectedFileSchema = z.object({
+  path: z.string(),
+  sha256: z.string().nullable(),
+  content: z.string().nullable(),
+  contentEncoding: z.enum(["utf8", "base64"]).nullable(),
+});
+const goalRecordSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  location: goalLocationSchema,
+  objective: z.string(),
+  doneWhen: z.string(),
+  limits: z.string(),
+  status: goalStatusSchema,
+  error: z.string().nullable(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  originThreadId: z.string().nullable(),
+  plannerThreadId: z.string().nullable(),
+  plannerFeedback: z.string().nullable(),
+  packet: goalPacketSchema.nullable(),
+  planMarkdown: z.string().nullable(),
+  cards: z.array(goalCardStateSchema),
+  protectedFiles: z.array(goalProtectedFileSchema),
+  finalChecks: z.array(z.string()),
+  currentWorkerThreadId: z.string().nullable(),
+});
+const goalsSchema = z.record(z.string(), goalRecordSchema);
+const goalViewSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  objective: z.string(),
+  doneWhen: z.string(),
+  limits: z.string(),
+  status: goalStatusSchema,
+  error: z.string().nullable(),
+  planMarkdown: z.string().nullable(),
+  progress: z.object({
+    total: z.number(),
+    pending: z.number(),
+    running: z.number(),
+    green: z.number(),
+    blocked: z.number(),
+  }),
+  cards: z.array(
+    z.object({
+      key: z.string(),
+      id: z.string(),
+      title: z.string(),
+      status: z.enum(["pending", "running", "green", "blocked"]),
+      attempts: z.number(),
+      lastError: z.string().nullable(),
+    }),
+  ),
+  plannerThreadId: z.string().nullable(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
 
 export const rpcContract = defineRpcContract({
   roles_list: {
@@ -175,6 +292,50 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.object({ threadId: z.string(), title: z.string() }),
   },
+  goal_get: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ goal: goalViewSchema.nullable() }),
+  },
+  goal_create: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      objective: z.string().trim().min(3).max(600),
+      doneWhen: z.string().trim().max(1000).optional(),
+      limits: z.string().trim().max(1000).optional(),
+    }),
+    output: z.object({ goal: goalViewSchema }),
+  },
+  goal_approve: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ goal: goalViewSchema }),
+  },
+  goal_request_changes: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      comment: z.string().trim().min(1).max(2000),
+    }),
+    output: z.object({ goal: goalViewSchema }),
+  },
+  goal_pause: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ goal: goalViewSchema }),
+  },
+  goal_resume: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ goal: goalViewSchema }),
+  },
+  goal_stop: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ goal: goalViewSchema }),
+  },
+  goal_retry_blocked: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ goal: goalViewSchema }),
+  },
+  goal_clear: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ cleared: z.boolean() }),
+  },
 });
 
 // ---- plan review ---------------------------------------------------------
@@ -231,6 +392,11 @@ const ROLES_KEY = "roles";
 const STAGES_KEY = "stages";
 const WATCHED_KEY = "watched";
 const ORCHESTRATORS_KEY = "orchestrators";
+const GOALS_KEY = "goals";
+const GOAL_MAX_FAILS = 2;
+const GOAL_COMMAND_TIMEOUT_MS = 120_000;
+const GOAL_PROTECTED_MAX_BYTES = 200_000;
+const GOAL_TERMINAL_STATUSES: GoalStatus[] = ["complete", "failed", "cancelled"];
 
 function normalizeRole(role: Role): Role {
   const name = role.name.trim();
@@ -891,6 +1057,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- settle handler ---------------------------------------------------
   async function handleSettled(event: PluginThreadSettledEvent): Promise<void> {
+    if (await handleGoalSettled(event)) return;
     const cfg = await settings.get();
     const maxAttempts = maxAttemptsOf(cfg.maxResumeAttempts);
     const prompt = typeof cfg.resumePrompt === "string" && cfg.resumePrompt.trim() !== ""
@@ -1034,6 +1201,1081 @@ export default async function plugin(bb: BbPluginApi) {
     }),
   );
 
+  async function initKanvasAt(location: BoardLocation) {
+    const [html, kanvasPy, skill] = await Promise.all([
+      readPluginAsset("kanvas.html"),
+      readPluginAsset("kanvas.py"),
+      readPluginAsset("SKILL.md"),
+    ]);
+    const write = (relativePath: string, content: string) =>
+      bb.sdk.files.write({ ...locationArgs(location, relativePath), content, createParents: true });
+    await Promise.all([
+      write(".agents/skills/kanvas/kanvas.py", kanvasPy),
+      write(".agents/skills/kanvas/kanvas.html", html),
+      write(".agents/skills/kanvas/SKILL.md", skill),
+      write(".claude/skills/kanvas/SKILL.md", skill),
+    ]);
+    let created = false;
+    if ((await readTextMaybe(location, "kanvas.json")) === null) {
+      const template = {
+        kanvas: KANVAS_BOARD_FORMAT,
+        title: basename(location.rootPath),
+        groups: [],
+        tasks: [],
+      };
+      await write("kanvas.json", `${JSON.stringify(template, null, 2)}\n`);
+      created = true;
+    }
+    let agentsCreated = false;
+    let agentsHint: string | null = null;
+    const agents = await readTextMaybe(location, "AGENTS.md");
+    if (agents === null) {
+      await write("AGENTS.md", `# Agent instructions\n\n${KANVAS_AGENTS_LINE}\n`);
+      agentsCreated = true;
+    } else if (!agents.includes(KANVAS_SKILL_MARKER)) {
+      const claude = await readTextMaybe(location, "CLAUDE.md");
+      if (claude === null || !claude.includes(KANVAS_SKILL_MARKER)) agentsHint = KANVAS_AGENTS_LINE;
+    }
+    return {
+      created,
+      boardPath: location.path,
+      installed: [
+        ".agents/skills/kanvas/kanvas.py",
+        ".agents/skills/kanvas/kanvas.html",
+        ".agents/skills/kanvas/SKILL.md",
+        ".claude/skills/kanvas/SKILL.md",
+      ],
+      agentsCreated,
+      agentsHint,
+    };
+  }
+
+  // ---- goals ------------------------------------------------------------
+  let goals: Record<string, GoalRecord> = {};
+
+  const goalLocationOf = (location: BoardLocation): GoalLocation => ({
+    hostId: location.hostId ?? null,
+    rootPath: location.rootPath,
+    path: location.path,
+  });
+
+  const boardLocationOfGoal = (goal: GoalRecord): BoardLocation => ({
+    hostId: goal.location.hostId ?? undefined,
+    rootPath: goal.location.rootPath,
+    path: goal.location.path,
+  });
+
+  const goalIsTerminal = (status: GoalStatus): boolean => GOAL_TERMINAL_STATUSES.includes(status);
+  const goalShort = (text: string, max = 60): string => text.replace(/\s+/g, " ").trim().slice(0, max);
+
+  async function persistGoals(): Promise<void> {
+    await bb.storage.kv.set(GOALS_KEY, goals);
+    bb.realtime.publish(CHANGED, { at: Date.now() });
+  }
+
+  function requireGoal(projectId: string): GoalRecord {
+    const goal = goals[projectId];
+    if (goal === undefined) {
+      throw new PluginCliError(`No goal for project ${projectId}.`, { code: "goal_not_found" });
+    }
+    return goal;
+  }
+
+  function goalById(goalId: string): GoalRecord | undefined {
+    return Object.values(goals).find((goal) => goal.id === goalId);
+  }
+
+  function notifyGoalOrigin(goal: GoalRecord, text: string): void {
+    if (goal.originThreadId === null) return;
+    void sendText(goal.originThreadId, text).catch((error: unknown) => {
+      bb.log.warn(`goal origin notify failed: ${errorText(error)}`);
+    });
+  }
+
+  function boardTaskObject(board: Record<string, unknown>, id: string): Record<string, unknown> | undefined {
+    const tasks = Array.isArray(board.tasks) ? (board.tasks as Array<Record<string, unknown>>) : [];
+    return tasks.find((task) => String(task.id ?? "").toUpperCase() === id.toUpperCase());
+  }
+
+  function addBoardTaskNote(task: Record<string, unknown>, text: string): void {
+    const notes = Array.isArray(task.notes) ? (task.notes as Array<Record<string, unknown>>) : [];
+    notes.push({ at: TRAILING_ISO(new Date()), by: "agent", text });
+    task.notes = notes;
+  }
+
+  /** Read-modify-write kanvas.json with optimistic concurrency; woken board clients refresh. */
+  async function mutateGoalBoard(
+    location: BoardLocation,
+    mutate: (board: Record<string, unknown>) => void,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { board, sha256 } = await readBoardAt(location);
+      const mutable = board as unknown as Record<string, unknown>;
+      mutate(mutable);
+      const saved = await bb.sdk.files.write({
+        ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
+        path: location.path,
+        rootPath: location.rootPath,
+        content: serializeBoard(mutable),
+        expectedSha256: sha256,
+      });
+      if (saved.outcome === "conflict") continue;
+      const feed = feedFor(location);
+      feed.sha256 = saved.sha256;
+      wake(feed);
+      return;
+    }
+    throw new Error("Could not update kanvas.json: concurrent writes kept conflicting.");
+  }
+
+  async function updateGoalBoard(
+    goal: GoalRecord,
+    mutate: (board: Record<string, unknown>) => void,
+  ): Promise<void> {
+    try {
+      await mutateGoalBoard(boardLocationOfGoal(goal), mutate);
+    } catch (error) {
+      bb.log.warn(`goal board update failed: ${errorText(error)}`);
+    }
+  }
+
+  function goalPlannerPrompt(goal: GoalRecord): string {
+    const feedback =
+      goal.plannerFeedback !== null
+        ? [
+            "The human requested changes to the previous plan:",
+            goal.plannerFeedback,
+            "",
+            "Previous plan:",
+            goal.planMarkdown ?? "(none)",
+            "",
+          ].join("\n")
+        : "";
+    return [
+      "You are planning an Orchestrate goal. Inspect the repository read-only; do not implement anything and do not modify repository files.",
+      `Goal: ${goal.objective}`,
+      `Done when (whole goal): ${goal.doneWhen !== "" ? goal.doneWhen : "all cards verified"}`,
+      goal.limits !== "" ? `Limits / non-goals: ${goal.limits}` : "",
+      `Project root: ${goal.location.rootPath}`,
+      feedback,
+      "Decompose the goal into 1..40 small sequential cards and then call the tool orchestrate_goal_packet exactly once with:",
+      `- goalId: "${goal.id}"`,
+      "- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases), deps (earlier card keys), doneWhen (ONE shell command run from the project root that exits 0 when the card is proven) }]",
+      "- protectedPaths: existing tests/fixtures/check scripts relative to the project root that workers must not edit",
+      "- verifyDone: optional final check commands for the whole goal",
+      "- notes: assumptions and anything the human should know",
+      "One behavior per card. Prefer existing test/check commands and honest deterministic checks. Dependencies must be acyclic. Do not ask the human questions: record assumptions in notes. After the tool returns, end your turn with a short confirmation.",
+    ]
+      .filter((line) => line !== "")
+      .join("\n");
+  }
+
+  function goalWorkerPrompt(prepared: {
+    objective: string;
+    location: BoardLocation;
+    card: GoalCardState;
+    protectedPaths: string[];
+  }): string {
+    const { card } = prepared;
+    const protectedLine =
+      prepared.protectedPaths.length === 0
+        ? ""
+        : `Protected paths (never edit these): ${prepared.protectedPaths.map((path) => `\`${path}\``).join(", ")}`;
+    return [
+      `You are executing goal card ${card.id} — ${card.title}.`,
+      `Goal: ${prepared.objective}`,
+      `Project root: ${prepared.location.rootPath}`,
+      "",
+      "Card description:",
+      card.desc,
+      "",
+      `Acceptance command (run from the project root; exit 0 proves the card): \`${card.doneWhen}\``,
+      "",
+      "Rules:",
+      "- Work on this card only; do not start or edit other cards.",
+      "- Do not edit tests or checks to make them pass; fix the implementation to match the card spec.",
+      "- Do not update kanvas.json or any goal bookkeeping; the runner records board state, evidence and notes.",
+      protectedLine,
+      "- When finished, end with a concise summary of what changed and the result of the check.",
+    ]
+      .filter((line) => line !== "")
+      .join("\n");
+  }
+
+  function isMissingFileError(error: unknown): boolean {
+    return /does not exist|ENOENT|not found|404/i.test(errorText(error));
+  }
+
+  const sha256Bytes = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
+  const contentBytes = (content: string, encoding: "utf8" | "base64"): Buffer =>
+    encoding === "base64" ? Buffer.from(content, "base64") : Buffer.from(content, "utf8");
+
+  async function snapshotProtectedFiles(
+    location: BoardLocation,
+    paths: string[],
+  ): Promise<GoalProtectedFile[]> {
+    const snapshots: GoalProtectedFile[] = [];
+    for (const path of paths) {
+      try {
+        const file = await bb.sdk.files.read(locationArgs(location, path));
+        const encoding: "utf8" | "base64" = file.contentEncoding === "utf8" ? "utf8" : "base64";
+        const bytes = contentBytes(file.content, encoding);
+        const store = bytes.length <= GOAL_PROTECTED_MAX_BYTES;
+        snapshots.push({
+          path,
+          sha256: sha256Bytes(bytes),
+          content: store ? file.content : null,
+          contentEncoding: store ? encoding : null,
+        });
+      } catch (error) {
+        if (!isMissingFileError(error)) throw error;
+        snapshots.push({ path, sha256: null, content: null, contentEncoding: null });
+      }
+    }
+    return snapshots;
+  }
+
+  /** Returns null when every protected path matches the approved snapshot; otherwise a failure reason. */
+  async function guardProtectedFiles(
+    location: BoardLocation,
+    guards: GoalProtectedFile[],
+  ): Promise<string | null> {
+    for (const guard of guards) {
+      let currentSha: string | null = null;
+      try {
+        const file = await bb.sdk.files.read(locationArgs(location, guard.path));
+        const encoding: "utf8" | "base64" = file.contentEncoding === "utf8" ? "utf8" : "base64";
+        currentSha = sha256Bytes(contentBytes(file.content, encoding));
+      } catch (error) {
+        if (!isMissingFileError(error)) {
+          return `Could not check protected path ${guard.path}: ${errorText(error)}`;
+        }
+      }
+      if (currentSha === guard.sha256) continue;
+      if (guard.sha256 === null) {
+        return `Protected path ${guard.path} was created during the card; it did not exist when the plan was approved.`;
+      }
+      if (guard.content !== null && guard.contentEncoding !== null) {
+        try {
+          await bb.sdk.files.write({
+            ...locationArgs(location, guard.path),
+            content: guard.content,
+            contentEncoding: guard.contentEncoding,
+          });
+          return `Protected path ${guard.path} was modified; restored its approved baseline. Workers must not edit protected paths.`;
+        } catch (error) {
+          return `Protected path ${guard.path} was modified and could not be restored: ${errorText(error)}`;
+        }
+      }
+      return `Protected path ${guard.path} was modified (too large to restore automatically). Workers must not edit protected paths.`;
+    }
+    return null;
+  }
+
+  async function runHostCommand(
+    location: BoardLocation,
+    command: string,
+    timeoutMs: number,
+  ): Promise<{ exitCode: number; output: string }> {
+    let hostId: string | undefined = location.hostId;
+    if (hostId === undefined) {
+      const cfg = await bb.sdk.system.config();
+      if (cfg.primaryHostId === null || cfg.primaryHostId === undefined || cfg.primaryHostId === "") {
+        throw new Error("No primary host is available to run verification commands.");
+      }
+      hostId = cfg.primaryHostId;
+    }
+    const session = await bb.sdk.terminals.create({
+      cols: 200,
+      rows: 50,
+      scope: { kind: "host_path", hostId, cwd: location.rootPath },
+      start: { mode: "command", command },
+      title: `goal verify: ${command.slice(0, 48)}`,
+    });
+    try {
+      let state = session;
+      const deadline = Date.now() + timeoutMs;
+      while (state.status === "starting" || state.status === "running") {
+        if (Date.now() >= deadline) {
+          throw new Error(`command timed out after ${Math.round(timeoutMs / 1000)}s`);
+        }
+        await delay(150);
+        state = await bb.sdk.terminals.get({ terminalId: session.id });
+      }
+      const output = await bb.sdk.terminals.output({
+        terminalId: session.id,
+        tailBytes: 16384,
+      });
+      const text = output.chunks
+        .map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8"))
+        .join("");
+      if (state.status === "disconnected") {
+        throw new Error(`terminal disconnected (${state.closeReason ?? "unknown reason"})`);
+      }
+      return { exitCode: state.exitCode ?? 1, output: text };
+    } finally {
+      try {
+        await bb.sdk.terminals.close({ terminalId: session.id, mode: "force" });
+      } catch {
+        // Terminal may already be gone.
+      }
+    }
+  }
+
+  function checkEvidenceText(results: Array<{ command: string; exitCode: number; output: string }>): string {
+    const lines = [`Goal verification passed (${results.length} check(s)):`];
+    for (const result of results) {
+      lines.push(`- \`${result.command}\` — exit ${result.exitCode}`);
+      const tail = tailText(result.output, 500);
+      if (tail !== "") {
+        lines.push(`  ${tail.replace(/\n/g, "\n  ")}`);
+      }
+    }
+    return lines.join("\n").slice(0, 4000);
+  }
+
+  const runnerBusy = new Set<string>();
+  const runnerAgain = new Set<string>();
+
+  async function startGoalCard(projectId: string, cardKey: string): Promise<void> {
+    const prepared = await enqueue(async () => {
+      const goal = goals[projectId];
+      if (goal === undefined || goal.status !== "running" || goal.currentWorkerThreadId !== null) return null;
+      const card = goal.cards.find((item) => item.key === cardKey && item.status === "pending");
+      if (card === undefined) return null;
+      const statusByKey = new Map(goal.cards.map((item) => [item.key, item.status]));
+      if (!card.deps.every((dep) => statusByKey.get(dep) === "green")) return null;
+      card.status = "running";
+      goal.currentWorkerThreadId = `starting:${card.key}`;
+      goal.updatedAt = Date.now();
+      await persistGoals();
+      return {
+        goalId: goal.id,
+        objective: goal.objective,
+        location: boardLocationOfGoal(goal),
+        card: { ...card },
+        protectedPaths: goal.packet?.protectedPaths ?? [],
+      };
+    });
+    if (prepared === null) return;
+    await updateGoalBoard(
+      goals[projectId] ?? requireGoal(projectId),
+      (board) => {
+        const task = boardTaskObject(board, prepared.card.id);
+        if (task === undefined) return;
+        task.state = "doing";
+        task.started = { at: TRAILING_ISO(new Date()), by: "agent" };
+      },
+    );
+    try {
+      const thread = await spawnRole({
+        stage: "worker",
+        projectId,
+        parentThreadId: null,
+        prompt: goalWorkerPrompt(prepared),
+        title: `${prepared.card.id} ${prepared.card.title}`.slice(0, 120),
+        extraMetadata: { orchestrateGoalId: prepared.goalId, orchestrateGoalCard: prepared.card.key },
+        watchdog: false,
+        allowInheritFallback: true,
+      });
+      const syncGoal = goals[projectId];
+      let accepted = false;
+      if (
+        syncGoal !== undefined &&
+        syncGoal.id === prepared.goalId &&
+        syncGoal.status === "running" &&
+        syncGoal.currentWorkerThreadId === `starting:${prepared.card.key}`
+      ) {
+        const syncCard = syncGoal.cards.find((item) => item.key === prepared.card.key);
+        if (syncCard !== undefined && syncCard.status === "running") {
+          syncCard.threadId = thread.threadId;
+          syncGoal.currentWorkerThreadId = thread.threadId;
+          syncGoal.updatedAt = Date.now();
+          accepted = true;
+        }
+      }
+      if (!accepted) {
+        void bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
+        return;
+      }
+      await enqueue(async () => {
+        const goal = goals[projectId];
+        if (goal !== undefined && goal.id === prepared.goalId && goal.currentWorkerThreadId === thread.threadId) {
+          await persistGoals();
+        }
+      });
+    } catch (error) {
+      const reason = `Could not spawn worker: ${errorText(error)}`;
+      await enqueue(async () => {
+        const goal = goals[projectId];
+        if (goal === undefined || goal.id !== prepared.goalId) return;
+        if (goal.currentWorkerThreadId !== `starting:${prepared.card.key}`) return;
+        const card = goal.cards.find((item) => item.key === prepared.card.key);
+        if (card === undefined) return;
+        goal.currentWorkerThreadId = null;
+        if (card.status === "running") {
+          card.status = "blocked";
+          card.threadId = null;
+          card.lastError = reason;
+          goal.updatedAt = Date.now();
+          await updateGoalBoard(goal, (board) => {
+            const task = boardTaskObject(board, card.id);
+            if (task === undefined) return;
+            task.state = "todo";
+            delete task.started;
+            addBoardTaskNote(task, `Goal blocked: ${reason}\n\nQuestion: Fix the role/environment, then click Retry blocked in the Goal bar.`);
+          });
+          await persistGoals();
+        }
+      });
+      requestKick(projectId);
+    }
+  }
+
+  async function handleGoalWorkerSettled(
+    projectId: string,
+    goalId: string,
+    cardKey: string,
+    threadId: string,
+    event: PluginThreadSettledEvent,
+  ): Promise<void> {
+    const goal = goals[projectId];
+    if (goal === undefined || goal.id !== goalId || goal.status !== "running") return;
+    if (goal.currentWorkerThreadId !== threadId) return;
+    const card = goal.cards.find((item) => item.key === cardKey && item.threadId === threadId);
+    if (card === undefined || card.status !== "running") return;
+    const location = boardLocationOfGoal(goal);
+
+    // A dead worker cannot be retried in place; block the card and keep independent cards moving.
+    if (event.outcome !== "completed") {
+      const reason = `Worker thread ended with outcome ${event.outcome}.`;
+      await enqueue(async () => {
+        const current = goals[projectId];
+        if (
+          current === undefined ||
+          current.id !== goalId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== threadId
+        ) {
+          return;
+        }
+        const currentCard = current.cards.find((item) => item.key === cardKey);
+        if (currentCard === undefined || currentCard.status !== "running") return;
+        current.currentWorkerThreadId = null;
+        currentCard.status = "blocked";
+        currentCard.threadId = null;
+        currentCard.lastError = reason;
+        current.updatedAt = Date.now();
+        await updateGoalBoard(current, (board) => {
+          const task = boardTaskObject(board, currentCard.id);
+          if (task === undefined) return;
+          task.state = "todo";
+          delete task.started;
+          addBoardTaskNote(
+            task,
+            `Goal blocked: ${reason}\n\nQuestion: Retry this card from the Goal bar after checking the worker role/environment.`,
+          );
+        });
+        await persistGoals();
+      });
+      requestKick(projectId);
+      return;
+    }
+
+    let failure: string | null = await guardProtectedFiles(location, goal.protectedFiles);
+    const results: Array<{ command: string; exitCode: number; output: string }> = [];
+    if (failure === null) {
+      const seen = new Set<string>();
+      const commands: string[] = [];
+      for (const command of [
+        card.doneWhen,
+        ...goal.cards.filter((item) => item.status === "green").map((item) => item.doneWhen),
+      ]) {
+        if (seen.has(command)) continue;
+        seen.add(command);
+        commands.push(command);
+      }
+      for (const command of commands) {
+        try {
+          const result = await runHostCommand(location, command, GOAL_COMMAND_TIMEOUT_MS);
+          results.push({ command, ...result });
+          if (result.exitCode !== 0) {
+            failure = `Command \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
+            break;
+          }
+        } catch (error) {
+          failure = `Command \`${command}\` could not run: ${errorText(error)}`;
+          break;
+        }
+      }
+    }
+
+    const applied = await enqueue(async () => {
+      const current = goals[projectId];
+      if (
+        current === undefined ||
+        current.id !== goalId ||
+        current.status !== "running" ||
+        current.currentWorkerThreadId !== threadId
+      ) {
+        return { kind: "discard" as const };
+      }
+      const currentCard = current.cards.find((item) => item.key === cardKey);
+      if (currentCard === undefined || currentCard.status !== "running" || currentCard.threadId !== threadId) {
+        return { kind: "discard" as const };
+      }
+      if (failure === null) {
+        const evidence = checkEvidenceText(results);
+        currentCard.status = "green";
+        currentCard.lastError = null;
+        currentCard.threadId = null;
+        currentCard.evidence = evidence;
+        current.currentWorkerThreadId = null;
+        current.updatedAt = Date.now();
+        await updateGoalBoard(current, (board) => {
+          const task = boardTaskObject(board, currentCard.id);
+          if (task === undefined) return;
+          task.state = goalCardIsLeaf(current, currentCard.key) ? "review" : "done";
+          addBoardTaskNote(task, evidence);
+        });
+        await persistGoals();
+        return { kind: "green" as const };
+      }
+      currentCard.attempts += 1;
+      currentCard.lastError = failure;
+      current.updatedAt = Date.now();
+      if (currentCard.attempts >= GOAL_MAX_FAILS) {
+        currentCard.status = "blocked";
+        currentCard.threadId = null;
+        current.currentWorkerThreadId = null;
+        const blockedText = `Goal blocked after ${currentCard.attempts} failed verification attempt(s):\n${failure}\n\nQuestion: Fix this card (or the plan), then click Retry blocked in the Goal bar.`;
+        await updateGoalBoard(current, (board) => {
+          const task = boardTaskObject(board, currentCard.id);
+          if (task === undefined) return;
+          task.state = "todo";
+          delete task.started;
+          addBoardTaskNote(task, blockedText);
+        });
+        await persistGoals();
+        return { kind: "blocked" as const };
+      }
+      await persistGoals();
+      return {
+        kind: "retry" as const,
+        attempts: currentCard.attempts,
+        failure,
+        title: currentCard.title,
+      };
+    });
+
+    if (applied.kind === "green" || applied.kind === "blocked") {
+      requestKick(projectId);
+      return;
+    }
+    if (applied.kind === "discard") return;
+
+    const retryPrompt = [
+      `Verification failed for goal card ${cardKey} — ${applied.title} (attempt ${applied.attempts}/${GOAL_MAX_FAILS}).`,
+      "",
+      applied.failure,
+      "",
+      "Fix the implementation (never edit tests, checks or protected paths; the Done when command must pass) and end with a concise summary.",
+    ].join("\n");
+    try {
+      await sendText(threadId, retryPrompt);
+    } catch (error) {
+      const reason = `Could not resume worker thread: ${errorText(error)}`;
+      await enqueue(async () => {
+        const current = goals[projectId];
+        if (
+          current === undefined ||
+          current.id !== goalId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== threadId
+        ) {
+          return;
+        }
+        const currentCard = current.cards.find((item) => item.key === cardKey);
+        if (currentCard === undefined || currentCard.status !== "running") return;
+        current.currentWorkerThreadId = null;
+        currentCard.status = "blocked";
+        currentCard.threadId = null;
+        currentCard.lastError = reason;
+        current.updatedAt = Date.now();
+        await updateGoalBoard(current, (board) => {
+          const task = boardTaskObject(board, currentCard.id);
+          if (task === undefined) return;
+          task.state = "todo";
+          delete task.started;
+          addBoardTaskNote(task, `Goal blocked: ${reason}\n\nThe previous verification failed:\n${applied.failure}`);
+        });
+        await persistGoals();
+      });
+      requestKick(projectId);
+    }
+  }
+
+  async function finishGoal(projectId: string): Promise<void> {
+    const goal = goals[projectId];
+    if (goal === undefined || goal.status !== "running" || goal.currentWorkerThreadId !== null) return;
+    const blockedCard = goal.cards.find((card) => card.status === "blocked");
+    if (blockedCard !== undefined) {
+      const final = await enqueue(async () => {
+        const current = goals[projectId];
+        if (current === undefined || current.id !== goal.id || current.status !== "running") return null;
+        current.status = "blocked";
+        current.error = `Card ${blockedCard.id} is blocked: ${blockedCard.lastError ?? "verification failed"}`;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return current;
+      });
+      if (final !== null) notifyGoalOrigin(final, goalSummary(final));
+      return;
+    }
+    if (!goal.cards.every((card) => card.status === "green")) {
+      await enqueue(async () => {
+        const current = goals[projectId];
+        if (current === undefined || current.id !== goal.id || current.status !== "running") return;
+        current.status = "blocked";
+        current.error = "No runnable card: unresolved card dependencies.";
+        current.updatedAt = Date.now();
+        await persistGoals();
+      });
+      return;
+    }
+
+    const location = boardLocationOfGoal(goal);
+    let failure: string | null = await guardProtectedFiles(location, goal.protectedFiles);
+    if (failure === null) {
+      for (const command of goal.finalChecks) {
+        try {
+          const result = await runHostCommand(location, command, GOAL_COMMAND_TIMEOUT_MS);
+          if (result.exitCode !== 0) {
+            failure = `Final check \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
+            break;
+          }
+        } catch (error) {
+          failure = `Final check \`${command}\` could not run: ${errorText(error)}`;
+          break;
+        }
+      }
+    }
+    const final = await enqueue(async () => {
+      const current = goals[projectId];
+      if (
+        current === undefined ||
+        current.id !== goal.id ||
+        current.status !== "running" ||
+        current.currentWorkerThreadId !== null
+      ) {
+        return null;
+      }
+      current.status = failure === null ? "complete" : "blocked";
+      current.error = failure === null ? null : `Final check failed: ${failure}`;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    if (final !== null) notifyGoalOrigin(final, goalSummary(final));
+  }
+
+  async function kickGoal(projectId: string): Promise<void> {
+    if (runnerBusy.has(projectId)) return;
+    runnerBusy.add(projectId);
+    try {
+      while (true) {
+        runnerAgain.delete(projectId);
+        const goal = goals[projectId];
+        if (goal === undefined || goal.status !== "running") return;
+        if (goal.currentWorkerThreadId !== null) return;
+        const next = goalReadyCard(goal);
+        if (next === null) {
+          await finishGoal(projectId);
+          return;
+        }
+        await startGoalCard(projectId, next.key);
+        if (!runnerAgain.has(projectId)) return;
+      }
+    } finally {
+      runnerBusy.delete(projectId);
+    }
+  }
+
+  function requestKick(projectId: string): void {
+    runnerAgain.add(projectId);
+    void kickGoal(projectId).catch((error: unknown) => {
+      bb.log.error(`goal runner failed: ${errorText(error)}`);
+    });
+  }
+
+  async function spawnGoalPlanner(goalId: string, projectId: string): Promise<void> {
+    const goal = goals[projectId];
+    if (goal === undefined || goal.id !== goalId || goal.status !== "planning") return;
+    try {
+      const thread = await spawnRole({
+        stage: "plan",
+        projectId,
+        parentThreadId: null,
+        prompt: goalPlannerPrompt(goal),
+        title: `Goal plan: ${goalShort(goal.objective, 48)}`,
+        extraMetadata: { orchestrateGoalId: goal.id },
+        watchdog: false,
+        allowInheritFallback: true,
+      });
+      const syncGoal = goals[projectId];
+      if (syncGoal === undefined || syncGoal.id !== goalId || syncGoal.status !== "planning") {
+        void bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
+        return;
+      }
+      syncGoal.plannerThreadId = thread.threadId;
+      syncGoal.updatedAt = Date.now();
+      await enqueue(async () => {
+        const current = goals[projectId];
+        if (current !== undefined && current.id === goalId && current.plannerThreadId === thread.threadId) {
+          await persistGoals();
+        }
+      });
+    } catch (error) {
+      const message = errorText(error);
+      await enqueue(async () => {
+        const current = goals[projectId];
+        if (current === undefined || current.id !== goalId || current.status !== "planning") return;
+        current.status = "failed";
+        current.error = `Could not start the planner: ${message}`;
+        current.updatedAt = Date.now();
+        await persistGoals();
+      });
+      throw error;
+    }
+  }
+
+  async function createGoal(args: {
+    projectId: string;
+    objective: string;
+    doneWhen?: string;
+    limits?: string;
+    originThreadId?: string | null;
+  }): Promise<GoalRecord> {
+    const location = await boardLocation(args.projectId);
+    let boardExists = true;
+    try {
+      await readBoardAt(location);
+    } catch (error) {
+      if (errorText(error).startsWith("No kanvas.json at ")) boardExists = false;
+      else throw error;
+    }
+    if (!boardExists) await initKanvasAt(location);
+    const goal = await enqueue(async () => {
+      const existing = goals[args.projectId];
+      if (existing !== undefined && !goalIsTerminal(existing.status)) {
+        throw new PluginCliError(
+          `A goal is already ${existing.status} for this project. Finish or stop it before starting another.`,
+          { code: "goal_active" },
+        );
+      }
+      const created: GoalRecord = {
+        id: `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        projectId: args.projectId,
+        location: goalLocationOf(location),
+        objective: args.objective.trim(),
+        doneWhen: (args.doneWhen ?? "").trim(),
+        limits: (args.limits ?? "").trim(),
+        status: "planning",
+        error: null,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        originThreadId: args.originThreadId ?? null,
+        plannerThreadId: null,
+        plannerFeedback: null,
+        packet: null,
+        planMarkdown: null,
+        cards: [],
+        protectedFiles: [],
+        finalChecks: [],
+        currentWorkerThreadId: null,
+      };
+      goals[args.projectId] = created;
+      await persistGoals();
+      return created;
+    });
+    await spawnGoalPlanner(goal.id, goal.projectId);
+    return requireGoal(args.projectId);
+  }
+
+  async function approveGoal(projectId: string): Promise<GoalRecord> {
+    const goal = await enqueue(async () => {
+      const current = requireGoal(projectId);
+      if (current.status !== "awaiting_approval" || current.packet === null) {
+        throw new PluginCliError(`Goal is ${current.status}, not awaiting plan approval.`, {
+          code: "goal_not_awaiting_approval",
+        });
+      }
+      const location = boardLocationOfGoal(current);
+      const protectedFiles = await snapshotProtectedFiles(location, current.packet.protectedPaths);
+      let cards: GoalCardState[] = [];
+      await mutateGoalBoard(location, (board) => {
+        cards = materializeGoalCards(board, {
+          objective: current.objective,
+          packet: current.packet as GoalPacket,
+        });
+      });
+      current.cards = cards;
+      current.protectedFiles = protectedFiles;
+      current.finalChecks = finalChecksFor(current.doneWhen, current.packet);
+      current.status = "running";
+      current.error = null;
+      current.plannerFeedback = null;
+      current.currentWorkerThreadId = null;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    requestKick(projectId);
+    return requireGoal(projectId);
+  }
+
+  async function requestGoalChanges(projectId: string, comment: string): Promise<GoalRecord> {
+    const result = await enqueue(async () => {
+      const current = requireGoal(projectId);
+      if (current.status !== "awaiting_approval") {
+        throw new PluginCliError(`Goal is ${current.status}, not awaiting plan approval.`, {
+          code: "goal_not_awaiting_approval",
+        });
+      }
+      const oldPlanner = current.plannerThreadId;
+      current.status = "planning";
+      current.plannerThreadId = null;
+      current.plannerFeedback = comment.trim();
+      current.packet = null;
+      current.error = null;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return { goalId: current.id, projectId: current.projectId, oldPlanner };
+    });
+    if (result.oldPlanner !== null) {
+      const oldPlanner = result.oldPlanner;
+      void bb.sdk.threads.stop({ threadId: oldPlanner }).catch((error: unknown) => {
+        bb.log.warn(`old planner stop failed: ${errorText(error)}`);
+      });
+    }
+    await spawnGoalPlanner(result.goalId, result.projectId);
+    return requireGoal(projectId);
+  }
+
+  async function resetGoalCardBoard(goal: GoalRecord, cardId: string): Promise<void> {
+    await updateGoalBoard(goal, (board) => {
+      const task = boardTaskObject(board, cardId);
+      if (task === undefined) return;
+      task.state = "todo";
+      delete task.started;
+    });
+  }
+
+  async function pauseGoal(projectId: string): Promise<GoalRecord> {
+    const threadToStop: { threadId: string | null } = { threadId: null };
+    const paused = await enqueue(async () => {
+      const current = requireGoal(projectId);
+      if (current.status === "paused") return current;
+      if (current.status !== "running") {
+        throw new PluginCliError(`Goal is ${current.status}, not running.`, {
+          code: "goal_not_running",
+        });
+      }
+      const card = current.cards.find((item) => item.status === "running");
+      if (card !== undefined) {
+        if (card.threadId !== null) threadToStop.threadId = card.threadId;
+        card.status = "pending";
+        card.threadId = null;
+        await resetGoalCardBoard(current, card.id);
+      }
+      current.currentWorkerThreadId = null;
+      current.status = "paused";
+      current.error = null;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    if (threadToStop.threadId !== null) {
+      const threadId = threadToStop.threadId;
+      void bb.sdk.threads.stop({ threadId }).catch((error: unknown) => {
+        bb.log.warn(`goal pause stop failed: ${errorText(error)}`);
+      });
+    }
+    return paused;
+  }
+
+  async function resumeGoal(projectId: string): Promise<GoalRecord> {
+    const resumed = await enqueue(async () => {
+      const current = requireGoal(projectId);
+      if (current.status === "running") return current;
+      if (current.status !== "paused") {
+        throw new PluginCliError(`Goal is ${current.status}, not paused.`, {
+          code: "goal_not_paused",
+        });
+      }
+      current.status = "running";
+      current.error = null;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    requestKick(projectId);
+    return resumed;
+  }
+
+  async function stopGoal(projectId: string): Promise<GoalRecord> {
+    const threadsToStop: string[] = [];
+    const stopped = await enqueue(async () => {
+      const current = requireGoal(projectId);
+      if (current.status === "cancelled") return current;
+      if (goalIsTerminal(current.status)) {
+        throw new PluginCliError(`Goal is already ${current.status}.`, {
+          code: "goal_terminal",
+        });
+      }
+      const card = current.cards.find((item) => item.status === "running");
+      if (card !== undefined) {
+        if (card.threadId !== null) threadsToStop.push(card.threadId);
+        card.status = "pending";
+        card.threadId = null;
+        await resetGoalCardBoard(current, card.id);
+      }
+      if (current.plannerThreadId !== null) threadsToStop.push(current.plannerThreadId);
+      current.currentWorkerThreadId = null;
+      current.plannerThreadId = null;
+      current.status = "cancelled";
+      current.error = "Stopped by the human.";
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    for (const threadId of threadsToStop) {
+      void bb.sdk.threads.stop({ threadId }).catch((error: unknown) => {
+        bb.log.warn(`goal stop failed: ${errorText(error)}`);
+      });
+    }
+    return stopped;
+  }
+
+  async function retryBlockedGoal(projectId: string): Promise<GoalRecord> {
+    const retried = await enqueue(async () => {
+      const current = requireGoal(projectId);
+      if (current.status !== "blocked") {
+        throw new PluginCliError(`Goal is ${current.status}, not blocked.`, {
+          code: "goal_not_blocked",
+        });
+      }
+      for (const card of current.cards) {
+        if (card.status !== "blocked") continue;
+        card.status = "pending";
+        card.attempts = 0;
+        card.lastError = null;
+        card.threadId = null;
+        card.evidence = null;
+        await resetGoalCardBoard(current, card.id);
+      }
+      current.status = "running";
+      current.error = null;
+      current.currentWorkerThreadId = null;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    requestKick(projectId);
+    return retried;
+  }
+
+  async function clearGoal(projectId: string): Promise<boolean> {
+    return enqueue(async () => {
+      const current = goals[projectId];
+      if (current === undefined) return false;
+      if (!goalIsTerminal(current.status) && current.status !== "cancelled") {
+        throw new PluginCliError(`Goal is ${current.status}; stop it before clearing.`, {
+          code: "goal_active",
+        });
+      }
+      delete goals[projectId];
+      await persistGoals();
+      return true;
+    });
+  }
+
+  async function saveGoalPacket(raw: {
+    goalId: string;
+    notes?: string;
+    cards: GoalCardSpec[];
+    protectedPaths?: string[];
+    verifyDone?: string[];
+  }, threadId: string | null): Promise<GoalRecord> {
+    if (threadId === null) throw new Error("A goal plan packet must be submitted from a thread.");
+    let packet: GoalPacket;
+    try {
+      packet = normalizeGoalPacket({
+        notes: raw.notes ?? "",
+        cards: raw.cards,
+        protectedPaths: raw.protectedPaths ?? [],
+        verifyDone: raw.verifyDone ?? [],
+      });
+    } catch (error) {
+      throw new Error(`Goal packet rejected: ${errorText(error)}`);
+    }
+    return enqueue(async () => {
+      const current = goalById(raw.goalId);
+      if (current === undefined) {
+        throw new Error(`Goal ${raw.goalId} was not found.`);
+      }
+      if (current.status !== "planning") {
+        throw new Error(`Goal is ${current.status}; only a goal in planning accepts a plan packet.`);
+      }
+      if (current.plannerThreadId !== threadId) {
+        throw new Error("Only this goal's current planner thread can submit its plan packet.");
+      }
+      current.packet = packet;
+      current.planMarkdown = buildPlanMarkdown({
+        objective: current.objective,
+        doneWhen: current.doneWhen,
+        limits: current.limits,
+        packet,
+      });
+      current.status = "awaiting_approval";
+      current.error = null;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+  }
+
+  async function handleGoalSettled(event: PluginThreadSettledEvent): Promise<boolean> {
+    const threadId = event.thread.id;
+    const goal = Object.values(goals).find(
+      (item) => item.plannerThreadId === threadId || item.currentWorkerThreadId === threadId,
+    );
+    if (goal === undefined) return false;
+    if (goal.plannerThreadId === threadId) {
+      await enqueue(async () => {
+        const current = goals[goal.projectId];
+        if (current === undefined || current.id !== goal.id || current.plannerThreadId !== threadId) return;
+        if (current.status !== "planning") return;
+        if (event.outcome === "completed" && current.packet !== null) return;
+        current.status = "failed";
+        current.error =
+          event.outcome === "completed"
+            ? "Planner finished without submitting a goal plan (orchestrate_goal_packet)."
+            : `Planner thread ended (${event.outcome}).`;
+        current.updatedAt = Date.now();
+        await persistGoals();
+      });
+      return true;
+    }
+    if (goal.status === "running" && goal.currentWorkerThreadId === threadId) {
+      const card = goal.cards.find((item) => item.threadId === threadId && item.status === "running");
+      if (card !== undefined) {
+        await handleGoalWorkerSettled(goal.projectId, goal.id, card.key, threadId, event);
+      }
+    }
+    return true;
+  }
+
   // ---- spawn a role thread ---------------------------------------------
   type SpawnResult = {
     threadId: string;
@@ -1052,14 +2294,29 @@ export default async function plugin(bb: BbPluginApi) {
     projectId: string;
     parentThreadId: string | null;
     extraMetadata?: Record<string, string>;
+    watchdog?: boolean;
+    allowInheritFallback?: boolean;
   }): Promise<SpawnResult> {
     const role = roleForSpawn(args.roleName, args.stage);
     const prompt =
       role.instructions !== "" ? `${role.instructions}\n\n${args.prompt}` : args.prompt;
-    const { providerId, model, reasoningLevel } = await resolveRoleTuple(
-      role,
-      args.parentThreadId,
-    );
+    let tuple: Awaited<ReturnType<typeof resolveRoleTuple>>;
+    try {
+      tuple = await resolveRoleTuple(role, args.parentThreadId);
+    } catch (error) {
+      if (args.allowInheritFallback === true && role.inherit === true) {
+        const fallback = await defaultTuple();
+        if (fallback.model === "") throw error;
+        tuple = {
+          providerId: fallback.providerId,
+          model: fallback.model,
+          reasoningLevel: fallback.reasoningLevel,
+        };
+      } else {
+        throw error;
+      }
+    }
+    const { providerId, model, reasoningLevel } = tuple;
     const thread = await bb.sdk.threads.spawn({
       projectId: args.projectId,
       environment: { type: "project-default" },
@@ -1079,10 +2336,12 @@ export default async function plugin(bb: BbPluginApi) {
       pluginMetadata: { orchestrateRole: role.name, ...args.extraMetadata },
     });
     const threadId = thread.id;
-    // Register synchronously, before any await: the child's turn may settle
-    // before our next line resumes.
-    registerWatch(threadId, role.name, args.parentThreadId, args.title ?? null);
-    await enqueue(persistWatchState);
+    if (args.watchdog !== false) {
+      // Register synchronously, before any await: the child's turn may settle
+      // before our next line resumes.
+      registerWatch(threadId, role.name, args.parentThreadId, args.title ?? null);
+      await enqueue(persistWatchState);
+    }
     return {
       threadId,
       role: role.name,
@@ -1160,55 +2419,7 @@ export default async function plugin(bb: BbPluginApi) {
         })),
       };
     },
-    kanvas_init: async ({ projectId }) => {
-      const location = await boardLocation(projectId);
-      const [html, kanvasPy, skill] = await Promise.all([
-        readPluginAsset("kanvas.html"),
-        readPluginAsset("kanvas.py"),
-        readPluginAsset("SKILL.md"),
-      ]);
-      const write = (relativePath: string, content: string) =>
-        bb.sdk.files.write({ ...locationArgs(location, relativePath), content, createParents: true });
-      await Promise.all([
-        write(".agents/skills/kanvas/kanvas.py", kanvasPy),
-        write(".agents/skills/kanvas/kanvas.html", html),
-        write(".agents/skills/kanvas/SKILL.md", skill),
-        write(".claude/skills/kanvas/SKILL.md", skill),
-      ]);
-      let created = false;
-      if ((await readTextMaybe(location, "kanvas.json")) === null) {
-        const template = {
-          kanvas: KANVAS_BOARD_FORMAT,
-          title: basename(location.rootPath),
-          groups: [],
-          tasks: [],
-        };
-        await write("kanvas.json", `${JSON.stringify(template, null, 2)}\n`);
-        created = true;
-      }
-      let agentsCreated = false;
-      let agentsHint: string | null = null;
-      const agents = await readTextMaybe(location, "AGENTS.md");
-      if (agents === null) {
-        await write("AGENTS.md", `# Agent instructions\n\n${KANVAS_AGENTS_LINE}\n`);
-        agentsCreated = true;
-      } else if (!agents.includes(KANVAS_SKILL_MARKER)) {
-        const claude = await readTextMaybe(location, "CLAUDE.md");
-        if (claude === null || !claude.includes(KANVAS_SKILL_MARKER)) agentsHint = KANVAS_AGENTS_LINE;
-      }
-      return {
-        created,
-        boardPath: location.path,
-        installed: [
-          ".agents/skills/kanvas/kanvas.py",
-          ".agents/skills/kanvas/kanvas.html",
-          ".agents/skills/kanvas/SKILL.md",
-          ".claude/skills/kanvas/SKILL.md",
-        ],
-        agentsCreated,
-        agentsHint,
-      };
-    },
+    kanvas_init: async ({ projectId }) => initKanvasAt(await boardLocation(projectId)),
     kanvas_run_card: async ({ taskId, projectId }) => {
       const location = await boardLocation(projectId);
       const { board } = await readBoardAt(location);
@@ -1253,6 +2464,30 @@ export default async function plugin(bb: BbPluginApi) {
       spawnedCards.set(key, thread.threadId);
       return { threadId: thread.threadId, title };
     },
+    goal_get: async ({ projectId }) => {
+      const goal = goals[projectId];
+      return { goal: goal === undefined ? null : goalView(goal) };
+    },
+    goal_create: async ({ projectId, objective, doneWhen, limits }) => ({
+      goal: goalView(
+        await createGoal({
+          projectId,
+          objective,
+          ...(doneWhen === undefined ? {} : { doneWhen }),
+          ...(limits === undefined ? {} : { limits }),
+          originThreadId: null,
+        }),
+      ),
+    }),
+    goal_approve: async ({ projectId }) => ({ goal: goalView(await approveGoal(projectId)) }),
+    goal_request_changes: async ({ projectId, comment }) => ({
+      goal: goalView(await requestGoalChanges(projectId, comment)),
+    }),
+    goal_pause: async ({ projectId }) => ({ goal: goalView(await pauseGoal(projectId)) }),
+    goal_resume: async ({ projectId }) => ({ goal: goalView(await resumeGoal(projectId)) }),
+    goal_stop: async ({ projectId }) => ({ goal: goalView(await stopGoal(projectId)) }),
+    goal_retry_blocked: async ({ projectId }) => ({ goal: goalView(await retryBlockedGoal(projectId)) }),
+    goal_clear: async ({ projectId }) => ({ cleared: await clearGoal(projectId) }),
   });
 
   // ---- agent tools ------------------------------------------------------
@@ -1320,6 +2555,55 @@ export default async function plugin(bb: BbPluginApi) {
         parentThreadId: context.threadId,
       });
       return JSON.stringify(result);
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_goal",
+    description:
+      "Start an Orchestrate Goal for the project: spawns a planner thread that decomposes the objective into verified Kanvas cards. The plan awaits human approval before the goal runner executes cards.",
+    presentation: {
+      label: { pending: "Starting orchestration goal", completed: "Started orchestration goal" },
+    },
+    parameters: z.object({
+      objective: z.string().trim().min(3).max(600),
+      doneWhen: z.string().trim().max(1000).optional(),
+      limits: z.string().trim().max(1000).optional(),
+      projectId: z.string().optional(),
+    }),
+    async execute({ objective, doneWhen, limits, projectId }, context) {
+      const goal = await createGoal({
+        projectId: projectId ?? context.projectId,
+        objective,
+        ...(doneWhen === undefined ? {} : { doneWhen }),
+        ...(limits === undefined ? {} : { limits }),
+        originThreadId: null,
+      });
+      return JSON.stringify({ goal: goalView(goal) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_goal_packet",
+    description:
+      "Submit the plan packet for an Orchestrate Goal you are planning. The packet becomes the plan shown to the human for approval and then the Kanvas cards executed by the goal runner. Only the goal's current planner thread may call this.",
+    presentation: {
+      label: { pending: "Submitting goal plan packet", completed: "Submitted goal plan packet" },
+    },
+    parameters: z.object({
+      goalId: z.string().min(1),
+      notes: z.string().trim().max(4000).optional(),
+      cards: z.array(goalCardSpecSchema).min(1).max(40),
+      protectedPaths: z.array(z.string().max(300)).max(60).optional(),
+      verifyDone: z.array(z.string().trim().min(1).max(1000)).max(20).optional(),
+    }),
+    async execute(input, context) {
+      const goal = await saveGoalPacket(input, context.threadId ?? null);
+      return JSON.stringify({
+        saved: true,
+        message: `Goal plan saved for "${goalShort(goal.objective, 60)}" — awaiting human approval in the Orchestrate Goal bar.`,
+        goal: goalView(goal),
+      });
     },
   });
 
@@ -1399,7 +2683,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.cli.register(
     defineCli({
       name: "orchestrate",
-      summary: "Roles, stage bindings, watchdog, plan review form and Kanvas board",
+      summary: "Roles, stage bindings, watchdog, plan review, verified goals and Kanvas board",
       commands: {
         roles: cliCommand({
           summary: "List configured roles",
@@ -1619,6 +2903,188 @@ export default async function plugin(bb: BbPluginApi) {
             };
           },
         }),
+        goal: cliCommand({
+          summary: "Start a goal: a planner decomposes it into a reviewed plan and the runner executes every card until done",
+          positionals: [{ name: "objective", description: "The goal objective", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            doneWhen: {
+              type: "string",
+              description: "Shell command that proves the whole goal (run from the project root)",
+            },
+            limits: { type: "string", description: "Limits / non-goals for the planner" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = context.projectId ?? input.options.project;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", {
+                code: "project_required",
+                hint: "Run from a project thread or pass --project <id>.",
+              });
+            }
+            const goal = await createGoal({
+              projectId,
+              objective: input.positionals.objective ?? "",
+              doneWhen: input.options.doneWhen,
+              limits: input.options.limits,
+              originThreadId: context.threadId ?? null,
+            });
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(goalView(goal))
+                : `${goalSummary(goal)}\n\n${goal.planMarkdown ?? "Planner is drafting the plan. Run `bb orchestrate goal-status` to follow it."}`,
+            };
+          },
+        }),
+        "goal-status": cliCommand({
+          summary: "Show the current goal, its progress and plan for the project",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = context.projectId ?? input.options.project;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const goal = goals[projectId];
+            const view = goal === undefined ? null : goalView(goal);
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(view)
+                : goal === undefined || view === null
+                  ? "No goal for this project."
+                  : [
+                      goalSummary(goal),
+                      `Plan: ${view.planMarkdown === null ? "(none yet)" : "ready (see goal-status --json or the Orchestrate Goal bar)"}`,
+                      `Cards: ${view.cards.map((card) => `${card.id}=${card.status}`).join(" ") || "(none)"}`,
+                      goal.error === null ? "" : `Error: ${goal.error}`,
+                    ]
+                      .filter((line) => line !== "")
+                      .join("\n"),
+            };
+          },
+        }),
+        "goal-approve": cliCommand({
+          summary: "Approve the goal plan, materialize cards on the board and start the runner",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = context.projectId ?? input.options.project;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const goal = await approveGoal(projectId);
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+            };
+          },
+        }),
+        "goal-request-changes": cliCommand({
+          summary: "Send the goal plan back to a fresh planner with a comment",
+          positionals: [{ name: "comment", description: "What the planner should change", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = context.projectId ?? input.options.project;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const goal = await requestGoalChanges(projectId, input.positionals.comment ?? "");
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+            };
+          },
+        }),
+        "goal-pause": cliCommand({
+          summary: "Pause a running goal (keeps the current card pending)",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = context.projectId ?? input.options.project;
+            if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
+            const goal = await pauseGoal(projectId);
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+            };
+          },
+        }),
+        "goal-resume": cliCommand({
+          summary: "Resume a paused goal",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = context.projectId ?? input.options.project;
+            if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
+            const goal = await resumeGoal(projectId);
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+            };
+          },
+        }),
+        "goal-stop": cliCommand({
+          summary: "Stop and cancel the current goal",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = context.projectId ?? input.options.project;
+            if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
+            const goal = await stopGoal(projectId);
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+            };
+          },
+        }),
+        "goal-retry-blocked": cliCommand({
+          summary: "Retry blocked cards and resume the goal runner",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = context.projectId ?? input.options.project;
+            if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
+            const goal = await retryBlockedGoal(projectId);
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+            };
+          },
+        }),
+        "goal-clear": cliCommand({
+          summary: "Dismiss a finished/failed/cancelled goal",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = context.projectId ?? input.options.project;
+            if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
+            const cleared = await clearGoal(projectId);
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify({ cleared }) : cleared ? "Goal cleared." : "No goal to clear.",
+            };
+          },
+        }),
         "plan-review": cliCommand({
           summary: "Open the plan review form in this thread and print the submitted verdict",
           options: {
@@ -1665,6 +3131,60 @@ export default async function plugin(bb: BbPluginApi) {
     const parsedOrchestrators = orchestratorsSchema.safeParse(rawOrchestrators);
     orchestrators = parsedOrchestrators.success ? parsedOrchestrators.data : {};
 
+    const rawGoals = await bb.storage.kv.get<unknown>(GOALS_KEY);
+    const parsedGoals = goalsSchema.safeParse(rawGoals);
+    goals = parsedGoals.success ? parsedGoals.data : {};
+    let goalsChanged = false;
+    const resumeGoalProjects: string[] = [];
+    const resumePlannerGoals: Array<{ goalId: string; projectId: string }> = [];
+    for (const [projectId, goal] of Object.entries(goals)) {
+      if (goal.status === "running" && goal.currentWorkerThreadId !== null) {
+        const staleThread = goal.currentWorkerThreadId;
+        const card = goal.cards.find((item) => item.status === "running");
+        if (card !== undefined) {
+          card.status = "pending";
+          card.threadId = null;
+          await resetGoalCardBoard(goal, card.id);
+        }
+        goal.currentWorkerThreadId = null;
+        goal.status = "paused";
+        goal.error = "Goal interrupted by a plugin restart; resume to continue.";
+        goal.updatedAt = Date.now();
+        goalsChanged = true;
+        if (!staleThread.startsWith("starting:")) {
+          try {
+            await bb.sdk.threads.stop({ threadId: staleThread });
+          } catch {
+            // Thread may already be gone.
+          }
+        }
+      } else if (goal.status === "running") {
+        resumeGoalProjects.push(projectId);
+      } else if (goal.status === "planning" && goal.plannerThreadId !== null) {
+        try {
+          const thread = await bb.sdk.threads.get({ threadId: goal.plannerThreadId });
+          const status = (thread as { status?: string }).status;
+          if (status === "archived") {
+            goal.status = "failed";
+            goal.error = "Planner thread was archived before submitting a plan packet.";
+            goal.updatedAt = Date.now();
+            goalsChanged = true;
+          }
+        } catch {
+          goal.status = "failed";
+          goal.error = "Planner thread no longer exists.";
+          goal.updatedAt = Date.now();
+          goalsChanged = true;
+        }
+      } else if (goal.status === "planning") {
+        resumePlannerGoals.push({ goalId: goal.id, projectId });
+      }
+    }
+    if (goalsChanged) {
+      await bb.storage.kv.set(GOALS_KEY, goals);
+      bb.realtime.publish(CHANGED, { at: Date.now() });
+    }
+
     let changed = false;
     // Reconcile once: dropped threads can't ever settle again.
     for (const threadId of Object.keys(watched)) {
@@ -1687,6 +3207,12 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     if (changed) await persistWatchState();
+    for (const projectId of resumeGoalProjects) requestKick(projectId);
+    for (const { goalId, projectId } of resumePlannerGoals) {
+      void spawnGoalPlanner(goalId, projectId).catch((error: unknown) => {
+        bb.log.warn(`goal planner resume failed: ${errorText(error)}`);
+      });
+    }
   } catch (error) {
     bb.log.warn(
       `startup state load failed: ${error instanceof Error ? error.message : String(error)}`,
