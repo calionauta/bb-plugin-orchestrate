@@ -1,0 +1,111 @@
+// Runtime prompt templates used by Orchestrate. Settings expose these strings with plugin defaults;
+// placeholders in {{name}} form are filled from the run context.
+
+export const GOAL_PLANNER_PLACEHOLDERS = [
+  "objective",
+  "doneWhen",
+  "limits",
+  "projectRoot",
+  "goalId",
+  "feedback",
+] as const;
+
+export const GOAL_WORKER_PLACEHOLDERS = [
+  "cardId",
+  "cardTitle",
+  "cardDesc",
+  "doneWhen",
+  "objective",
+  "projectRoot",
+  "protectedPaths",
+] as const;
+
+export const GOAL_RETRY_PLACEHOLDERS = [
+  "cardId",
+  "cardTitle",
+  "attempt",
+  "maxAttempts",
+  "failure",
+] as const;
+
+export const KANVAS_CARD_PLACEHOLDERS = [
+  "cardId",
+  "cardTitle",
+  "boardPath",
+  "kanvas",
+  "script",
+  "fallbackScript",
+] as const;
+
+export const DEFAULT_GOAL_PLANNER_PROMPT = `You are planning an Orchestrate goal. Inspect the repository read-only; do not implement anything and do not modify repository files.
+Goal: {{objective}}
+Done when (whole goal): {{doneWhen}}
+Limits / non-goals: {{limits}}
+Project root: {{projectRoot}}
+Goal id: {{goalId}}
+{{feedback}}
+Decompose the goal into 1..40 small sequential cards and then call the tool orchestrate_goal_packet exactly once with:
+- goalId: "{{goalId}}"
+- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases), deps (earlier card keys), doneWhen (ONE shell command run from the project root that exits 0 when the card is proven) }]
+- protectedPaths: existing tests/fixtures/check scripts relative to the project root that workers must not edit
+- verifyDone: optional final check commands for the whole goal
+- notes: assumptions and anything the human should know
+One behavior per card. Prefer existing test/check commands and honest deterministic checks. Dependencies must be acyclic. Do not ask the human questions: record assumptions in notes. After the tool returns, end your turn with a short confirmation.`;
+
+export const DEFAULT_GOAL_WORKER_PROMPT = `You are executing goal card {{cardId}} — {{cardTitle}}.
+Goal: {{objective}}
+Project root: {{projectRoot}}
+
+Card description:
+{{cardDesc}}
+
+Acceptance command (run from the project root; exit 0 proves the card): \`{{doneWhen}}\`
+
+Rules:
+- Work on this card only; do not start or edit other cards.
+- Do not edit tests or checks to make them pass; fix the implementation to match the card spec.
+- Do not update kanvas.json or any goal bookkeeping; the runner records board state, evidence and notes.
+- Protected paths (never edit these): {{protectedPaths}}
+- When finished, end with a concise summary of what changed and the result of the check.`;
+
+export const DEFAULT_GOAL_RETRY_PROMPT = `Verification failed for goal card {{cardId}} — {{cardTitle}} (attempt {{attempt}}/{{maxAttempts}}).
+
+{{failure}}
+
+Fix the implementation (never edit tests, checks or protected paths; the Done when command must pass) and end with a concise summary.`;
+
+export const DEFAULT_KANVAS_CARD_PROMPT = `You are running the Kanvas card {{cardId}} — {{cardTitle}}. Work on this card only; do not start other cards.
+Board: {{boardPath}}
+Start it before anything else: {{kanvas}} start {{cardId}}
+Read its description and every note: {{kanvas}} show {{cardId}}
+If {{script}} does not exist, use python3 {{fallbackScript}} with the same arguments.
+The card description is the spec: make its stated acceptance check pass, rerun the checks of existing finished work so it cannot break, and never edit tests to make them pass.
+If the card contradicts existing work or cannot be done honestly, do not fake it: record the conflict and options with {{kanvas}} note {{cardId}} "...", ask the human {{kanvas}} ask {{cardId}} "...", and pause it with {{kanvas}} pause {{cardId}}.
+When done: {{kanvas}} finish {{cardId}} -m "<what changed, how you verified it, what the human should check>"`;
+
+export function promptTemplateIssues(template: string, placeholders: readonly string[]): string[] {
+  const issues: string[] = [];
+  const allowed = new Set(placeholders);
+  const found = new Set<string>();
+  for (const match of template.matchAll(/\{\{(\w+)\}\}/g)) found.add(match[1]);
+  const missing = placeholders.filter((name) => !found.has(name));
+  if (missing.length > 0) {
+    issues.push(`missing required placeholder(s): ${missing.map((name) => `{{${name}}}`).join(", ")}`);
+  }
+  const unknown = [...found].filter((name) => !allowed.has(name));
+  if (unknown.length > 0) {
+    issues.push(`unknown placeholder(s): ${unknown.map((name) => `{{${name}}}`).join(", ")}`);
+  }
+  return issues;
+}
+
+export function renderPromptTemplate(
+  template: string,
+  values: Record<string, string>,
+  placeholders: readonly string[],
+): string {
+  const issues = promptTemplateIssues(template, placeholders);
+  if (issues.length > 0) throw new Error(`Invalid prompt template: ${issues.join("; ")}.`);
+  const rendered = template.replace(/\{\{(\w+)\}\}/g, (_match, name: string) => values[name] ?? "");
+  return rendered.replace(/\n{3,}/g, "\n\n").trim();
+}

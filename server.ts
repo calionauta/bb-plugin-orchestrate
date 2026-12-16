@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   PluginCliError,
@@ -24,6 +24,18 @@ import {
 import { z } from "zod";
 import { buildKanvasHtml } from "./lib/kanvas-html.ts";
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
+import {
+  DEFAULT_GOAL_PLANNER_PROMPT,
+  DEFAULT_GOAL_RETRY_PROMPT,
+  DEFAULT_GOAL_WORKER_PROMPT,
+  DEFAULT_KANVAS_CARD_PROMPT,
+  GOAL_PLANNER_PLACEHOLDERS,
+  GOAL_RETRY_PLACEHOLDERS,
+  GOAL_WORKER_PLACEHOLDERS,
+  KANVAS_CARD_PLACEHOLDERS,
+  promptTemplateIssues,
+  renderPromptTemplate,
+} from "./lib/prompts.ts";
 import {
   TRAILING_ISO,
   buildPlanMarkdown,
@@ -440,6 +452,15 @@ function formatRole(role: Role): string {
 export default async function plugin(bb: BbPluginApi) {
   bb.log.info("loaded");
 
+  function promptSettingSchema(placeholders: readonly string[]) {
+    return z.string().superRefine((value, ctx) => {
+      if (value === "") return;
+      for (const issue of promptTemplateIssues(value, placeholders)) {
+        ctx.addIssue({ code: "custom", message: issue });
+      }
+    });
+  }
+
   const settings = bb.settings.define({
     watchdogEnabled: {
       type: "boolean",
@@ -468,6 +489,42 @@ export default async function plugin(bb: BbPluginApi) {
       description:
         "Optional folder holding kanvas.json. Leave empty to use kanvas.json at the selected project's default source folder.",
       default: "",
+    },
+    goalPlannerPrompt: {
+      type: "string",
+      label: "Goal planner prompt",
+      description:
+        "Prompt for the goal planning thread. Placeholders: {{objective}}, {{doneWhen}}, {{limits}}, {{projectRoot}}, {{goalId}}, {{feedback}}. Leave empty or reset with: bb plugin config orchestrate unset goalPlannerPrompt.",
+      experimental_multiline: true,
+      experimental_schema: promptSettingSchema(GOAL_PLANNER_PLACEHOLDERS),
+      default: DEFAULT_GOAL_PLANNER_PROMPT,
+    },
+    goalWorkerPrompt: {
+      type: "string",
+      label: "Goal worker prompt",
+      description:
+        "Prompt for each goal card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{cardDesc}}, {{doneWhen}}, {{objective}}, {{projectRoot}}, {{protectedPaths}}. Leave empty or reset with: bb plugin config orchestrate unset goalWorkerPrompt.",
+      experimental_multiline: true,
+      experimental_schema: promptSettingSchema(GOAL_WORKER_PLACEHOLDERS),
+      default: DEFAULT_GOAL_WORKER_PROMPT,
+    },
+    goalRetryPrompt: {
+      type: "string",
+      label: "Goal retry prompt",
+      description:
+        "Message sent to a worker after a failed verification. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}. Leave empty or reset with: bb plugin config orchestrate unset goalRetryPrompt.",
+      experimental_multiline: true,
+      experimental_schema: promptSettingSchema(GOAL_RETRY_PLACEHOLDERS),
+      default: DEFAULT_GOAL_RETRY_PROMPT,
+    },
+    kanvasCardPrompt: {
+      type: "string",
+      label: "Kanvas run-card prompt",
+      description:
+        "Prompt for Run card. Placeholders: {{cardId}}, {{cardTitle}}, {{boardPath}}, {{kanvas}}, {{script}}, {{fallbackScript}}. Leave empty or reset with: bb plugin config orchestrate unset kanvasCardPrompt.",
+      experimental_multiline: true,
+      experimental_schema: promptSettingSchema(KANVAS_CARD_PLACEHOLDERS),
+      default: DEFAULT_KANVAS_CARD_PROMPT,
     },
   });
 
@@ -534,8 +591,7 @@ export default async function plugin(bb: BbPluginApi) {
         file.contentEncoding === "utf8" ? file.content : Buffer.from(file.content, "base64").toString("utf8");
       return { board: parseBoard(text), sha256: file.sha256 };
     } catch (error) {
-      const message = errorText(error);
-      if (/does not exist|ENOENT|404/i.test(message)) {
+      if (isMissingFileError(error)) {
         throw new Error(
           `No kanvas.json at ${location.path}. Initialize Kanvas in the project (kanvas init) or set kanvasBoardPath.`,
         );
@@ -1339,76 +1395,128 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  function goalPlannerPrompt(goal: GoalRecord): string {
+  async function goalPlannerPrompt(goal: GoalRecord): Promise<string> {
+    const cfg = await settings.get();
     const feedback =
       goal.plannerFeedback !== null
-        ? [
-            "The human requested changes to the previous plan:",
-            goal.plannerFeedback,
-            "",
-            "Previous plan:",
-            goal.planMarkdown ?? "(none)",
-            "",
-          ].join("\n")
+        ? `The human requested changes to the previous plan:\n${goal.plannerFeedback}\n\nPrevious plan:\n${goal.planMarkdown ?? "(none)"}`
         : "";
-    return [
-      "You are planning an Orchestrate goal. Inspect the repository read-only; do not implement anything and do not modify repository files.",
-      `Goal: ${goal.objective}`,
-      `Done when (whole goal): ${goal.doneWhen !== "" ? goal.doneWhen : "all cards verified"}`,
-      goal.limits !== "" ? `Limits / non-goals: ${goal.limits}` : "",
-      `Project root: ${goal.location.rootPath}`,
-      feedback,
-      "Decompose the goal into 1..40 small sequential cards and then call the tool orchestrate_goal_packet exactly once with:",
-      `- goalId: "${goal.id}"`,
-      "- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases), deps (earlier card keys), doneWhen (ONE shell command run from the project root that exits 0 when the card is proven) }]",
-      "- protectedPaths: existing tests/fixtures/check scripts relative to the project root that workers must not edit",
-      "- verifyDone: optional final check commands for the whole goal",
-      "- notes: assumptions and anything the human should know",
-      "One behavior per card. Prefer existing test/check commands and honest deterministic checks. Dependencies must be acyclic. Do not ask the human questions: record assumptions in notes. After the tool returns, end your turn with a short confirmation.",
-    ]
-      .filter((line) => line !== "")
-      .join("\n");
+    return renderPromptTemplate(
+      cfg.goalPlannerPrompt === "" ? DEFAULT_GOAL_PLANNER_PROMPT : cfg.goalPlannerPrompt,
+      {
+        objective: goal.objective,
+        doneWhen: goal.doneWhen !== "" ? goal.doneWhen : "all cards verified",
+        limits: goal.limits !== "" ? goal.limits : "(none)",
+        projectRoot: goal.location.rootPath,
+        goalId: goal.id,
+        feedback,
+      },
+      GOAL_PLANNER_PLACEHOLDERS,
+    );
   }
 
-  function goalWorkerPrompt(prepared: {
+  async function goalWorkerPrompt(prepared: {
     objective: string;
     location: BoardLocation;
     card: GoalCardState;
     protectedPaths: string[];
-  }): string {
+  }): Promise<string> {
+    const cfg = await settings.get();
     const { card } = prepared;
-    const protectedLine =
+    const protectedPaths =
       prepared.protectedPaths.length === 0
-        ? ""
-        : `Protected paths (never edit these): ${prepared.protectedPaths.map((path) => `\`${path}\``).join(", ")}`;
-    return [
-      `You are executing goal card ${card.id} — ${card.title}.`,
-      `Goal: ${prepared.objective}`,
-      `Project root: ${prepared.location.rootPath}`,
-      "",
-      "Card description:",
-      card.desc,
-      "",
-      `Acceptance command (run from the project root; exit 0 proves the card): \`${card.doneWhen}\``,
-      "",
-      "Rules:",
-      "- Work on this card only; do not start or edit other cards.",
-      "- Do not edit tests or checks to make them pass; fix the implementation to match the card spec.",
-      "- Do not update kanvas.json or any goal bookkeeping; the runner records board state, evidence and notes.",
-      protectedLine,
-      "- When finished, end with a concise summary of what changed and the result of the check.",
-    ]
-      .filter((line) => line !== "")
-      .join("\n");
+        ? "none"
+        : prepared.protectedPaths.map((path) => `\`${path}\``).join(", ");
+    return renderPromptTemplate(
+      cfg.goalWorkerPrompt === "" ? DEFAULT_GOAL_WORKER_PROMPT : cfg.goalWorkerPrompt,
+      {
+        cardId: card.id,
+        cardTitle: card.title,
+        cardDesc: card.desc,
+        doneWhen: card.doneWhen,
+        objective: prepared.objective,
+        projectRoot: prepared.location.rootPath,
+        protectedPaths,
+      },
+      GOAL_WORKER_PLACEHOLDERS,
+    );
+  }
+
+  async function goalRetryPrompt(args: {
+    cardId: string;
+    cardTitle: string;
+    attempt: number;
+    failure: string;
+  }): Promise<string> {
+    const cfg = await settings.get();
+    return renderPromptTemplate(
+      cfg.goalRetryPrompt === "" ? DEFAULT_GOAL_RETRY_PROMPT : cfg.goalRetryPrompt,
+      {
+        cardId: args.cardId,
+        cardTitle: args.cardTitle,
+        attempt: String(args.attempt),
+        maxAttempts: String(GOAL_MAX_FAILS),
+        failure: args.failure,
+      },
+      GOAL_RETRY_PLACEHOLDERS,
+    );
+  }
+
+  async function kanvasCardPrompt(args: {
+    task: { id: string; title: string };
+    location: BoardLocation;
+    script: string;
+    kanvas: string;
+  }): Promise<string> {
+    const cfg = await settings.get();
+    return renderPromptTemplate(
+      cfg.kanvasCardPrompt === "" ? DEFAULT_KANVAS_CARD_PROMPT : cfg.kanvasCardPrompt,
+      {
+        cardId: args.task.id,
+        cardTitle: args.task.title,
+        boardPath: args.location.path,
+        kanvas: args.kanvas,
+        script: args.script,
+        fallbackScript: join(args.location.rootPath, "kanvas.py"),
+      },
+      KANVAS_CARD_PLACEHOLDERS,
+    );
   }
 
   function isMissingFileError(error: unknown): boolean {
-    return /does not exist|ENOENT|not found|404/i.test(errorText(error));
+    return /does not exist|ENOENT|ENOTDIR|not found|404/i.test(errorText(error));
+  }
+
+  type ThreadLike = { status?: string; archivedAt?: number | null; deletedAt?: number | null };
+
+  function threadWasArchived(thread: unknown): boolean {
+    const candidate = thread as ThreadLike | null | undefined;
+    return candidate?.archivedAt != null || candidate?.deletedAt != null;
+  }
+
+  function threadIsGone(thread: unknown): boolean {
+    const candidate = thread as ThreadLike | null | undefined;
+    if (candidate?.archivedAt != null || candidate?.deletedAt != null) return true;
+    const status = candidate?.status;
+    return status === "idle" || status === "error";
   }
 
   const sha256Bytes = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
   const contentBytes = (content: string, encoding: "utf8" | "base64"): Buffer =>
     encoding === "base64" ? Buffer.from(content, "base64") : Buffer.from(content, "utf8");
+
+  function assertProtectedPathsAllowed(location: BoardLocation, paths: string[]): void {
+    const boardPath = resolve(location.path);
+    for (const path of paths) {
+      const candidate = resolve(locationArgs(location, path).path);
+      if (candidate === boardPath) {
+        throw new PluginCliError(
+          `Protected path "${path}" is the Kanvas board itself; the runner owns kanvas.json. Protect tests/checks instead.`,
+          { code: "goal_protected_board" },
+        );
+      }
+    }
+  }
 
   async function snapshotProtectedFiles(
     location: BoardLocation,
@@ -1420,15 +1528,26 @@ export default async function plugin(bb: BbPluginApi) {
         const file = await bb.sdk.files.read(locationArgs(location, path));
         const encoding: "utf8" | "base64" = file.contentEncoding === "utf8" ? "utf8" : "base64";
         const bytes = contentBytes(file.content, encoding);
-        const store = bytes.length <= GOAL_PROTECTED_MAX_BYTES;
+        if (bytes.length > GOAL_PROTECTED_MAX_BYTES) {
+          throw new PluginCliError(
+            `Protected path "${path}" is ${bytes.length} bytes; protected files must be at most ${GOAL_PROTECTED_MAX_BYTES} bytes so the runner can restore them.`,
+            { code: "goal_protected_too_large" },
+          );
+        }
         snapshots.push({
           path,
           sha256: sha256Bytes(bytes),
-          content: store ? file.content : null,
-          contentEncoding: store ? encoding : null,
+          content: file.content,
+          contentEncoding: encoding,
         });
       } catch (error) {
-        if (!isMissingFileError(error)) throw error;
+        if (error instanceof PluginCliError) throw error;
+        if (!isMissingFileError(error)) {
+          throw new PluginCliError(
+            `Protected path "${path}" could not be read as a regular file: ${errorText(error)}`,
+            { code: "goal_protected_not_file", hint: "Protected paths must be files relative to the project root, not directories." },
+          );
+        }
         snapshots.push({ path, sha256: null, content: null, contentEncoding: null });
       }
     }
@@ -1453,7 +1572,12 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (currentSha === guard.sha256) continue;
       if (guard.sha256 === null) {
-        return `Protected path ${guard.path} was created during the card; it did not exist when the plan was approved.`;
+        try {
+          await bb.sdk.files.remove(locationArgs(location, guard.path));
+          return `Protected path ${guard.path} was created during the card; removed it because it did not exist when the plan was approved.`;
+        } catch (error) {
+          return `Protected path ${guard.path} was created during the card and could not be removed: ${errorText(error)}`;
+        }
       }
       if (guard.content !== null && guard.contentEncoding !== null) {
         try {
@@ -1549,6 +1673,12 @@ export default async function plugin(bb: BbPluginApi) {
       goal.currentWorkerThreadId = `starting:${card.key}`;
       goal.updatedAt = Date.now();
       await persistGoals();
+      await updateGoalBoard(goal, (board) => {
+        const task = boardTaskObject(board, card.id);
+        if (task === undefined) return;
+        task.state = "doing";
+        task.started = { at: TRAILING_ISO(new Date()), by: "agent" };
+      });
       return {
         goalId: goal.id,
         objective: goal.objective,
@@ -1558,21 +1688,12 @@ export default async function plugin(bb: BbPluginApi) {
       };
     });
     if (prepared === null) return;
-    await updateGoalBoard(
-      goals[projectId] ?? requireGoal(projectId),
-      (board) => {
-        const task = boardTaskObject(board, prepared.card.id);
-        if (task === undefined) return;
-        task.state = "doing";
-        task.started = { at: TRAILING_ISO(new Date()), by: "agent" };
-      },
-    );
     try {
       const thread = await spawnRole({
         stage: "worker",
         projectId,
         parentThreadId: null,
-        prompt: goalWorkerPrompt(prepared),
+        prompt: await goalWorkerPrompt(prepared),
         title: `${prepared.card.id} ${prepared.card.title}`.slice(0, 120),
         extraMetadata: { orchestrateGoalId: prepared.goalId, orchestrateGoalCard: prepared.card.key },
         watchdog: false,
@@ -1774,15 +1895,32 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (applied.kind === "discard") return;
 
-    const retryPrompt = [
-      `Verification failed for goal card ${cardKey} — ${applied.title} (attempt ${applied.attempts}/${GOAL_MAX_FAILS}).`,
-      "",
-      applied.failure,
-      "",
-      "Fix the implementation (never edit tests, checks or protected paths; the Done when command must pass) and end with a concise summary.",
-    ].join("\n");
+    const retryPrompt = await goalRetryPrompt({
+      cardId: cardKey,
+      cardTitle: applied.title,
+      attempt: applied.attempts,
+      failure: applied.failure,
+    });
     try {
       await sendText(threadId, retryPrompt);
+      const stillOwned = await enqueue(async () => {
+        const current = goals[projectId];
+        const currentCard = current?.cards.find((item) => item.key === cardKey);
+        return (
+          current !== undefined &&
+          current.id === goalId &&
+          current.status === "running" &&
+          current.currentWorkerThreadId === threadId &&
+          currentCard !== undefined &&
+          currentCard.status === "running" &&
+          currentCard.threadId === threadId
+        );
+      });
+      if (!stillOwned) {
+        void bb.sdk.threads.stop({ threadId }).catch((error: unknown) => {
+          bb.log.warn(`retry-send stop failed: ${errorText(error)}`);
+        });
+      }
     } catch (error) {
       const reason = `Could not resume worker thread: ${errorText(error)}`;
       await enqueue(async () => {
@@ -1916,7 +2054,7 @@ export default async function plugin(bb: BbPluginApi) {
         stage: "plan",
         projectId,
         parentThreadId: null,
-        prompt: goalPlannerPrompt(goal),
+        prompt: await goalPlannerPrompt(goal),
         title: `Goal plan: ${goalShort(goal.objective, 48)}`,
         extraMetadata: { orchestrateGoalId: goal.id },
         watchdog: false,
@@ -1965,6 +2103,18 @@ export default async function plugin(bb: BbPluginApi) {
       else throw error;
     }
     if (!boardExists) await initKanvasAt(location);
+    const objective = args.objective.trim();
+    const doneWhen = (args.doneWhen ?? "").trim();
+    const limits = (args.limits ?? "").trim();
+    if (objective.length < 3 || objective.length > 600) {
+      throw new PluginCliError("Goal objective must be 3..600 characters.", { code: "goal_invalid_argument" });
+    }
+    if (doneWhen.length > 1000) {
+      throw new PluginCliError("Goal done-when must be at most 1000 characters.", { code: "goal_invalid_argument" });
+    }
+    if (limits.length > 1000) {
+      throw new PluginCliError("Goal limits must be at most 1000 characters.", { code: "goal_invalid_argument" });
+    }
     const goal = await enqueue(async () => {
       const existing = goals[args.projectId];
       if (existing !== undefined && !goalIsTerminal(existing.status)) {
@@ -1977,9 +2127,9 @@ export default async function plugin(bb: BbPluginApi) {
         id: `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         projectId: args.projectId,
         location: goalLocationOf(location),
-        objective: args.objective.trim(),
-        doneWhen: (args.doneWhen ?? "").trim(),
-        limits: (args.limits ?? "").trim(),
+        objective,
+        doneWhen,
+        limits,
         status: "planning",
         error: null,
         createdAt: Date.now(),
@@ -2011,6 +2161,7 @@ export default async function plugin(bb: BbPluginApi) {
         });
       }
       const location = boardLocationOfGoal(current);
+      assertProtectedPathsAllowed(location, current.packet.protectedPaths);
       const protectedFiles = await snapshotProtectedFiles(location, current.packet.protectedPaths);
       let cards: GoalCardState[] = [];
       await mutateGoalBoard(location, (board) => {
@@ -2035,6 +2186,12 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function requestGoalChanges(projectId: string, comment: string): Promise<GoalRecord> {
+    const trimmed = comment.trim();
+    if (trimmed.length === 0 || trimmed.length > 2000) {
+      throw new PluginCliError("Request changes needs a comment of 1..2000 characters.", {
+        code: "goal_invalid_argument",
+      });
+    }
     const result = await enqueue(async () => {
       const current = requireGoal(projectId);
       if (current.status !== "awaiting_approval") {
@@ -2045,7 +2202,7 @@ export default async function plugin(bb: BbPluginApi) {
       const oldPlanner = current.plannerThreadId;
       current.status = "planning";
       current.plannerThreadId = null;
-      current.plannerFeedback = comment.trim();
+      current.plannerFeedback = trimmed;
       current.packet = null;
       current.error = null;
       current.updatedAt = Date.now();
@@ -2443,16 +2600,7 @@ export default async function plugin(bb: BbPluginApi) {
       const title = `${task.id} ${task.title}`.slice(0, 120);
       const script = join(location.rootPath, ".agents/skills/kanvas/kanvas.py");
       const kanvas = `python3 ${script} -b ${location.path}`;
-      const prompt = [
-        `You are running the Kanvas card ${task.id} — ${task.title}. Work on this card only; do not start other cards.`,
-        `Board: ${location.path}`,
-        `Start it before anything else: ${kanvas} start ${task.id}`,
-        `Read its description and every note: ${kanvas} show ${task.id}`,
-        `If ${script} does not exist, use python3 ${join(location.rootPath, "kanvas.py")} with the same arguments.`,
-        `The card description is the spec: make its stated acceptance check pass, rerun the checks of existing finished work so it cannot break, and never edit tests to make them pass.`,
-        `If the card contradicts existing work or cannot be done honestly, do not fake it: record the conflict and options with ${kanvas} note ${task.id} "...", ask the human ${kanvas} ask ${task.id} "...", and pause it with ${kanvas} pause ${task.id}.`,
-        `When done: ${kanvas} finish ${task.id} -m "<what changed, how you verified it, what the human should check>"`,
-      ].join("\n");
+      const prompt = await kanvasCardPrompt({ task, location, script, kanvas });
       const thread = await spawnRole({
         stage: "worker",
         projectId,
@@ -2577,7 +2725,7 @@ export default async function plugin(bb: BbPluginApi) {
         objective,
         ...(doneWhen === undefined ? {} : { doneWhen }),
         ...(limits === undefined ? {} : { limits }),
-        originThreadId: null,
+        originThreadId: context.threadId ?? null,
       });
       return JSON.stringify({ goal: goalView(goal) });
     },
@@ -2827,7 +2975,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", {
                 code: "project_required",
@@ -2916,7 +3064,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", {
                 code: "project_required",
@@ -2945,7 +3093,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", { code: "project_required" });
             }
@@ -2975,7 +3123,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", { code: "project_required" });
             }
@@ -2994,7 +3142,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", { code: "project_required" });
             }
@@ -3012,7 +3160,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const goal = await pauseGoal(projectId);
             return {
@@ -3028,7 +3176,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const goal = await resumeGoal(projectId);
             return {
@@ -3044,7 +3192,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const goal = await stopGoal(projectId);
             return {
@@ -3060,7 +3208,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const goal = await retryBlockedGoal(projectId);
             return {
@@ -3076,7 +3224,7 @@ export default async function plugin(bb: BbPluginApi) {
             ...jsonOption,
           },
           async run(input, context) {
-            const projectId = context.projectId ?? input.options.project;
+            const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const cleared = await clearGoal(projectId);
             return {
@@ -3132,8 +3280,21 @@ export default async function plugin(bb: BbPluginApi) {
     orchestrators = parsedOrchestrators.success ? parsedOrchestrators.data : {};
 
     const rawGoals = await bb.storage.kv.get<unknown>(GOALS_KEY);
-    const parsedGoals = goalsSchema.safeParse(rawGoals);
-    goals = parsedGoals.success ? parsedGoals.data : {};
+    goals = {};
+    if (rawGoals !== null && rawGoals !== undefined) {
+      if (typeof rawGoals !== "object" || Array.isArray(rawGoals)) {
+        bb.log.warn("ignoring stored goals: expected an object keyed by project id");
+      } else {
+        for (const [projectId, rawGoal] of Object.entries(rawGoals as Record<string, unknown>)) {
+          const parsed = goalRecordSchema.safeParse(rawGoal);
+          if (!parsed.success) {
+            bb.log.warn(`ignoring invalid stored goal for ${projectId}: ${parsed.error.message}`);
+            continue;
+          }
+          goals[projectId] = parsed.data;
+        }
+      }
+    }
     let goalsChanged = false;
     const resumeGoalProjects: string[] = [];
     const resumePlannerGoals: Array<{ goalId: string; projectId: string }> = [];
@@ -3163,10 +3324,10 @@ export default async function plugin(bb: BbPluginApi) {
       } else if (goal.status === "planning" && goal.plannerThreadId !== null) {
         try {
           const thread = await bb.sdk.threads.get({ threadId: goal.plannerThreadId });
-          const status = (thread as { status?: string }).status;
-          if (status === "archived") {
+          if (threadIsGone(thread)) {
             goal.status = "failed";
-            goal.error = "Planner thread was archived before submitting a plan packet.";
+            goal.error =
+              "Planner thread stopped before submitting a plan packet (plugin restarted and the planner is no longer active).";
             goal.updatedAt = Date.now();
             goalsChanged = true;
           }
@@ -3190,8 +3351,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (const threadId of Object.keys(watched)) {
       try {
         const thread = await bb.sdk.threads.get({ threadId });
-        const status = (thread as { status?: string }).status;
-        if (status === "archived") {
+        if (threadWasArchived(thread)) {
           delete watched[threadId];
           changed = true;
         }

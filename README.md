@@ -13,15 +13,15 @@ A BB plugin for multi-stage orchestration: configurable provider/model/reasoning
   protected files a worker touched. A compact Goal bar above the board shows status and actions
   (Review plan, Pause/Resume, Retry blocked, Stop, Dismiss). State lives in plugin kv `goals`,
   cards live in the project's `kanvas.json`.
-- **Settings → Plugins → Orchestrate** — the plugin's scalar config fields (`watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`). Rich editors (Pipeline, Roles, watched threads) live only in the Flow tab; no duplicated controls.
+- **Settings → Plugins → Orchestrate** — the plugin's scalar config fields (`watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `goalPlannerPrompt`, `goalWorkerPrompt`, `goalRetryPrompt`, `kanvasCardPrompt`). Rich editors (Pipeline, Roles, watched threads) live only in the Flow tab; no duplicated controls.
 - **Roles** — named profiles holding a provider, model, reasoning level and optional extra instructions. A role can also be set to `inherit`: use the orchestrating thread's provider/model/reasoning at spawn time.
 - **Stages** — the stops in the orchestration flow. Each stage is bound to a role, so changing the role at a stage changes the next run without editing the delivery skill.
 - **Spawn** — spawn a child thread by role name or by stage (`orchestrate_spawn({role|stage, prompt})`, `bb orchestrate spawn`), with the bound tuple and role instructions applied.
 - **Watchdog** — event-driven and passive: it resumes a watched thread whose turn ended with no assistant output, up to `maxResumeAttempts`, then stops and notifies the parent.
 - **Plan review** — `orchestrate_plan_review({plan, title?})` opens a pending form in the thread composer: Markdown with Mermaid (pele SVG), contextual annotations, Maximize/Esc, Approve / Request changes / Cancel, and the overlay closes on any verdict. `bb orchestrate plan-review --plan <markdown>` exercises it from the CLI.
 - **Kanvas board** — the Kanvas tab serves the selected project's `kanvas.json` (or the `kanvasBoardPath` override) through host-aware `bb.sdk.files` routes. The board store long-polls `/watch` (local watcher; re-check fallback) instead of a 1 s re-read and tells the page when the board changed. The toolbar lists **ready** `todo` cards (unmet dependencies excluded) with a **Run card** button that spawns a child at the `worker` stage and records `kanvasCardId`; the run prompt keeps the card honest (one card, never edit tests, `ask`/`note`/`pause` when blocked).
-- **CLI** — `bb orchestrate roles | stages | role-set | role-remove | stage-set | spawn | watch | watch-clear | plan-review`.
-- **Agent tools** — `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`, `orchestrate_plan_review`.
+- **CLI** — `bb orchestrate roles | stages | role-set | role-remove | stage-set | spawn | watch | watch-clear | plan-review | goal | goal-status | goal-approve | goal-request-changes | goal-pause | goal-resume | goal-stop | goal-retry-blocked | goal-clear`.
+- **Agent tools** — `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`, `orchestrate_plan_review`, `orchestrate_goal`, `orchestrate_goal_packet`.
 - **Bundled skill** — `skills/orchestrate-delivery/` ships with the plugin (BB reads `skills/`, scope `plugin`): the delivery procedure that consumes the bindings — `SKILL.md` plus `references/` (workflow scripts, `plan-lint.sh`, coding-standards and UI review checklists). The skill resolves its own directory at runtime (`f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"; SKILL_DIR=$(dirname "$f")`). For the UI lens it also reads the host's `~/.agents/workflow-ui.md` when present (work patterns / smells / interaction states vocabulary, installed by the host blueprint's `scripts/sync-workflow-reference.sh`, vendored from stelow `docs/workflow-ui.md` under a sha256 pin) and reports the vocabulary gap in `unverified` when absent.
 
 ## Roles vs stages
@@ -181,6 +181,19 @@ bb plugin reload orchestrate
 project's default source folder. Set it to a folder to pin one board for every project (useful for
 testing a board outside a project).
 
+Runtime agent prompts are settings too, stored by BB's settings DB with plugin defaults:
+
+- `goalPlannerPrompt` — placeholders `{{objective}}`, `{{doneWhen}}`, `{{limits}}`, `{{projectRoot}}`, `{{goalId}}`, `{{feedback}}`.
+- `goalWorkerPrompt` — placeholders `{{cardId}}`, `{{cardTitle}}`, `{{cardDesc}}`, `{{doneWhen}}`, `{{objective}}`, `{{projectRoot}}`, `{{protectedPaths}}`.
+- `goalRetryPrompt` — placeholders `{{cardId}}`, `{{cardTitle}}`, `{{attempt}}`, `{{maxAttempts}}`, `{{failure}}`.
+- `kanvasCardPrompt` — placeholders `{{cardId}}`, `{{cardTitle}}`, `{{boardPath}}`, `{{kanvas}}`, `{{script}}`, `{{fallbackScript}}`.
+
+Placeholder sets are validated on save (missing or unknown placeholders are rejected). Reset any
+prompt to the plugin default by clearing the field (empty string) or with
+`bb plugin config orchestrate unset <key>`. Stage prompts stay
+per role: the Flow tab's role **instructions** field is saved in the plugin kv store, not duplicated
+as a global setting. `resumePrompt` (watchdog) follows the same settings/reset behavior.
+
 ## Kanvas board and plan review
 
 - `assets/kanvas.html` is vendored upstream Kanvas HTML (its own header, filters and undo bar are upstream
@@ -208,13 +221,17 @@ testing a board outside a project).
   `orchestrate_goal_packet`. Approval materializes cards on the board (group `Goal: <objective>`,
   leaves get `yolo: true`), snapshots protected files, and starts the sequential runner:
   workers are `worker`-stage threads with no watchdog entry; after each worker settles, the runner
-  re-reads protected files (restoring the approved baseline or failing), runs the card's
+  re-reads protected files (restoring the approved baseline, removing a protected path that did
+  not exist at approval, or failing), runs the card's
   `Done when` and the `Done when` of every green card via `bb.sdk.terminals` on the project host,
   retries the same worker once on failure, then blocks the card and continues independent cards.
   Blocked goals can be retried with `goal_retry_blocked`; final checks (`doneWhen` plus
   `verifyDone`) run once all cards are green. On plugin restart, a running worker becomes paused
-  (the stale thread is stopped) and can be resumed; a planner that never started is respawned.
-  The Goal bar uses the same plan renderer as the plan-review form.
+  (the stale thread is stopped) and can be resumed; a planner that never started is respawned, and
+  an idle/error/archived planner fails fast instead of leaving the goal stuck in planning.
+  The Goal bar uses the same plan renderer as the plan-review form. Protected paths must be explicit
+  regular files (no globs, directories or `kanvas.json`) of at most 200 KB; the runner output is
+  written back in Kanvas's canonical JSON layout.
 
 ## Tests
 

@@ -61,22 +61,38 @@ gets Kanvas initialized automatically).
    `yolo: true`), snapshots protected files, and runs ready cards one at a time as `worker`
    stage threads (not registered in the watchdog). The runner updates board states
    (`todo -> doing -> done` for non-leaf, `review` for leaves; `todo` with notes when blocked).
-4. Verification after each worker settles: protected files unchanged (otherwise restored and
-   the attempt fails), then the card's `doneWhen` plus the `doneWhen` of every green card (to
-   catch regressions), run from the project root through `bb.sdk.terminals`. A failed attempt is
-   sent back to the same worker; a second failure blocks the card with a note/question and the
-   runner continues other independent cards. When all cards are green, final checks (`doneWhen`
-   passed to goal create plus `verifyDone`) run; a failure blocks the goal.
+4. Verification after each worker settles: protected files unchanged (otherwise restored or,
+   for a protected path absent at approval, removed, and the attempt fails), then the card's
+   `doneWhen` plus the `doneWhen` of every green card (to catch regressions), run from the project
+   root through `bb.sdk.terminals`. Protected paths must be explicit regular files (no globs,
+   directories or `kanvas.json`) of at most 200 KB. A failed attempt is sent back to the same
+   worker; a second failure blocks the card with a note/question and the runner continues other
+   independent cards. When all cards are green, final checks (`doneWhen` passed to goal create
+   plus `verifyDone`) run; a failure blocks the goal.
 5. Retry blocked re-queues blocked cards and re-runs final checks. Pause stops the current
    worker and resumes with a fresh worker. A plugin reload pauses a running goal (stopping the
-   stale worker) so it can be resumed; a planner that never started is respawned.
+   stale worker) so it can be resumed; a planner that never started is respawned, and an idle,
+   errored or archived planner fails fast instead of leaving the goal stuck in planning.
 
 Goal state is stored in plugin kv (`goals`); cards and notes live in `kanvas.json`. The runner
-never edits tests or checks; protected paths must be explicit files (no globs).
+never edits tests or checks. The board is written in Kanvas's canonical JSON layout.
 
 ## Settings
 
-`bb plugin config orchestrate set watchdogEnabled false` | `maxResumeAttempts 2` | `resumePrompt "<text>"`
+`bb plugin config orchestrate set watchdogEnabled false` | `maxResumeAttempts 2` |
+`resumePrompt "<text>"` | `kanvasBoardPath "<dir>"` |
+
+Runtime prompts are settings stored in BB's settings DB with plugin defaults; each is validated on
+save against its placeholder set and resettable by clearing the field or with
+`bb plugin config orchestrate unset <key>`:
+
+- `goalPlannerPrompt`: `{{objective}}`, `{{doneWhen}}`, `{{limits}}`, `{{projectRoot}}`, `{{goalId}}`, `{{feedback}}`
+- `goalWorkerPrompt`: `{{cardId}}`, `{{cardTitle}}`, `{{cardDesc}}`, `{{doneWhen}}`, `{{objective}}`, `{{projectRoot}}`, `{{protectedPaths}}`
+- `goalRetryPrompt`: `{{cardId}}`, `{{cardTitle}}`, `{{attempt}}`, `{{maxAttempts}}`, `{{failure}}`
+- `kanvasCardPrompt`: `{{cardId}}`, `{{cardTitle}}`, `{{boardPath}}`, `{{kanvas}}`, `{{script}}`, `{{fallbackScript}}`
+
+Per-role **instructions** remain the stage-prompt mechanism: edit them in the Flow tab (stored in
+plugin kv), not as global settings.
 
 ## Rules
 
@@ -198,35 +214,3 @@ checks so a card cannot break finished work, and never edits tests to make them
 pass. A card that contradicts finished work or cannot be done honestly is not
 faked: record the conflict and options with `kanvas.py note`, ask the human
 with `kanvas.py ask`, and `kanvas.py pause` it back to `todo`.
-
-## Goals (goal mode)
-
-A goal is one objective run to completion without a human in the loop per card. Start it from
-the **Goal** button on the Kanvas toolbar or `bb orchestrate goal <objective>` (project needs or
-gets Kanvas initialized automatically).
-
-1. A `plan`-stage thread reads the repo and calls `orchestrate_goal_packet` with cards
-   (`key`, `title`, `desc`, `deps`, `doneWhen`) plus `protectedPaths` and optional `verifyDone`.
-2. The Goal bar opens the plan-review dialog (same Mermaid renderer as plan review). Approve or
-   request changes; requesting changes respawns a fresh planner with the previous plan and your
-   comment.
-3. Approval writes the cards into `kanvas.json` under a `Goal: <objective>` group (leaves get
-   `yolo: true`), snapshots protected files, and runs ready cards one at a time as `worker`
-   stage threads (not registered in the watchdog). The runner updates board states
-   (`todo -> doing -> done` for non-leaf, `review` for leaves; `todo` with notes when blocked).
-4. Verification after each worker settles: protected files unchanged (otherwise restored and
-   the attempt fails), then the card's `doneWhen` plus the `doneWhen` of every green card (to
-   catch regressions), run from the project root through `bb.sdk.terminals`. A failed attempt is
-   sent back to the same worker; a second failure blocks the card with a note/question and the
-   runner continues other independent cards. When all cards are green, final checks (`doneWhen`
-   passed to goal create plus `verifyDone`) run; a failure blocks the goal.
-5. Retry blocked re-queues blocked cards and re-runs final checks. Pause stops the current
-   worker and resumes with a fresh worker. A plugin reload pauses a running goal (stopping the
-   stale worker) so it can be resumed; a planner that never started is respawned.
-
-Goal state is stored in plugin kv (`goals`); cards and notes live in `kanvas.json`. The runner
-never edits tests or checks; protected paths must be explicit files (no globs).
-
-## Settings
-
-`bb plugin config orchestrate set watchdogEnabled false` | `maxResumeAttempts 2` | `resumePrompt "<text>"` | `kanvasBoardPath ""`

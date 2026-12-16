@@ -101,13 +101,18 @@ export const TRAILING_ISO = (date: Date): string => date.toISOString().replace(/
 const cleanLine = (value: string): string => value.replace(/\s+/g, " ").trim();
 
 export function normalizeProtectedPath(raw: string): string {
-  const path = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  let path = raw.trim().replace(/\\/g, "/");
+  while (path.startsWith("./")) path = path.slice(2);
   if (path === "") throw new Error("a protected path is empty");
   if (path.startsWith("/") || /^[A-Za-z]:\//.test(path)) {
     throw new Error(`protected path "${raw}" must be relative to the project root`);
   }
-  if (path.split("/").includes("..")) {
+  const segments = path.split("/");
+  if (segments.includes("..")) {
     throw new Error(`protected path "${raw}" must not leave the project root`);
+  }
+  if (segments.some((segment) => segment === "" || segment === ".")) {
+    throw new Error(`protected path "${raw}" must be a normalized file path`);
   }
   if (/[*?[\]{}]/.test(path)) {
     throw new Error(`protected path "${raw}" must be an explicit file, not a glob`);
@@ -362,8 +367,67 @@ export function goalSummary(goal: GoalRecord): string {
   return `Goal "${cleanLine(goal.objective).slice(0, 80)}" — ${goal.status} (${view.progress.green}/${view.progress.total} verified${blocked})${goal.error ? `: ${goal.error}` : ""}`;
 }
 
+// Same canonical order and spacing as assets/kanvas.html `serialize` / kanvas.py `dumps`.
+const STRING_ARRAY = /\[\n\s*("(?:[^"\\\n]|\\.)*"(?:,\n\s*"(?:[^"\\\n]|\\.)*")*)\n\s*\]/g;
+
+function putKey(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+function orderedObject(
+  source: Record<string, unknown>,
+  keys: string[],
+  keep: string[],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    const value = source[key];
+    const empty =
+      value === null ||
+      value === undefined ||
+      value === "" ||
+      (Array.isArray(value) && value.length === 0);
+    if (keep.includes(key) || !empty) putKey(out, key, value === null || value === undefined ? "" : value);
+  }
+  for (const key of Object.keys(source)) {
+    if (!keys.includes(key)) putKey(out, key, source[key]);
+  }
+  return out;
+}
+
+function canonicalBoard(board: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    kanvas: 1,
+    title: typeof board.title === "string" ? board.title : "",
+  };
+  const groups = Array.isArray(board.groups) ? (board.groups as Array<Record<string, unknown>>) : [];
+  out.groups = groups.map((group) => orderedObject(group, ["id", "name"], ["id", "name"]));
+  const tasks = Array.isArray(board.tasks) ? (board.tasks as Array<Record<string, unknown>>) : [];
+  out.tasks = tasks.map((task) => {
+    const ordered = orderedObject(
+      task,
+      ["id", "title", "state", "group", "deps", "yolo", "at", "by", "desc", "notes", "started", "yolo_before"],
+      ["id", "title", "state"],
+    );
+    if (Array.isArray(ordered.notes)) {
+      ordered.notes = (ordered.notes as Array<Record<string, unknown>>).map((note) =>
+        orderedObject(note, ["at", "by", "edited", "text"], ["at", "by", "text"]),
+      );
+    }
+    return ordered;
+  });
+  for (const key of Object.keys(board)) {
+    if (!Object.prototype.hasOwnProperty.call(out, key)) putKey(out, key, board[key]);
+  }
+  return out;
+}
+
 export function serializeBoard(board: Record<string, unknown>): string {
-  return `${JSON.stringify(board, null, 2)}\n`;
+  return (
+    JSON.stringify(canonicalBoard(board), null, 2).replace(STRING_ARRAY, (_, items: string) =>
+      `[${items.replace(/,\n\s*/g, ", ")}]`,
+    ) + "\n"
+  );
 }
 
 export function tailText(text: string, limit = 1200): string {
