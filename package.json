@@ -1,9 +1,11 @@
 {
   "name": "bb-plugin-orchestrate",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "keywords": [
-    "bb-plugin"
+    "bb-plugin",
+    "orchestration",
+    "workflow"
   ],
   "engines": {
     "bb": ">=0.52",
@@ -11,7 +13,7 @@
   },
   "bb": {
     "name": "Orchestrate",
-    "description": "Per-role provider/model/reasoning configuration for orchestrated spawns, plus a passive silent-turn watchdog.",
+    "description": "Provider/model/reasoning roles, stage bindings and a passive silent-turn watchdog for orchestrated BB work.",
     "branding": {
       "icon": "ListTodo"
     },

@@ -22,9 +22,9 @@ export default definePluginApp((app) => {
   // Same controls on the plugin's settings page (Settings → Plugins → Orchestrate).
   app.slots.settingsSection({
     id: "roles-and-watchdog",
-    title: "Orchestration roles",
+    title: "Orchestration",
     description:
-      "Provider, model, reasoning level and extra instructions per role, plus the watchdog's watched threads.",
+      "How stages use roles, provider/model/reasoning per role, stage bindings, and the watchdog's watched threads.",
     component: OrchestrationSettings,
   });
 });

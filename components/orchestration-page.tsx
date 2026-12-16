@@ -15,6 +15,113 @@ const ROLE_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
 const TEXTAREA_CLASS =
   "flex w-full rounded-md border border-input bg-transparent px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
 
+type StageLane = "plan" | "worker";
+
+type StageMeta = {
+  order: number;
+  title: string;
+  lane: StageLane;
+  summary: string;
+};
+
+const STAGE_ORDER = ["shape", "plan", "interface", "plan-review", "worker", "review", "verify"] as const;
+
+const STAGE_META: Record<string, StageMeta> = {
+  shape: {
+    order: 1,
+    title: "Shape",
+    lane: "plan",
+    summary:
+      "Read-only draft of the scope, blocking questions, assumptions, acceptance criteria and interface brief. Runs inside a BB workflow.",
+  },
+  plan: {
+    order: 2,
+    title: "Plan",
+    lane: "plan",
+    summary:
+      "Drafts the task map; one independent critic in the same workflow reviews the shaping and the plan together. Runs inside a BB workflow.",
+  },
+  interface: {
+    order: 3,
+    title: "Interface direction",
+    lane: "plan",
+    summary:
+      "Only when the work needs a new interface direction: proposals, a hybrid and a contrast brief for the human to pick.",
+  },
+  "plan-review": {
+    order: 4,
+    title: "Plan review",
+    lane: "plan",
+    summary:
+      "Deterministic lint always; a fresh reviewer runs only for risky, large or interface-changing plans. Runs as one workflow agent.",
+  },
+  worker: {
+    order: 5,
+    title: "Worker",
+    lane: "worker",
+    summary:
+      "A spawned pi thread implements one task (or the whole lite scope), runs checks, then starts the review workflow.",
+  },
+  review: {
+    order: 6,
+    title: "Review",
+    lane: "worker",
+    summary:
+      "Fresh lenses on the worker's change — correctness, coding standards and UI — with batched finding verification and acceptance checks.",
+  },
+  verify: {
+    order: 7,
+    title: "Verify & close",
+    lane: "worker",
+    summary:
+      "Reserved verification stage; currently bound to the review role. The orchestrator confirms observed evidence and closes the task.",
+  },
+};
+
+const PLAN_STAGES = ["shape", "plan", "interface", "plan-review"] as const;
+const WORKER_STAGES = ["worker", "review", "verify"] as const;
+
+function stageOrder(stages: string[]): string[] {
+  return [...stages].sort((a, b) => {
+    const ai = (STAGE_ORDER as readonly string[]).indexOf(a);
+    const bi = (STAGE_ORDER as readonly string[]).indexOf(b);
+    const ar = ai === -1 ? 99 : ai;
+    const br = bi === -1 ? 99 : bi;
+    return ar - br || a.localeCompare(b);
+  });
+}
+
+function stagesForRole(
+  stages: Array<{ stage: string; role: string }>,
+  roleName: string,
+): string[] {
+  return stageOrder(
+    stages.filter((binding) => binding.role === roleName).map((binding) => binding.stage),
+  );
+}
+
+function stageMeta(stage: string): StageMeta {
+  return (
+    STAGE_META[stage] ?? {
+      order: STAGE_ORDER.length + 1,
+      title: stage,
+      lane: "worker",
+      summary: "Custom orchestration stage.",
+    }
+  );
+}
+
+function laneLabel(lane: StageLane): string {
+  return lane === "plan" ? "Against the plan" : "Against worker output";
+}
+
+function laneBadgeClass(lane: StageLane): string {
+  return lane === "plan"
+    ? "border-border bg-muted text-muted-foreground"
+    : "border-primary/30 bg-primary/10 text-foreground";
+}
+
+
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
@@ -34,15 +141,17 @@ function EmptyState({ children }: { children: React.ReactNode }) {
 export function RolesEditor() {
   const rpc = useRpc<typeof rpcContract>();
   const [draft, setDraft] = useState<Role[] | null>(null);
+  const [stages, setStages] = useState<Array<{ stage: string; role: string }>>([]);
   const [newName, setNewName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
 
   const refetch = useCallback(() => {
-    rpc.call("roles_list").then(
-      (result) => {
+    Promise.all([rpc.call("roles_list"), rpc.call("stages_list")]).then(
+      ([result, stageResult]) => {
         setDraft(result.roles);
+        setStages(stageResult.bindings);
         setError(null);
         setSaved(false);
       },
@@ -50,9 +159,18 @@ export function RolesEditor() {
     );
   }, [rpc]);
 
+  const refreshStages = useCallback(() => {
+    rpc.call("stages_list").then(
+      (result) => setStages(result.bindings),
+      () => undefined,
+    );
+  }, [rpc]);
+
   useEffect(() => {
     refetch();
   }, [refetch]);
+
+  useRealtime("orchestrate-changed", refreshStages);
 
   const update = (index: number, patch: Partial<Role>) => {
     setDraft((current) =>
@@ -163,8 +281,8 @@ export function RolesEditor() {
         <EmptyState>Loading roles…</EmptyState>
       ) : draft.length === 0 ? (
         <EmptyState>
-          No roles yet. Add one below — each role is one provider/model/reasoning choice used
-          when spawning a thread for that role.
+          No roles yet. Add one below — each role is a provider/model/reasoning profile; bind it
+          to stages under "Stages to roles" below, or call it directly for ad-hoc spawns.
         </EmptyState>
       ) : (
         <ul className="grid gap-3">
@@ -173,6 +291,27 @@ export function RolesEditor() {
               key={role.name}
               className="grid gap-2 rounded-lg border border-border bg-card p-3"
             >
+              <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                {stagesForRole(stages, role.name).length === 0 ? (
+                  <span>Not bound to any stage - ad-hoc spawns only.</span>
+                ) : (
+                  <>
+                    <span>Used by</span>
+                    {stagesForRole(stages, role.name).map((stage) => (
+                      <span
+                        key={stage}
+                        title={stageMeta(stage).summary}
+                        className={cn(
+                          "rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                          laneBadgeClass(stageMeta(stage).lane),
+                        )}
+                      >
+                        {stageMeta(stage).title}
+                      </span>
+                    ))}
+                  </>
+                )}
+              </p>
               <div className="flex items-center justify-between gap-2">
                 <code className="text-sm font-medium text-foreground">{role.name}</code>
                 <Button
@@ -317,6 +456,9 @@ export function StagesEditor() {
   };
 
   if (bindings === null) return <EmptyState>Loading stages...</EmptyState>;
+  const orderedBindings = [...bindings].sort(
+    (a, b) => stageMeta(a.stage).order - stageMeta(b.stage).order || a.stage.localeCompare(b.stage),
+  );
   return (
     <div className="grid gap-2">
       {error === null ? null : (
@@ -324,34 +466,71 @@ export function StagesEditor() {
           {error}
         </p>
       )}
-      <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card">
-        {bindings.map((binding) => (
-          <li key={binding.stage} className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm">
-            <code className="min-w-[7rem] font-mono text-xs">{binding.stage}</code>
-            <select
-              className={cn(
-                "h-8 rounded-md border border-input bg-transparent px-2 text-sm text-foreground",
-                "focus-visible:border-ring focus-visible:outline-none focus-visible:ring-1",
-              )}
-              value={draft[binding.stage] ?? ""}
-              onChange={(event) => {
-                const value = event.target.value;
-                setDraft((current) => ({ ...current, [binding.stage]: value }));
-                setSaved(false);
-              }}
+      <ul className="grid gap-2">
+        {orderedBindings.map((binding) => {
+          const meta = stageMeta(binding.stage);
+          const selectedRole = roles.find(
+            (role) => role.name === (draft[binding.stage] ?? ""),
+          );
+          const roleSummary =
+            selectedRole === undefined
+              ? "Unbound - this stage has no role selected."
+              : selectedRole.inherit === true
+                ? "Inherits the orchestrating thread's provider, model and reasoning."
+                : `${selectedRole.providerId} / ${selectedRole.model} / ${selectedRole.reasoningLevel}`;
+          return (
+            <li
+              key={binding.stage}
+              className="grid gap-2 rounded-lg border border-border bg-card p-3"
             >
-              <option value="">(unbound)</option>
-              {roles.map((role) => (
-                <option key={role.name} value={role.name}>
-                  {role.name}
-                </option>
-              ))}
-            </select>
-            {roles.length === 0 ? (
-              <span className="text-xs text-muted-foreground">Create a role first.</span>
-            ) : null}
-          </li>
-        ))}
+              <div className="flex flex-wrap items-start gap-2">
+                <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-[11px] font-medium text-muted-foreground">
+                  {meta.order}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium text-foreground">{meta.title}</span>
+                    <code className="font-mono text-xs text-muted-foreground">{binding.stage}</code>
+                    <span
+                      className={cn(
+                        "rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                        laneBadgeClass(meta.lane),
+                      )}
+                    >
+                      {laneLabel(meta.lane)}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                    {meta.summary}
+                  </p>
+                </div>
+              </div>
+              <div className="grid gap-1 sm:grid-cols-[8rem_minmax(0,1fr)] sm:items-center sm:gap-2">
+                <select
+                  aria-label={`Role for ${meta.title}`}
+                  className={cn(
+                    "h-8 rounded-md border border-input bg-transparent px-2 text-sm text-foreground",
+                    "focus-visible:border-ring focus-visible:outline-none focus-visible:ring-1",
+                  )}
+                  value={draft[binding.stage] ?? ""}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setDraft((current) => ({ ...current, [binding.stage]: value }));
+                    setSaved(false);
+                  }}
+                >
+                  <option value="">(unbound)</option>
+                  {roles.map((role) => (
+                    <option key={role.name} value={role.name}>
+                      {role.name}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-xs text-muted-foreground">{roleSummary}</span>
+              </div>
+            </li>
+          );
+        })}
       </ul>
       <div className="flex items-center justify-end gap-2">
         {saved ? <span className="text-xs text-muted-foreground">Saved.</span> : null}
@@ -455,50 +634,137 @@ export function WatchList() {
   );
 }
 
-/** Sidebar page: roles + watchdog state, reachable at /plugins/orchestrate/orchestration. */
+/** Read-only explainer: execution order, stages, and what each step judges. */
+export function OrchestrationGuide() {
+  const renderSteps = (stages: readonly string[]) => (
+    <ol className="grid gap-2">
+      {stages.map((stage) => {
+        const meta = stageMeta(stage);
+        return (
+          <li key={stage} className="flex items-start gap-2 text-xs">
+            <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-[11px] font-medium text-muted-foreground">
+              {meta.order}
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-sm font-medium text-foreground">{meta.title}</span>
+                <code className="font-mono text-[11px] text-muted-foreground">{stage}</code>
+              </div>
+              <p className="mt-0.5 leading-relaxed text-muted-foreground">{meta.summary}</p>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+
+  return (
+    <section className="grid gap-4 rounded-xl border border-border bg-card p-4">
+      <div className="grid gap-1">
+        <h2 className="text-sm font-medium text-foreground">How orchestration runs</h2>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          Roles are reusable provider/model/reasoning profiles. Stage bindings choose which role
+          works at each step. Planning and plan review are read-only workflow agents; the worker
+          is a spawned pi thread that changes the repository, and review inspects its output.
+        </p>
+      </div>
+      <div className="grid gap-5 md:grid-cols-2">
+        <div className="grid content-start gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+              Before implementation
+            </h3>
+            <span
+              className={cn(
+                "rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                laneBadgeClass("plan"),
+              )}
+            >
+              {laneLabel("plan")}
+            </span>
+          </div>
+          {renderSteps(PLAN_STAGES)}
+        </div>
+        <div className="grid content-start gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+              Worker output
+            </h3>
+            <span
+              className={cn(
+                "rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                laneBadgeClass("worker"),
+              )}
+            >
+              {laneLabel("worker")}
+            </span>
+          </div>
+          {renderSteps(WORKER_STAGES)}
+          <div className="mt-1 rounded-lg border border-dashed border-border px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+            After the worker reports, the orchestrating thread verifies the observed evidence and
+            closes the task.
+          </div>
+        </div>
+      </div>
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        <span className="font-medium text-foreground">Lite lane:</span> one planning agent, one
+        worker and the same batched review, with deterministic lint only (no interface round or
+        LLM plan review). Roles marked inherit use the orchestrating thread&apos;s
+        provider/model/reasoning; roles can also be used directly for ad-hoc spawns.
+      </p>
+    </section>
+  );
+}
+
+function OrchestrationSections() {
+  return (
+    <div className="grid gap-6">
+      <OrchestrationGuide />
+      <section className="grid gap-2">
+        <h2 className="text-sm font-medium text-foreground">Roles</h2>
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          Each role is a reusable provider/model/reasoning profile. A role becomes active when a
+          stage binding points to it; <code>inherit</code> follows the orchestrating thread instead.
+          Roles can also be called directly for ad-hoc spawns.
+        </p>
+        <RolesEditor />
+      </section>
+      <section className="grid gap-2">
+        <h2 className="text-sm font-medium text-foreground">Stages to roles</h2>
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          Bind each stage to the role that runs there. The numbered cards follow execution order
+          and show whether the stage judges the plan or the worker&apos;s output.
+        </p>
+        <StagesEditor />
+      </section>
+      <section className="grid gap-2">
+        <h2 className="text-sm font-medium text-foreground">Watchdog</h2>
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          Resumes a watched thread whose turn ended with no assistant output, up to the configured
+          attempts, then stops and tells the parent.
+        </p>
+        <WatchList />
+      </section>
+    </div>
+  );
+}
+
+/** Sidebar page: roles, flow guide, stage bindings and watchdog state. */
 export function OrchestrationPage() {
   return (
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto box-border w-full max-w-3xl px-4 pb-6 pt-3 md:px-5 md:pt-4">
-        <section className="grid gap-2">
-          <h2 className="text-sm font-medium text-foreground">Roles</h2>
-          <p className="text-sm text-muted-foreground">
-            Each role carries the provider, model and reasoning level used by{" "}
-            <code>orchestrate_spawn</code> / <code>bb orchestrate spawn &lt;role&gt;</code>.
-          </p>
-          <RolesEditor />
-        </section>
-        <section className="mt-6 grid gap-2">
-          <h2 className="text-sm font-medium text-foreground">Stages → roles</h2>
-          <p className="text-sm text-muted-foreground">
-            Bind each orchestration stage (<code>shape</code>, <code>plan</code>,{" "}
-            <code>plan-review</code>, <code>interface</code>, <code>worker</code>,{" "}
-            <code>review</code>, <code>verify</code>) to a role. Spawn with{" "}
-            <code>orchestrate_spawn</code> passing a stage name, or read the tuple via{" "}
-            <code>orchestrate_stage</code> / <code>bb orchestrate stages --json</code>.
-          </p>
-          <StagesEditor />
-        </section>
-        <section className="mt-6 grid gap-2">
-          <h2 className="text-sm font-medium text-foreground">Watchdog</h2>
-          <p className="text-sm text-muted-foreground">
-            Resumes a watched thread whose turn ended with no assistant output, up to the
-            configured attempts, then stops and tells the parent.
-          </p>
-          <WatchList />
-        </section>
+        <OrchestrationSections />
       </div>
     </div>
   );
 }
 
-/** Same controls, mounted as a section on the plugin's settings page. */
+/** Same content, mounted as a section on the plugin's settings page. */
 export function OrchestrationSettings() {
   return (
     <div className="grid gap-5">
-      <RolesEditor />
-      <StagesEditor />
-      <WatchList />
+      <OrchestrationSections />
     </div>
   );
 }

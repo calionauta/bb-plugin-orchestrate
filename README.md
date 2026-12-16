@@ -1,20 +1,51 @@
 # bb-plugin-orchestrate
 
-A BB plugin that keeps a todo list. It shows every surface a plugin can own:
+A BB plugin for multi-stage orchestration: configurable provider/model/reasoning roles, stage bindings, role-based thread spawns and a passive silent-turn watchdog.
 
-- `server.ts` — the backend: a todo store in `bb.storage.kv`, RPC methods
-  for the page, a `bb orchestrate` CLI command, a setting, and a realtime signal
-  that keeps every open page current.
-- `app.tsx` — the frontend: an **Example todos** page in the left sidebar
-  (`app.slots.navPanel`) built from the vendored components.
-- `skills/example-todos/SKILL.md` — a skill that tells agents how to keep the list
-  with `bb orchestrate`. BB imports it into agent threads automatically.
-- `PLUGIN_OVERVIEW.md` — the store listing text: a longer version of
-  `bb.description` that the plugin detail page shows under it. See
-  [Store listing](#store-listing).
+## What it owns
 
-Try it: install the plugin, open **Example todos** in the sidebar, then run
-`bb orchestrate add "Ship it"` in a terminal. The page updates at once.
+- **Orchestrate page** in the sidebar (`/plugins/orchestrate/orchestration`) — a guide to the execution flow, role profiles, stage bindings and watched threads.
+- **Settings → Plugins → Orchestrate** — the same controls inside BB settings, for editing roles without opening the page.
+- **Roles** — named profiles holding a provider, model, reasoning level and optional extra instructions. A role can also be set to `inherit`: use the orchestrating thread's provider/model/reasoning at spawn time.
+- **Stages** — the stops in the orchestration flow. Each stage is bound to a role, so changing the role at a stage changes the next run without editing the delivery skill.
+- **Spawn** — spawn a child thread by role name or by stage (`orchestrate_spawn({role|stage, prompt})`, `bb orchestrate spawn`), with the bound tuple and role instructions applied.
+- **Watchdog** — event-driven and passive: it resumes a watched thread whose turn ended with no assistant output, up to `maxResumeAttempts`, then stops and notifies the parent.
+- **CLI** — `bb orchestrate roles | stages | role-set | role-remove | stage-set | spawn | watch | watch-clear`.
+- **Agent tools** — `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`.
+
+## Roles vs stages
+
+Roles are reusable profiles, not autonomous steps. Stage bindings choose which role runs at each stop. The bundled `orchestrate-delivery` skill consumes the bindings: workflow scripts get the resolved tuple for a stage (`__PROVIDER__` / `__MODEL__` / `__REASONING__` are substituted before validation), while spawned threads get the bound role's tuple and instructions.
+
+Execution order in a full run:
+
+1. `shape` → planning role. Read-only workflow draft of scope, blocking questions, assumptions, criteria and interface brief.
+2. `plan` → planning role. Read-only workflow task map; one independent critic in the same workflow reviews shaping and plan.
+3. `interface` (only if required) → planning role. Proposals, hybrid and contrast brief for the human to pick.
+4. `plan-review` → plan-review role. Deterministic lint always; one fresh workflow reviewer runs only for risky, large or interface-changing plans.
+5. `worker` → worker role. A spawned `pi` thread implements each task (or the whole scope in the lite lane), runs checks and starts review.
+6. `review` → review role. Fresh workflow lenses on the worker's change (correctness, coding standards, UI when relevant), batched finding verification and batched acceptance checks.
+7. `verify` — reserved verification stage (currently bound to the review role); the orchestrating thread confirms evidence and closes.
+
+So `planning` (shape/plan/interface) and `plan-review` work against the plan; `worker` and `review` work against the worker's implementation. The lite lane uses one planning agent, deterministic lint only, one worker and the same batched review — no interface round and no LLM plan review.
+
+## Watchdog
+
+The watchdog is passive until a thread it watched settles with no assistant output (a silent stop). It records watched children and parent orchestrators in `bb.storage.kv`, resumes them with a configurable `resumePrompt` up to `maxResumeAttempts`, drops records on success/failure/archive/delete, and notifies the parent once when the cap is reached. It uses no services or timers. Configure it with:
+
+```
+bb plugin config orchestrate
+bb plugin config orchestrate set maxResumeAttempts 2
+```
+
+## Local development
+
+```
+npm install
+bb plugin build
+bb plugin install .
+bb plugin reload orchestrate
+```
 
 ## UI components
 

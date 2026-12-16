@@ -47,6 +47,10 @@ single map lookup.
 - Change roles only through the page, CLI or tools above; do not edit plugin storage.
 - A role spawn sets `providerId`, `model` and `reasoningLevel` as explicit execution inputs — after editing a role, new spawns use the new tuple; already-running threads keep theirs.
 
+## Execution order (stage -> role)
+
+Full lane: `shape` -> `plan` -> `interface` (when required) -> `plan-review` (conditional; lint always) -> `worker` -> `review` -> `verify` (reserved). `shape`, `plan`, `interface`, `plan-review` and `review` run as read-only workflow agents; `worker` is a spawned pi thread that implements and then runs the review workflow. Planning and plan review work against the plan; worker and review work against the worker's output. The lite lane uses one planning agent, deterministic lint only, one worker and the same batched review.
+
 ## Where a role name enters the workflow (important)
 
 A role is a spawn profile keyed by name; the `orchestrate-delivery` skill consumes
