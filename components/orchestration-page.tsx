@@ -203,6 +203,18 @@ function stageRoleSummary(role: Role | undefined): string {
   return `${role.providerId} / ${role.model} / ${role.reasoningLevel}`;
 }
 
+/** Roles are shown in pipeline order: earliest bound stage first, unbound last by name. */
+function orderRoles(roles: Role[], stages: Array<{ stage: string; role: string }>) {
+  const firstUse = (role: Role): number => {
+    const bound = stagesForRole(stages, role.name);
+    if (bound.length === 0) return Number.MAX_SAFE_INTEGER;
+    return Math.min(...bound.map((stage) => stageMeta(stage).order));
+  };
+  return roles
+    .map((role, index) => ({ role, index, order: firstUse(role) }))
+    .sort((a, b) => a.order - b.order || a.role.name.localeCompare(b.role.name));
+}
+
 /** Roles the orchestrator can spawn threads as: provider/model/reasoning from BB's own picker. */
 function RolesEditor() {
   const rpc = useRpc<typeof rpcContract>();
@@ -322,7 +334,7 @@ function RolesEditor() {
   const save = () => {
     if (draft === null || busy) return;
     setBusy(true);
-    rpc.call("roles_save", { roles: draft }).then(
+    rpc.call("roles_save", { roles: orderRoles(draft, stages).map(({ role }) => role) }).then(
       (result) => {
         setDraft(result.roles);
         setSaved(true);
@@ -369,7 +381,7 @@ function RolesEditor() {
         </EmptyStatePanel>
       ) : (
         <ul className="grid gap-3">
-          {draft.map((role, index) => {
+          {orderRoles(draft, stages).map(({ role, index }) => {
             const bound = stagesForRole(stages, role.name);
             const inheritId = `role-${index}-inherit`;
             const instructionsId = `role-${index}-instructions`;
@@ -624,7 +636,7 @@ function PipelineSection() {
               <SelectItem value={UNBOUND} className="text-xs text-muted-foreground">
                 Unbound
               </SelectItem>
-              {roles.map((role) => (
+              {orderRoles(roles, bindings ?? []).map(({ role }) => (
                 <SelectItem key={role.name} value={role.name} className="font-mono text-xs">
                   {role.name}
                 </SelectItem>
