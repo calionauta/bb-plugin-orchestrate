@@ -17,13 +17,16 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate role-set <name> --provider <id> --model <model> --reasoning <level> [--instructions <text>] [--json]` | Create or update a role. |
 | `bb orchestrate role-set <name> --inherit [--instructions <text>]` | Role uses the spawning thread's provider/model/reasoning at spawn time (e.g. a plan review that matches the orchestrator). |
 | `bb orchestrate role-remove <name> [--json]` | Remove a role. |
+| `bb orchestrate stages [--json]` | List stages with their bound role and resolved provider/model/reasoning tuple. |
+| `bb orchestrate stage-set <stage> <role> [--json]` | Bind an orchestration stage to a role (`none` unbinds). |
+| `bb orchestrate spawn --stage <stage> --prompt <text> [--title <t>] [--project <id>] [--json]` | Spawn a stage, or `bb orchestrate spawn <role> --prompt <text>`. |
 | `bb orchestrate spawn <role> --prompt <text> [--title <t>] [--project <id>] [--json]` | Spawn a child thread with the role's provider/model/reasoning; registered with the watchdog when a parent thread context is present. |
 | `bb orchestrate watch [--json]` | List threads tracked by the watchdog with resume attempt counts. |
 | `bb orchestrate watch-clear [--json]` | Stop watching every tracked thread. |
 
 Agent tools (preferred inside a thread — they get the thread/project from context):
-`orchestrate_roles`, `orchestrate_spawn({role, prompt, title?, projectId?})`,
-`orchestrate_watch`.
+`orchestrate_roles`, `orchestrate_spawn({role|stage, prompt, title?, projectId?})`,
+`orchestrate_stage({stage})`, `orchestrate_watch`.
 
 ## Watchdog
 
@@ -46,19 +49,20 @@ single map lookup.
 
 ## Where a role name enters the workflow (important)
 
-A role is only a spawn profile keyed by name; nothing consumes it automatically.
-The orchestration skill is what references the name:
+A role is a spawn profile keyed by name; the `orchestrate-delivery` skill consumes
+**stage bindings**, so switching a stage's role changes the next run without
+editing the skill:
 
-- **Spawned threads:** `orchestrate_spawn({role: "<name>", prompt})` (or
-  `bb orchestrate spawn <name> --prompt …`) — replace raw `bb thread spawn`
-  calls with the role name (convention: `worker` for implementation threads,
-  `plan-review` for the pre-implementation plan review, `review-*` for review
-  lenses).
-- **Workflow agents** (`shape/plan/interface/review` scripts): they take their
-  provider/model/reasoning as literals; read them from a role with
-  `bb orchestrate roles --json` (`jq -r '.[] | select(.name=="worker") | "\(.providerId)\n\(.model)\n\(.reasoningLevel)"'`)
-  and substitute them into the script the same way the skill currently
-  substitutes this thread's tuple.
+- **Workflow agents** (`shape`, `plan`, `interface`, `review`): the skill runs
+  `bb orchestrate stages --json`, takes the stage's resolved tuple and substitutes
+  it into `__PROVIDER__` / `__MODEL__` / `__REASONING__` before validating and
+  running the script.
+- **Pre-implementation plan review:** `orchestrate_spawn({stage: "plan-review", prompt})`.
+- **Implementation workers:** `orchestrate_spawn({stage: "worker", prompt})` —
+  spawned with the bound role's tuple/instructions and registered with the watchdog.
+- `orchestrate_spawn({role: "<name>", prompt})` / `bb orchestrate spawn <name>`
+  still works for ad-hoc roles outside the stage flow; `review-*` names remain
+  available for reviewers if bound to `review` can carry them.
 
 `inherit: true` roles have no fixed tuple: at spawn time the plugin reads the
 spawning (parent) thread's provider, model and reasoning via the bb SDK and
@@ -67,17 +71,19 @@ spawns with exactly that tuple (`executionInputSources` explicit), so a
 without duplicating the config. Calling such a role with no parent thread
 errors with `inherit_no_thread`.
 
-Current gap: the `orchestrate-delivery` skill still uses raw `bb thread spawn`
-and this thread's captured tuple; wiring it means naming the roles in that
-skill's delegation and plan-review steps.
+Recommended bindings shipped by experience: `shape/plan/interface -> planning`
+(medium reasoning), `worker -> worker` (medium), `plan-review/review/verify ->
+review` or `plan-review` (inherit, same provider/model/reasoning as the
+orchestrator).
 
 ## Stage -> role bindings
 
 Stages (`shape`, `plan`, `plan-review`, `interface`, `worker`, `review`, `verify`
 plus custom names) can be bound to a role in the Orchestrate page ("Stages -> roles")
 or with `bb orchestrate stage-set <stage> <role>` (role `none` unbinds).
-`bb orchestrate stages --json` returns the bound role per stage, with the resolved tuple
-for non-inherit roles.
+`bb orchestrate stages --json` returns the bound role per stage, with the
+resolved tuple (an `inherit` role resolves against the current thread context
+when one exists; a threadless CLI call prints empty values).
 
 Consumption points:
 
