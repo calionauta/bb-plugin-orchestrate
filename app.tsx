@@ -24,7 +24,7 @@ export default definePluginApp((app) => {
     id: "roles-and-watchdog",
     title: "Orchestration",
     description:
-      "How stages use roles, provider/model/reasoning per role, stage bindings, and the watchdog's watched threads.",
+      "Read how the numbered orchestration stages run against the plan vs the worker's output, which role runs each stage, and how to tune provider/model/reasoning per role.",
     component: OrchestrationSettings,
   });
 });

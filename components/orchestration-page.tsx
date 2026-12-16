@@ -291,27 +291,52 @@ export function RolesEditor() {
               key={role.name}
               className="grid gap-2 rounded-lg border border-border bg-card p-3"
             >
-              <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              <div className="grid gap-1.5">
                 {stagesForRole(stages, role.name).length === 0 ? (
-                  <span>Not bound to any stage - ad-hoc spawns only.</span>
+                  <p className="text-xs text-muted-foreground">
+                    <span>Not bound to any stage</span> — ad-hoc spawns only; no orchestration step runs this profile.
+                  </p>
                 ) : (
                   <>
-                    <span>Used by</span>
-                    {stagesForRole(stages, role.name).map((stage) => (
-                      <span
-                        key={stage}
-                        title={stageMeta(stage).summary}
-                        className={cn(
-                          "rounded-full border px-2 py-0.5 text-[11px] font-medium",
-                          laneBadgeClass(stageMeta(stage).lane),
-                        )}
-                      >
-                        {stageMeta(stage).title}
-                      </span>
-                    ))}
+                    <p className="text-xs text-muted-foreground">
+                      Drives {stagesForRole(stages, role.name).length} stage{
+                        stagesForRole(stages, role.name).length === 1 ? "" : "s"
+                      } in the orchestration flow:
+                    </p>
+                    <ul className="grid gap-1.5">
+                      {stagesForRole(stages, role.name).map((stage) => {
+                        const meta = stageMeta(stage);
+                        return (
+                          <li
+                            key={stage}
+                            className="flex items-start gap-2 rounded-md border border-border bg-muted/30 px-2 py-1.5"
+                          >
+                            <span className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-[10px] font-medium text-muted-foreground">
+                              {meta.order}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-medium text-foreground">{meta.title}</span>
+                                <span
+                                  className={cn(
+                                    "rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                                    laneBadgeClass(meta.lane),
+                                  )}
+                                >
+                                  {laneLabel(meta.lane)}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                                {meta.summary}
+                              </p>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
                   </>
                 )}
-              </p>
+              </div>
               <div className="flex items-center justify-between gap-2">
                 <code className="text-sm font-medium text-foreground">{role.name}</code>
                 <Button
@@ -663,9 +688,11 @@ export function OrchestrationGuide() {
       <div className="grid gap-1">
         <h2 className="text-sm font-medium text-foreground">How orchestration runs</h2>
         <p className="text-xs leading-relaxed text-muted-foreground">
-          Roles are reusable provider/model/reasoning profiles. Stage bindings choose which role
-          works at each step. Planning and plan review are read-only workflow agents; the worker
-          is a spawned pi thread that changes the repository, and review inspects its output.
+          Roles are reusable provider/model/reasoning profiles; they have no order of their own.
+          Each stage number below is execution order, and the role bound to that stage is what runs
+          at that step. Steps 1–4 run against the plan (read-only workflow agents, before any
+          implementation); steps 5–7 run against the worker&apos;s implementation. The worker is a
+          spawned pi thread that changes the repository, and review inspects its output.
         </p>
       </div>
       <div className="grid gap-5 md:grid-cols-2">
