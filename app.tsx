@@ -8,6 +8,8 @@ import {
   OrchestrationPage,
   OrchestrationSettings,
 } from "@/components/orchestration-page";
+import { KanvasPage } from "@/components/kanvas-page";
+import { PlanReviewForm } from "@/components/plan-review-form";
 
 export default definePluginApp((app) => {
   // Sidebar page with the role pickers and the watchdog state.
@@ -17,6 +19,21 @@ export default definePluginApp((app) => {
     icon: "ListTodo",
     path: "orchestration",
     component: OrchestrationPage,
+  });
+
+  // Kanvas board page: kanvas.json from the selected project's source folder.
+  app.slots.navPanel({
+    id: "kanvas",
+    title: "Kanvas",
+    icon: "Columns",
+    path: "kanvas",
+    component: KanvasPage,
+  });
+
+  // Plan review form shown in the thread composer by the orchestrate_plan_review tool.
+  app.slots.pendingInteraction({
+    id: "plan-review",
+    component: PlanReviewForm,
   });
 
   // Same controls on the plugin's settings page (Settings → Plugins → Orchestrate).

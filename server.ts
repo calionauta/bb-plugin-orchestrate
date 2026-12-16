@@ -8,6 +8,10 @@
 // map that is loaded from kv at startup and persisted on change. With no
 // watched threads it does nothing — no timers, no background service, nothing
 // left running once the last watched thread settles.
+import { createHash } from "node:crypto";
+import { watch, type FSWatcher } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   PluginCliError,
   cliCommand,
@@ -17,6 +21,8 @@ import {
   type PluginThreadSettledEvent,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { buildKanvasHtml } from "./lib/kanvas-html.ts";
+import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, parseBoard } from "./lib/kanvas.ts";
 
 const ROLE_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
@@ -131,7 +137,70 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: z.object({ cleared: z.number() }),
   },
+  kanvas_projects: {
+    input: z.null(),
+    output: z.object({ projects: z.array(z.object({ id: z.string(), name: z.string() })) }),
+  },
+  kanvas_todo: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({
+      tasks: z.array(
+        z.object({ id: z.string(), title: z.string(), group: z.string().optional() }),
+      ),
+    }),
+  },
+  kanvas_run_card: {
+    input: z.object({
+      taskId: z.string().trim().min(1).max(64),
+      projectId: z.string().trim().min(1).max(128),
+    }),
+    output: z.object({ threadId: z.string(), title: z.string() }),
+  },
 });
+
+// ---- plan review ---------------------------------------------------------
+const annotationSchema = z.object({
+  quote: z.string().trim().min(1).max(1000),
+  note: z.string().trim().min(1).max(1000),
+});
+
+const reviewSchema = z
+  .object({
+    verdict: z.enum(["approved", "changes_requested"]),
+    annotations: z.array(annotationSchema).max(30).default([]),
+    comment: z.string().trim().max(4000).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (
+      value.verdict === "changes_requested" &&
+      value.annotations.length === 0 &&
+      value.comment === undefined
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["verdict"],
+        message: "Requesting changes needs at least one annotation or a general comment.",
+      });
+    }
+  });
+
+type PlanReview = z.infer<typeof reviewSchema>;
+
+const planArgsSchema = z.object({
+  plan: z.string().trim().min(1).max(28000),
+  title: z.string().trim().min(1).max(120).optional(),
+});
+
+const PLAN_REVIEW_RENDERER_ID = "plan-review";
+const PLAN_REVIEW_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+const jsonResponse = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+  });
 
 const CHANGED = "orchestrate-changed";
 const ROLES_KEY = "roles";
@@ -203,6 +272,294 @@ export default async function plugin(bb: BbPluginApi) {
       default:
         "Your last turn ended with no output (no text and no tool call). Continue the task from where you stopped; if it is finished, report the result and the evidence.",
     },
+    kanvasBoardPath: {
+      type: "string",
+      label: "Kanvas board folder override",
+      description:
+        "Optional folder holding kanvas.json. Leave empty to use kanvas.json at the selected project's default source folder.",
+      default: "",
+    },
+  });
+
+  // ---- plan review --------------------------------------------------------
+  async function askPlanReview(
+    args: z.infer<typeof planArgsSchema>,
+    threadId: string,
+    signal: AbortSignal,
+  ) {
+    return bb.ui.requestInput(
+      {
+        threadId,
+        rendererId: PLAN_REVIEW_RENDERER_ID,
+        title: args.title ?? "Plan review",
+        payload: { plan: args.plan, ...(args.title === undefined ? {} : { title: args.title }) },
+        timeoutMs: PLAN_REVIEW_TIMEOUT_MS,
+        describeSubmission: (value) => {
+          const parsed = reviewSchema.safeParse(value);
+          if (!parsed.success) return { detail: "Submission did not match the review shape." };
+          const { verdict, annotations, comment } = parsed.data;
+          if (verdict === "approved") {
+            return {
+              detail: annotations.length === 0 ? "Approved" : `Approved with ${annotations.length} note(s)`,
+            };
+          }
+          return {
+            detail: `${annotations.length} annotation(s)${comment === undefined ? "" : ", with a general comment"}`,
+          };
+        },
+      },
+      { signal },
+    );
+  }
+
+  const formatAnnotations = (annotations: PlanReview["annotations"]): string =>
+    annotations
+      .map((annotation, index) => `${index + 1}. "${annotation.quote}" -> ${annotation.note}`)
+      .join("\n");
+
+  // ---- Kanvas board -------------------------------------------------------
+  type BoardLocation = { hostId: string | undefined; rootPath: string; path: string };
+
+  async function boardLocation(projectId: string): Promise<BoardLocation> {
+    const override = (await settings.get()).kanvasBoardPath.trim();
+    if (override !== "") {
+      return { hostId: undefined, rootPath: override, path: join(override, "kanvas.json") };
+    }
+    const project = await bb.sdk.projects.get({ projectId });
+    const source = project.sources.find((item) => item.isDefault) ?? project.sources[0];
+    if (source === undefined) {
+      throw new Error(`Project ${projectId} has no source folder, so it has no kanvas.json.`);
+    }
+    return { hostId: source.hostId, rootPath: source.path, path: join(source.path, "kanvas.json") };
+  }
+
+  async function readBoardAt(location: BoardLocation) {
+    try {
+      const file = await bb.sdk.files.read({
+        ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
+        path: location.path,
+        rootPath: location.rootPath,
+      });
+      const text =
+        file.contentEncoding === "utf8" ? file.content : Buffer.from(file.content, "base64").toString("utf8");
+      return { board: parseBoard(text), sha256: file.sha256 };
+    } catch (error) {
+      const message = errorText(error);
+      if (/does not exist|ENOENT|404/i.test(message)) {
+        throw new Error(
+          `No kanvas.json at ${location.path}. Initialize Kanvas in the project (kanvas init) or set kanvasBoardPath.`,
+        );
+      }
+      throw error;
+    }
+  }
+
+  // Event-driven board changes: a watcher on the board folder wakes long-polling pages. A folder this
+  // process cannot watch (remote host) falls back to a short re-check loop without trusting the cached hash.
+  type BoardFeed = { waiters: Set<() => void>; sha256: string | null; watcher: FSWatcher | null };
+  const feeds = new Map<string, BoardFeed>();
+
+  function wake(feed: BoardFeed) {
+    for (const waiter of [...feed.waiters]) waiter();
+  }
+
+  function feedFor(location: BoardLocation): BoardFeed {
+    const key = `${location.hostId ?? ""}|${location.rootPath}`;
+    const existing = feeds.get(key);
+    if (existing !== undefined) return existing;
+    const feed: BoardFeed = { waiters: new Set(), sha256: null, watcher: null };
+    feeds.set(key, feed);
+    try {
+      const watcher = watch(location.rootPath, (_event, filename) => {
+        if (filename !== null && filename.toString() !== "kanvas.json") return;
+        feed.sha256 = null;
+        wake(feed);
+      });
+      watcher.on("error", () => {});
+      feed.watcher = watcher;
+    } catch {
+      // Not watchable locally: /watch re-reads the board instead of caching its hash.
+    }
+    return feed;
+  }
+
+  function waitForChange(location: BoardLocation, timeoutMs: number): Promise<void> {
+    const feed = feedFor(location);
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        feed.waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      feed.waiters.add(done);
+    });
+  }
+
+  async function boardSha(location: BoardLocation, feed: BoardFeed): Promise<string> {
+    if (feed.watcher !== null && feed.sha256 !== null) return feed.sha256;
+    const { sha256 } = await readBoardAt(location);
+    feed.sha256 = sha256;
+    return sha256;
+  }
+
+  const WATCH_HOLD_MS = 25_000;
+  const spawnedCards = new Map<string, string>();
+
+  let kanvasHtmlPromise: Promise<string> | null = null;
+  function kanvasHtml(): Promise<string> {
+    kanvasHtmlPromise ??= (async () => {
+      // Path installs run with import.meta.url at the plugin root; artifact copies may sit one level deeper.
+      let raw: string | null = null;
+      let lastError: unknown;
+      for (const candidate of [
+        new URL("./assets/kanvas.html", import.meta.url),
+        new URL("../assets/kanvas.html", import.meta.url),
+      ]) {
+        try {
+          raw = await readFile(candidate, "utf8");
+          break;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (raw === null) {
+        kanvasHtmlPromise = null;
+        throw new Error(`kanvas.html asset could not be loaded near ${import.meta.url}: ${errorText(lastError)}`);
+      }
+      try {
+        return buildKanvasHtml(raw);
+      } catch (error) {
+        kanvasHtmlPromise = null;
+        throw error;
+      }
+    })();
+    return kanvasHtmlPromise;
+  }
+
+  const projectIdFrom = (c: { req: { query(name: string): string | undefined } }): string => {
+    const projectId = c.req.query("projectId")?.trim() ?? "";
+    if (projectId === "") throw new Error("projectId query parameter is required");
+    return projectId;
+  };
+
+  bb.http.route("GET", "/kanvas", async () => {
+    try {
+      return new Response(await kanvasHtml(), {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    } catch (error) {
+      return jsonResponse({ error: errorText(error) }, 500);
+    }
+  });
+
+  bb.http.route("GET", "/board", async (c) => {
+    try {
+      const location = await boardLocation(projectIdFrom(c));
+      const { board, sha256 } = await readBoardAt(location);
+      if (c.req.header("if-none-match") === sha256) return new Response(null, { status: 304 });
+      return jsonResponse({ board, sha256 });
+    } catch (error) {
+      return jsonResponse({ error: errorText(error) }, 404);
+    }
+  });
+
+  bb.http.route("PUT", "/board", async (c) => {
+    try {
+      const location = await boardLocation(projectIdFrom(c));
+      const text = await c.req.text();
+      parseBoard(text);
+      const expectedSha256 = c.req.header("if-match");
+      const saved = await bb.sdk.files.write({
+        ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
+        path: location.path,
+        rootPath: location.rootPath,
+        content: text,
+        ...(expectedSha256 === undefined ? {} : { expectedSha256 }),
+      });
+      if (saved.outcome === "conflict") {
+        const current = await readBoardAt(location);
+        return jsonResponse({ board: current.board, sha256: current.sha256 }, 409);
+      }
+      const feed = feedFor(location);
+      feed.sha256 = saved.sha256;
+      wake(feed);
+      return jsonResponse({ board: JSON.parse(text), sha256: saved.sha256 });
+    } catch (error) {
+      return jsonResponse({ error: errorText(error) }, 400);
+    }
+  });
+
+  // Kanvas' store.poll() contract expects null when nothing changed. Instead of re-reading kanvas.json
+  // every second, this route holds the request and answers the moment the file (or a PUT) changes the hash.
+  bb.http.route("GET", "/watch", async (c) => {
+    try {
+      const location = await boardLocation(projectIdFrom(c));
+      const since = c.req.query("since") ?? "";
+      const feed = feedFor(location);
+      const deadline = Date.now() + WATCH_HOLD_MS;
+      while (Date.now() < deadline) {
+        if (feed.watcher === null) feed.sha256 = null;
+        if ((await boardSha(location, feed)) !== since) return jsonResponse({ changed: true });
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await waitForChange(location, feed.watcher === null ? Math.min(remaining, 1000) : remaining);
+      }
+      return new Response(null, { status: 304 });
+    } catch (error) {
+      return jsonResponse({ error: errorText(error) }, 404);
+    }
+  });
+
+  bb.http.route("GET", "/file", async (c) => {
+    try {
+      const ref = c.req.query("ref") ?? "";
+      if (!FILE_REF.test(ref)) return jsonResponse({ error: "invalid image ref" }, 400);
+      const location = await boardLocation(projectIdFrom(c));
+      const file = await bb.sdk.files.read({
+        ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
+        path: join(location.rootPath, ref),
+        rootPath: location.rootPath,
+      });
+      const ext = ref.slice(ref.lastIndexOf(".") + 1);
+      const data =
+        file.contentEncoding === "base64" ? Buffer.from(file.content, "base64") : Buffer.from(file.content);
+      return new Response(new Uint8Array(data), {
+        headers: {
+          "Content-Type": TYPE_BY_EXT[ext] ?? "application/octet-stream",
+          "Cache-Control": "private, max-age=31536000, immutable",
+        },
+      });
+    } catch (error) {
+      return jsonResponse({ error: errorText(error) }, 404);
+    }
+  });
+
+  bb.http.route("POST", "/file", async (c) => {
+    try {
+      const location = await boardLocation(projectIdFrom(c));
+      const body = (await c.req.json()) as { contentType?: unknown; data?: unknown };
+      const contentType = typeof body.contentType === "string" ? body.contentType : "";
+      const ext = EXT_BY_TYPE[contentType];
+      if (ext === undefined) return jsonResponse({ error: `unsupported image type: ${contentType || "unknown"}` }, 400);
+      if (typeof body.data !== "string" || body.data === "" || body.data.length > 14_000_000) {
+        return jsonResponse({ error: "image data is missing or too large" }, 400);
+      }
+      const bytes = Buffer.from(body.data, "base64");
+      const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+      const ref = `kanvas-files/${hash}.${ext}`;
+      await bb.sdk.files.write({
+        ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
+        path: join(location.rootPath, ref),
+        rootPath: location.rootPath,
+        content: body.data,
+        contentEncoding: "base64",
+        createParents: true,
+      });
+      return jsonResponse({ ref });
+    } catch (error) {
+      return jsonResponse({ error: errorText(error) }, 400);
+    }
   });
 
   function maxAttemptsOf(value: number | undefined): number {
@@ -660,6 +1017,7 @@ export default async function plugin(bb: BbPluginApi) {
     title?: string;
     projectId: string;
     parentThreadId: string | null;
+    extraMetadata?: Record<string, string>;
   }): Promise<SpawnResult> {
     const role = roleForSpawn(args.roleName, args.stage);
     const prompt =
@@ -684,7 +1042,7 @@ export default async function plugin(bb: BbPluginApi) {
       ...(args.parentThreadId !== null
         ? { parentThreadId: args.parentThreadId, parentNotifications: "auto" as const }
         : {}),
-      pluginMetadata: { orchestrateRole: role.name },
+      pluginMetadata: { orchestrateRole: role.name, ...args.extraMetadata },
     });
     const threadId = thread.id;
     // Register synchronously, before any await: the child's turn may settle
@@ -735,6 +1093,60 @@ export default async function plugin(bb: BbPluginApi) {
         await persistWatchState();
         return { cleared };
       });
+    },
+    kanvas_projects: async () => ({
+      projects: (await bb.sdk.projects.list({ includePersonal: false })).map(({ id, name }) => ({
+        id,
+        name,
+      })),
+    }),
+    kanvas_todo: async ({ projectId }) => {
+      const { board } = await readBoardAt(await boardLocation(projectId));
+      return {
+        tasks: boardTasks(board)
+          .filter((task) => task.state === "todo")
+          .map((task) => ({
+            id: task.id,
+            title: task.title,
+            ...(task.group === undefined ? {} : { group: task.group }),
+          })),
+      };
+    },
+    kanvas_run_card: async ({ taskId, projectId }) => {
+      const location = await boardLocation(projectId);
+      const { board } = await readBoardAt(location);
+      const wanted = taskId.toLowerCase();
+      const task = boardTasks(board).find((item) => item.id.toLowerCase() === wanted);
+      if (task === undefined) throw new Error(`Kanvas card ${taskId} was not found in ${location.path}.`);
+      if (task.state !== "todo") {
+        throw new Error(`Kanvas card ${task.id} is ${task.state}, not todo — refusing to spawn.`);
+      }
+      const key = `${location.hostId ?? ""}|${location.path}:${task.id}`;
+      const existing = spawnedCards.get(key);
+      if (existing !== undefined) {
+        throw new Error(`Kanvas card ${task.id} already has thread ${existing} — refusing to spawn a second one.`);
+      }
+      const title = `${task.id} ${task.title}`.slice(0, 120);
+      const script = join(location.rootPath, ".agents/skills/kanvas/kanvas.py");
+      const kanvas = `python3 ${script} -b ${location.path}`;
+      const prompt = [
+        `You are running the Kanvas card ${task.id} — ${task.title}.`,
+        `Board: ${location.path}`,
+        `Start the card before anything else: ${kanvas} start ${task.id}`,
+        `Read its description and notes: ${kanvas} show ${task.id}`,
+        `If ${script} does not exist, use python3 ${join(location.rootPath, "kanvas.py")} with the same arguments.`,
+        `Do the work. When done: ${kanvas} finish ${task.id} --summary "<what you did>"`,
+      ].join("\n");
+      const thread = await spawnRole({
+        stage: "worker",
+        projectId,
+        parentThreadId: null,
+        prompt,
+        title,
+        extraMetadata: { kanvasCardId: task.id },
+      });
+      spawnedCards.set(key, thread.threadId);
+      return { threadId: thread.threadId, title };
     },
   });
 
@@ -831,6 +1243,50 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.agents.registerTool({
+    name: "orchestrate_plan_review",
+    description:
+      "Ask the human to review a plan (Markdown, Mermaid allowed) before implementing it. Present the final plan, then wait for the verdict: approved, or changes_requested with inline annotations. After addressing feedback, call orchestrate_plan_review again with the revised plan.",
+    presentation: { label: { pending: "Waiting for plan review", completed: "Plan reviewed" } },
+    parameters: planArgsSchema,
+    async execute({ plan, title }, ctx) {
+      const result = await askPlanReview(
+        { plan, ...(title === undefined ? {} : { title }) },
+        ctx.threadId,
+        ctx.signal,
+      );
+      if (result.outcome === "cancelled") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Plan review ended without a verdict (${result.reason}). Do not implement the plan until the human approves it.`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      const review = reviewSchema.safeParse(result.value);
+      if (!review.success) {
+        throw new Error(`The review form submitted a value outside the contract: ${review.error.message}`);
+      }
+      const { verdict, annotations, comment } = review.data;
+      if (verdict === "approved") {
+        return annotations.length === 0
+          ? "Plan approved by the human. Proceed with implementation."
+          : `Plan approved by the human. Proceed with implementation.\n\nNotes recorded while approving:\n${formatAnnotations(annotations)}`;
+      }
+      const parts = [
+        "Plan NOT approved. Address every point below, then present the revised plan with orchestrate_plan_review again.",
+      ];
+      if (annotations.length > 0) {
+        parts.push(`Annotations (quoted text -> requested change):\n${formatAnnotations(annotations)}`);
+      }
+      if (comment !== undefined) parts.push(`General comment: ${comment}`);
+      return parts.join("\n\n");
+    },
+  });
+
   // ---- CLI --------------------------------------------------------------
   const jsonOption = {
     json: { type: "boolean" as const, description: "Emit machine-readable JSON" },
@@ -838,7 +1294,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.cli.register(
     defineCli({
       name: "orchestrate",
-      summary: "Orchestration roles, role-based spawns and the silent-thread watchdog",
+      summary: "Roles, stage bindings, watchdog, plan review form and Kanvas board",
       commands: {
         roles: cliCommand({
           summary: "List configured roles",
@@ -1056,6 +1512,27 @@ export default async function plugin(bb: BbPluginApi) {
                 ? JSON.stringify({ cleared: count })
                 : `Cleared ${count} watch record(s)`,
             };
+          },
+        }),
+        "plan-review": cliCommand({
+          summary: "Open the plan review form in this thread and print the submitted verdict",
+          options: {
+            plan: { type: "string", required: true, description: "Plan markdown (Mermaid fences allowed)" },
+            title: { type: "string", description: "Form title" },
+          },
+          async run(input, context) {
+            if (context.threadId === undefined) {
+              throw new PluginCliError("Run this inside a thread", { code: "thread_required" });
+            }
+            const result = await askPlanReview(
+              {
+                plan: input.options.plan,
+                ...(input.options.title === undefined ? {} : { title: input.options.title }),
+              },
+              context.threadId,
+              context.signal ?? new AbortController().signal,
+            );
+            return { exitCode: 0, stdout: JSON.stringify(result, null, 2) + "\n" };
           },
         }),
       },

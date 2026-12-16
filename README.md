@@ -10,8 +10,10 @@ A BB plugin for multi-stage orchestration: configurable provider/model/reasoning
 - **Stages** — the stops in the orchestration flow. Each stage is bound to a role, so changing the role at a stage changes the next run without editing the delivery skill.
 - **Spawn** — spawn a child thread by role name or by stage (`orchestrate_spawn({role|stage, prompt})`, `bb orchestrate spawn`), with the bound tuple and role instructions applied.
 - **Watchdog** — event-driven and passive: it resumes a watched thread whose turn ended with no assistant output, up to `maxResumeAttempts`, then stops and notifies the parent.
-- **CLI** — `bb orchestrate roles | stages | role-set | role-remove | stage-set | spawn | watch | watch-clear`.
-- **Agent tools** — `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`.
+- **Plan review** — `orchestrate_plan_review({plan, title?})` opens a pending form in the thread composer: Markdown with Mermaid (pele SVG), contextual annotations, Maximize/Esc, Approve / Request changes / Cancel, and the overlay closes on any verdict. `bb orchestrate plan-review --plan <markdown>` exercises it from the CLI.
+- **Kanvas board** — a Kanvas sidebar page serving the selected project's `kanvas.json` (or the `kanvasBoardPath` override) through host-aware `bb.sdk.files` routes. The board store long-polls `/watch` (local watcher; re-check fallback) instead of a 1 s re-read, and lists `todo` cards with a **Run card** button that spawns a child at the `worker` stage and records `kanvasCardId`.
+- **CLI** — `bb orchestrate roles | stages | role-set | role-remove | stage-set | spawn | watch | watch-clear | plan-review`.
+- **Agent tools** — `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`, `orchestrate_plan_review`.
 
 ## Roles vs stages
 
@@ -162,7 +164,27 @@ Or let `bb plugin dev` rebuild and reload on every save.
 ```
 bb plugin config orchestrate
 bb plugin config orchestrate set showDone false
+bb plugin config orchestrate set kanvasBoardPath ""
 bb plugin reload orchestrate
+```
+
+`kanvasBoardPath` defaults to empty: the Kanvas page then reads `kanvas.json` from the selected
+project's default source folder. Set it to a folder to pin one board for every project (useful for
+testing a board outside a project).
+
+## Kanvas board and plan review
+
+- `assets/kanvas.html` is vendored upstream Kanvas HTML; `lib/kanvas-html.ts` swaps its local Python
+  store for the plugin's `bbStore` (projectId query parameter, `/board`, `/watch`, `/file`). See
+  `assets/README.md` for provenance.
+- The Kanvas page needs the project's Kanvas files (`kanvas.json` and
+  `.agents/skills/kanvas/kanvas.py`, e.g. from `kanvas init`).
+- Plan review renders Mermaid with the `pele` dependency (bundled into `dist/app.js`).
+
+## Tests
+
+```
+node --test test/*.test.mjs
 ```
 
 ## Types & API reference

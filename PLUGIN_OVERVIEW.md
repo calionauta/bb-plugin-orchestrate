@@ -1,4 +1,4 @@
-Keep multi-stage orchestration configurable and quiet. This plugin gives BB role profiles with its own provider/model picker, stage bindings that wire those roles into an orchestrated delivery flow, role-based thread spawning and a watchdog that resumes threads whose turn ended with no assistant output.
+Keep multi-stage orchestration configurable and quiet. This plugin gives BB role profiles with its own provider/model picker, stage bindings that wire those roles into an orchestrated delivery flow, role-based thread spawning, a passive silent-turn watchdog, a plan review form for human approval and a Kanvas board page.
 
 ## What you get
 
@@ -8,6 +8,8 @@ Keep multi-stage orchestration configurable and quiet. This plugin gives BB role
 - Stage bindings for **shape, plan, interface, plan-review, worker, review and verify**. Change the role bound to a stage and the next orchestrated run uses it without editing the skill.
 - Role-based spawns from agent tools (`orchestrate_spawn`, `orchestrate_stage`, `orchestrate_roles`, `orchestrate_watch`) and from the `bb orchestrate` CLI.
 - A passive, event-driven watchdog: it resumes watched threads that settle silently, up to the configured attempt limit, then notifies the parent once. No timers or extra services.
+- **Plan review**: the `orchestrate_plan_review` tool opens a form in the thread composer showing the plan as Markdown with Mermaid diagrams. The human can annotate selected text or leave a general comment, maximize the form (Esc restores), then approve, request changes or cancel; any verdict closes it and returns the result to the agent.
+- **Kanvas board**: a Kanvas sidebar page reads `kanvas.json` from the selected project's default source folder (or a configured folder override). The board store long-polls a watch route instead of re-reading every second, and a **Run card** button spawns a `worker`-stage thread for a `todo` card, registered with the watchdog.
 
 ## How the orchestration flow works
 

@@ -23,10 +23,11 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate spawn <role> --prompt <text> [--title <t>] [--project <id>] [--json]` | Spawn a child thread with the role's provider/model/reasoning; registered with the watchdog when a parent thread context is present. |
 | `bb orchestrate watch [--json]` | List threads tracked by the watchdog with resume attempt counts. |
 | `bb orchestrate watch-clear [--json]` | Stop watching every tracked thread. |
+| `bb orchestrate plan-review --plan <markdown> [--title <t>]` | Open the plan review form in this thread and print the submitted verdict. |
 
 Agent tools (preferred inside a thread — they get the thread/project from context):
 `orchestrate_roles`, `orchestrate_spawn({role|stage, prompt, title?, projectId?})`,
-`orchestrate_stage({stage})`, `orchestrate_watch`.
+`orchestrate_stage({stage})`, `orchestrate_watch`, `orchestrate_plan_review({plan, title?})`.
 
 ## Watchdog
 
@@ -108,3 +109,40 @@ Consumption points:
 
 The workflow still has to name the stage (not the role): rename or swap a role in
 the binding and the next run follows the new role without editing the skill.
+
+## Plan review form (human approval)
+
+`orchestrate_plan_review({plan, title?})` opens a pending interaction in the
+thread composer: the plan renders as Markdown with Mermaid fences (pele SVG),
+selecting text adds a contextual annotation, and the human answers **Approve
+plan**, **Request changes** (needs at least one annotation or a general
+comment) or **Cancel**. Maximize opens a full-screen dialog; Esc or any verdict
+closes it. The tool returns the verdict as text — approved with optional notes,
+changes requested with the annotations, or an error when cancelled or
+malformed — so the agent must not implement the plan without approval.
+
+`bb orchestrate plan-review --plan ...` exercises the same form from the CLI
+(prints the submitted value).
+
+## Kanvas board
+
+The plugin ships a **Kanvas** sidebar page: it opens the `kanvas.json` from the
+selected project's default source folder (override with
+`bb plugin config orchestrate set kanvasBoardPath <dir>`; empty means
+project-resolved) and serves it through the plugin's own routes and
+`bb.sdk.files` (host-aware). The board store long-polls `/watch` instead of
+re-reading the file every second: a local file watcher wakes the request when
+`kanvas.json` changes (PUT or disk), and hosts that cannot be watched locally
+fall back to a short re-check.
+
+Above the board, the page lists the project's `todo` cards and a **Run card**
+button: it spawns a child at the **`worker` stage** (bound role tuple +
+instructions, registered with the watchdog) with the Kanvas start/show/finish
+commands for that card and records `kanvasCardId` in the thread metadata. A
+card that is not `todo`, or one that already has a spawned thread, is refused.
+Projects need Kanvas initialized (`kanvas.json` plus
+`.agents/skills/kanvas/kanvas.py`).
+
+## Settings
+
+`bb plugin config orchestrate set watchdogEnabled false` | `maxResumeAttempts 2` | `resumePrompt "<text>"` | `kanvasBoardPath ""`
