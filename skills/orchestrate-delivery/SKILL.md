@@ -1,0 +1,480 @@
+---
+name: orchestrate-delivery
+version: 1.6.0
+description: Shape, plan, decide interface direction, review the plan, delegate and verify a non-trivial software task until every acceptance criterion is proven — this thread owns the human decisions, spawned Pi workers implement, fresh reviewers check each worker's change across criteria, coding standards and UI.
+---
+
+# Orchestrate Delivery
+
+Use when the user wants THIS thread to own a task end to end: pick the right topology (direct, lite or full orchestrate), shape it, plan it, decide its interface direction (when it has one), review the plan, delegate the code to spawned `pi` worker threads, and call it done only when every acceptance criterion has observed evidence and a fresh review came back clean.
+
+## Skill files
+
+This skill ships inside the Orchestrate bb plugin. Its reference files sit beside this SKILL.md, and bash calls do not share shell state, so every command block below starts with the same resolution line:
+
+```sh
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+```
+
+If `$SKILL_DIR/references/` is missing, the Orchestrate plugin is not installed or not loaded — report that blocked instead of guessing a path.
+
+## Ultra goal
+
+The task is **not done** until all hold:
+
+1. every acceptance criterion is implemented;
+2. each criterion has **observed** evidence (a command run, its output quoted) — not an assertion by the author;
+3. for interface work, the human picked the direction and the selection receipt records the pick, rejected options and accepted sacrifice;
+4. when the plan-review gate runs, it came back `approved` before implementation started (or the plan passed the deterministic lint in the lite lane);
+5. the fresh review of each worker's change has **no open verified finding** across its lenses (correctness, coding standards, and UI when the change reaches a user-facing surface) and every criterion marked met;
+6. anything that could not be observed is named as unproven, never dropped.
+
+Never trade an unmet criterion for a shorter turn or an earlier summary. If a criterion cannot be met, report it as blocked with what is missing. Loop — shape, plan, interface, plan review, delegate, review, re-brief — until the checklist is green.
+
+## Roles
+
+- **Orchestrator (this thread):** picks the topology, shapes, plans, owns the human decision loop, resolves stage tuples, spawns workers, verifies their evidence, writes the final report. Never edits project files.
+- **Planning agents (workflows):** one shape draft, then one independent critic that reviews the shaping **and** the plan (or one lite shape+plan agent), plus the interface proposals/contrast; they read the repo read-only and never edit files.
+- **Plan reviewer (one fresh workflow agent at the `plan-review` stage):** reads the plan-review packet by path and returns `approved` or `blocked` with evidence; only runs when the plan triggers judgment (see step 6).
+- **Worker (spawned `pi` thread at the `worker` stage):** implements one task (or the whole lite scope), runs the checks, runs the review workflow at the `review` stage tuple, fixes verified findings and unmet criteria.
+- **Reviewer (fresh agents spawned by the review workflow at the `review` stage tuple):** did not write the change; heterogeneous lenses review it, one batched verifier per lens refutes findings, one batched acceptance agent checks every criterion for observed evidence.
+
+Provider/model/reasoning for each stage comes from the **Orchestrate plugin stage bindings** (`bb orchestrate stages --json`), not from this thread's tuple. An `inherit` role resolves to this thread's tuple at spawn time. When the plugin is unavailable or a stage is unbound, fall back to this thread's captured tuple.
+
+## Workflow obligations (apply to every task in this skill)
+
+- Acceptance criteria first: one per observable behaviour, each with a check a stranger could run.
+- Read the code before editing; fix the root cause once in the shared code.
+- A new test or check is seen to fail for the right reason (red), then pass (green).
+- Evidence is observed output, never the author's claim; the author is never their own evidence.
+- **Deterministic checks stay in the shell:** `rg`, tests, build, lint and every `verify` command run directly in the orchestrator/worker shell. Never spawn a subagent or workflow agent to do a search or check a script can answer.
+- Re-run the checks after the change; doc/test/fixture updates are part of the change.
+- Anything left unverified is named as such; never invented.
+- **Questions are blocking-only, in one round.** Run shape → plan before asking the human. Every non-blocking ambiguity becomes an explicit assumption with its default in the plan, visible for human review. Ask only what changes scope, data, identity, architecture or interface direction, batched in one structured question round (plus at most one follow-up, then report blocked). Never re-shape/re-plan for every answer.
+- **Keep large payloads in files, not prompts:** the plan packet lives at `$BB_THREAD_STORAGE/orchestrate-plan.json`; pass its path/hash to the plan reviewer and only the task's own slice to each worker.
+- **Interface work names its pattern** and self-audits design smells before generating (`~/.agents/workflow-ui.md`); layout follows the work pattern. The decision-maker's **first reaction is recorded before any synthesis is shown**; a settled pick lives in a selection receipt and is overturned only by a written challenge — never quietly rewritten in place.
+- **Coding standards are a review lens of their own** (KISS, DRY, SOLID, SoC for backend, Locality of Behavior for frontend, Convention over Configuration, Fail Fast — `references/coding-standards.md`), never the same reviewer as UI.
+- **UI is a review lens of its own** when a change reaches what a user sees or interacts with (`references/ui-review.md`). A principle/smell/state with no pointable location is not a finding.
+
+These are a working digest of `~/.agents/workflow.md` and `~/.agents/workflow-ui.md` — do not depend on reading them; `references/` carries the same rules to the workers and reviewers.
+
+## Waiting on a run — never stop it yourself
+
+A workflow run is your slowest tool: a worker inside one long reasoning turn
+yields nothing for many minutes, and that is normal (observed: a critique call
+alive and issuing commands at 12:58:29 was read as stuck and stopped).
+
+- **Never run `bb workflows stop <run-id>`** — not on a run you started, not on
+  one you are waiting on. Stopping is the human's call: `bb` cannot tell an
+  agent's stop from a person's, so the run is recorded as cancelled manually
+  and the worker's in-flight work is archived. If a run looks wedged, report the
+  evidence (below) to the human and wait for their decision.
+- **Do not wait inside your turn.** After `bb workflows run`, end the turn; BB
+  wakes you with the result. If something else wakes you while a run is still
+  in flight, finish what woke you and end the turn again — never poll the run in
+  a bash sleep loop, never treat a quiet run as failed. `totalRunTimeoutMs`
+  (default 24 h) bounds a genuinely dead run.
+- **`lastActivityAt` in `bb workflows history` is not a liveness signal.** The
+  workflows plugin only advances it at attach, retry, repair and result, so a
+  worker reasoning for 15 minutes reads as 15 minutes idle (measured: call
+  `startedAt` 12:43:11, `lastActivityAt` 12:43:11, worker's last event
+  12:58:29).
+- **Read the worker thread's own state instead.** Fields live under `.thread`; a
+  top-level `jq '{status}'` prints `{"status":null}` — null means the wrong
+  path, not a missing thread. And `bb thread log --json` without `--all` prints
+  the OLDEST `--limit` events (100), so `tail -1` on it is not the newest event:
+
+  ```sh
+  child=$(bb workflows history "$run" --json | jq -r 'select(.type=="call") | .childThreadId' | tail -1)
+  bb thread show "$child" --json | jq -r '.thread.status'
+  bb thread log "$child" --json --all | jq -r '.[-1] | "seq=\(.seq) at=\(.createdAt) type=\(.type)"'
+  ```
+
+  `running` with a recent last event is alive — reasoning text deltas count — so
+  end the turn and let BB wake you. Only a worker stuck at `running` with no
+  event for 30+ minutes is worth reporting as suspicious, and even then the
+  human decides whether to stop it.
+
+## Sequence
+
+### 0. Preflight — choose the topology before spending it
+
+Collect **objective signals** (facts, not guesses):
+
+- **Radius:** how many files/modules/layers/user-facing surfaces does the request touch? (`rg`, `git ls-files`, the repo layout)
+- **Irreversibility / hard triggers:** migrations, data deletion, auth/security, money, public contracts, published content.
+- **Ambiguity:** how many decisions genuinely need the human (scope, identity, architecture, interface direction)?
+- **Safety net:** do tests/checks exist and is there a way to prove each behaviour?
+
+Three lanes:
+
+| lane | when | cost |
+|---|---|---|
+| **direct** | one file/function/config/docs change, reversible, checks exist, no hard trigger, no interface or architecture decision | single thread; no workflow |
+| **lite** | bounded feature/bug in one module, reversible, ≤2 tasks and no new interface direction (existing pattern allowed), checks exist, no hard trigger | one read-only shape+plan workflow agent, deterministic lint, one worker, batched review; no interface round, no LLM plan review |
+| **full** | any hard trigger, >2 modules/layers or >2 tasks, a new interface direction/comparison, genuine scope/architecture ambiguity, or uncertain | shape → plan → one question round → interface (if required) → plan review (conditional) → workers |
+
+Mark the lane you recommend with **(Recommended)** and ask once with the structured question tool (bb: ask-user-question): **Implement directly** / **Lite orchestrate** / **Full orchestrate**, with the observed signals (files/modules, triggers, ambiguity, checks) in the descriptions. Never justify with predicted time or token cost. Unsure → full (or ask). Skip this ask when the human already invoked orchestrate: follow their choice (full unless they explicitly ask lite).
+
+If they pick **direct**, implement directly without the rest of this skill. If they pick **lite**, jump to [Lite lane](#lite-lane) (after resolving stage tuples in step 1). Otherwise continue with the full lane.
+
+### 1. Resolve the stage tuples
+
+```sh
+stage_tuple() {
+  bb orchestrate stages --json \
+    | jq -r --arg s "$1" '.[] | select(.stage==$s) | "\(.providerId) \(.model) \(.reasoningLevel)"'
+}
+read -r SHAPE_P SHAPE_M SHAPE_R < <(stage_tuple shape)
+read -r PLAN_P PLAN_M PLAN_R < <(stage_tuple plan)
+read -r IFACE_P IFACE_M IFACE_R < <(stage_tuple interface)
+read -r REVIEW_P REVIEW_M REVIEW_R < <(stage_tuple review)
+read -r PLANREVIEW_P PLANREVIEW_M PLANREVIEW_R < <(stage_tuple plan-review)
+read -r WORKER_P WORKER_M WORKER_R < <(stage_tuple worker)
+```
+
+`inherit` roles already resolve to this thread's tuple; an unbound stage prints empty values. **Fallback:** for every empty tuple (or if `bb orchestrate` is unavailable), capture this thread's tuple:
+
+```sh
+bb thread show "$BB_THREAD_ID" --json \
+  | jq -r '"\(.thread.providerId) \(.executionOptions.model) \(.executionOptions.reasoningLevel)"'
+```
+
+Substitute the stage tuple into each workflow script with the three placeholders (`__PROVIDER__`, `__MODEL__`, `__REASONING__`); never leave an empty or unresolved value. Adjust a stage's tuple in the Orchestrate UI/CLI (`bb orchestrate stage-set <stage> <role>`) rather than editing the scripts. Workflow scripts are validated **after** substitution.
+
+Agents fanned out in one stage share that stage's model/effort (never mix models inside one fan-out) so the provider can reuse their shared prefix; when this host exposes cache/token metrics, record hit/miss or token spend per stage in the final report before tuning further. Read-only review agents carry only the lens references they need (coding standards for the standards lens, UI references for the UI lens), not extra project skills.
+
+### 2. Shape (bb workflow, at the `shape` stage tuple)
+
+```sh
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+src=$(mktemp)
+sed -e "s|__PROVIDER__|$SHAPE_P|" -e "s|__MODEL__|$SHAPE_M|" -e "s|__REASONING__|$SHAPE_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
+  $SKILL_DIR/references/shape-workflow.js > "$src"
+bb workflows validate --script "$(cat "$src")"
+req=$(mktemp); cat > "$req" <<'REQ'
+<the user's request, verbatim>
+REQ
+challenge="<empty, or the single challenge this re-shape must resolve>"
+args=$(mktemp); jq -n --rawfile request "$req" --arg challenge "$challenge" '{request: $request, challenge: $challenge}' > "$args"
+bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
+```
+
+End your turn after starting it; BB wakes you with the shape **draft**: `{scope, questions[], assumptions[], criteria[], interface{...}, risks[]}`. There is no separate shape critic: the one independent critic runs inside step 3 and reviews both this shaping and the plan. Do not question the human yet. On a re-shape after a challenge, pass `challenge` in the args.
+
+### 3. Plan — tasks + the single independent critique (at the `plan` stage tuple)
+
+```sh
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+src=$(mktemp)
+sed -e "s|__PROVIDER__|$PLAN_P|" -e "s|__MODEL__|$PLAN_M|" -e "s|__REASONING__|$PLAN_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
+  $SKILL_DIR/references/plan-workflow.js > "$src"
+bb workflows validate --script "$(cat "$src")"
+scope=$(mktemp); cat > "$scope" <<'SCOPE'
+<the shape scope>
+SCOPE
+critf=$(mktemp); cat > "$critf" <<'CRIT'
+<shape criteria JSON>
+CRIT
+ifacef=$(mktemp); cat > "$ifacef" <<'IFACE'
+<shape interface JSON>
+IFACE
+assumptionsf=$(mktemp); cat > "$assumptionsf" <<'ASSUME'
+<shape assumptions JSON array>
+ASSUME
+questionsf=$(mktemp); cat > "$questionsf" <<'Q'
+<shape questions JSON array>
+Q
+risksf=$(mktemp); cat > "$risksf" <<'R'
+<shape risks JSON array>
+R
+answersf=$(mktemp); echo '[]' > "$answersf"
+req=$(mktemp); cat > "$req" <<'REQ'
+<the user's request, verbatim>
+REQ
+args=$(mktemp)
+challenge="<empty, or the scope challenge this re-plan must resolve>"
+jq -n --rawfile request "$req" --rawfile scope "$scope" --slurpfile criteria "$critf" --slurpfile interface "$ifacef" \
+  --slurpfile assumptions "$assumptionsf" --slurpfile questions "$questionsf" --slurpfile risks "$risksf" \
+  --slurpfile answers "$answersf" --arg challenge "$challenge" \
+  '{request:$request, scope:$scope, criteria:$criteria[0], interface:$interface[0], assumptions:$assumptions[0], questions:$questions[0], risks:$risks[0], answers:$answers[0], challenge:$challenge}' > "$args"
+bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
+```
+
+BB wakes you with `{issues[], scope, questions[], assumptions[], criteria[], interface{...}, risks[], tasks[{id, title, description, files[], constraints, criteriaIds[], ui}], scopeChallenge}`. This is the **approved shaping** (the critic may have corrected scope/criteria/interface/questions) and the **scope map** the interface coverage is grounded in; use these fields — not the step-2 draft — downstream.
+
+- `scopeChallenge` non-empty: do not widen the scope silently and do not proceed. Put the challenge to the human (this can be the one blocking follow-up), fold it into one shape pass (pass it as `challenge`), then re-plan once with the resolved challenge. **At most one shape→plan challenge cycle per task**; if it still does not resolve, report blocked with what is missing.
+- Write the **plan packet** to `$BB_THREAD_STORAGE/orchestrate-plan.json` with keys `request, scope, questions, assumptions, criteria, interface, risks, tasks, answers, planVersion`. Compute `planVersion` as the sha256 of canonical `.tasks` JSON:
+
+```sh
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+packet="$BB_THREAD_STORAGE/orchestrate-plan.json"
+planVersion=$(jq -c '.tasks' "$packet" | sha256sum | cut -d' ' -f1)
+jq --arg v "$planVersion" '.planVersion = $v' "$packet" > "$packet.tmp" && mv "$packet.tmp" "$packet"
+bash $SKILL_DIR/references/plan-lint.sh "$packet"
+```
+
+`plan-lint.sh` is the deterministic gate (every criterion has non-empty `verify`, is covered by a task, task ids/criterion refs valid). Fix a lint failure by re-planning or correcting the packet and re-running it — never paste the whole plan into prompts later; pass the path and `planVersion`.
+
+### 4. One human question round — blocking questions, assumptions, approval
+
+Shape and plan have already run; this is the **single** structured question round (bb: ask-user-question), not one round per answer:
+
+- Batch every remaining blocking question from the approved `questions[]` (from step 3); only scope/data/identity/architecture/interface-changing decisions belong here. Defaults that do not change scope stay in `assumptions[]` and are shown for acceptance, not re-asked.
+- When `interface.required` and `interface.comparisonRequired`, include the `reactionPrompt` in this same round; record the decision-maker's **first reaction verbatim before showing any proposal or synthesis**. If the reaction prompt does not fit what they react to, ask what they are reacting to first.
+- Show the scope, acceptance criteria (with `verify`), interface brief (including `existingPattern` when `comparisonRequired` is false), the explicit assumptions, the task map, and the planned `breadth` (default **2 proposals + hybrid**; 1 only for a trivial change), and wait for approval unless the user already authorized execution. If `questions` is empty, no reactionPrompt is required and the user already authorized execution, skip the ask and proceed.
+
+After the answers:
+
+- Update `.answers` in the plan packet. If they change scope, tasks or criteria: re-plan **at most once** with `answers` (and updated `assumptions`, plus `challenge` naming the scope change), update the packet (`scope/questions/assumptions/criteria/interface/risks/tasks/answers`), recompute `planVersion`, run `plan-lint.sh`. If that re-plan returns a scopeChallenge, or a genuinely new blocking ambiguity appears, make **at most one** follow-up question and then either finalize the plan or report blocked — never start another full shape/plan cascade for the same task.
+- Otherwise the plan stands; proceed once approved. Do not ask again for every later step.
+
+### 5. Interface direction (only when `interface.required` is true)
+
+If `interface.comparisonRequired` is false, the work follows an existing accepted pattern (`interface.existingPattern`): skip alternatives, write a **reuse receipt** (`rationale: "existing-interface-no-comparison"`, pattern, plan version, constraints), add `interfaceSelection: {"rationale":"existing-interface-no-comparison","existingPattern":"<pattern>"}` to the plan packet, and go to step 6, carrying `existingPattern` + constraints as the chosen direction in each UI task's brief. UI criteria and the UI review lens still apply.
+
+Otherwise alternatives are generated **after** the scope map exists and **before** any worker is spawned: each proposal names which task ids it serves, which it creates friction for, and any scope it would need beyond the map. The decision question + fixed constraints + missing evidence (`interface`) and the recorded first reaction frame the options; 1–5 archetype proposals (3–5 options total incl. hybrid) each declare pattern, smell audit, states, give something up and differ in ≥2 dimensions; contrast on accepted sacrifice, scope coverage, trade-off, missing evidence and an optional comparison diagram (`quadrantChart` or `radar-beta`). The agent recommends, the human picks; a receipt records the pick and a challenge is required to overturn it.
+
+Run `references/interface-workflow.js` at the `interface` stage tuple:
+
+```sh
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+src=$(mktemp)
+sed -e "s|__PROVIDER__|$IFACE_P|" -e "s|__MODEL__|$IFACE_M|" -e "s|__REASONING__|$IFACE_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
+  $SKILL_DIR/references/interface-workflow.js > "$src"
+bb workflows validate --script "$(cat "$src")"
+req=$(mktemp); cat > "$req" <<'REQ'
+<the user's request, verbatim>
+REQ
+scopef=$(mktemp); cat > "$scopef" <<'SCOPE'
+<the approved scope>
+SCOPE
+critf=$(mktemp); cat > "$critf" <<'CRIT'
+<approved criteria JSON>
+CRIT
+tasksf=$(mktemp); cat > "$tasksf" <<'TASKS'
+<the tasks array from step 3, verbatim>
+TASKS
+ifacef=$(mktemp); cat > "$ifacef" <<'IFACE'
+<the approved interface object from step 3, verbatim>
+IFACE
+ansf=$(mktemp); cat > "$ansf" <<'ANS'
+<human answers JSON array>
+ANS
+prevf=$(mktemp); echo '[]' > "$prevf"
+repairf=$(mktemp); echo 'null' > "$repairf"
+challenge="<empty, or the challenge this pass must resolve>"
+args=$(mktemp)
+jq -n --rawfile request "$req" --rawfile scope "$scopef" --slurpfile criteria "$critf" --slurpfile tasks "$tasksf" \
+  --slurpfile interface "$ifacef" --slurpfile answers "$ansf" --slurpfile previous "$prevf" --slurpfile repair "$repairf" \
+  --argjson breadth 2 --arg challenge "$challenge" \
+  '{request:$request, scope:$scope, criteria:$criteria[0], tasks:$tasks[0], interface:$interface[0], answers:$answers[0], previous:$previous[0], repair:$repair[0], breadth:$breadth, challenge:$challenge}' > "$args"
+bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
+```
+
+It returns `{breadth, archetypes, proposals[], hybrid, contrast}`: one fresh proposal per selected archetype (breadth 2 picks A,D; 1 is one best-fit archetype, 3 A,D,E, 4 A,B,D,E, 5 A–E), a hybrid with its own composed wireframe when more than one proposal exists, and a contrast brief `{options[], tradeoffs, comparisonKind, comparisonDiagram, missingEvidence, recommendation, provenance, route, routeReason, repairIds, challenge}`. Each proposal carries `wireframe` (ASCII), `flowKind` + `flow` (one Mermaid diagram or none), `breadboard` (places and affordances), `smellAudit`, `states`, `scopeCoverage`, `distinctOn` and `evidence`. The first reaction is NOT passed to the generators — you hold it, so the options are not anchored to it.
+
+Handle `contrast.route` before showing anything — **at most one follow-up/repair loop per task** (one `human-decision-required` ask, one `repair-brief` pass, one challenge cycle); if the same route repeats, report blocked with what is missing:
+
+| route | what the orchestrator does |
+|---|---|
+| `pick-ready` | present the options to the human (below). |
+| `human-decision-required` | ask the human the `challenge` question, add the answer to `answers`, re-run this step. |
+| `research-needed` | check the repo/docs read-only for the named evidence; record real findings (never invent), add them to `answers`/`missingEvidence` and re-run. If it still cannot be resolved, stop and report blocked. |
+| `repair-brief` | **partial repair, not a fresh round:** save the previous output's options (`[proposals..., hybrid]` without nulls) to `prevf` and set `repairf` to `{"challenge":"<contrast.challenge>","ids":<contrast.repairIds>}`, then re-run once. The workflow reuses the kept options and regenerates only the ids in `repairIds` (and the hybrid when proposals changed). If the same gap repeats (or `repairIds` is empty), report blocked with what is missing. |
+| `shape-required` | the decision is a product commitment or scope change: route back to step 2 (shape) with the challenge in its args, then re-plan (step 3) and re-run this step. Counts toward the one shape→plan cycle; never widen scope silently. |
+| `scope-map-challenge` | viable options need task ids outside the map: route back to step 3 (plan) with the challenge, then re-run this step so coverage is grounded in the new plan version. Counts as the one scope re-plan; never mutate the approved map in place. |
+
+**Presenting the options** — use the structured question tool, one option per entry:
+
+- Resolve each `contrast.options[].id` back to its full record in `proposals[]` (or `hybrid`) — the contrast option only carries the readiness flags, sacrifice and scope coverage, not the wireframe/flow/states text.
+- **Layout / places / affordances → the option's ASCII `wireframe` verbatim** (a text wireframe, kept in a monospace block).
+- **One diagram per option, chosen by `flowKind`** (not both ASCII flow and Mermaid): emit the option's `flow` as ONE fenced ```` ```mermaid ```` block when `flowKind` is not `none`. The workflow allows only these kinds, the Mermaid diagram types that answer a UI decision (bb's own viewer renders a fenced mermaid block; if one of the beta kinds does not render in the current preview, the wireframe/breadboard still carries the option): `flowchart` LR/TB (places/navigation/breadboard or order waves; places as `subgraph`), `mindmap` (information architecture / navigation hierarchy), `swimlane-beta LR` (multi-actor handoff), `sequenceDiagram` (time-ordered interaction and error paths), `stateDiagram-v2` (states / lifecycle), `journey` (multi-step experience trade-off). A bb question preview (or the stelow artifact viewer) renders the first fenced mermaid block as a diagram. When `flowKind` is `none`, show the wireframe alone.
+- If the contrast returned `comparisonKind` not `none`, show its `comparisonDiagram` once (fenced ```` ```mermaid ```` — `quadrantChart` or `radar-beta`) in the question text/description before the options, with a sentence saying which criteria/axes it plots and that positions are judgment from the recorded criteria. Do not repeat it in every option.
+- Put the summary, accepted sacrifice, scope coverage (served / friction / new scope) and the contrast's trade-off and missing evidence in the option description or alongside the question. Show the recorded first reaction beside the options, show provenance, never hide missing evidence, and never present the agent's `recommendation` as approval.
+
+**After the human answers:**
+
+- **Pick:** write the selection receipt durably in this thread's storage (`$BB_THREAD_STORAGE/interface-selection.json`; include it in the final report path) with this shape, and paste the chosen option's wireframe/flow/states into the brief at step 7. Also record `interfaceSelection` (the receipt path plus the selected option summary) in the plan packet:
+
+```json
+{
+  "rationale": "human-pick",
+  "selected": {"id": "<A|B|C|D|E|hybrid>", "title": "<title>", "acceptedSacrifice": "<text>"},
+  "rejected": ["<id>"],
+  "scopeCoverage": {"served": ["T1"], "friction": ["T2"], "newScope": []},
+  "planVersion": "<sha256 of the tasks JSON>",
+  "shapeVersion": "<scope sha256 or step-3 verdict>",
+  "breadth": 2,
+  "constraints": ["<fixed constraint>"],
+  "firstReaction": "<verbatim>",
+  "agreesWithFirstReaction": true,
+  "agreementNote": "<if false, the reason the human gave; if no reason, say so>",
+  "provenance": "<contrast.provenance>",
+  "challenges": []
+}
+```
+
+The human owns the pick; an agent receipt is not approval. If the pick departs from the recorded first reaction, ask the human for the one-line reason and put it in `agreementNote`; if they give none, say so rather than inventing one.
+
+- **Challenge to a settled pick** (the human overturns a previous pick or a later finding invalidates the direction): append `{reason, planVersion, shapeVersion, raisedBy, resolution}` to `challenges`, route back to this step with the challenge in the args, and resolve it there. Never quietly rewrite a receipt in place.
+- **Pick needs new scope** (`contrast.options` names `newScope` ids for the picked option): route to step 3 with the scope challenge (`challenge` arg), re-plan, then re-run this step to re-ground coverage before delegating. Record the map version change; counts as the one scope re-plan.
+- `interface.required` false: skip this step and record the one-line reason in the final report.
+
+### 6. Plan review gate — deterministic lint always, LLM judge only when it matters
+
+After step 4/5 the plan packet holds the final `answers` and `interfaceSelection` (receipt path/picked option or reuse receipt), and `planVersion` matches the final `.tasks`. First run the deterministic gate (no LLM):
+
+```sh
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+packet="$BB_THREAD_STORAGE/orchestrate-plan.json"
+planVersion=$(jq -c '.tasks' "$packet" | sha256sum | cut -d' ' -f1)
+jq --arg v "$planVersion" '.planVersion = $v' "$packet" > "$packet.tmp" && mv "$packet.tmp" "$packet"
+bash $SKILL_DIR/references/plan-lint.sh "$packet"
+```
+
+Run the fresh **plan-review workflow** only when judgment is warranted: any irreversible/hard trigger (migration, data deletion, auth/security, money, public contract), `tasks.length > 2`, `criteria.length > 3`, an interface pick was made (comparison or reuse), the scope changed after answers/re-plan, or a `scopeChallenge` had to be resolved. Otherwise record `plan-review: deterministic-lint-only` in the final report and go to step 7.
+
+When it runs, use one fresh workflow agent at the **`plan-review` stage** (its default role is `inherit`: same provider/model/reasoning as this orchestrator) and pass only the **packet path**:
+
+```sh
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+src=$(mktemp)
+sed -e "s|__PROVIDER__|$PLANREVIEW_P|" -e "s|__MODEL__|$PLANREVIEW_M|" -e "s|__REASONING__|$PLANREVIEW_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
+  $SKILL_DIR/references/plan-review-workflow.js > "$src"
+bb workflows validate --script "$(cat "$src")"
+args=$(mktemp); jq -n --arg planPath "$BB_THREAD_STORAGE/orchestrate-plan.json" '{planPath:$planPath}' > "$args"
+bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
+```
+
+End your turn; BB wakes you with `{verdict: "approved"|"blocked", blocking[{id, summary, evidence, suggestedFix}], notes[]}`.
+
+- `approved` (or only non-blocking `notes`) → fold notes into the worker briefs and go to step 7.
+- `blocked` → fix the plan (fold fixes directly or re-plan once within the step-4 cap), update the packet, recompute `planVersion`, run `plan-lint.sh`, then review once more. **At most one re-review**; if still blocked, report blocked with the reviewer's evidence.
+
+### 7. Delegate (one `pi` worker per task; one worker for the whole lite scope)
+
+Write each worker brief to a temp file and spawn it at the **`worker` stage** with the plugin tool `orchestrate_spawn({stage: "worker", title: "<task title>", prompt: <brief content>})` — the stage resolves the worker role's provider/model/reasoning and registers the thread with the watchdog. Use only the task's own slice of the packet: its task, its criteria (those in `criteriaIds`), the plan-review notes, relevant assumptions, and the chosen interface direction only when `ui=true`. Never paste the whole plan or unseen criteria. Fallback raw spawn when plugin/stage unavailable (parallel only for tasks touching disjoint files; use `--new-environment worktree` when concurrent workers edit the same repository, otherwise run sequentially):
+
+```sh
+bb thread spawn --parent-self \
+  --provider "$WORKER_P" --model "$WORKER_M" --reasoning-level "$WORKER_R" \
+  --permission-mode full --parent-notifications auto \
+  --title "<task title>" --prompt-file "$brief" --json
+```
+
+Worker brief template — fill the placeholders:
+
+```sh
+brief=$(mktemp)
+cat > "$brief" <<'BRIEF'
+Resolve the skill directory in every shell call that uses a `$SKILL_DIR` path (bash calls do not share state):
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+
+Task <id>: <title>
+<description: goal, files, constraints>
+
+Acceptance criteria this task must satisfy:
+<only the criteria whose ids this task covers, with id, criterion and verify>
+
+Plan-review notes:
+<"deterministic-lint-only" or the reviewer notes from step 6; say none if empty>
+
+Explicit assumptions this task relies on:
+<only the assumptions that affect this task — default + why>
+
+<selected interface direction — include only when this task has ui=true>
+Chosen interface (human pick, do not substitute another direction):
+- option: <id> — <title>; accepted sacrifice: <acceptedSacrifice>  (or existing pattern: <existingPattern> when reuse)
+- wireframe:
+<the option's ASCII wireframe verbatim>
+- diagram (flowKind <kind>, if flowKind is not none):
+<the option's mermaid flow verbatim, unchanged>
+- states covered / gaps: <from the option's states table>
+- scope coverage: served <ids>; friction <ids>; newScope <ids>
+If the chosen direction turns out infeasible in this codebase, or needs a scope outside this task, STOP and report it to me instead of silently switching direction or widening scope.
+</selected interface direction>
+
+Obligations:
+- Read the code before editing; fix the root cause once in shared code.
+- See a new test/check fail for the right reason, then pass.
+- Run deterministic checks (rg, builds, lint, verify commands) directly in the shell; never spawn agents for them.
+- Evidence is observed command output, never an assertion; the author is not their own evidence.
+- Re-run the checks after the change; update docs/tests/fixtures the change touches; name anything unverified.
+- Coding standards: KISS, DRY, SOLID, SoC (backend), Locality of Behavior (frontend), Convention over Configuration, Fail Fast — see $SKILL_DIR/references/coding-standards.md.
+<if ui=true> - UI: the chosen direction's work pattern, design smells it accepts and the interaction states it covers; any state you implement must match the option's wireframe/flow, and include rendered evidence (screenshot path, DOM snapshot, route + viewport) in your report.</if ui=true>
+
+After the work and its checks pass, review it with fresh agents inside this thread at the review stage tuple:
+REVIEW_PROVIDER=<REVIEW_P from step 1>
+REVIEW_MODEL=<REVIEW_M from step 1>
+REVIEW_REASONING=<REVIEW_R from step 1>
+
+src=$(mktemp)
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+sed -e "s|__PROVIDER__|$REVIEW_PROVIDER|" -e "s|__MODEL__|$REVIEW_MODEL|" -e "s|__REASONING__|$REVIEW_REASONING|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
+  $SKILL_DIR/references/review-workflow.js > "$src"
+bb workflows validate --script "$(cat "$src")"
+taskf=$(mktemp); cat > "$taskf" <<'TASK'
+<one-paragraph task summary>
+TASK
+critf=$(mktemp); cat > "$critf" <<'CRIT'
+<the criteria JSON for this task>
+CRIT
+ui=false   # set true only when this task changes what a user sees or interacts with
+ifacef=$(mktemp); cat > "$ifacef" <<'IFACE'
+null
+IFACE
+# for ui=true, replace "null" above with the chosen direction object:
+# {"id":"<id>","title":"<title>","wireframe":"<ASCII>","flowKind":"<kind>","flow":"<mermaid or empty>","breadboard":"<places and affordances>","states":[...],"smellAudit":[...],"scopeCoverage":{...}}
+if [ "$ui" = true ]; then lenses='["correctness","standards","ui"]'; else lenses='["correctness","standards"]'; fi
+args=$(mktemp)
+jq -n --rawfile task "$taskf" --slurpfile criteria "$critf" --argjson ui "$ui" --slurpfile interface "$ifacef" --argjson lenses "$lenses" \
+  '{task:$task, criteria:$criteria[0], ui:$ui, interface: $interface[0], lenses:$lenses}' > "$args"
+bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
+
+End your turn after starting the review workflow; BB wakes you with {lenses, findings, unverified, acceptance, allMet}. The review runs fresh correctness, coding-standards and (when ui=true) UI lenses, refutes all findings of a lens in one batched verifier, and checks all criteria in one batched acceptance agent. At most 2 full review rounds; after a localized fix, re-run only the affected lens(es) plus acceptance by setting lenses to that subset (e.g. ["ui"] after a UI-only fix), never all lenses by habit. A third full round is allowed only to confirm a blocking verified finding from round 2 after its localized fix — name it before starting. Report: what changed, the commands you ran with their observed output, rendered evidence for UI tasks, the final review result. If a literal selection above is rejected as unavailable in this environment, say so instead of substituting another model.
+BRIEF
+```
+
+The review workflow's model selection is filled from the resolved `review` stage tuple (the orchestrator substitutes those literals into the brief it hands the worker); never let a worker invent its own reviewer model.
+
+### 8. Verify and close
+
+When BB wakes you with a worker's report:
+
+1. Read its evidence, inspect the diff, and run (or confirm by running) each `verify` command yourself — the author is not the evidence. For a UI task, inspect the rendered evidence the worker named (screenshot path / DOM snapshot / route+viewport); if none is available, mark the visual criteria unverified rather than assuming.
+2. The final review result must show `allMet: true`, `findings` empty across every lens, and any `unverified` item addressed or named in the report. If not, re-brief the same worker with `bb thread tell <child-id> --message-file <fix-brief>` and wait again.
+3. If a verified UI finding is a defect of implementation, re-brief the worker. If it shows the settled direction itself is wrong, write a challenge against the selection receipt (step 5) and route it back — the worker never picks another direction.
+4. When several tasks have `ui=true`, check the combined result against the chosen option before closing (same wireframe/flow direction, states, accepted smells) — per-task reviews each see one slice.
+5. Only after every task is green write the final report: a table mapping each acceptance criterion to its observed evidence and review status (correctness / standards / ui), the selection receipt path when there was interface work, the plan-review verdict (`approved` or `deterministic-lint-only`), and any unverified item named as blocked, not as done.
+
+## Lite lane
+
+Use when preflight (or the human) chose **lite**: bounded, reversible work in one module, no hard trigger, no new interface direction. It replaces steps 2–6 with one workflow agent, deterministic lint, at most one question round and one worker.
+
+1. Resolve the stage tuples (step 1). Run `references/lite-plan-workflow.js` at the **`plan` stage tuple**:
+
+```sh
+SKILL_DIR="$(dirname "$(bb skill list --json | jq -r '.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath' | head -1)")"
+src=$(mktemp)
+sed -e "s|__PROVIDER__|$PLAN_P|" -e "s|__MODEL__|$PLAN_M|" -e "s|__REASONING__|$PLAN_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
+  $SKILL_DIR/references/lite-plan-workflow.js > "$src"
+bb workflows validate --script "$(cat "$src")"
+req=$(mktemp); cat > "$req" <<'REQ'
+<the user's request, verbatim>
+REQ
+ansf=$(mktemp); echo '[]' > "$ansf"
+challenge="<empty, or the challenge this single re-plan must resolve>"
+args=$(mktemp); jq -n --rawfile request "$req" --slurpfile answers "$ansf" --arg challenge "$challenge" \
+  '{request:$request, answers:$answers[0], challenge:$challenge}' > "$args"
+bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
+```
+
+BB wakes you with `{scope, questions[], assumptions[], criteria[], tasks[], requiresInterfaceDecision, existingPattern, interfaceReason, risks[], scopeChallenge}`.
+
+- `scopeChallenge` non-empty: put it to the human once; if still unresolved, report blocked.
+- `requiresInterfaceDecision` true: lite is the wrong topology — run the full lane from step 2 with this output as context (never invent an interface direction here).
+- Write the plan packet to `$BB_THREAD_STORAGE/orchestrate-plan.json` (keys `request, scope, questions, assumptions, criteria, interface:null, risks, tasks, answers, existingPattern, planVersion`), compute `planVersion` as the sha256 of canonical `.tasks`, and run `plan-lint.sh` on it (resolve `SKILL_DIR` in the same shell as in “Skill files”, then `bash $SKILL_DIR/references/plan-lint.sh "$packet"`). Fix and re-lint before continuing.
+- If `questions` is non-empty, ask the one batched question round (same rules as step 4, including the first-reaction rule is not needed — no interface direction); fold answers, and if they change scope/tasks/criteria re-run lite-plan-workflow **once** with `answers` and a `challenge` naming the change, rewrite the packet and re-lint. At most one re-plan; then proceed or report blocked. Otherwise no human round is needed when the user already authorized execution: record the assumptions in the final report.
+- No interface comparison, no LLM plan review: the deterministic lint is the gate. Record `plan-review: deterministic-lint-only`.
+- Spawn **one** worker at the `worker` stage for the whole lite scope: write a single brief with all tasks/criteria (same template as step 7; set `ui=true` if any task is `ui`, include `existingPattern` when present), spawn with `orchestrate_spawn({stage:"worker", ...})`, let it implement and run the same review workflow (lightweight by batching and the 2-round cap), then verify and close per step 8.

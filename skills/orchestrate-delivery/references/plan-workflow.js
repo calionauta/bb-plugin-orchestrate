@@ -1,0 +1,186 @@
+export const meta = {
+  name: "orchestrate-plan",
+  description: "Break a shaped request into ordered delivery tasks (scopes) with declared edit surfaces and acceptance coverage",
+  phases: [
+    { title: "Plan", detail: "Tasks, files, constraints, criteria coverage" },
+    { title: "Critique", detail: "One adversarial critique of shaping (scope, criteria, interface, assumptions, questions) and the plan" },
+  ],
+};
+
+if (typeof args.scope !== "string" || args.scope.trim() === "") {
+  throw new Error("orchestrate-plan requires args.scope");
+}
+if (!Array.isArray(args.criteria) || args.criteria.length === 0) {
+  throw new Error("orchestrate-plan requires args.criteria: a non-empty list of {id, criterion, verify}");
+}
+
+const shapeAssumptions = Array.isArray(args.assumptions) ? args.assumptions : [];
+const shapeQuestions = Array.isArray(args.questions) ? args.questions : [];
+const shapeRisks = Array.isArray(args.risks) ? args.risks : [];
+const humanAnswers = Array.isArray(args.answers) ? args.answers : [];
+
+const criteriaSchema = {
+  type: "array",
+  items: {
+    type: "object",
+    required: ["id", "criterion", "verify"],
+    properties: {
+      id: { type: "string" },
+      criterion: { type: "string" },
+      verify: { type: "string" },
+    },
+  },
+};
+
+const interfaceSchema = {
+  type: "object",
+  required: [
+    "required",
+    "reason",
+    "surfaces",
+    "workPattern",
+    "decisionQuestion",
+    "comparisonRequired",
+    "existingPattern",
+    "constraints",
+    "missingEvidence",
+    "reactionPrompt",
+  ],
+  properties: {
+    required: { type: "boolean" },
+    reason: { type: "string" },
+    surfaces: { type: "array", items: { type: "string" } },
+    workPattern: { type: "string" },
+    decisionQuestion: { type: "string" },
+    comparisonRequired: { type: "boolean" },
+    existingPattern: { type: "string" },
+    constraints: { type: "array", items: { type: "string" } },
+    missingEvidence: { type: "array", items: { type: "string" } },
+    reactionPrompt: { type: "string" },
+  },
+};
+
+const tasksSchema = {
+  type: "array",
+  items: {
+    type: "object",
+    required: ["id", "title", "description", "files", "constraints", "criteriaIds", "ui"],
+    properties: {
+      id: { type: "string" },
+      title: { type: "string" },
+      description: { type: "string" },
+      files: { type: "array", items: { type: "string" } },
+      constraints: { type: "string" },
+      criteriaIds: { type: "array", items: { type: "string" } },
+      ui: { type: "boolean" },
+    },
+  },
+};
+
+const plan = await agent(
+  "You are the technical planner for a shaped request. Do not edit files.\n\n" +
+  "Request:\n" + (args.request || "") + "\n\n" +
+  "Approved scope:\n" + args.scope + "\n\n" +
+  "Acceptance criteria:\n" + JSON.stringify(args.criteria) + "\n\n" +
+  (typeof args.challenge === "string" && args.challenge.trim()
+    ? "Scope/plan challenge this pass must resolve (from interface contrast or a prior plan):\n" + args.challenge + "\n\n"
+    : "") +
+  (shapeAssumptions.length
+    ? "Assumptions from shaping (keep them explicit or replace with safer defaults; never silently widen scope):\n" +
+      JSON.stringify(shapeAssumptions) + "\n\n"
+    : "") +
+  (humanAnswers.length
+    ? "Human answers to blocking questions (fold into tasks/assumptions):\n" +
+      JSON.stringify(humanAnswers) + "\n\n"
+    : "") +
+  (args.interface && args.interface.required
+    ? "Interface surfaces this work touches: " + JSON.stringify(args.interface.surfaces || []) + "\n" +
+      "Do not pick an interface direction here; the tasks must be decomposable under any direction the " +
+      "interface decision produces, and each task's files are its declared edit surface.\n\n"
+    : "") +
+  "Inspect the repository read-only at the current checkout. Return:\n" +
+  "- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), " +
+  "a title, a description with the goal and constraints, the files it may edit (declared edit surface; " +
+  "disjoint across tasks where possible, and note required order when two tasks share a file), " +
+  "which criteria ids it satisfies, and ui=true only when the task changes what a user sees or interacts with. " +
+  "Every criterion id must be covered by at least one task;\n" +
+  "- assumptions: every non-blocking ambiguity as an explicit default with why it is safe;\n" +
+  "- scopeChallenge: empty string when the scope can absorb every criterion. " +
+  "If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, " +
+  "say exactly what is missing here — do NOT expand the scope silently.",
+  {
+    label: "plan",
+    phase: "Plan",
+    provider: "__PROVIDER__",
+    model: "__MODEL__",
+    reasoningLevel: "__REASONING__",
+    schema: {
+      type: "object",
+      required: ["tasks", "scopeChallenge", "assumptions"],
+      properties: {
+        tasks: tasksSchema,
+        scopeChallenge: { type: "string" },
+        assumptions: { type: "array", items: { type: "string" } },
+      },
+    },
+  },
+);
+
+const critique = await agent(
+  "One independent critic reviews BOTH the shaping draft and the delivery plan adversarially; do not edit files.\n" +
+  "Shaping checks: look for ambiguity, criteria that cannot be verified or miss behaviour in the request, scope creep, " +
+  "wrong assumptions about the code, and non-blocking ambiguities left as questions instead of explicit assumptions " +
+  "(a blocking decision hidden in assumptions without a safe default is also an issue; move it to questions).\n" +
+  "Interface brief checks: required=false while the request changes anything a user sees or interacts with is an issue; " +
+  "required=true with no concrete surfaces is an issue; comparisonRequired=true with no decisionQuestion or no reactionPrompt is an issue; " +
+  "comparisonRequired=false without a named existingPattern is an issue; a user-facing criterion without an observable verify is an issue; " +
+  "interface work missing an observable accessibility criterion where it reaches it is an issue; " +
+  "a reactionPrompt that names or implies generated options is an issue (reaction comes first).\n" +
+  "Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, " +
+  "wrong assumptions, missing doc/test/fixture updates, unique task ids, ui=true exactly when the task changes what a user sees or interacts with.\n" +
+  "Do not add tasks or widen scope silently. Return the corrected shaping (scope, questions, assumptions, criteria, interface, risks) " +
+  "and the corrected plan; every criterion stays verifiable by a stranger and covered by at least one task. " +
+  "If a criterion cannot be met inside the approved scope, say what is missing in scopeChallenge.\n\n" +
+  "Request:\n" + (args.request || "") + "\n\n" +
+  "Shaping draft to review/correct:\n" +
+  JSON.stringify({
+    scope: args.scope,
+    questions: shapeQuestions,
+    assumptions: shapeAssumptions,
+    criteria: args.criteria,
+    interface: args.interface || null,
+    risks: shapeRisks,
+  }, null, 2) + "\n\n" +
+  (typeof args.challenge === "string" && args.challenge.trim()
+    ? "Scope/plan challenge this pass must resolve (from interface contrast or a prior plan):\n" + args.challenge + "\n\n"
+    : "") +
+  (humanAnswers.length
+    ? "Human answers to blocking questions (fold into tasks/assumptions):\n" + JSON.stringify(humanAnswers) + "\n\n"
+    : "") +
+  "Plan draft to review/correct:\n" + JSON.stringify(plan) + "\n\n" +
+  "Return the issues, the corrected shaping and the corrected plan (keep scopeChallenge honest; never widen the scope silently).",
+  {
+    label: "plan:critique",
+    phase: "Critique",
+    provider: "__PROVIDER__",
+    model: "__MODEL__",
+    reasoningLevel: "__REASONING__",
+    schema: {
+      type: "object",
+      required: ["issues", "scope", "questions", "assumptions", "criteria", "interface", "risks", "tasks", "scopeChallenge"],
+      properties: {
+        issues: { type: "array", items: { type: "string" } },
+        scope: { type: "string" },
+        questions: { type: "array", items: { type: "string" } },
+        assumptions: { type: "array", items: { type: "string" } },
+        criteria: criteriaSchema,
+        interface: interfaceSchema,
+        risks: { type: "array", items: { type: "string" } },
+        tasks: tasksSchema,
+        scopeChallenge: { type: "string" },
+      },
+    },
+  },
+);
+
+return critique;
