@@ -16,7 +16,7 @@
   },
   "bb": {
     "name": "Orchestrate",
-    "description": "Run a multi-stage agent workflow with reviewed plans, Kanban cards and verified goals that end only when checks pass.",
+    "description": "Orchestrate agent work with roles, stages, Kanvas board, pele.run plan comments/approval and verified goals.",
     "branding": {
       "icon": "Workflow"
     },

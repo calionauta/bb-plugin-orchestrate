@@ -1,9 +1,6 @@
----
-name: orchestration
-description: Configure orchestration roles (provider/model/reasoning per role), spawn child threads with them, and run verified goals through the Orchestrate plugin — `bb orchestrate` CLI, `orchestrate_spawn` / `orchestrate_roles` / `orchestrate_watch` / `orchestrate_goal` agent tools, and the Orchestrate sidebar page. Use when spawning worker or review threads that should use a configured provider/model/reasoning instead of the hardcoded default, checking the silent-turn watchdog, or decomposing a goal into verified Kanvas cards.
----
+# Orchestrate plugin reference
 
-# Orchestration roles and watchdog (experiment)
+Roles, stages, watchdog, Goal mode, settings, Kanban board and plan review for the Orchestrate plugin.
 
 The plugin keeps a list of roles. Each role is one provider / model / reasoning
 level (plus optional extra instructions) selected through BB's own picker in the
@@ -105,7 +102,7 @@ Full lane: `shape` -> `plan` -> `interface` (when required) -> `plan-review` (co
 
 ## Where a role name enters the workflow (important)
 
-A role is a spawn profile keyed by name; the `orchestrate-delivery` skill consumes
+A role is a spawn profile keyed by name; the delivery workflow consumes
 **stage bindings**, so switching a stage's role changes the next run without
 editing the skill:
 

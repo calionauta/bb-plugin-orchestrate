@@ -1,10 +1,10 @@
 ---
-name: orchestrate-delivery
-version: 1.6.0
-description: Shape, plan, decide interface direction, review the plan, delegate and verify a non-trivial software task until every acceptance criterion is proven — this thread owns the human decisions, spawned Pi workers implement, fresh reviewers check each worker's change across criteria, coding standards and UI.
+name: orchestrate
+version: 1.7.0
+description: Orchestrate plugin skill — configure roles, stage bindings, watchdog, Kanvas board, plan review and verified Goal mode, or own a non-trivial task end to end (shape, plan, interface decision, plan review, delegate, review and verify) with fresh workers and observed evidence.
 ---
 
-# Orchestrate Delivery
+# Orchestrate
 
 Use when the user wants THIS thread to own a task end to end: pick the right topology (direct, lite or full orchestrate), shape it, plan it, decide its interface direction (when it has one), review the plan, delegate the code to spawned `pi` worker threads, and call it done only when every acceptance criterion has observed evidence and a fresh review came back clean.
 
@@ -13,11 +13,18 @@ Use when the user wants THIS thread to own a task end to end: pick the right top
 This skill ships inside the Orchestrate bb plugin. Its reference files sit beside this SKILL.md, and bash calls do not share shell state, so every command block below starts with the same resolution lines:
 
 ```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 ```
 
-When `bb skill list` reports no plugin-scoped `orchestrate-delivery`, the resolution exits 1 — report that blocked instead of guessing a path.
+When `bb skill list` reports no plugin-scoped `orchestrate`, the resolution exits 1 — report that blocked instead of guessing a path.
+
+## Plugin surface
+
+This skill is the single entry point for the Orchestrate plugin. It covers two modes:
+
+- **Run a task end to end in this thread** — follow the delivery workflow below (topology, shape, plan, interface decision, plan review, delegated workers, fresh review and verification).
+- **Configure or operate the plugin directly** — roles, stage bindings, watchdog, human plan review, Kanvas board, Goal mode and settings. Read `references/plugin.md` for the full CLI, agent-tool, Goal-mode, protected-file and prompt-setting reference; the common commands are `bb orchestrate ...` and the `orchestrate_*` tools named in that file.
 
 ## Ultra goal
 
@@ -148,8 +155,8 @@ Agents fanned out in one stage share that stage's model/effort (never mix models
 ### 2. Shape (bb workflow, at the `shape` stage tuple)
 
 ```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$SHAPE_P|" -e "s|__MODEL__|$SHAPE_M|" -e "s|__REASONING__|$SHAPE_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
   "$SKILL_DIR/references/shape-workflow.js" > "$src"
@@ -167,8 +174,8 @@ End your turn after starting it; BB wakes you with the shape **draft**: `{scope,
 ### 3. Plan — tasks + the single independent critique (at the `plan` stage tuple)
 
 ```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$PLAN_P|" -e "s|__MODEL__|$PLAN_M|" -e "s|__REASONING__|$PLAN_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
   "$SKILL_DIR/references/plan-workflow.js" > "$src"
@@ -210,8 +217,8 @@ BB wakes you with `{issues[], scope, questions[], assumptions[], criteria[], int
 - Write the **plan packet** to `$BB_THREAD_STORAGE/orchestrate-plan.json` with keys `request, scope, questions, assumptions, criteria, interface, risks, tasks, answers, planVersion`. Compute `planVersion` as the sha256 of canonical `.tasks` JSON:
 
 ```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 packet="$BB_THREAD_STORAGE/orchestrate-plan.json"
 planVersion=$(jq -c '.tasks' "$packet" | sha256sum | cut -d' ' -f1)
 jq --arg v "$planVersion" '.planVersion = $v' "$packet" > "$packet.tmp" && mv "$packet.tmp" "$packet"
@@ -242,8 +249,8 @@ Otherwise alternatives are generated **after** the scope map exists and **before
 Run `references/interface-workflow.js` at the `interface` stage tuple:
 
 ```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$IFACE_P|" -e "s|__MODEL__|$IFACE_M|" -e "s|__REASONING__|$IFACE_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
   "$SKILL_DIR/references/interface-workflow.js" > "$src"
@@ -331,8 +338,8 @@ The human owns the pick; an agent receipt is not approval. If the pick departs f
 After step 4/5 the plan packet holds the final `answers` and `interfaceSelection` (receipt path/picked option or reuse receipt), and `planVersion` matches the final `.tasks`. First run the deterministic gate (no LLM):
 
 ```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 packet="$BB_THREAD_STORAGE/orchestrate-plan.json"
 planVersion=$(jq -c '.tasks' "$packet" | sha256sum | cut -d' ' -f1)
 jq --arg v "$planVersion" '.planVersion = $v' "$packet" > "$packet.tmp" && mv "$packet.tmp" "$packet"
@@ -344,8 +351,8 @@ Run the fresh **plan-review workflow** only when judgment is warranted: any irre
 When it runs, use one fresh workflow agent at the **`plan-review` stage** (its default role is `inherit`: same provider/model/reasoning as this orchestrator) and pass only the **packet path**:
 
 ```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$PLANREVIEW_P|" -e "s|__MODEL__|$PLANREVIEW_M|" -e "s|__REASONING__|$PLANREVIEW_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
   "$SKILL_DIR/references/plan-review-workflow.js" > "$src"
@@ -376,8 +383,8 @@ Worker brief template — fill the placeholders:
 brief=$(mktemp)
 cat > "$brief" <<'BRIEF'
 Resolve the skill directory in every shell call that uses a `$SKILL_DIR` path (bash calls do not share state):
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 
 Task <id>: <title>
 <description: goal, files, constraints>
@@ -418,8 +425,8 @@ REVIEW_MODEL=<REVIEW_M from step 1>
 REVIEW_REASONING=<REVIEW_R from step 1>
 
 src=$(mktemp)
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 sed -e "s|__PROVIDER__|$REVIEW_PROVIDER|" -e "s|__MODEL__|$REVIEW_MODEL|" -e "s|__REASONING__|$REVIEW_REASONING|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
   "$SKILL_DIR/references/review-workflow.js" > "$src"
 bb workflows validate --script "$(cat "$src")"
@@ -464,8 +471,8 @@ Use when preflight (or the human) chose **lite**: bounded, reversible work in on
 1. Resolve the stage tuples (step 1). Run `references/lite-plan-workflow.js` at the **`plan` stage tuple**:
 
 ```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate-delivery" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate-delivery plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
+f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
+[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
 src=$(mktemp)
 sed -e "s|__PROVIDER__|$PLAN_P|" -e "s|__MODEL__|$PLAN_M|" -e "s|__REASONING__|$PLAN_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
   "$SKILL_DIR/references/lite-plan-workflow.js" > "$src"

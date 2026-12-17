@@ -2,14 +2,22 @@
 
 Orchestrate multi-stage work in BB with configurable roles, stage bindings, human-reviewed plans, a Kanvas board and a goal runner that proves every card with real checks before moving on.
 
-## Highlights
+## Capabilities
 
-- **Goal mode** — one objective becomes a reviewed plan and a queue of Kanvas cards that run until every check passes.
-- **Roles and stages** — reusable role profiles (provider, model, reasoning, instructions) bound to the stages of an orchestrated delivery flow.
-- **Plan review** — an in-thread form with Markdown, Mermaid diagrams, contextual annotations and an explicit verdict.
-- **Kanvas board** — browse the project board, see ready cards and launch a worker for a card from the Orchestrate page.
+- **Roles and stage bindings** — reusable role profiles (provider, model, reasoning, instructions) bound to `shape`, `plan`, `interface`, `plan-review`, `worker`, `review` and `verify` (or custom stages); an `inherit` role follows the orchestrating thread's model tuple.
+- **End-to-end delivery workflow** — one plugin skill, `/orchestrate`, covers direct plugin work and the full delivery loop: topology choice (direct / lite / full), shape, plan, one human question round, interface direction, plan review, delegated workers, fresh review and evidence-based verification.
+- **Plan review with comments and approval** — an in-thread form with Markdown and Mermaid via `pele.run`; select text for contextual annotations or leave a general comment, then **Approve plan**, **Request changes** or **Cancel**. Maximize the dialog; any verdict closes it and returns the result to the agent.
+- **Goal mode with verified runner** — one objective becomes a planner-produced, human-approved plan and Kanvas cards that run in dependency order; each card is verified by shell checks on the project host, regressions are rechecked, protected files are guarded, failures retry once and block honestly, and independent cards continue. Pause, resume, retry blocked, stop and dismiss from the Goal bar.
+- **Kanvas board** — view the project's `kanvas.json`, create a board when missing, see ready cards and **Run card** with one click; Goal cards and notes are written back in Kanvas's canonical format.
 - **Watchdog** — passively resumes watched threads that stop silently, stops tracking at the cap and notifies the parent.
-- **Tunable prompts** — runtime prompts are settings with validated placeholders, saved by BB and resettable to plugin defaults.
+- **Configurable prompts** — goal planner, worker, retry and Kanvas card prompts plus watchdog `resumePrompt` are settings with validated placeholders, saved by BB and resettable to plugin defaults. Role instructions stay per role.
+- **CLI and agent tools** — the full flow is scriptable and available to other agents through `bb orchestrate ...` and the `orchestrate_*` tools.
+
+## Integrations
+
+- **Kanvas** — board format, CLI scripts and skill vendored from [XMihura/Kanvas](https://github.com/XMihura/Kanvas); Goal cards materialize into the same `kanvas.json` and card workers use `kanvas.py`. Kanvas's own CLI/HTML remain compatible.
+- **pele.run** — Mermaid diagrams in plan review and goal plan dialogs render locally through the `pele` renderer (flowchart, sequence, class, state, ER, Gantt, pie, journey, mindmap, timeline, quadrant, XY, git and kanban diagrams), with no external rendering service.
+- **BB platform** — provider/model picker for roles, BB Workflows runs for read-only planning/interface/review agents in the bundled skill, host-aware file routes for Kanvas, and host terminal API for goal verification.
 
 ## Install
 
@@ -58,7 +66,7 @@ Roles are reusable profiles, not steps. Stage bindings choose which role runs at
 | `review` | Fresh review lenses on the worker's change, with finding verification and acceptance checks. |
 | `verify` | Confirm evidence and close the task. |
 
-A role marked **inherit** uses the orchestrating thread's provider, model and reasoning at spawn time. Roles, stage bindings and watched threads are edited in the **Flow** tab; they are saved in plugin storage. The bundled `orchestrate-delivery` skill documents the full workflow and its lite lane.
+A role marked **inherit** uses the orchestrating thread's provider, model and reasoning at spawn time. Roles, stage bindings and watched threads are edited in the **Flow** tab; they are saved in plugin storage. The bundled `orchestrate` skill is the single `/orchestrate` command and documents the full delivery workflow and its lite lane; `references/plugin.md` in that skill holds the direct plugin/CLI reference.
 
 ## Goal mode
 
@@ -76,7 +84,7 @@ Goal mode is the fastest path from a one-line objective to verified work:
 
 ## Plan review
 
-`orchestrate_plan_review({plan, title?})` opens a pending form in the thread composer. The human reads Markdown with Mermaid diagrams rendered by `pele`, can select text to add contextual annotations or leave a general comment, maximize the form and restore it with `Esc`, then approve, request changes or cancel. Any verdict closes the overlay and returns the result to the agent. `bb orchestrate plan-review --plan <markdown>` exercises the same form from the CLI.
+`orchestrate_plan_review({plan, title?})` opens a pending form in the thread composer. The human reads Markdown with Mermaid diagrams rendered locally by `pele.run`, selects text to add contextual annotations or leaves a general comment, can maximize the form and restore it with `Esc`, then chooses **Approve plan**, **Request changes** (requires at least one annotation or a general comment) or **Cancel**. Any verdict closes the overlay and returns the result to the agent so work does not start without approval. The Goal plan dialog uses the same renderer: commenting sends the plan back to a fresh planner, while approving materializes the cards and starts the runner. `bb orchestrate plan-review --plan <markdown>` exercises the same form from the CLI.
 
 ## Kanvas board
 
