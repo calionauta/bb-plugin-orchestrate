@@ -26,10 +26,13 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate goal-approve [--project <id>] [--json]` | Approve the pending goal plan: materialize Kanvas cards and start the verified runner. |
 | `bb orchestrate goal-request-changes <comment> [--project <id>] [--json]` | Send the plan back to a fresh planner with feedback. |
 | `bb orchestrate goal-pause` / `goal-resume` / `goal-stop` / `goal-retry-blocked` / `goal-clear` | Control the project's goal (`goal-clear` only after it is complete, failed or cancelled). |
+| `bb orchestrate decide <invocation\|preflight\|plan-review\|goal\|goal-plan> <subject> [--context <text>] [--json]` | Ask the optional decision model for an advisory classification (prints confidence, probabilities and a hint on error). |
+| `bb orchestrate decide-check [--json]` | Test the configured decision endpoint, model and API key. |
 
 Agent tools (preferred inside a thread — they get the thread/project from context):
 `orchestrate_roles`, `orchestrate_spawn({role|stage, prompt, title?, projectId?})`,
 `orchestrate_stage({stage})`, `orchestrate_watch`, `orchestrate_plan_review({plan, title?})`,
+`orchestrate_decide({kind, subject, context?})` (optional advisory decision),
 `orchestrate_goal({objective, doneWhen?, limits?, projectId?})`,
 `orchestrate_goal_packet({goalId, cards, protectedPaths?, verifyDone?, notes?})` (planner only).
 
@@ -74,10 +77,22 @@ gets Kanvas initialized automatically).
 Goal state is stored in plugin kv (`goals`); cards and notes live in `kanvas.json`. The runner
 never edits tests or checks. The board is written in Kanvas's canonical JSON layout.
 
+## Optional decision model
+
+The decision model is not required: with no API key, Orchestrate behaves exactly as before. When configured (Settings → Orchestrate or `bb plugin config`), it speaks the same System One API as Project Router (`POST {decisionBaseUrl}/systemone`, `{model}`, `state`, one `choice` question with criteria) and returns `status:"ok"` with `choice`, `confidence`, `confident`, `threshold`, `probabilities`, `model`, `latencyMs`, or `status:"error"` with `kind`/`message`.
+
+- **Composer gate:** with `decisionGateEnabled`, `/orchestrate` or clear orchestrate intent in a new-thread/thread composer is checked once. If the model confidently says a direct change is enough, sending waits and a card offers **Use Orchestrate anyway** (honored) or **Send directly** (strips the invocation); otherwise the prompt sends normally. A **Send without checking** button bypasses the wait; errors never block sending, and unconfigured gates stay silent.
+- **Proactive suggestion:** with `decisionSuggestEnabled` (default off), settled drafts that do not mention Orchestrate and do not start with another slash command are checked; if the model is confident Orchestrate fits, a card offers **Use Orchestrate** (adds the invocation and sends) or **Send as is**. Sending is never blocked and errors stay silent.
+- **Goal dialogs:** the Goal create dialog shows a debounced advisory hint (`goal` / `orchestrate` / `direct`); the plan-review dialog shows `looks_ready` / `needs_attention`. Both are hints only and never block Create or Approve and run.
+- **Skill/agent/CLI:** `orchestrate_decide` / `bb orchestrate decide` exposes `invocation`, `preflight`, `plan-review`, `goal` and `goal-plan`; the skill uses preflight and plan-review only as advisory extra signals. Errors are reported with plain-language title, hint and Retry/Open settings; `status:"error"` (including `setup`) means continue without the model.
+- **Settings:** `decisionBaseUrl` (default `https://api.typesafe.ai/v1`), `decisionModel` (`jev-latest`), `decisionApiKey` (secret; empty disables), `decisionThreshold` (default `0.7`), `decisionGateEnabled` (default `true`), `decisionSuggestEnabled` (default `false`), `decisionInstructions` (extra prompt text). `decide-check` tests connectivity; Settings shows Connection status. The API key is per plugin and never returned to the UI.
+
 ## Settings
 
 `bb plugin config orchestrate set watchdogEnabled false` | `maxResumeAttempts 2` |
 `resumePrompt "<text>"` | `kanvasBoardPath "<dir>"` |
+`decisionBaseUrl "<url>"` | `decisionModel jev-latest` | `decisionApiKey "<key>"` |
+`decisionThreshold 0.7` | `decisionGateEnabled true` | `decisionSuggestEnabled false` | `decisionInstructions "<text>"` |
 
 Runtime prompts are settings stored in BB's settings DB with plugin defaults; each is validated on
 save against its placeholder set and resettable by clearing the field or with

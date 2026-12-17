@@ -1,13 +1,13 @@
-Orchestrate runs multi-stage agent work in BB and proves outcomes with real checks, integrating [Kanvas](https://github.com/XMihura/Kanvas) for board cards and [pele.run](https://pele.run) for Mermaid rendering.
+Orchestrate runs multi-stage work in BB and proves outcomes with checks, using [Kanvas](https://github.com/XMihura/Kanvas) for board cards and [pele.run](https://pele.run) for Mermaid rendering.
 
 ## What you get
 
-- **Goal mode with verified runner:** a planner turns an objective into Kanvas cards. You comment on or approve the Mermaid plan, then the runner runs ready cards in order, checks protected files, `doneWhen` and earlier green cards, retries once, blocks and continues independent cards. Goal bar: pause, resume, retry blocked or stop.
+- **Verified goal runner:** a planner turns an objective into Kanvas cards. Comment on or approve the Mermaid plan; the runner runs ready cards, checks protected files, `doneWhen` and earlier green cards, retries once, blocks, and continues other cards. Goal bar: pause, resume, retry blocked or stop.
 - **Roles and stages:** provider/model/reasoning/instructions profiles bound to shape, plan, interface, plan-review, worker, review and verify in Flow; inherit follows the thread tuple.
-- **Commented plan approval:** `orchestrate_plan_review` opens a thread form with Markdown, Mermaid, annotations, a comment, maximize and approve / request changes / cancel verdicts; Goal plans use it too.
-- **Kanvas board:** view the project's `kanvas.json`, create one when missing, see ready cards and run one in a worker thread.
-- **Delivery skill:** `/orchestrate` runs direct, lite or full workflow (shape -> plan -> questions -> optional interface pick -> plan review -> workers -> fresh review -> verify) and exposes plugin controls.
-- **Watchdog and prompts:** resumes silent stopped threads, stops at the attempt cap and notifies the parent; goal planner, worker, retry and Kanvas prompts are settings with validated placeholders and defaults.
+- **Plan approval:** `orchestrate_plan_review` opens a thread form with Markdown, Mermaid, annotations, a comment, maximize and approve / request changes / cancel verdicts; Goal plans use it too.
+- **Kanvas board:** view the project's `kanvas.json`, create one when missing, and run a ready card in a worker thread.
+- **Delivery skill:** `/orchestrate` runs direct, lite or full workflow (shape -> plan -> questions -> optional interface pick -> plan review -> workers -> fresh review -> verify); an optional System One decision model adds advisory composer, goal and review checks without blocking.
+- **Watchdog and prompts:** resumes silent threads, stops at the attempt cap and notifies the parent; goal planner, worker, retry and Kanvas prompts are settings with validated placeholders and defaults.
 
 ## Requirements
 

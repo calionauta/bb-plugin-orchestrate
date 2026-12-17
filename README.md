@@ -14,6 +14,7 @@ It integrates [Kanvas](https://github.com/XMihura/Kanvas) for the board and card
 - **Watchdog** — passively resumes watched threads that stop silently, stops tracking at the cap and notifies the parent.
 - **Configurable prompts** — goal planner, worker, retry and Kanvas card prompts plus watchdog `resumePrompt` are settings with validated placeholders, saved by BB and resettable to plugin defaults. Role instructions stay per role.
 - **CLI and agent tools** — the full flow is scriptable and available to other agents through `bb orchestrate ...` and the `orchestrate_*` tools.
+- **Optional decision model** — connect the same System One decision endpoint Project Router uses to add advisory checks: the composer asks before sending a `/orchestrate` prompt that looks like a direct change, Goal dialogs show fit/plan hints, and `bb orchestrate decide` / `orchestrate_decide` expose preflight and plan-review signals. Without an API key Orchestrate behaves exactly as before; errors show Retry/Open settings and never block work.
 
 ## Integrations
 
@@ -158,6 +159,13 @@ Open **Settings → Plugins → Orchestrate** for scalar settings (or use `bb pl
 | `goalWorkerPrompt` | Prompt for a card worker. |
 | `goalRetryPrompt` | Prompt sent after a failed verification attempt. |
 | `kanvasCardPrompt` | Prompt for **Run card** workers. |
+| `decisionBaseUrl` | Optional System One endpoint base URL (default `https://api.typesafe.ai/v1`). |
+| `decisionModel` | Decision model id (default `jev-latest`). |
+| `decisionApiKey` | Secret bearer token; leave empty to disable all decision checks. |
+| `decisionThreshold` | Confidence threshold for a decision to count as confident (default `0.7`). |
+| `decisionGateEnabled` | Check `/orchestrate` prompts in the composer and ask when they look direct (default `true`; only runs when configured). |
+| `decisionSuggestEnabled` | Check drafts without an Orchestrate mention and suggest it when confident (default `false`; sends drafts to the configured endpoint; errors are silent). |
+| `decisionInstructions` | Extra instructions appended to every Orchestrate decision. |
 
 Prompt placeholders are validated on save; templates missing a required placeholder (or using an unknown one) are rejected:
 
@@ -168,6 +176,18 @@ Prompt placeholders are validated on save; templates missing a required placehol
 
 Reset a prompt to the plugin default by clearing the field (empty string means the built-in default) or with `bb plugin config orchestrate unset <key>`. Role instructions stay with each role in the Flow tab and are saved in plugin storage; they are not duplicated as global settings.
 
+## Optional decision model
+
+Leave **Decision API key** empty (the default) and Orchestrate never contacts a decision endpoint. With a key configured, Orchestrate uses the same System One API and settings shape as Project Router and adds advisory checks:
+
+- **Composer gate** (`decisionGateEnabled`): checks `/orchestrate` or clear orchestrate intent in new-thread and thread composers. If the model confidently recommends a direct change, sending waits and offers **Use Orchestrate anyway** (honored) or **Send directly** (removes the invocation from the draft). Otherwise the prompt sends unchanged. A **Send without checking** action is available while the check is pending; errors never block sending.
+- **Proactive suggestion** (`decisionSuggestEnabled`, off by default): checks settled drafts that do not mention Orchestrate (and do not start with another slash command) and, when the model is confident Orchestrate fits, shows **Use Orchestrate** (adds the invocation and sends) or **Send as is**. Never blocks sending; errors stay silent and never show an error card.
+- **Goal dialogs:** the new-goal dialog shows a debounced `goal` / `orchestrate` / `direct` hint; the goal plan review shows `looks_ready` / `needs_attention`. Both are advisory only — Create and Approve & run are never blocked.
+- **Skill, tool and CLI:** `bb orchestrate decide <invocation|preflight|plan-review|goal|goal-plan> <subject> [--context <text>] [--json]` and `orchestrate_decide` return choice, confidence, probabilities, model and latency; `bb orchestrate decide-check [--json]` tests the connection. The skill uses preflight and plan-review only as extra advisory signals; hard triggers and explicit human choices always win.
+- **Errors:** API key rejected, quota/rate limit, timeout, unreachable endpoint, invalid response and setup problems map to plain-language titles and hints with Retry / Open settings. `status:"error"` (including `setup`) means continue without the model.
+
+When configured, advisory checks send the prompt, goal fields, or a plan excerpt to the configured endpoint. Settings shows connection status and a **Test decision model** button; check the **Settings and prompts** table above for the keys.
+
 ## CLI and agent tools
 
 CLI (`bb orchestrate <command>`):
@@ -175,12 +195,13 @@ CLI (`bb orchestrate <command>`):
 ```
 roles, stages, stage-set, role-set, role-remove, spawn, watch, watch-clear,
 plan-review, goal, goal-status, goal-approve, goal-request-changes, goal-pause,
-goal-resume, goal-stop, goal-retry-blocked, goal-clear
+goal-resume, goal-stop, goal-retry-blocked, goal-clear,
+decide, decide-check
 ```
 
-Goal commands accept `--project <id>` (overrides the invoking project) and most support `--json`; `goal` also accepts `--doneWhen <command>` and `--limits <text>`.
+Goal commands accept `--project <id>` (overrides the invoking project) and most support `--json`; `goal` also accepts `--doneWhen <command>` and `--limits <text>`; `decide` accepts `--context <text>` and `--json`.
 
-Agent tools: `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`, `orchestrate_plan_review`, `orchestrate_goal`, `orchestrate_goal_packet`.
+Agent tools: `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`, `orchestrate_plan_review`, `orchestrate_decide`, `orchestrate_goal`, `orchestrate_goal_packet`.
 
 ## Development
 

@@ -1,0 +1,196 @@
+// Pure parts of Orchestrate's optional System One decision model: what each
+// decision kind asks, and how a choice answer becomes a validated outcome.
+import { z } from "zod";
+import type { DecisionErrorKind } from "./decision-copy.ts";
+
+export const DECISION_KINDS = [
+  "invocation",
+  "preflight",
+  "plan-review",
+  "goal",
+  "goal-plan",
+] as const;
+
+export type DecisionKind = (typeof DECISION_KINDS)[number];
+
+export const decisionKindSchema = z.enum(DECISION_KINDS);
+
+export interface DecisionOption {
+  label: string;
+  description: string;
+}
+
+export const DECISION_OPTIONS: Record<DecisionKind, readonly DecisionOption[]> = {
+  invocation: [
+    {
+      label: "orchestrate",
+      description:
+        "Non-trivial multi-step work: several files, modules or layers; architecture or interface decisions; migrations, auth/security, money or public contracts; unclear scope; or work that needs planning, delegation, independent review or verification.",
+    },
+    {
+      label: "direct",
+      description:
+        "A simple, clear, reversible change in one file, function, config or docs; existing checks cover it; no architectural, interface, security or multi-module decision.",
+    },
+  ],
+  preflight: [
+    {
+      label: "direct",
+      description:
+        "One file, function, config or docs change; reversible; checks exist; no hard trigger; no interface or architecture decision.",
+    },
+    {
+      label: "lite",
+      description:
+        "Bounded feature or bug in one module; reversible; at most two tasks; checks exist; no hard trigger; no new interface direction (an existing pattern is allowed).",
+    },
+    {
+      label: "full",
+      description:
+        "Any hard trigger (migration, data deletion, auth/security, money, public contract, published content), more than two modules/layers or tasks, a new interface direction or comparison, genuine scope or architecture ambiguity, or uncertainty.",
+    },
+  ],
+  "plan-review": [
+    {
+      label: "review_required",
+      description:
+        "The plan is risky, large, changes an interface/public contract, touches migrations/auth/security/money/data deletion, spans more than two tasks or modules, or has uncertain verification; a fresh independent reviewer should check it.",
+    },
+    {
+      label: "review_not_required",
+      description:
+        "The plan is small, local, reversible, follows an existing pattern, has clear verification and no hard trigger; deterministic lint is enough.",
+    },
+  ],
+  goal: [
+    {
+      label: "goal",
+      description:
+        "A multi-step objective with several interdependent deliverables or acceptance checks that benefits from an approved decomposition into verified Kanvas cards and a runner that continues, retries and blocks honestly.",
+    },
+    {
+      label: "orchestrate",
+      description:
+        "One cohesive task best owned by a single delivery thread with shaping, planning, optional interface pick, workers and review; not multiple separately verified cards.",
+    },
+    {
+      label: "direct",
+      description:
+        "A simple, local, reversible change with no need for planning, delegation, independent review or verified card decomposition.",
+    },
+  ],
+  "goal-plan": [
+    {
+      label: "looks_ready",
+      description:
+        "The plan has concrete cards with clear dependencies, each card has a verifiable doneWhen check, protected paths are appropriate, and final verification covers the objective.",
+    },
+    {
+      label: "needs_attention",
+      description:
+        "At least one card lacks a verifiable check, has unclear scope or dependencies, leaves protected files unguarded, or omits final verification for the objective.",
+    },
+  ],
+};
+
+const KIND_INSTRUCTIONS: Record<DecisionKind, string> = {
+  invocation:
+    "Decide whether this request warrants the Orchestrate multi-stage delivery workflow or can be implemented directly in one thread. Judge scope, risk, number of files/modules, ambiguity, interface or architecture decisions, and whether planning, review, delegation or verification are needed. When uncertain, choose orchestrate.",
+  preflight:
+    "Choose the delivery topology for this task: direct, lite or full orchestrate. Use the observed signals in the state; do not invent repository facts. Any hard trigger, more than two tasks/modules/layers, a new interface direction, genuine scope or architecture ambiguity, or uncertainty requires full. When uncertain, choose full.",
+  "plan-review":
+    "Decide whether this plan needs a fresh independent LLM plan review in addition to deterministic lint. Choose review_required for risky, large, hard-trigger, interface-changing or uncertain plans. When uncertain, choose review_required.",
+  goal:
+    "Decide whether this objective should run as an Orchestrate Goal (approved decomposition into verified Kanvas cards with a runner), as one thread-owned orchestrated delivery, or as a direct change. Choose goal when several interdependent deliverables or checks are worth decomposing and verifying card by card. When uncertain between goal and orchestrate, choose orchestrate unless the objective clearly needs multiple verified cards.",
+  "goal-plan":
+    "Review this goal plan before human approval. Choose needs_attention if any card lacks a verifiable check, scope is unclear, dependencies look wrong, protected files are unguarded, or final verification misses the objective; otherwise choose looks_ready. When uncertain, choose needs_attention.",
+};
+
+export function decisionInstructions(kind: DecisionKind, extra: string): string {
+  const base = `${KIND_INSTRUCTIONS[kind]} Answer only from the provided state; do not invent facts outside it.`;
+  const trimmed = extra.trim();
+  return trimmed === "" ? base : `${base} ${trimmed}`;
+}
+
+/** The System One response for our one choice question, by label. */
+export const systemOneResponseSchema = z.object({
+  answers: z.object({
+    decision: z.object({
+      type: z.literal("choice"),
+      choice: z.string(),
+      confidence: z.number().min(0).max(1),
+      probabilities: z.record(z.string(), z.number()).optional(),
+    }),
+  }),
+});
+
+export type DecisionOutcome = {
+  kind: DecisionKind;
+  choice: string;
+  confidence: number;
+  confident: boolean;
+  threshold: number;
+  probabilities: { label: string; probability: number }[];
+  model: string;
+  latencyMs: number;
+};
+
+export function decisionFromAnswer(
+  kind: DecisionKind,
+  answer: z.infer<typeof systemOneResponseSchema>["answers"]["decision"],
+  threshold: number,
+  model: string,
+  latencyMs: number,
+): DecisionOutcome {
+  const options = DECISION_OPTIONS[kind];
+  if (!options.some((option) => option.label === answer.choice)) {
+    throw new Error(`Decision model picked unknown option "${answer.choice}"`);
+  }
+  const probabilities = options
+    .map((option) => ({
+      label: option.label,
+      probability: answer.probabilities?.[option.label] ?? 0,
+    }))
+    .sort((a, b) => b.probability - a.probability);
+  return {
+    kind,
+    choice: answer.choice,
+    confidence: answer.confidence,
+    confident: answer.confidence >= threshold,
+    threshold,
+    probabilities,
+    model,
+    latencyMs,
+  };
+}
+
+export const decisionErrorSchema = z.object({
+  kind: z.enum([
+    "setup",
+    "auth",
+    "quota",
+    "timeout",
+    "network",
+    "endpoint",
+    "server",
+    "response",
+    "unknown",
+  ] satisfies DecisionErrorKind[]),
+  message: z.string(),
+});
+
+export const decisionOutcomeSchema = z.object({
+  kind: decisionKindSchema,
+  choice: z.string(),
+  confidence: z.number().min(0).max(1),
+  confident: z.boolean(),
+  threshold: z.number().min(0).max(1),
+  probabilities: z.array(z.object({ label: z.string(), probability: z.number() })),
+  model: z.string(),
+  latencyMs: z.number(),
+});
+
+export const decisionResultSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("ok"), decision: decisionOutcomeSchema }),
+  z.object({ status: z.literal("error"), error: decisionErrorSchema }),
+]);

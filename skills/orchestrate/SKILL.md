@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-version: 1.7.0
+version: 1.8.0
 description: Orchestrate plugin skill — configure roles, stage bindings, watchdog, Kanvas board, plan review and verified Goal mode, or own a non-trivial task end to end (shape, plan, interface decision, plan review, delegate, review and verify) with fresh workers and observed evidence.
 ---
 
@@ -123,6 +123,8 @@ Three lanes:
 | **full** | any hard trigger, >2 modules/layers or >2 tasks, a new interface direction/comparison, genuine scope/architecture ambiguity, or uncertain | shape → plan → one question round → interface (if required) → plan review (conditional) → workers |
 
 Mark the lane you recommend with **(Recommended)** and ask once with the structured question tool (bb: ask-user-question): **Implement directly** / **Lite orchestrate** / **Full orchestrate**, with the observed signals (files/modules, triggers, ambiguity, checks) in the descriptions. Never justify with predicted time or token cost. Unsure → full (or ask). Skip this ask when the human already invoked orchestrate: follow their choice (full unless they explicitly ask lite).
+
+Optional second opinion: when the lane is ambiguous and a decision model is configured, you may run `bb orchestrate decide preflight "<request>" --context "<observed signals>" --json` once. It is advisory only: hard triggers always force full, an explicit human lane always wins, and `status:"error"` (including unconfigured/setup) is ignored — never make it a blocker. Skip the call when the lane is obvious.
 
 If they pick **direct**, implement directly without the rest of this skill. If they pick **lite**, jump to [Lite lane](#lite-lane) (after resolving stage tuples in step 1). Otherwise continue with the full lane.
 
@@ -346,7 +348,7 @@ jq --arg v "$planVersion" '.planVersion = $v' "$packet" > "$packet.tmp" && mv "$
 bash "$SKILL_DIR/references/plan-lint.sh" "$packet"
 ```
 
-Run the fresh **plan-review workflow** only when judgment is warranted: any irreversible/hard trigger (migration, data deletion, auth/security, money, public contract), `tasks.length > 2`, `criteria.length > 3`, an interface pick was made (comparison or reuse), the scope changed after answers/re-plan, or a `scopeChallenge` had to be resolved. Otherwise record `plan-review: deterministic-lint-only` in the final report and go to step 7.
+Run the fresh **plan-review workflow** only when judgment is warranted: any irreversible/hard trigger (migration, data deletion, auth/security, money, public contract), `tasks.length > 2`, `criteria.length > 3`, an interface pick was made (comparison or reuse), the scope changed after answers/re-plan, or a `scopeChallenge` had to be resolved. Otherwise, if a decision model is configured, you may ask it once as an extra trigger: `bb orchestrate decide plan-review "<short plan summary>" --context "tasks=<n>; criteria=<n>; interface=<...>; triggers=none" --json`. Run the fresh review only when the result is `status:"ok"`, `choice:"review_required"`, and `confident:true` (record `plan-review: model-advised`); any other result — including error or setup — keeps `plan-review: deterministic-lint-only`. Never use the model to waive a deterministic trigger. Otherwise record `plan-review: deterministic-lint-only` in the final report and go to step 7.
 
 When it runs, use one fresh workflow agent at the **`plan-review` stage** (its default role is `inherit`: same provider/model/reasoning as this orchestrator) and pass only the **packet path**:
 
@@ -462,7 +464,7 @@ When BB wakes you with a worker's report:
 2. The final review result must show `allMet: true`, `findings` empty across every lens, and any `unverified` item addressed or named in the report. If not, re-brief the same worker with `bb thread tell <child-id> --message-file <fix-brief>` and wait again.
 3. If a verified UI finding is a defect of implementation, re-brief the worker. If it shows the settled direction itself is wrong, write a challenge against the selection receipt (step 5) and route it back — the worker never picks another direction.
 4. When several tasks have `ui=true`, check the combined result against the chosen option before closing (same wireframe/flow direction, states, accepted smells) — per-task reviews each see one slice.
-5. Only after every task is green write the final report: a table mapping each acceptance criterion to its observed evidence and review status (correctness / standards / ui), the selection receipt path when there was interface work, the plan-review verdict (`approved` or `deterministic-lint-only`), and any unverified item named as blocked, not as done.
+5. Only after every task is green write the final report: a table mapping each acceptance criterion to its observed evidence and review status (correctness / standards / ui), the selection receipt path when there was interface work, the plan-review verdict (`approved`, `model-advised`, or `deterministic-lint-only`), and any unverified item named as blocked, not as done.
 
 ## Lite lane
 

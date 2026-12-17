@@ -3,6 +3,13 @@ import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
 import type { GoalView } from "../lib/goal";
+import { percent } from "@/lib/decision-copy";
+import {
+  DecisionErrorNote,
+  useDecisionAdvice,
+  useDecisionConfig,
+  type DecisionResult,
+} from "@/components/decision-ui";
 import { PlanBody } from "@/components/plan-review-form";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -328,12 +335,93 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
   );
 }
 
+function goalAdviceText(result: DecisionResult): { tone: "success" | "neutral" | "warning"; title: string; hint: string } | null {
+  if (result.status !== "ok") return null;
+  const { decision } = result;
+  const confidence = percent(decision.confidence);
+  const low = decision.confident ? "" : ` The model is not confident (${confidence}); treat this as a weak hint.`;
+  if (decision.choice === "goal") {
+    return {
+      tone: "success",
+      title: `Looks like a good fit for Goal mode (${confidence} confidence)`,
+      hint: `Advisory only — creating a goal is never blocked.${low}`,
+    };
+  }
+  if (decision.choice === "orchestrate") {
+    return {
+      tone: "warning",
+      title: `This looks more like one orchestrated task (${confidence})`,
+      hint: `A Goal still works if you want the verified card runner.${low}`,
+    };
+  }
+  return {
+    tone: "neutral",
+    title: `This looks like a direct change (${confidence})`,
+    hint: `A Goal may be more process than this needs, but you can still create one.${low}`,
+  };
+}
+
+function DecisionAdviceRow({
+  advice,
+  currentKey,
+  mapOk,
+}: {
+  advice: ReturnType<typeof useDecisionAdvice>;
+  currentKey: string;
+  mapOk: (result: DecisionResult) => { tone: "success" | "neutral" | "warning"; title: string; hint: string } | null;
+}) {
+  const state = advice.state;
+  if (state.status === "idle") return null;
+  if (state.status === "loading" || state.key !== currentKey) {
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+        <Icon name="Loader" className="size-3.5 animate-spin" />
+        Asking the decision model…
+      </div>
+    );
+  }
+  if (state.result === null) return null;
+  if (state.result.status === "error") {
+    return <DecisionErrorNote error={state.result.error} onRetry={advice.retry} compact />;
+  }
+  const ok = mapOk(state.result);
+  if (ok === null) return null;
+  return (
+    <div
+      className={`rounded-lg border px-3 py-2 text-xs ${
+        ok.tone === "success"
+          ? "border-primary/40 bg-primary/5"
+          : ok.tone === "warning"
+            ? "border-border bg-muted/40"
+            : "border-border bg-muted/30"
+      }`}
+    >
+      <p className="font-medium text-foreground">{ok.title}</p>
+      <p className="mt-0.5 text-muted-foreground">{ok.hint}</p>
+    </div>
+  );
+}
+
 export function GoalCreateDialog({ goal }: { goal: GoalState }) {
   const [objective, setObjective] = useState("");
   const [doneWhen, setDoneWhen] = useState("");
   const [limits, setLimits] = useState("");
   const [error, setError] = useState<string | null>(null);
   const busy = goal.acting === "create";
+  const rpc = useRpc<typeof rpcContract>();
+  const { config } = useDecisionConfig();
+  const adviceKey = JSON.stringify([objective.trim(), doneWhen.trim(), limits.trim()]);
+  const advice = useDecisionAdvice({
+    enabled: goal.createOpen && config?.configured === true && objective.trim().length >= 3,
+    key: adviceKey,
+    delay: 600,
+    run: () =>
+      rpc.call("decision_goal", {
+        objective: objective.trim(),
+        ...(doneWhen.trim() === "" ? {} : { doneWhen: doneWhen.trim() }),
+        ...(limits.trim() === "" ? {} : { limits: limits.trim() }),
+      }),
+  });
 
   const submit = async (): Promise<void> => {
     if (objective.trim().length < 3) return;
@@ -416,6 +504,9 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
               className="text-xs"
             />
           </div>
+          {config?.configured === true && goal.createOpen ? (
+            <DecisionAdviceRow advice={advice} currentKey={adviceKey} mapOk={goalAdviceText} />
+          ) : null}
           {error !== null ? (
             <p role="alert" className="text-xs leading-relaxed text-destructive">
               {error}
@@ -452,6 +543,25 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
   );
 }
 
+function goalPlanAdviceText(result: DecisionResult): { tone: "success" | "neutral" | "warning"; title: string; hint: string } | null {
+  if (result.status !== "ok") return null;
+  const { decision } = result;
+  const confidence = percent(decision.confidence);
+  const low = decision.confident ? "" : ` The model is not confident (${confidence}); treat this as a weak hint.`;
+  if (decision.choice === "looks_ready") {
+    return {
+      tone: "success",
+      title: `Model sees a ready plan (${confidence} confidence)`,
+      hint: `Advisory only — you decide whether to approve.${low}`,
+    };
+  }
+  return {
+    tone: "warning",
+    title: `Model suggests reviewing this plan for gaps (${confidence})`,
+    hint: `Advisory only — Approve & run is still available.${low}`,
+  };
+}
+
 function GoalPlanDialog({
   goal,
   open,
@@ -466,6 +576,15 @@ function GoalPlanDialog({
   const g = goal.goal;
   const busy = goal.acting !== null;
   const awaiting = g !== null && g.status === "awaiting_approval";
+  const rpc = useRpc<typeof rpcContract>();
+  const { config } = useDecisionConfig();
+  const planKey = open && awaiting ? (g?.planMarkdown ?? "") : "";
+  const advice = useDecisionAdvice({
+    enabled: open && awaiting && config?.configured === true && planKey !== "",
+    key: planKey,
+    delay: 0,
+    run: () => rpc.call("decision_goal_plan", { plan: planKey.slice(0, 28000) }),
+  });
 
   useEffect(() => {
     if (open) {
@@ -506,6 +625,9 @@ function GoalPlanDialog({
             send the plan back to a fresh planner.
           </DialogDescription>
         </DialogHeader>
+        {config?.configured === true && open && awaiting ? (
+          <DecisionAdviceRow advice={advice} currentKey={planKey} mapOk={goalPlanAdviceText} />
+        ) : null}
         <div className="max-h-[55vh] overflow-y-auto rounded-lg border border-border bg-background px-4 py-3 text-sm">
           <PlanBody plan={g?.planMarkdown ?? ""} />
         </div>

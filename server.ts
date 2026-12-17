@@ -24,6 +24,19 @@ import {
 import { z } from "zod";
 import { buildKanvasHtml } from "./lib/kanvas-html.ts";
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
+import { decisionErrorCopy, type DecisionError, type DecisionErrorKind } from "./lib/decision-copy.ts";
+import {
+  DECISION_KINDS,
+  DECISION_OPTIONS,
+  decisionErrorSchema,
+  decisionFromAnswer,
+  decisionInstructions,
+  decisionKindSchema,
+  decisionResultSchema,
+  systemOneResponseSchema,
+  type DecisionKind,
+  type DecisionOutcome,
+} from "./lib/decision.ts";
 import {
   DEFAULT_GOAL_PLANNER_PROMPT,
   DEFAULT_GOAL_RETRY_PROMPT,
@@ -271,6 +284,47 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       watchdogEnabled: z.boolean(),
       maxResumeAttempts: z.number(),
+    }),
+  },
+  decision_config: {
+    input: z.null(),
+    output: z.object({
+      configured: z.boolean(),
+      apiKeySet: z.boolean(),
+      baseUrl: z.string(),
+      model: z.string(),
+      threshold: z.number(),
+      gateEnabled: z.boolean(),
+      suggestEnabled: z.boolean(),
+      health: z.object({
+        state: z.enum(["unknown", "ok", "error"]),
+        checkedAt: z.number().nullable(),
+        error: decisionErrorSchema.nullable(),
+      }),
+    }),
+  },
+  decision_invocation: {
+    input: z.object({ text: z.string().trim().min(1).max(4000) }),
+    output: decisionResultSchema,
+  },
+  decision_goal: {
+    input: z.object({
+      objective: z.string().trim().min(1).max(600),
+      doneWhen: z.string().trim().max(1000).optional(),
+      limits: z.string().trim().max(1000).optional(),
+    }),
+    output: decisionResultSchema,
+  },
+  decision_goal_plan: {
+    input: z.object({ plan: z.string().trim().min(1).max(28000) }),
+    output: decisionResultSchema,
+  },
+  decision_check: {
+    input: z.null(),
+    output: z.object({
+      ok: z.boolean(),
+      latencyMs: z.number().nullable(),
+      error: decisionErrorSchema.nullable(),
     }),
   },
   kanvas_projects: {
@@ -526,7 +580,312 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: promptSettingSchema(KANVAS_CARD_PLACEHOLDERS),
       default: DEFAULT_KANVAS_CARD_PROMPT,
     },
+    decisionBaseUrl: {
+      type: "string",
+      label: "Decision model base URL (optional)",
+      description:
+        "Any endpoint that speaks TypeSafe's System One API (e.g. https://api.typesafe.ai/v1 or your own gateway); Orchestrate posts to {baseUrl}/systemone. Optional: leave the API key empty to disable all decision checks. When enabled, advisory checks send the prompt, goal fields, or a plan excerpt to this endpoint.",
+      default: "https://api.typesafe.ai/v1",
+      experimental_schema: z.string().refine(
+        (value) => {
+          try {
+            const url = new URL(value);
+            return url.protocol === "http:" || url.protocol === "https:";
+          } catch {
+            return false;
+          }
+        },
+        { message: "Must be an http or https URL" },
+      ),
+    },
+    decisionModel: {
+      type: "string",
+      label: "Decision model",
+      description: "Model id sent to the System One endpoint, e.g. jev-latest.",
+      default: "jev-latest",
+    },
+    decisionApiKey: {
+      type: "string",
+      label: "Decision API key (optional)",
+      description:
+        "Bearer token for the decision endpoint. Stored as a secret. Leave empty to run Orchestrate without the decision model.",
+      secret: true,
+    },
+    decisionThreshold: {
+      type: "number",
+      label: "Decision confidence threshold",
+      description:
+        "A decision at or above this confidence is treated as confident (for example, the composer ask or a plan-review suggestion). Below it, advice stays uncertain.",
+      default: 0.7,
+      experimental_schema: z.number().min(0).max(1),
+    },
+    decisionGateEnabled: {
+      type: "boolean",
+      label: "Check /orchestrate prompts in the composer",
+      description:
+        "When the decision model is configured, check /orchestrate or explicit orchestrate prompts and ask before sending if the model confidently says a direct change is enough. Your choice always wins, and errors never block sending.",
+      default: true,
+    },
+    decisionSuggestEnabled: {
+      type: "boolean",
+      label: "Suggest Orchestrate for prompts without a mention",
+      description:
+        "When the decision model is configured, check settled drafts that do not mention Orchestrate and show a Use Orchestrate option when the model is confident it fits. Sends the draft to the decision endpoint; errors stay silent and never block sending.",
+      default: false,
+    },
+    decisionInstructions: {
+      type: "string",
+      label: "Extra decision model instructions",
+      description: "Appended to the model's instructions for every Orchestrate decision, in plain English.",
+      default: "",
+      experimental_multiline: true,
+    },
   });
+
+  // ---- optional decision model -------------------------------------------
+  type DecisionConfig = {
+    baseUrl: string;
+    model: string;
+    apiKey: string;
+    threshold: number;
+    gateEnabled: boolean;
+    suggestEnabled: boolean;
+    instructions: string;
+  };
+  type DecisionHealth = { at: number; error: DecisionError | null };
+  const DECISION_MAX_STATE = 6000;
+  let decisionHealth: DecisionHealth | null = null;
+
+  class DecisionFailure extends Error {
+    kind: DecisionErrorKind;
+    constructor(kind: DecisionErrorKind, message: string) {
+      super(message);
+      this.name = "DecisionFailure";
+      this.kind = kind;
+    }
+  }
+
+  async function rawDecisionConfig(): Promise<DecisionConfig> {
+    const values = await settings.get();
+    const threshold = Number(values.decisionThreshold ?? 0.7);
+    return {
+      baseUrl: String(values.decisionBaseUrl ?? "").trim().replace(/\/+$/, ""),
+      model: String(values.decisionModel ?? "").trim(),
+      apiKey: typeof values.decisionApiKey === "string" ? values.decisionApiKey.trim() : "",
+      threshold: Number.isFinite(threshold) ? Math.min(1, Math.max(0, threshold)) : 0.7,
+      gateEnabled: values.decisionGateEnabled !== false,
+      suggestEnabled: values.decisionSuggestEnabled === true,
+      instructions: String(values.decisionInstructions ?? "").trim(),
+    };
+  }
+
+  function decisionConfigured(config: DecisionConfig): boolean {
+    return config.apiKey !== "" && config.baseUrl !== "" && config.model !== "";
+  }
+
+  function decisionConfigOrThrow(config: DecisionConfig): DecisionConfig {
+    if (config.apiKey === "") {
+      throw new DecisionFailure("setup", "The decision API key is not set.");
+    }
+    if (config.baseUrl === "" || config.model === "") {
+      throw new DecisionFailure("setup", "The decision endpoint and model must be set.");
+    }
+    return config;
+  }
+
+  function recordDecisionHealth(error: DecisionError | null): void {
+    decisionHealth = { at: Date.now(), error };
+  }
+
+  function decisionHealthView() {
+    if (decisionHealth === null) {
+      return { state: "unknown" as const, checkedAt: null, error: null };
+    }
+    return {
+      state: decisionHealth.error === null ? ("ok" as const) : ("error" as const),
+      checkedAt: decisionHealth.at,
+      error: decisionHealth.error,
+    };
+  }
+
+  function decisionFailureOf(cause: unknown, baseUrl: string): DecisionFailure {
+    if (cause instanceof DecisionFailure) return cause;
+    if (cause instanceof z.ZodError) {
+      return new DecisionFailure("response", "The decision endpoint's answer was not in System One format.");
+    }
+    if (cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError")) {
+      return new DecisionFailure("timeout", "The decision model did not answer within 8 seconds.");
+    }
+    const message = cause instanceof Error ? cause.message : String(cause);
+    if (
+      cause instanceof TypeError ||
+      /fetch failed|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|networkerror/i.test(message)
+    ) {
+      return new DecisionFailure(
+        "network",
+        `Could not reach ${baseUrl || "the decision endpoint"}: ${message}`,
+      );
+    }
+    if (/unknown option/i.test(message)) return new DecisionFailure("response", message);
+    return new DecisionFailure("unknown", message);
+  }
+
+  function decisionStateFor(
+    kind: DecisionKind,
+    subject: string,
+    context: string,
+  ): Record<string, string> {
+    const trimmedContext = context.trim();
+    switch (kind) {
+      case "invocation":
+        return { prompt: subject.slice(0, 4000) };
+      case "preflight":
+        return {
+          request: subject.slice(0, 4000),
+          observed_signals: trimmedContext.slice(0, 2000),
+        };
+      case "plan-review":
+        return {
+          plan_summary: subject.slice(0, 4000),
+          deterministic_context: trimmedContext.slice(0, 2000),
+        };
+      case "goal":
+        return {
+          objective: subject.slice(0, 600),
+          additional_context: trimmedContext.slice(0, 2000),
+        };
+      case "goal-plan":
+        return {
+          plan: subject.slice(0, DECISION_MAX_STATE),
+          additional_context: trimmedContext.slice(0, 2000),
+        };
+    }
+  }
+
+  async function callDecision(
+    config: DecisionConfig,
+    kind: DecisionKind,
+    state: Record<string, string>,
+    instructionOverride?: string,
+  ): Promise<DecisionOutcome> {
+    const started = performance.now();
+    let response: Response;
+    try {
+      response = await fetch(`${config.baseUrl}/systemone`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${config.apiKey}` },
+        body: JSON.stringify({
+          model: config.model,
+          state,
+          questions: {
+            decision: {
+              type: "choice",
+              instructions: instructionOverride ?? decisionInstructions(kind, config.instructions),
+              criteria: Object.fromEntries(
+                DECISION_OPTIONS[kind].map((option) => [option.label, option.description]),
+              ),
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch (cause) {
+      throw decisionFailureOf(cause, config.baseUrl);
+    }
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      const detail = body ? `: ${body.slice(0, 160)}` : "";
+      if (response.status === 401 || response.status === 403) {
+        throw new DecisionFailure(
+          "auth",
+          `The decision endpoint rejected the API key (HTTP ${response.status}).`,
+        );
+      }
+      if (response.status === 402 || response.status === 429) {
+        throw new DecisionFailure(
+          "quota",
+          `The decision endpoint has no quota left or is rate limited (HTTP ${response.status}).`,
+        );
+      }
+      throw new DecisionFailure(
+        response.status >= 500 ? "server" : "endpoint",
+        `The decision endpoint returned HTTP ${response.status}${detail}`,
+      );
+    }
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new DecisionFailure("response", "The decision endpoint did not return JSON.");
+    }
+    const parsed = systemOneResponseSchema.parse(payload);
+    const latencyMs = Math.round(performance.now() - started);
+    return decisionFromAnswer(kind, parsed.answers.decision, config.threshold, config.model, latencyMs);
+  }
+
+  async function runDecision(
+    kind: DecisionKind,
+    subject: string,
+    context = "",
+  ): Promise<z.infer<typeof decisionResultSchema>> {
+    let config: DecisionConfig;
+    try {
+      config = decisionConfigOrThrow(await rawDecisionConfig());
+    } catch (cause) {
+      const failure = decisionFailureOf(cause, "");
+      return { status: "error", error: { kind: failure.kind, message: failure.message } };
+    }
+    try {
+      const decision = await callDecision(config, kind, decisionStateFor(kind, subject, context));
+      recordDecisionHealth(null);
+      return { status: "ok", decision };
+    } catch (cause) {
+      const failure = decisionFailureOf(cause, config.baseUrl);
+      const error = { kind: failure.kind, message: failure.message } satisfies DecisionError;
+      recordDecisionHealth(error);
+      return { status: "error", error };
+    }
+  }
+
+  async function decisionConfigView() {
+    const config = await rawDecisionConfig();
+    return {
+      configured: decisionConfigured(config),
+      apiKeySet: config.apiKey !== "",
+      baseUrl: config.baseUrl,
+      model: config.model,
+      threshold: config.threshold,
+      gateEnabled: config.gateEnabled,
+      suggestEnabled: config.suggestEnabled,
+      health: decisionHealthView(),
+    };
+  }
+
+  async function checkDecisionModel() {
+    const config = await rawDecisionConfig();
+    if (!decisionConfigured(config)) {
+      const message =
+        config.apiKey === ""
+          ? "The decision API key is not set."
+          : "The decision endpoint and model must be set.";
+      return { ok: false, latencyMs: null, error: { kind: "setup" as const, message } };
+    }
+    try {
+      const decision = await callDecision(
+        config,
+        "invocation",
+        { prompt: "Connection test. Choose any option." },
+        "Choose any option; this is a connection check.",
+      );
+      recordDecisionHealth(null);
+      return { ok: true, latencyMs: decision.latencyMs, error: null };
+    } catch (cause) {
+      const failure = decisionFailureOf(cause, config.baseUrl);
+      const error = { kind: failure.kind, message: failure.message } satisfies DecisionError;
+      recordDecisionHealth(error);
+      return { ok: false, latencyMs: null, error };
+    }
+  }
 
   // ---- plan review --------------------------------------------------------
   async function askPlanReview(
@@ -2542,6 +2901,20 @@ export default async function plugin(bb: BbPluginApi) {
         maxResumeAttempts: maxAttemptsOf(cfg.maxResumeAttempts),
       };
     },
+    decision_config: async () => decisionConfigView(),
+    decision_invocation: async ({ text }) => runDecision("invocation", text),
+    decision_goal: async ({ objective, doneWhen, limits }) => {
+      const parts: string[] = [];
+      if (doneWhen !== undefined && doneWhen.trim() !== "") {
+        parts.push(`Done when: ${doneWhen.trim()}`);
+      }
+      if (limits !== undefined && limits.trim() !== "") {
+        parts.push(`Limits / non-goals: ${limits.trim()}`);
+      }
+      return runDecision("goal", objective, parts.join("\n"));
+    },
+    decision_goal_plan: async ({ plan }) => runDecision("goal-plan", plan),
+    decision_check: async () => checkDecisionModel(),
     watch_clear: async () => {
       return enqueue(async () => {
         const cleared = Object.keys(watched).length + Object.keys(orchestrators).length;
@@ -2777,6 +3150,30 @@ export default async function plugin(bb: BbPluginApi) {
         ),
       ];
       return lines.join("\n");
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_decide",
+    description:
+      "Ask the optional configured System One decision model for an advisory classification. Kinds: invocation (orchestrate vs direct for a user request), preflight (direct vs lite vs full orchestrate), plan-review (whether a fresh independent plan review is warranted beyond deterministic lint), goal (goal vs orchestrate vs direct), goal-plan (looks_ready vs needs_attention for a goal card plan). Advisory only: deterministic rules, hard triggers and human choices always win. If status is error (including setup), continue without the decision model and follow the deterministic rules.",
+    presentation: { label: { pending: "Asking the decision model", completed: "Decision model answered" } },
+    parameters: z.object({
+      kind: decisionKindSchema,
+      subject: z.string().trim().min(1).max(6000),
+      context: z.string().trim().max(4000).optional(),
+    }),
+    async execute({ kind, subject, context }) {
+      const result = await runDecision(kind, subject, context ?? "");
+      if (result.status === "ok") {
+        return JSON.stringify({
+          ...result,
+          advisory: true,
+          note: "Advisory only: deterministic rules, hard triggers and human choices still win.",
+        });
+      }
+      const copy = decisionErrorCopy(result.error);
+      return JSON.stringify({ ...result, hint: copy.hint });
     },
   });
 
@@ -3230,6 +3627,87 @@ export default async function plugin(bb: BbPluginApi) {
             return {
               exitCode: 0,
               stdout: input.options.json ? JSON.stringify({ cleared }) : cleared ? "Goal cleared." : "No goal to clear.",
+            };
+          },
+        }),
+        decide: cliCommand({
+          summary: "Ask the optional decision model to classify a prompt, plan or goal (advisory)",
+          positionals: [
+            {
+              name: "kind",
+              description: `One of: ${DECISION_KINDS.join(", ")}`,
+              required: true,
+            },
+            {
+              name: "subject",
+              description: "Prompt, plan summary, or objective",
+              required: true,
+              variadic: true,
+            },
+          ],
+          options: {
+            context: { type: "string", description: "Observed signals or extra context" },
+            ...jsonOption,
+          },
+          async run(input) {
+            const rawKind = input.positionals.kind;
+            const kindText = (Array.isArray(rawKind) ? rawKind.join(" ") : String(rawKind ?? "")).trim();
+            const parsedKind = decisionKindSchema.safeParse(kindText);
+            if (!parsedKind.success) {
+              throw new PluginCliError(`Unknown decision kind "${kindText}"`, {
+                code: "invalid_decision_kind",
+                hint: `Use one of: ${DECISION_KINDS.join(", ")}`,
+              });
+            }
+            const rawSubject = input.positionals.subject;
+            const subject = (Array.isArray(rawSubject) ? rawSubject.join(" ") : String(rawSubject ?? "")).trim();
+            if (subject === "") {
+              throw new PluginCliError("Pass a subject to decide, e.g. bb orchestrate decide preflight \"add X\"", {
+                code: "missing_subject",
+              });
+            }
+            const result = await runDecision(parsedKind.data, subject, input.options.context ?? "");
+            if (input.options.json) {
+              return {
+                exitCode: result.status === "ok" ? 0 : 1,
+                stdout: JSON.stringify(result, null, 2) + "\n",
+              };
+            }
+            if (result.status === "error") {
+              const copy = decisionErrorCopy(result.error);
+              return {
+                exitCode: 1,
+                stdout: `${copy.title} (${result.error.kind}): ${result.error.message}\nHint: ${copy.hint}\n`,
+              };
+            }
+            const decision = result.decision;
+            const lines = [
+              `Decision (${decision.kind}): ${decision.choice}`,
+              `Confidence: ${Math.round(decision.confidence * 100)}% (threshold ${Math.round(decision.threshold * 100)}% → ${decision.confident ? "confident" : "below threshold"})`,
+              "Probabilities:",
+              ...decision.probabilities.map(
+                (entry) => `  ${Math.round(entry.probability * 100)}%  ${entry.label}`,
+              ),
+              "Advisory only: deterministic rules, hard triggers and human choices still win.",
+            ];
+            return { exitCode: 0, stdout: lines.join("\n") + "\n" };
+          },
+        }),
+        "decide-check": cliCommand({
+          summary: "Test the configured decision endpoint, model and API key",
+          options: { ...jsonOption },
+          async run(input) {
+            const result = await checkDecisionModel();
+            if (input.options.json) {
+              return { exitCode: result.ok ? 0 : 1, stdout: JSON.stringify(result, null, 2) + "\n" };
+            }
+            if (result.ok) {
+              return { exitCode: 0, stdout: `Decision model answered in ${result.latencyMs ?? 0} ms.\n` };
+            }
+            const copy = result.error !== null ? decisionErrorCopy(result.error) : null;
+            return {
+              exitCode: 1,
+              stdout: `${copy?.title ?? "Decision model check failed"} (${result.error?.kind ?? "unknown"}): ${result.error?.message ?? "unknown error"}\nHint: ${copy?.hint ?? "Check Settings → Orchestrate."}\n`,
             };
           },
         }),

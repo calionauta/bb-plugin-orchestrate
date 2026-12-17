@@ -6,6 +6,8 @@
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
 import { OrchestrationPage } from "@/components/orchestration-page";
 import { PlanReviewForm } from "@/components/plan-review-form";
+import { OrchestrateDecisionBanner } from "@/components/decision-composer";
+import { DecisionStatus } from "@/components/decision-status";
 
 export default definePluginApp((app) => {
   // One sidebar page: the Kanvas board (default tab) and the orchestration flow, roles and watchdog.
@@ -21,5 +23,19 @@ export default definePluginApp((app) => {
   app.slots.pendingInteraction({
     id: "plan-review",
     component: PlanReviewForm,
+  });
+
+  // Optional decision model: confirm /orchestrate prompts in the composer and show status in Settings.
+  app.composer.customize({
+    id: "decision-gate",
+    scopes: ["new-thread", "thread"],
+    banners: [{ id: "decision-gate-banner", chrome: "bare", component: OrchestrateDecisionBanner }],
+  });
+  app.slots.settingsSection({
+    id: "decision-model",
+    title: "Decision model status",
+    description:
+      "Optional System One decision model used for advisory checks in the composer and goal dialogs. Orchestrate works normally without it.",
+    component: DecisionStatus,
   });
 });
