@@ -161,8 +161,8 @@ the binding and the next run follows the new role without editing the skill.
 ## Plan review form (human approval)
 
 `orchestrate_plan_review({plan, title?})` opens a pending interaction in the
-thread composer: the plan renders as Markdown with Mermaid fences (pele SVG),
-selecting text adds a contextual annotation, and the human answers **Approve
+thread composer: the plan renders as Markdown with Mermaid fences rendered
+locally by [pele.run](https://pele.run), selecting text adds a contextual annotation, and the human answers **Approve
 plan**, **Request changes** (needs at least one annotation or a general
 comment) or **Cancel**. Maximize opens a full-screen dialog; Esc or any verdict
 closes it. The tool returns the verdict as text — approved with optional notes,
@@ -175,7 +175,8 @@ malformed — so the agent must not implement the plan without approval.
 ## Kanvas board
 
 The Orchestrate page's default **Kanvas** tab (the **Flow** tab holds this
-guide, roles and bindings) opens the `kanvas.json` from the selected project's
+guide, roles and bindings) opens the [Kanvas](https://github.com/XMihura/Kanvas)
+`kanvas.json` from the selected project's
 default source folder (override with
 `bb plugin config orchestrate set kanvasBoardPath <dir>`; empty means
 project-resolved) and serves it through the plugin's own routes and

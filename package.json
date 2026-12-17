@@ -16,7 +16,7 @@
   },
   "bb": {
     "name": "Orchestrate",
-    "description": "Orchestrate agent work with roles, stages, Kanvas board, pele.run plan comments/approval and verified goals.",
+    "description": "Run multi-stage agent workflows with roles, a Kanvas board, commented plan approval (Mermaid rendered by pele.run) and verified goals.",
     "branding": {
       "icon": "Workflow"
     },

@@ -2,11 +2,13 @@
 
 Orchestrate multi-stage work in BB with configurable roles, stage bindings, human-reviewed plans, a Kanvas board and a goal runner that proves every card with real checks before moving on.
 
+It integrates [Kanvas](https://github.com/XMihura/Kanvas) for the board and card workflow and [pele.run](https://pele.run) for local Mermaid rendering.
+
 ## Capabilities
 
 - **Roles and stage bindings** — reusable role profiles (provider, model, reasoning, instructions) bound to `shape`, `plan`, `interface`, `plan-review`, `worker`, `review` and `verify` (or custom stages); an `inherit` role follows the orchestrating thread's model tuple.
 - **End-to-end delivery workflow** — one plugin skill, `/orchestrate`, covers direct plugin work and the full delivery loop: topology choice (direct / lite / full), shape, plan, one human question round, interface direction, plan review, delegated workers, fresh review and evidence-based verification.
-- **Plan review with comments and approval** — an in-thread form with Markdown and Mermaid via `pele.run`; select text for contextual annotations or leave a general comment, then **Approve plan**, **Request changes** or **Cancel**. Maximize the dialog; any verdict closes it and returns the result to the agent.
+- **Plan review with comments and approval** — an in-thread form with Markdown and Mermaid rendered locally by [pele.run](https://pele.run); select text for contextual annotations or leave a general comment, then **Approve plan**, **Request changes** or **Cancel**. Maximize the dialog; any verdict closes it and returns the result to the agent.
 - **Goal mode with verified runner** — one objective becomes a planner-produced, human-approved plan and Kanvas cards that run in dependency order; each card is verified by shell checks on the project host, regressions are rechecked, protected files are guarded, failures retry once and block honestly, and independent cards continue. Pause, resume, retry blocked, stop and dismiss from the Goal bar.
 - **Kanvas board** — view the project's `kanvas.json`, create a board when missing, see ready cards and **Run card** with one click; Goal cards and notes are written back in Kanvas's canonical format.
 - **Watchdog** — passively resumes watched threads that stop silently, stops tracking at the cap and notifies the parent.
@@ -16,7 +18,7 @@ Orchestrate multi-stage work in BB with configurable roles, stage bindings, huma
 ## Integrations
 
 - **Kanvas** — board format, CLI scripts and skill vendored from [XMihura/Kanvas](https://github.com/XMihura/Kanvas); Goal cards materialize into the same `kanvas.json` and card workers use `kanvas.py`. Kanvas's own CLI/HTML remain compatible.
-- **pele.run** — Mermaid diagrams in plan review and goal plan dialogs render locally through the `pele` renderer (flowchart, sequence, class, state, ER, Gantt, pie, journey, mindmap, timeline, quadrant, XY, git and kanban diagrams), with no external rendering service.
+- **[pele.run](https://pele.run)** — Mermaid diagrams in plan review and goal plan dialogs render locally through the [`pele`](https://github.com/obsidianmd/pele) renderer (flowchart, sequence, class, state, ER, Gantt, pie, journey, mindmap, timeline, quadrant, XY, git and kanban diagrams), with themeable SVG and no external rendering service.
 - **BB platform** — provider/model picker for roles, BB Workflows runs for read-only planning/interface/review agents in the bundled skill, host-aware file routes for Kanvas, and host terminal API for goal verification.
 
 ## Install
@@ -52,9 +54,55 @@ bb orchestrate goal-status
 bb orchestrate goal-approve
 ```
 
-## How orchestration works
+## How a workflow runs
 
-Roles are reusable profiles, not steps. Stage bindings choose which role runs at each stop:
+Work enters the plugin two ways, sharing the same roles, stage bindings and Kanvas board:
+
+- **Thread-owned delivery (`/orchestrate`)** — the thread running the bundled skill owns the task. Preflight picks a topology: **direct** (implement and check in the thread), **lite** (one read-only shape + plan workflow, deterministic plan lint, one worker, batched review) or **full** (shape → plan with an independent critic → one human question round → optional interface proposals and pick → plan-review gate → one worker per task → fresh review → verify and close). Read-only planning, interface, plan-review and review agents run as BB Workflows at the resolved stage tuple; workers are spawned BB threads at the `worker` stage. The orchestrator thread owns the human decisions and final evidence verification, and does not edit project files.
+- **Goal mode (verified runner)** — one objective is decomposed by a `plan`-stage planner into Kanvas cards and checks. You comment on or approve the plan in the plan dialog; approval materializes the cards, snapshots protected files and starts the verified runner. Ready cards run one at a time in worker threads. After each worker, the runner checks protected files, the card's `doneWhen` and every already-green card's `doneWhen`, retries the same worker once on failure, blocks after a second failure while independent cards continue, and runs final checks when all cards are green. Pause, resume, retry blocked, stop and dismiss are available from the Goal bar and CLI.
+
+```mermaid
+flowchart TB
+  subgraph delivery ["Thread-owned delivery (/orchestrate)"]
+    Task([Task request]) --> Topology{"Preflight topology"}
+    Topology -->|direct| Direct(["Implement and check in this thread"])
+    Topology -->|lite| LitePlan["Read-only shape + plan workflow"] --> Lint["Deterministic plan lint"] --> Worker
+    Topology -->|full| Shape["Shape workflow"] --> Plan["Plan + independent critic workflow"] --> Ask["One human question round"]
+    Ask --> Iface{"New interface direction?"}
+    Iface -->|no| Gate
+    Iface -->|yes| Pick["Interface options / human pick"] --> Gate
+    Gate["Plan review gate<br/>lint always; fresh reviewer when risky"] -->|approved| Worker["Worker thread per task"]
+    Gate -->|blocked| Fix["Fix or re-plan once"] --> Gate
+    Worker --> Review["Fresh review workflows in worker<br/>correctness / standards / UI"]
+    Review -->|findings| Worker
+    Review -->|clean| Close(["Orchestrator verifies evidence<br/>and closes"])
+  end
+
+  subgraph goal ["Goal mode (verified runner)"]
+    Objective([Goal objective]) --> Planner["Plan-stage planner"]
+    Planner --> GoalPlan["Goal plan dialog<br/>Mermaid rendered by pele.run<br/>comments / request changes / approve"]
+    GoalPlan -->|request changes| Planner
+    GoalPlan -->|approve and run| Cards["Materialize Kanvas cards<br/>snapshot protected files"]
+    Cards --> Scheduler{"Runner picks next card"}
+    Scheduler -->|ready card| CardWorker["Worker thread for one card"]
+    Scheduler -->|no ready card, blocked card remains| GoalBlocked([Goal blocked])
+    Scheduler -->|no ready card, all cards green| Final{"Final checks<br/>goal doneWhen + verifyDone pass?"}
+    CardWorker --> Checks{"Protected files intact?<br/>doneWhen + regression checks pass?"}
+    Checks -->|fail once: retry same worker| CardWorker
+    Checks -->|fail twice: block card| Blocked["Block card<br/>independent cards continue"]
+    Blocked --> Scheduler
+    Checks -->|pass| Green["Card green"] --> Scheduler
+    Final -->|yes| Complete([Goal complete])
+    Final -->|no| GoalBlocked
+    GoalBlocked -->|retry blocked| Scheduler
+  end
+```
+
+The interactive **plan review form** (`orchestrate_plan_review`, `bb orchestrate plan-review`) renders Markdown with Mermaid through [pele.run](https://pele.run) and returns a human verdict of approved, changes requested with comments/annotations, or cancelled; the Goal plan dialog uses the same renderer. The delivery workflow's own plan gate is separate: deterministic `plan-lint.sh` always runs, and a fresh read-only plan-review workflow runs when the change is risky, large or interface-changing.
+
+The Kanvas tab can also start a ready card directly with **Run card**; it spawns a `worker`-stage thread with the Kanvas card brief, outside the Goal runner's deterministic verification loop.
+
+Roles are reusable profiles, not steps. Stage bindings choose which role runs at each stage:
 
 | Stage | Purpose |
 |---|---|
@@ -84,13 +132,13 @@ Goal mode is the fastest path from a one-line objective to verified work:
 
 ## Plan review
 
-`orchestrate_plan_review({plan, title?})` opens a pending form in the thread composer. The human reads Markdown with Mermaid diagrams rendered locally by `pele.run`, selects text to add contextual annotations or leaves a general comment, can maximize the form and restore it with `Esc`, then chooses **Approve plan**, **Request changes** (requires at least one annotation or a general comment) or **Cancel**. Any verdict closes the overlay and returns the result to the agent so work does not start without approval. The Goal plan dialog uses the same renderer: commenting sends the plan back to a fresh planner, while approving materializes the cards and starts the runner. `bb orchestrate plan-review --plan <markdown>` exercises the same form from the CLI.
+`orchestrate_plan_review({plan, title?})` opens a pending form in the thread composer. The human reads Markdown with Mermaid diagrams rendered locally by [pele.run](https://pele.run), selects text to add contextual annotations or leaves a general comment, can maximize the form and restore it with `Esc`, then chooses **Approve plan**, **Request changes** (requires at least one annotation or a general comment) or **Cancel**. Any verdict closes the overlay and returns the result to the agent so work does not start without approval. The Goal plan dialog uses the same renderer: commenting sends the plan back to a fresh planner, while approving materializes the cards and starts the runner. `bb orchestrate plan-review --plan <markdown>` exercises the same form from the CLI.
 
 ## Kanvas board
 
 The **Kanvas** tab serves the selected project's `kanvas.json` (or the folder set in `kanvasBoardPath`) through host-aware BB file routes. It long-polls a watcher that reports board changes instead of re-reading every second. The toolbar lists ready `todo` cards (unmet dependencies excluded); **Run card** spawns a `worker`-stage thread for that card and records its `kanvasCardId`.
 
-When the project has no board, **Create Kanvas board** writes the standard template and installs `.agents/skills/kanvas/{kanvas.py,kanvas.html,SKILL.md}` plus `.claude/skills/kanvas/SKILL.md`; it creates `AGENTS.md` only when missing and never overwrites existing files. Commit `kanvas.json` and `.agents/` as Kanvas recommends.
+When the project has no board, **Create Kanvas board** writes the standard template and installs `.agents/skills/kanvas/{kanvas.py,kanvas.html,SKILL.md}` plus `.claude/skills/kanvas/SKILL.md`; it creates `AGENTS.md` only when missing and never overwrites existing files. Commit `kanvas.json` and `.agents/` as [Kanvas](https://github.com/XMihura/Kanvas) recommends.
 
 ## Watchdog
 
