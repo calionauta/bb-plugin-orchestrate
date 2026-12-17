@@ -12,6 +12,10 @@ import { PhaseRing } from "@/components/ui/phase-ring";
 import { TooltipContent, TooltipProvider, TooltipRoot, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
+function seconds(ms: number): string {
+  return `${Math.round(ms / 10) / 100} s`;
+}
+
 export function OrchestrateDetectorToggle() {
   const composer = useComposer();
   const { config } = useDecisionConfig();
@@ -19,20 +23,47 @@ export function OrchestrateDetectorToggle() {
   const phase = useComposerDetectorPhase(composer.key);
   const available = detectorActive(config);
   const enabled = available && !muted;
-  const tooltip =
+  const debounceMs = config?.debounceMs ?? 3000;
+
+  const title = `Orchestrate detector — ${
     config === null
-      ? "Orchestrate detector is loading its settings…"
+      ? "loading"
       : !config.configured
-        ? "Orchestrate detector isn't set up yet — add the Decision API key in Settings → Orchestrate → Decision model"
+        ? "not set up"
         : !config.detectorEnabled
-          ? "Orchestrate detector is off in Settings → Orchestrate → Decision model"
-          : phase?.kind === "requesting"
-            ? "Asking the Orchestrate decision model…"
-            : phase?.kind === "waiting"
-              ? "Orchestrate detector will ask the decision model when the ring is full"
-              : enabled
-                ? "Orchestrate detector is on: checks /orchestrate prompts and suggests Orchestrate on other drafts"
-                : "Orchestrate detector is off for this composer: click to turn it back on";
+          ? "off in settings"
+          : muted
+            ? "muted for this composer"
+            : "on"
+  }`;
+  const description =
+    config === null
+      ? "Loading its settings…"
+      : !config.configured
+        ? "Add the Decision API key in Settings → Orchestrate → Decision model."
+        : !config.detectorEnabled
+          ? "Turn it on in Settings → Orchestrate → Decision model."
+          : muted
+            ? "Click to turn the detector back on for this composer."
+            : "Checks /orchestrate prompts and suggests Orchestrate on other drafts. Click to mute for this composer.";
+
+  let status: string | null = null;
+  if (enabled && phase !== null) {
+    if (phase.kind === "requesting") {
+      status =
+        phase.mode === "gate"
+          ? "Asking the Orchestrate decision model… The ring spins while the answer is pending; sending stays disabled unless you use Send without checking."
+          : "Asking the Orchestrate decision model about this draft… The ring spins while the answer is pending; sending is not blocked.";
+    } else if (phase.mode === "gate") {
+      status = `Waiting for a typing pause — the ring fills over ${seconds(phase.durationMs)} until the check starts. Sending stays disabled until it finishes.`;
+    } else if (phase.durationMs > debounceMs) {
+      status = `Suggestion throttle cooldown — the ring fills over ${seconds(phase.durationMs)} until the next advisory check can start.`;
+    } else {
+      status = `Waiting for a typing pause — the ring fills over ${seconds(phase.durationMs)} until the advisory check starts.`;
+    }
+  }
+  const label = status === null ? `${title}. ${description}` : `${title}. ${description} Now: ${status}`;
+
   return (
     <TooltipProvider delayDuration={200}>
       <TooltipRoot>
@@ -42,7 +73,7 @@ export function OrchestrateDetectorToggle() {
               type="button"
               variant="ghost"
               size="icon"
-              aria-label={tooltip}
+              aria-label={label}
               aria-pressed={enabled}
               aria-busy={enabled && phase !== null}
               disabled={!available}
@@ -61,7 +92,20 @@ export function OrchestrateDetectorToggle() {
             </Button>
           </span>
         </TooltipTrigger>
-        <TooltipContent side="top">{tooltip}</TooltipContent>
+        <TooltipContent side="top" className="max-w-[19rem] p-2.5">
+          <div className="space-y-1.5">
+            <div>
+              <div className="font-medium text-foreground">{title}</div>
+              <div className="mt-0.5 text-muted-foreground">{description}</div>
+            </div>
+            {status === null ? null : (
+              <div className="space-y-0.5 border-t border-border pt-1.5">
+                <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Now</div>
+                <div className="text-foreground/90">{status}</div>
+              </div>
+            )}
+          </div>
+        </TooltipContent>
       </TooltipRoot>
     </TooltipProvider>
   );

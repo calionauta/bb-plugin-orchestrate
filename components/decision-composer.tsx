@@ -508,7 +508,7 @@ export function OrchestrateDecisionBanner() {
             tone="warning"
             icon={<Icon name="CircleQuestion" className="size-4" />}
             title="You asked for Orchestrate, but this looks direct"
-            subtitle={`${percent(decision.confidence)}% confident Orchestrate may be more than this needs`}
+            subtitle={`${percent(decision.confidence)} confident Orchestrate may be more than this needs`}
           >
             <p className="text-xs text-muted-foreground">
               Sending is disabled until you choose. The decision model is advisory: run Orchestrate,
@@ -550,7 +550,7 @@ export function OrchestrateDecisionBanner() {
             tone="neutral"
             icon={<Icon name="CircleQuestion" className="size-4" />}
             title="Not sure this needs Orchestrate"
-            subtitle={`${percent(decision.confidence)}% likely direct — below the ask threshold; your prompt is sent as-is`}
+            subtitle={`${percent(decision.confidence)} likely direct — below the ask threshold; your prompt is sent as-is`}
           />
         );
       } else {
@@ -559,7 +559,7 @@ export function OrchestrateDecisionBanner() {
             tone="success"
             icon={<Icon name="CircleCheck" className="size-4" />}
             title="Orchestrate looks appropriate"
-            subtitle={`${percent(decision.confidence)}% confidence · ${decision.latencyMs} ms`}
+            subtitle={`${percent(decision.confidence)} confidence · ${decision.latencyMs} ms`}
           />
         );
       }
@@ -580,7 +580,7 @@ export function OrchestrateDecisionBanner() {
         tone="warning"
         icon={<Icon name="Workflow" className="size-4" />}
         title="This looks like a good fit for Orchestrate"
-        subtitle={`${percent(suggestionDecision.confidence)}% confidence · advisory`}
+        subtitle={`${percent(suggestionDecision.confidence)} confidence · advisory`}
       >
         <p className="text-xs text-muted-foreground">
           The decision model suggests the orchestrated workflow for this request. You can add the

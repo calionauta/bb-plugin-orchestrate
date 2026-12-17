@@ -25,12 +25,12 @@ export const DECISION_OPTIONS: Record<DecisionKind, readonly DecisionOption[]> =
     {
       label: "orchestrate",
       description:
-        "Non-trivial multi-step work: several files, modules or layers; architecture or interface decisions; migrations, auth/security, money or public contracts; unclear scope; or work that needs planning, delegation, independent review or verification.",
+        "Clearly multi-stage work: several files, modules or layers; architecture or interface decisions; migrations, auth/security, money or public contracts; genuinely unclear scope; or work that needs planning, delegation, independent review or verification. Not routine questions, reviews, inspections, status checks or simple one-file changes.",
     },
     {
       label: "direct",
       description:
-        "A simple, clear, reversible change in one file, function, config or docs; existing checks cover it; no architectural, interface, security or multi-module decision.",
+        "Ordinary single-thread work: questions, explanations, reviews, inspections, status checks, small fixes, single-file changes, config/docs edits; the default for simple, clear, reversible requests.",
     },
   ],
   preflight: [
@@ -95,7 +95,7 @@ export const DECISION_OPTIONS: Record<DecisionKind, readonly DecisionOption[]> =
 
 const KIND_INSTRUCTIONS: Record<DecisionKind, string> = {
   invocation:
-    "Decide whether this request warrants the Orchestrate multi-stage delivery workflow or can be implemented directly in one thread. Judge scope, risk, number of files/modules, ambiguity, interface or architecture decisions, and whether planning, review, delegation or verification are needed. When uncertain, choose orchestrate.",
+    "Decide whether this request clearly warrants the Orchestrate multi-stage delivery workflow or is ordinary single-thread work. Choose orchestrate only when the request needs multiple coordinated stages (planning, delegated workers, independent review or verification), spans several files/modules/layers, involves architecture or interface decisions, or is risky or ambiguous. Choose direct for simple or routine asks such as questions, explanations, reviews, inspections, status checks, small fixes, and single-file or config/docs edits. When uncertain, choose direct.",
   preflight:
     "Choose the delivery topology for this task: direct, lite or full orchestrate. Use the observed signals in the state; do not invent repository facts. Any hard trigger, more than two tasks/modules/layers, a new interface direction, genuine scope or architecture ambiguity, or uncertainty requires full. When uncertain, choose full.",
   "plan-review":
