@@ -5,7 +5,10 @@
   "keywords": [
     "bb-plugin",
     "orchestration",
-    "workflow"
+    "workflow",
+    "kanban",
+    "plan-review",
+    "agent-workflow"
   ],
   "engines": {
     "bb": ">=0.52",
@@ -13,14 +16,16 @@
   },
   "bb": {
     "name": "Orchestrate",
-    "description": "Roles, stage bindings, a passive silent-turn watchdog, plan review form and Kanvas board for orchestrated BB work.",
+    "description": "Run a multi-stage agent workflow with reviewed plans, Kanban cards and verified goals that end only when checks pass.",
     "branding": {
       "icon": "Workflow"
     },
     "server": "./server.ts",
     "app": "./app.tsx"
   },
-  "bbMarketplace": {},
+  "bbMarketplace": {
+    "category": "tasks-and-workflows"
+  },
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.4.2",
     "@radix-ui/react-tabs": "^1.2.5",
