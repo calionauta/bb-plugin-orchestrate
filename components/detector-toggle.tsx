@@ -29,7 +29,7 @@ export function OrchestrateDetectorToggle() {
           : phase?.kind === "requesting"
             ? "Asking the Orchestrate decision model…"
             : phase?.kind === "waiting"
-              ? "Orchestrate detector will ask the decision model when the ring runs out"
+              ? "Orchestrate detector will ask the decision model when the ring is full"
               : enabled
                 ? "Orchestrate detector is on: checks /orchestrate prompts and suggests Orchestrate on other drafts"
                 : "Orchestrate detector is off for this composer: click to turn it back on";
