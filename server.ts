@@ -34,6 +34,12 @@ import {
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
 import { decisionErrorCopy, type DecisionError, type DecisionErrorKind } from "./lib/decision-copy.ts";
 import {
+  ANCHOR_CONTEXT_MAX,
+  ANCHOR_MAX_NOTE_LENGTH,
+  ANCHOR_MAX_QUOTE_LENGTH,
+  ANNOTATION_SERVER_LIMIT,
+} from "./lib/plan-anchor.ts";
+import {
   DECISION_KINDS,
   DECISION_OPTIONS,
   decisionErrorSchema,
@@ -499,14 +505,18 @@ export const rpcContract = defineRpcContract({
 
 // ---- plan review ---------------------------------------------------------
 const annotationSchema = z.object({
-  quote: z.string().trim().min(1).max(1000),
-  note: z.string().trim().min(1).max(1000),
+  quote: z.string().trim().min(1).max(ANCHOR_MAX_QUOTE_LENGTH),
+  note: z.string().trim().min(1).max(ANCHOR_MAX_NOTE_LENGTH),
+  // Optional additive locator; zod strips undeclared keys, so declare each bound.
+  occurrence: z.number().int().min(0).optional(),
+  prefix: z.string().max(ANCHOR_CONTEXT_MAX).optional(),
+  suffix: z.string().max(ANCHOR_CONTEXT_MAX).optional(),
 });
 
 const reviewSchema = z
   .object({
     verdict: z.enum(["approved", "changes_requested"]),
-    annotations: z.array(annotationSchema).max(30).default([]),
+    annotations: z.array(annotationSchema).max(ANNOTATION_SERVER_LIMIT).default([]),
     comment: z.string().trim().max(4000).optional(),
   })
   .superRefine((value, ctx) => {
@@ -1099,7 +1109,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   const formatAnnotations = (annotations: PlanReview["annotations"]): string =>
     annotations
-      .map((annotation, index) => `${index + 1}. "${annotation.quote}" -> ${annotation.note}`)
+      .map((annotation, index) => {
+        const location: string[] = [];
+        if (annotation.occurrence !== undefined) location.push(`occurrence ${annotation.occurrence}`);
+        if (annotation.prefix !== undefined) location.push(`prefix "${annotation.prefix}"`);
+        if (annotation.suffix !== undefined) location.push(`suffix "${annotation.suffix}"`);
+        const where = location.length === 0 ? "" : ` [${location.join(", ")}]`;
+        return `${index + 1}. "${annotation.quote}"${where} -> ${annotation.note}`;
+      })
       .join("\n");
 
   // ---- Kanvas board -------------------------------------------------------

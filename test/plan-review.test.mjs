@@ -78,3 +78,73 @@ test("orchestrate_plan_review rejects an empty plan before asking the human", as
   assert.equal(harness.inspection.pendingInteractions.length, 0);
   await harness.lifecycle.dispose();
 });
+
+test("orchestrate_plan_review keeps legacy {quote, note} annotations readable", async () => {
+  const harness = await boot();
+  const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan\n\n- Do X" });
+  const pending = await pendingForm(harness);
+  harness.behavior.submitInteraction(pending.id, {
+    verdict: "changes_requested",
+    annotations: [{ quote: "Do X", note: "Do Y instead" }],
+  });
+  const text = resultText(await call);
+  assert.match(text, /1\. "Do X" -> Do Y instead/);
+  assert.doesNotMatch(text, /\[/);
+  await harness.lifecycle.dispose();
+});
+
+test("orchestrate_plan_review preserves an optional locator and forwards it to the planner", async () => {
+  const harness = await boot();
+  const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan\n\nFirst. Repeat this. Other." });
+  const pending = await pendingForm(harness);
+  harness.behavior.submitInteraction(pending.id, {
+    verdict: "changes_requested",
+    annotations: [
+      { quote: "Repeat this.", note: "Clarify", occurrence: 1, prefix: "First. ", suffix: " Other." },
+    ],
+  });
+  const text = resultText(await call);
+  assert.match(text, /"Repeat this\." \[occurrence 1, prefix "First\. ", suffix " Other\."\] -> Clarify/);
+  await harness.lifecycle.dispose();
+});
+
+test("orchestrate_plan_review rejects out-of-bounds locator fields", async () => {
+  const invalidLocators = [
+    { occurrence: -1 },
+    { occurrence: 0.5 },
+    { prefix: "A".repeat(61) },
+    { suffix: "B".repeat(61) },
+  ];
+  for (const locator of invalidLocators) {
+    const harness = await boot();
+    const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan" });
+    const pending = await pendingForm(harness);
+    harness.behavior.submitInteraction(pending.id, {
+      verdict: "changes_requested",
+      annotations: [{ quote: "Do X", note: "Fix it", ...locator }],
+    });
+    await assert.rejects(call, /outside the contract/i);
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("orchestrate_plan_review distinguishes equal quotes by their locators", async () => {
+  const harness = await boot();
+  const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan" });
+  const pending = await pendingForm(harness);
+  harness.behavior.submitInteraction(pending.id, {
+    verdict: "changes_requested",
+    annotations: [
+      { quote: "Repeat this.", note: "First fix", occurrence: 0, prefix: "Alpha. ", suffix: " Between." },
+      { quote: "Repeat this.", note: "Second fix", occurrence: 1, prefix: "Beta. ", suffix: " End." },
+    ],
+  });
+  const text = resultText(await call);
+  assert.match(text, /"Repeat this\." \[occurrence 0, prefix "Alpha\. ", suffix " Between\."\] -> First fix/);
+  assert.match(text, /"Repeat this\." \[occurrence 1, prefix "Beta\. ", suffix " End\."\] -> Second fix/);
+  assert.notEqual(
+    text.split("\n").find((line) => line.includes("First fix")),
+    text.split("\n").find((line) => line.includes("Second fix")),
+  );
+  await harness.lifecycle.dispose();
+});
