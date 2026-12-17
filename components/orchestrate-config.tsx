@@ -49,12 +49,14 @@ function Field({
   children: React.ReactNode;
 }) {
   return (
-    <label className="block space-y-1.5">
-      <span className="text-sm font-medium text-foreground">{label}</span>
-      {description === undefined ? null : (
-        <span className="block text-xs leading-relaxed text-muted-foreground">{description}</span>
-      )}
-      {children}
+    <label className="flex h-full min-w-0 flex-col gap-1.5">
+      <span className="block space-y-1">
+        <span className="block text-sm font-medium text-foreground">{label}</span>
+        {description === undefined ? null : (
+          <span className="block text-xs leading-relaxed text-muted-foreground">{description}</span>
+        )}
+      </span>
+      <span className="mt-auto block">{children}</span>
     </label>
   );
 }
@@ -279,13 +281,13 @@ export function OrchestrateConfig() {
         </TabsList>
 
         <TabsContent value="general" className="space-y-4">
+          <Toggle
+            label="Watchdog enabled"
+            description="Resume a watched thread whose turn ended with no assistant output (thinking-only stop)."
+            checked={draft.watchdogEnabled}
+            onCheckedChange={(checked) => update("watchdogEnabled", checked)}
+          />
           <div className="grid gap-3 md:grid-cols-2">
-            <Toggle
-              label="Watchdog enabled"
-              description="Resume a watched thread whose turn ended with no assistant output (thinking-only stop)."
-              checked={draft.watchdogEnabled}
-              onCheckedChange={(checked) => update("watchdogEnabled", checked)}
-            />
             <Field
               label="Max resume attempts per thread"
               description="How many times the watchdog nudges the same thread before giving up."
@@ -298,17 +300,17 @@ export function OrchestrateConfig() {
                 onChange={(event) => update("maxResumeAttempts", Number(event.target.value))}
               />
             </Field>
+            <Field
+              label="Kanvas board folder override"
+              description="Optional folder holding kanvas.json. Leave empty to use the selected project's default source folder."
+            >
+              <Input
+                value={draft.kanvasBoardPath}
+                placeholder="/path/to/folder"
+                onChange={(event) => update("kanvasBoardPath", event.target.value)}
+              />
+            </Field>
           </div>
-          <Field
-            label="Kanvas board folder override"
-            description="Optional folder holding kanvas.json. Leave empty to use the selected project's default source folder."
-          >
-            <Input
-              value={draft.kanvasBoardPath}
-              placeholder="/path/to/folder"
-              onChange={(event) => update("kanvasBoardPath", event.target.value)}
-            />
-          </Field>
         </TabsContent>
 
         <TabsContent value="decision" className="space-y-4">
@@ -345,7 +347,7 @@ export function OrchestrateConfig() {
                 : "Optional: without a key all decision checks stay off and Orchestrate works normally."
             }
           >
-            <div className="flex flex-wrap items-center gap-2">
+            <span className="flex flex-wrap items-center gap-2">
               <Input
                 type="password"
                 className="min-w-48 flex-1"
@@ -362,6 +364,7 @@ export function OrchestrateConfig() {
                   type="button"
                   size="sm"
                   variant="outline"
+                  className="h-9 max-md:pointer-coarse:h-10"
                   disabled={busy !== null}
                   onClick={() =>
                     setConfirm({
@@ -382,9 +385,9 @@ export function OrchestrateConfig() {
                   Clear key
                 </Button>
               ) : null}
-            </div>
+            </span>
           </Field>
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid gap-3 md:grid-cols-3">
             <Field label="Confidence threshold" description="0 to 1; a decision at or above this confidence is treated as confident.">
               <Input
                 type="number"
@@ -395,7 +398,7 @@ export function OrchestrateConfig() {
                 onChange={(event) => update("decisionThreshold", Number(event.target.value))}
               />
             </Field>
-            <Field label="Debounce (ms)" description="Wait before checking the composer prompt; 150–5000 ms.">
+            <Field label="Debounce (ms)" description="Pause after you stop typing before checking the composer prompt; 150–5000 ms.">
               <Input
                 type="number"
                 min={150}
@@ -404,27 +407,21 @@ export function OrchestrateConfig() {
                 onChange={(event) => update("decisionDebounceMs", Number(event.target.value))}
               />
             </Field>
+            <Field label="Suggestion throttle (ms)" description="Minimum time between suggested Orchestrate prompts; 3000–120000 ms.">
+              <Input
+                type="number"
+                min={3000}
+                max={120000}
+                value={draft.decisionSuggestionThrottleMs}
+                onChange={(event) => update("decisionSuggestionThrottleMs", Number(event.target.value))}
+              />
+            </Field>
           </div>
-          <Field label="Suggestion throttle (ms)" description="Minimum time between unprompted suggestions; 3000–120000 ms.">
-            <Input
-              type="number"
-              min={3000}
-              max={120000}
-              value={draft.decisionSuggestionThrottleMs}
-              onChange={(event) => update("decisionSuggestionThrottleMs", Number(event.target.value))}
-            />
-          </Field>
           <Toggle
-            label="Check /orchestrate prompts in the composer"
-            description="When configured, check /orchestrate or explicit orchestrate prompts and ask before sending if the model confidently says a direct change is enough. Your choice always wins."
-            checked={draft.decisionGateEnabled}
-            onCheckedChange={(checked) => update("decisionGateEnabled", checked)}
-          />
-          <Toggle
-            label="Suggest Orchestrate without a mention"
-            description="Optionally recommend Orchestrate when a prompt does not name it. Advisory only; the model never blocks sending."
-            checked={draft.decisionSuggestEnabled}
-            onCheckedChange={(checked) => update("decisionSuggestEnabled", checked)}
+            label="Enable Orchestrate detector in the composer"
+            description="Checks explicit /orchestrate prompts before sending and suggests Orchestrate when another draft looks like a good fit. Checks run after you stop typing; suggestions are advisory and never block sending."
+            checked={draft.decisionDetectorEnabled}
+            onCheckedChange={(checked) => update("decisionDetectorEnabled", checked)}
           />
           <Field
             label="Extra decision instructions"
@@ -438,8 +435,8 @@ export function OrchestrateConfig() {
           </Field>
         </TabsContent>
 
-        <TabsContent value="prompts">
-          <p className="mb-3 text-xs text-muted-foreground">
+        <TabsContent value="prompts" className="space-y-3">
+          <p className="text-xs leading-relaxed text-muted-foreground">
             Runtime prompts used by goal workers, workflows and reviews. Reset a prompt to its default,
             then Save changes to apply edits across all tabs.
           </p>

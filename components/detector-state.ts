@@ -29,3 +29,52 @@ export function setComposerDetectorMuted(key: string, next: boolean): void {
   else mutedKeys.delete(key);
   emit();
 }
+
+export type DetectorMode = "gate" | "suggest";
+
+export type DetectorPhase = {
+  kind: "waiting" | "requesting";
+  mode: DetectorMode;
+  startedAt: number;
+  durationMs: number;
+  token: number;
+};
+
+const phases = new Map<string, DetectorPhase>();
+
+export function useComposerDetectorPhase(key: string): DetectorPhase | null {
+  return useSyncExternalStore(
+    subscribe,
+    () => phases.get(key) ?? null,
+    () => null,
+  );
+}
+
+export function setComposerDetectorPhase(key: string, next: DetectorPhase | null): void {
+  const current = phases.get(key) ?? null;
+  if (next === null) {
+    if (current === null) return;
+    phases.delete(key);
+  } else {
+    if (
+      current !== null &&
+      current.kind === next.kind &&
+      current.mode === next.mode &&
+      current.startedAt === next.startedAt &&
+      current.durationMs === next.durationMs &&
+      current.token === next.token
+    ) {
+      return;
+    }
+    phases.set(key, next);
+  }
+  emit();
+}
+
+export function clearComposerDetectorPhase(key: string, token?: number): void {
+  const current = phases.get(key);
+  if (current === undefined) return;
+  if (token !== undefined && current.token !== token) return;
+  phases.delete(key);
+  emit();
+}

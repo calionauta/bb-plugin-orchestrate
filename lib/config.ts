@@ -164,8 +164,7 @@ export interface OrchestrateConfig {
   decisionBaseUrl: string;
   decisionModel: string;
   decisionThreshold: number;
-  decisionGateEnabled: boolean;
-  decisionSuggestEnabled: boolean;
+  decisionDetectorEnabled: boolean;
   decisionDebounceMs: number;
   decisionSuggestionThrottleMs: number;
   decisionInstructions: string;
@@ -200,10 +199,9 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   decisionBaseUrl: "https://api.typesafe.ai/v1",
   decisionModel: "jev-latest",
   decisionThreshold: 0.7,
-  decisionGateEnabled: true,
-  decisionSuggestEnabled: false,
-  decisionDebounceMs: 300,
-  decisionSuggestionThrottleMs: 5000,
+  decisionDetectorEnabled: true,
+  decisionDebounceMs: 3000,
+  decisionSuggestionThrottleMs: 15000,
   decisionInstructions: "",
 };
 

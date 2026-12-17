@@ -25,7 +25,7 @@ async function boot(settings = {}) {
     decisionModel: "test-model",
     decisionApiKey: "",
     decisionThreshold: 0.7,
-    decisionGateEnabled: true,
+    decisionDetectorEnabled: true,
     ...settings,
   };
   const { bb, harness } = createFakePluginHost({ pluginId: "orchestrate" });
@@ -168,10 +168,9 @@ test("without a key Orchestrate works normally and the decision tools explain se
       const config = await harness.behavior.callRpc("decision_config", null);
       assert.equal(config.configured, false);
       assert.equal(config.apiKeySet, false);
-      assert.equal(config.gateEnabled, true);
-      assert.equal(config.suggestEnabled, false);
-      assert.equal(config.debounceMs, 300);
-      assert.equal(config.throttleMs, 5000);
+      assert.equal(config.detectorEnabled, true);
+      assert.equal(config.debounceMs, 3000);
+      assert.equal(config.throttleMs, 15000);
       assert.equal(config.health.state, "unknown");
 
       const invocation = await harness.behavior.callRpc("decision_invocation", {
@@ -209,7 +208,6 @@ test("without a key Orchestrate works normally and the decision tools explain se
 test("configured decision model is called, health is tracked and the API key stays private", async () => {
   const harness = await boot({
     decisionApiKey: "secret-key",
-    decisionSuggestEnabled: true,
     decisionInstructions: "Prefer lite.",
   });
   await withFetch(
@@ -220,7 +218,7 @@ test("configured decision model is called, health is tracked and the API key sta
     async (calls) => {
       const config = await harness.behavior.callRpc("decision_config", null);
       assert.equal(config.configured, true);
-      assert.equal(config.suggestEnabled, true);
+      assert.equal(config.detectorEnabled, true);
       assert.equal(config.apiKeySet, true);
       assert.equal(config.baseUrl, "https://decision.test/v1");
       assert.ok(!JSON.stringify(config).includes("secret-key"));
@@ -386,10 +384,10 @@ test("decision failures map to clear kinds and keep the plugin usable", async ()
   await harness.lifecycle.dispose();
 });
 
-test("decision settings expose the gate toggle and reset/validation defaults", async () => {
-  const harness = await boot({ decisionApiKey: "secret-key", decisionGateEnabled: false });
+test("decision settings expose the detector toggle and reset/validation defaults", async () => {
+  const harness = await boot({ decisionApiKey: "secret-key", decisionDetectorEnabled: false });
   const config = await harness.behavior.callRpc("decision_config", null);
-  assert.equal(config.gateEnabled, false);
+  assert.equal(config.detectorEnabled, false);
   assert.equal(config.configured, true);
   await harness.lifecycle.dispose();
 });
@@ -421,10 +419,9 @@ test("suggestion throttle delays the next check and never beats the debounce min
   assert.equal(suggestionDelayMs({ now: 5900, lastStartedAt: 0, throttleMs: 5000, debounceMs: 300 }), 300);
 });
 
-test("detector active needs a configured model and at least one composer mode on", () => {
+test("detector active needs a configured model and the detector enabled", () => {
   assert.equal(detectorActive(null), false);
-  assert.equal(detectorActive({ configured: false, gateEnabled: true, suggestEnabled: true }), false);
-  assert.equal(detectorActive({ configured: true, gateEnabled: false, suggestEnabled: false }), false);
-  assert.equal(detectorActive({ configured: true, gateEnabled: true, suggestEnabled: false }), true);
-  assert.equal(detectorActive({ configured: true, gateEnabled: false, suggestEnabled: true }), true);
+  assert.equal(detectorActive({ configured: false, detectorEnabled: true }), false);
+  assert.equal(detectorActive({ configured: true, detectorEnabled: false }), false);
+  assert.equal(detectorActive({ configured: true, detectorEnabled: true }), true);
 });

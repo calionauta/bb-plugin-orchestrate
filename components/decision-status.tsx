@@ -144,21 +144,17 @@ export function DecisionStatus() {
       {loadError === null ? null : <DecisionErrorNote error={loadError} onRetry={load} />}
 
       {config === null ? null : (
-        <dl className="grid gap-x-6 gap-y-2 text-xs sm:grid-cols-2">
+        <dl className="grid gap-x-6 gap-y-1.5 text-xs sm:grid-cols-2">
           {[
             ["Endpoint", config.baseUrl || "not set"],
             ["Model", config.model || "not set"],
             ["API key", config.apiKeySet ? "set" : "not set"],
-            ["Composer check", config.gateEnabled ? "on" : "off"],
-            ["Suggest without mention", config.suggestEnabled ? "on" : "off"],
+            ["Composer detector", config.detectorEnabled ? "on" : "off"],
             ["Threshold", `${Math.round(config.threshold * 100)}%`],
           ].map(([label, value]) => (
-            <div
-              key={label}
-              className="flex items-center justify-between gap-3 border-b border-border/60 py-1.5 last:border-b-0"
-            >
-              <dt className="text-muted-foreground">{label}</dt>
-              <dd className="truncate font-mono text-[11px] text-foreground" title={value}>
+            <div key={label} className="flex items-baseline justify-between gap-3">
+              <dt className="shrink-0 text-muted-foreground">{label}</dt>
+              <dd className="min-w-0 truncate text-right font-mono text-[11px] text-foreground" title={value}>
                 {value}
               </dd>
             </div>

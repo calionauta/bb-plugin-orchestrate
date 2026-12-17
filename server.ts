@@ -279,8 +279,7 @@ const configViewSchema = z.object({
   decisionBaseUrl: z.string().max(2000),
   decisionModel: z.string().max(200),
   decisionThreshold: z.number().min(0).max(1),
-  decisionGateEnabled: z.boolean(),
-  decisionSuggestEnabled: z.boolean(),
+  decisionDetectorEnabled: z.boolean(),
   decisionDebounceMs: z.number().int().min(150).max(5000),
   decisionSuggestionThrottleMs: z.number().int().min(3000).max(120000),
   decisionInstructions: z.string().max(60000),
@@ -371,8 +370,7 @@ export const rpcContract = defineRpcContract({
       baseUrl: z.string(),
       model: z.string(),
       threshold: z.number(),
-      gateEnabled: z.boolean(),
-      suggestEnabled: z.boolean(),
+      detectorEnabled: z.boolean(),
       debounceMs: z.number(),
       throttleMs: z.number(),
       health: z.object({
@@ -819,8 +817,7 @@ export default async function plugin(bb: BbPluginApi) {
     model: string;
     apiKey: string;
     threshold: number;
-    gateEnabled: boolean;
-    suggestEnabled: boolean;
+    detectorEnabled: boolean;
     debounceMs: number;
     throttleMs: number;
     instructions: string;
@@ -853,10 +850,9 @@ export default async function plugin(bb: BbPluginApi) {
         const number = Number(values.decisionThreshold ?? 0.7);
         return Number.isFinite(number) ? Math.min(1, Math.max(0, number)) : 0.7;
       })(),
-      gateEnabled: values.decisionGateEnabled !== false,
-      suggestEnabled: values.decisionSuggestEnabled === true,
-      debounceMs: clampNumber(values.decisionDebounceMs, 300, 150, 5000),
-      throttleMs: clampNumber(values.decisionSuggestionThrottleMs, 5000, 3000, 120000),
+      detectorEnabled: values.decisionDetectorEnabled !== false,
+      debounceMs: clampNumber(values.decisionDebounceMs, 3000, 150, 5000),
+      throttleMs: clampNumber(values.decisionSuggestionThrottleMs, 15000, 3000, 120000),
       instructions: String(values.decisionInstructions ?? "").trim(),
     };
   }
@@ -1037,8 +1033,7 @@ export default async function plugin(bb: BbPluginApi) {
       baseUrl: config.baseUrl,
       model: config.model,
       threshold: config.threshold,
-      gateEnabled: config.gateEnabled,
-      suggestEnabled: config.suggestEnabled,
+      detectorEnabled: config.detectorEnabled,
       debounceMs: config.debounceMs,
       throttleMs: config.throttleMs,
       health: decisionHealthView(),

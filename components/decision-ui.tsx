@@ -18,8 +18,7 @@ export type DecisionConfigView = {
   baseUrl: string;
   model: string;
   threshold: number;
-  gateEnabled: boolean;
-  suggestEnabled: boolean;
+  detectorEnabled: boolean;
   debounceMs: number;
   throttleMs: number;
   health: DecisionHealthView;

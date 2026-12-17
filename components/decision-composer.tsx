@@ -11,7 +11,12 @@ import {
   suggestionDelayMs,
 } from "@/lib/decision-copy";
 import { useDecisionConfig, type DecisionResult } from "@/components/decision-ui";
-import { useComposerDetectorMuted } from "@/components/detector-state";
+import {
+  clearComposerDetectorPhase,
+  setComposerDetectorPhase,
+  useComposerDetectorMuted,
+  useComposerDetectorPhase,
+} from "@/components/detector-state";
 import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -103,15 +108,14 @@ export function OrchestrateDecisionBanner() {
   const trimmedStart = rawText.trimStart();
   const supported = composer.scope.kind === "new-thread" || composer.scope.kind === "thread";
   const muted = useComposerDetectorMuted(composer.key);
+  const phase = useComposerDetectorPhase(composer.key);
   const detectorOn = supported && detectorActive(config) && !muted;
-  const debounceMs = config?.debounceMs ?? 300;
-  const throttleMs = config?.throttleMs ?? 5000;
+  const debounceMs = config?.debounceMs ?? 3000;
+  const throttleMs = config?.throttleMs ?? 15000;
   const invocation = isOrchestrateInvocation(rawText);
-  const gateMode =
-    detectorOn && config?.gateEnabled === true && invocation && trimmed !== "";
+  const gateMode = detectorOn && invocation && trimmed !== "";
   const suggestionMode =
     detectorOn &&
-    config?.suggestEnabled === true &&
     Date.now() - suggestFailedAtRef.current > SUGGEST_FAILURE_COOLDOWN_MS &&
     trimmed !== "" &&
     !invocation &&
@@ -124,6 +128,13 @@ export function OrchestrateDecisionBanner() {
   const request = useCallback(
     (text: string, mode: "gate" | "suggest") => {
       const seq = ++seqRef.current;
+      setComposerDetectorPhase(composer.key, {
+        kind: "requesting",
+        mode,
+        startedAt: Date.now(),
+        durationMs: 0,
+        token: seq,
+      });
       if (mode === "suggest") {
         suggestInFlightRef.current = true;
         lastSuggestAtRef.current = Date.now();
@@ -149,13 +160,14 @@ export function OrchestrateDecisionBanner() {
           },
         )
         .finally(() => {
+          if (seqRef.current === seq) clearComposerDetectorPhase(composer.key, seq);
           if (mode === "suggest") {
             suggestInFlightRef.current = false;
             setSuggestTick((value) => value + 1);
           }
         });
     },
-    [rpc],
+    [composer.key, rpc],
   );
 
   // A cleared draft starts fresh; editing clears a stale send error too.
@@ -163,6 +175,7 @@ export function OrchestrateDecisionBanner() {
     setSubmitError(null);
     if (trimmed !== "") return;
     seqRef.current++;
+    clearComposerDetectorPhase(composer.key);
     setResult(null);
     setOverrideText(null);
     setApprovedText(null);
@@ -173,6 +186,7 @@ export function OrchestrateDecisionBanner() {
   useEffect(() => {
     if (detectorOn) return;
     seqRef.current++;
+    clearComposerDetectorPhase(composer.key);
     setResult(null);
     setOverrideText(null);
     setApprovedText(null);
@@ -184,9 +198,19 @@ export function OrchestrateDecisionBanner() {
     if (!gateMode || approvedInvocation) return;
     if (overrideText === trimmed || (result?.mode === "gate" && result.text === trimmed)) return;
     const text = trimmed;
+    setComposerDetectorPhase(composer.key, {
+      kind: "waiting",
+      mode: "gate",
+      startedAt: Date.now(),
+      durationMs: debounceMs,
+      token: 0,
+    });
     const timer = setTimeout(() => request(text, "gate"), debounceMs);
-    return () => clearTimeout(timer);
-  }, [gateMode, trimmed, approvedInvocation, overrideText, result?.mode, result?.text, request, debounceMs]);
+    return () => {
+      clearTimeout(timer);
+      clearComposerDetectorPhase(composer.key, 0);
+    };
+  }, [composer.key, gateMode, trimmed, approvedInvocation, overrideText, result?.mode, result?.text, request, debounceMs]);
 
   // Proactive suggestion: at most one request in flight; throttle starts, trailing the latest text.
   useEffect(() => {
@@ -199,9 +223,20 @@ export function OrchestrateDecisionBanner() {
       throttleMs,
       debounceMs,
     });
+    setComposerDetectorPhase(composer.key, {
+      kind: "waiting",
+      mode: "suggest",
+      startedAt: Date.now(),
+      durationMs: wait,
+      token: 0,
+    });
     const timer = setTimeout(() => request(text, "suggest"), wait);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      clearComposerDetectorPhase(composer.key, 0);
+    };
   }, [
+    composer.key,
     suggestionMode,
     trimmed,
     result?.mode,
@@ -228,6 +263,8 @@ export function OrchestrateDecisionBanner() {
     visibleGate.outcome.decision.choice === "direct" &&
     visibleGate.outcome.decision.confident;
   const holding = gateMode && !approvedInvocation && !submitting && (gatePending || needsConfirm);
+  const requestingGate = phase?.kind === "requesting" && phase.mode === "gate";
+  const requestingSuggestion = phase?.kind === "requesting" && phase.mode === "suggest";
   const suggestionDecision =
     suggestionMode &&
     visibleSuggestion?.outcome.status === "ok" &&
@@ -279,15 +316,29 @@ export function OrchestrateDecisionBanner() {
     const root = rootRef.current?.closest<HTMLElement>("[data-app-composer]") ?? null;
     const button = root?.querySelector<HTMLElement>(SUBMIT_SELECTOR) ?? null;
     if (button === null) return;
+    const previousTitle = button.title;
+    const previousCursor = button.style.cursor;
     if (holding) {
       button.setAttribute("aria-disabled", "true");
+      button.setAttribute("disabled", "");
       button.style.opacity = "0.45";
+      button.style.cursor = "not-allowed";
+      button.title = needsConfirm
+        ? "Sending waits for your choice in the Orchestrate banner"
+        : phase?.kind === "waiting"
+          ? "Waiting for a typing pause before the Orchestrate decision model is asked — send without checking from the banner to skip"
+          : "Waiting for the Orchestrate decision model's answer — send without checking from the banner to skip";
     }
     return () => {
       button.removeAttribute("aria-disabled");
+      button.removeAttribute("disabled");
       button.style.opacity = "";
+      button.style.cursor = previousCursor;
+      button.title = previousTitle;
     };
-  }, [holding]);
+  }, [holding, needsConfirm, phase?.kind]);
+
+  useEffect(() => () => clearComposerDetectorPhase(composer.key), [composer.key]);
 
   const submitWith = (prepare?: () => void) => {
     if (submitting) return;
@@ -316,6 +367,7 @@ export function OrchestrateDecisionBanner() {
 
   const skipCheck = () => {
     seqRef.current++;
+    clearComposerDetectorPhase(composer.key);
     setResult(null);
     submitWith(() => setOverrideText(trimmed));
   };
@@ -382,11 +434,22 @@ export function OrchestrateDecisionBanner() {
     } else if (visibleGate === null && overrideText === trimmed) {
       content = errorCard;
     } else if (visibleGate === null) {
+      const debounceSeconds = `${Math.round(debounceMs / 100) / 10} s`;
       content = (
         <BannerCard
-          icon={<ActivityMotion motion="spin" icon="Spinner" iconClassName="size-4" />}
-          title="Checking whether this needs Orchestrate…"
-          subtitle="Sending waits for the check"
+          icon={
+            requestingGate ? (
+              <ActivityMotion motion="spin" icon="Spinner" iconClassName="size-4" />
+            ) : (
+              <Icon name="Clock" className="size-4" />
+            )
+          }
+          title={requestingGate ? "Asking the Orchestrate decision model…" : "Waiting for a typing pause…"}
+          subtitle={
+            requestingGate
+              ? "Waiting for the answer — send is disabled, or send without checking"
+              : `Checks ${debounceSeconds} after you stop typing — send is disabled, or send without checking`
+          }
         >
           <Button
             type="button"
@@ -448,8 +511,8 @@ export function OrchestrateDecisionBanner() {
             subtitle={`${percent(decision.confidence)}% confident Orchestrate may be more than this needs`}
           >
             <p className="text-xs text-muted-foreground">
-              The decision model is advisory. You can still run Orchestrate, or strip the invocation
-              and send this as a normal message.
+              Sending is disabled until you choose. The decision model is advisory: run Orchestrate,
+              or strip the invocation and send this as a normal message.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <Button
@@ -503,6 +566,14 @@ export function OrchestrateDecisionBanner() {
     }
   } else if (errorCard !== null) {
     content = errorCard;
+  } else if (requestingSuggestion) {
+    content = (
+      <BannerCard
+        icon={<ActivityMotion motion="spin" icon="Workflow" iconClassName="size-4" />}
+        title="Checking this draft with the Orchestrate decision model…"
+        subtitle="Waiting for the answer — advisory only, sending is not blocked"
+      />
+    );
   } else if (suggestionDecision !== null) {
     content = (
       <BannerCard

@@ -22,13 +22,12 @@ export type DecisionError = {
 
 export type DecisionDetectorConfig = {
   configured: boolean;
-  gateEnabled: boolean;
-  suggestEnabled: boolean;
+  detectorEnabled: boolean;
 };
 
-/** Whether the composer detector has a configured model and at least one mode enabled. */
+/** Whether the composer detector has a configured model and is on in settings. */
 export function detectorActive(config: DecisionDetectorConfig | null | undefined): boolean {
-  return config?.configured === true && (config.gateEnabled === true || config.suggestEnabled === true);
+  return config?.configured === true && config.detectorEnabled === true;
 }
 
 export function decisionErrorCopy(error: DecisionError): {
