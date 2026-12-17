@@ -51,38 +51,28 @@ if (typeof args.request !== "string" || args.request.trim() === "") {
   throw new Error("orchestrate-shape requires args.request: the user's request text");
 }
 
+const dod = typeof args.definitionOfDone === "string" ? args.definitionOfDone.trim() : "";
+const dodBlock = dod
+  ? "Shared Definition of Done (baseline quality bar for every task; add task-specific criteria on top):\n" + dod + "\n\n"
+  : "";
 
 const shaped = await agent(
-  "You are shaping a software request before any planning or code is written. Do not edit files.\n\n" +
-  "Request:\n" + args.request + "\n\n" +
+  (typeof args.prompts?.shape === "string" && args.prompts.shape.trim() !== ""
+    ? args.prompts.shape
+    : `You are shaping a software request before any planning or code is written. Do not edit files.
+Inspect the repository read-only at the current checkout. Return:
+- scope: what is in scope and what is explicitly out;
+- questions: ONLY decisions that truly block the plan or change scope/outcome/data/identity/architecture. When in doubt, do NOT ask: record an explicit default assumption instead. AskUserQuestion rounds are expensive; the human gets one batched question round for the whole run;
+- assumptions: every non-blocking ambiguity as an explicit default assumption with the chosen default and why it is safe; the human reviews these in the plan instead of being asked;
+- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
+- interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy).
+  * required=true when it does. surfaces: the concrete screens/components/flows touched. workPattern: one of Monitor / Operate / Compare / Configure / Learn / Decide / Explore. decisionQuestion: the one interface-direction decision the human owns, stated as a question. comparisonRequired=false when the work follows an existing accepted interface pattern and no new direction is at stake (name that pattern in existingPattern); otherwise true. constraints: everything fixed before alternatives are generated (platform, existing design system, non-negotiables). missingEvidence: what nobody has checked yet that could change the choice. reactionPrompt: a question asking the decision-maker for their FIRST REACTION to the current interface or the approach so far — it is asked BEFORE any proposal is shown, so it must not mention options that do not exist yet. When comparisonRequired=false the reactionPrompt and decisionQuestion may be empty strings.
+  * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why and the other fields are empty strings / empty arrays.
+- risks: what is most likely to break or be missed.`) + "\n\n" + "Request:\n" + args.request + "\n\n" + dodBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Prior challenge this pass must resolve (from plan/interface/contrast):\n" + args.challenge + "\n\n"
-    : "") +
-  "Inspect the repository read-only at the current checkout. Return:\n" +
-  "- scope: what is in scope and what is explicitly out;\n" +
-  "- questions: ONLY decisions that truly block the plan or change scope/outcome/data/identity/architecture. " +
-  "When in doubt, do NOT ask: record an explicit default assumption instead. AskUserQuestion rounds are expensive; " +
-  "the human gets one batched question round for the whole run;\n" +
-  "- assumptions: every non-blocking ambiguity as an explicit default assumption with the chosen default and why it is safe; " +
-  "the human reviews these in the plan instead of being asked;\n" +
-  "- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method. " +
-  "For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run " +
-  "(route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. " +
-  "For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;\n" +
-  "- interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy).\n" +
-  "  * required=true when it does. surfaces: the concrete screens/components/flows touched. " +
-  "workPattern: one of Monitor / Operate / Compare / Configure / Learn / Decide / Explore. " +
-  "decisionQuestion: the one interface-direction decision the human owns, stated as a question. " +
-  "comparisonRequired=false when the work follows an existing accepted interface pattern and no new direction is at stake " +
-  "(name that pattern in existingPattern); otherwise true. " +
-  "constraints: everything fixed before alternatives are generated (platform, existing design system, non-negotiables). " +
-  "missingEvidence: what nobody has checked yet that could change the choice. " +
-  "reactionPrompt: a question asking the decision-maker for their FIRST REACTION to the current interface or the approach so far — " +
-  "it is asked BEFORE any proposal is shown, so it must not mention options that do not exist yet. " +
-  "When comparisonRequired=false the reactionPrompt and decisionQuestion may be empty strings.\n" +
-  "  * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why " +
-  "and the other fields are empty strings / empty arrays.\n" +
-  "- risks: what is most likely to break or be missed.",
+    : "")
+,
   {
     label: "shape",
     phase: "Shape",

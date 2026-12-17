@@ -29,7 +29,7 @@ export function decisionErrorCopy(error: DecisionError): {
     case "auth":
       return {
         title: "The decision endpoint rejected the API key",
-        hint: "Update the Decision API key in Settings → Orchestrate.",
+        hint: "Update the Decision API key in Settings → Plugins → Orchestrate → Decision model.",
         settings: true,
       };
     case "quota":
@@ -53,13 +53,13 @@ export function decisionErrorCopy(error: DecisionError): {
     case "setup":
       return {
         title: "Orchestrate's decision model needs setup",
-        hint: "Add the Decision API key in Settings → Orchestrate. The model is optional; Orchestrate works without it.",
+        hint: "Add the Decision API key in Settings → Plugins → Orchestrate → Decision model. The model is optional; Orchestrate works without it.",
         settings: true,
       };
     case "endpoint":
       return {
         title: "The decision endpoint refused the request",
-        hint: "Check the base URL and model id in Settings → Orchestrate.",
+        hint: "Check the base URL and model id in Settings → Plugins → Orchestrate → Decision model.",
         settings: true,
       };
     case "server":
@@ -70,14 +70,14 @@ export function decisionErrorCopy(error: DecisionError): {
       };
     case "response":
       return {
-        title: "The decision answer wasn't readable",
-        hint: "Check that the endpoint speaks System One and the model id exists.",
+        title: "This endpoint/model is not answering as a System One decision model",
+        hint: "Use an endpoint and model that speak System One (for example https://api.typesafe.ai/v1 with jev-latest, or your gateway's decision model), not a chat model id, then press Test decision model again.",
         settings: true,
       };
     default:
       return {
         title: "The decision model failed",
-        hint: "Retry, or check Settings → Orchestrate.",
+        hint: "Retry, or check Settings → Plugins → Orchestrate → Decision model.",
         settings: true,
       };
   }
@@ -194,4 +194,15 @@ export function addOrchestrateInvocation<T extends RangeMention>(
       to: mention.to + shift,
     })),
   };
+}
+
+/** Delay before the next proactive suggestion check: debounce plus throttle since the last start. */
+export function suggestionDelayMs(args: {
+  now: number;
+  lastStartedAt: number;
+  throttleMs: number;
+  debounceMs: number;
+}): number {
+  const sinceLast = args.lastStartedAt + args.throttleMs - args.now;
+  return Math.max(0, args.debounceMs, sinceLast);
 }

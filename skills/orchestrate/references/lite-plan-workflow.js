@@ -11,6 +11,10 @@ if (typeof args.request !== "string" || args.request.trim() === "") {
 }
 
 const humanAnswers = Array.isArray(args.answers) ? args.answers : [];
+const dod = typeof args.definitionOfDone === "string" ? args.definitionOfDone.trim() : "";
+const dodBlock = dod
+  ? "Shared Definition of Done (baseline quality bar for every task; add task-specific criteria on top):\n" + dod + "\n\n"
+  : "";
 
 const tasksSchema = {
   type: "array",
@@ -43,26 +47,29 @@ const criteriaSchema = {
 };
 
 const result = await agent(
-  "You are the single shaper+planner for a SMALL bounded task. Read the repository read-only; do not edit files.\n\n" +
+  (typeof args.prompts?.litePlan === "string" && args.prompts.litePlan.trim() !== ""
+    ? args.prompts.litePlan
+    : `You are the single shaper+planner for a SMALL bounded task. Read the repository read-only; do not edit files.
+Return:
+- scope: what is in scope and explicitly out;
+- questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); the human gets at most one batched question round;
+- assumptions: explicit defaults for non-blocking ambiguities;
+- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
+- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with. Keep the task map as small as possible;
+- requiresInterfaceDecision: true ONLY when the work needs a new interface direction/comparison that is not an existing accepted pattern; do not pick a direction here;
+- existingPattern: the existing accepted pattern when UI follows one, else empty string;
+- interfaceReason: why requiresInterfaceDecision is true, else empty string;
+- risks: what is most likely to break or be missed.
+If a criterion cannot be met inside the request, say what is missing in scopeChallenge.`) + "\n\n" +
   "Request:\n" + args.request + "\n\n" +
+  dodBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Challenge this pass must resolve:\n" + args.challenge + "\n\n"
     : "") +
   (humanAnswers.length
     ? "Human answers to fold in:\n" + JSON.stringify(humanAnswers) + "\n\n"
     : "") +
-  "Return:\n" +
-  "- scope: what is in scope and explicitly out;\n" +
-  "- questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); the human gets at most one batched question round;\n" +
-  "- assumptions: explicit defaults for non-blocking ambiguities;\n" +
-  "- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method); " +
-  "user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;\n" +
-  "- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with. Keep the task map as small as possible;\n" +
-  "- requiresInterfaceDecision: true ONLY when the work needs a new interface direction/comparison that is not an existing accepted pattern; do not pick a direction here;\n" +
-  "- existingPattern: the existing accepted pattern when UI follows one, else empty string;\n" +
-  "- interfaceReason: why requiresInterfaceDecision is true, else empty string;\n" +
-  "- risks: what is most likely to break or be missed.\n" +
-  "If a criterion cannot be met inside the request, say what is missing in scopeChallenge.",
+  "Inspect the repository read-only at the current checkout.",
   {
     label: "lite-plan",
     phase: "Plan",

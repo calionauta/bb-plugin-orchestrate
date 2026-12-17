@@ -10,7 +10,7 @@
 // left running once the last watched thread settles.
 import { createHash } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -23,6 +23,14 @@ import {
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { buildKanvasHtml } from "./lib/kanvas-html.ts";
+import {
+  CONFIG_DEFAULTS,
+  CONFIG_KEYS,
+  configWithDefaults,
+  WORKFLOW_PROMPT_KEYS,
+  type ConfigKey,
+  type OrchestrateConfig,
+} from "./lib/config.ts";
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
 import { decisionErrorCopy, type DecisionError, type DecisionErrorKind } from "./lib/decision-copy.ts";
 import {
@@ -38,6 +46,7 @@ import {
   type DecisionOutcome,
 } from "./lib/decision.ts";
 import {
+  DEFAULT_DEFINITION_OF_DONE,
   DEFAULT_GOAL_PLANNER_PROMPT,
   DEFAULT_GOAL_RETRY_PROMPT,
   DEFAULT_GOAL_WORKER_PROMPT,
@@ -46,6 +55,8 @@ import {
   GOAL_RETRY_PLACEHOLDERS,
   GOAL_WORKER_PLACEHOLDERS,
   KANVAS_CARD_PLACEHOLDERS,
+  appendDefinitionOfDone,
+  definitionOfDoneOf,
   promptTemplateIssues,
   renderPromptTemplate,
 } from "./lib/prompts.ts";
@@ -186,6 +197,7 @@ const goalRecordSchema = z.object({
   objective: z.string(),
   doneWhen: z.string(),
   limits: z.string(),
+  definitionOfDone: z.string().default(DEFAULT_DEFINITION_OF_DONE),
   status: goalStatusSchema,
   error: z.string().nullable(),
   createdAt: z.number(),
@@ -207,6 +219,7 @@ const goalViewSchema = z.object({
   objective: z.string(),
   doneWhen: z.string(),
   limits: z.string(),
+  definitionOfDone: z.string(),
   status: goalStatusSchema,
   error: z.string().nullable(),
   planMarkdown: z.string().nullable(),
@@ -230,6 +243,47 @@ const goalViewSchema = z.object({
   plannerThreadId: z.string().nullable(),
   createdAt: z.number(),
   updatedAt: z.number(),
+});
+
+const topologyLaneSchema = z.enum(["direct", "lite", "full"]);
+type TopologyLane = z.infer<typeof topologyLaneSchema>;
+const TOPOLOGY_LANE_LABELS: Record<TopologyLane, string> = {
+  direct: "implement directly in this thread, without planning or review workflows",
+  lite: "use the lite lane: one shape+plan workflow, deterministic lint, one worker and batched review",
+  full: "use the full lane: shape, plan and critic, human approval, interface when needed, conditional plan review, workers, fresh review and verification",
+};
+
+const configViewSchema = z.object({
+  watchdogEnabled: z.boolean(),
+  maxResumeAttempts: z.number().int().min(0).max(20),
+  resumePrompt: z.string().max(60000),
+  kanvasBoardPath: z.string().max(2000),
+  definitionOfDone: z.string().max(60000),
+  goalPlannerPrompt: z.string().max(60000),
+  goalWorkerPrompt: z.string().max(60000),
+  goalRetryPrompt: z.string().max(60000),
+  kanvasCardPrompt: z.string().max(60000),
+  shapePrompt: z.string().max(60000),
+  planPrompt: z.string().max(60000),
+  planCritiquePrompt: z.string().max(60000),
+  litePlanPrompt: z.string().max(60000),
+  planReviewPrompt: z.string().max(60000),
+  interfaceProposalPrompt: z.string().max(60000),
+  interfaceHybridPrompt: z.string().max(60000),
+  interfaceContrastPrompt: z.string().max(60000),
+  reviewCorrectnessPrompt: z.string().max(60000),
+  reviewStandardsPrompt: z.string().max(60000),
+  reviewUiPrompt: z.string().max(60000),
+  reviewVerifyPrompt: z.string().max(60000),
+  reviewAcceptancePrompt: z.string().max(60000),
+  decisionBaseUrl: z.string().max(2000),
+  decisionModel: z.string().max(200),
+  decisionThreshold: z.number().min(0).max(1),
+  decisionGateEnabled: z.boolean(),
+  decisionSuggestEnabled: z.boolean(),
+  decisionDebounceMs: z.number().int().min(150).max(5000),
+  decisionSuggestionThrottleMs: z.number().int().min(3000).max(120000),
+  decisionInstructions: z.string().max(60000),
 });
 
 export const rpcContract = defineRpcContract({
@@ -286,6 +340,29 @@ export const rpcContract = defineRpcContract({
       maxResumeAttempts: z.number(),
     }),
   },
+  config_get: {
+    input: z.null(),
+    output: z.object({
+      values: configViewSchema,
+      defaults: configViewSchema,
+      apiKeySet: z.boolean(),
+    }),
+  },
+  config_save: {
+    input: z.object({
+      values: configViewSchema,
+      apiKey: z.string().max(4000).nullable().optional(),
+    }),
+    output: z.object({ values: configViewSchema, apiKeySet: z.boolean() }),
+  },
+  config_reset: {
+    input: z.object({
+      keys: z.array(z.string()).optional(),
+      all: z.boolean().optional(),
+      clearApiKey: z.boolean().optional(),
+    }),
+    output: z.object({ values: configViewSchema, apiKeySet: z.boolean() }),
+  },
   decision_config: {
     input: z.null(),
     output: z.object({
@@ -296,6 +373,8 @@ export const rpcContract = defineRpcContract({
       threshold: z.number(),
       gateEnabled: z.boolean(),
       suggestEnabled: z.boolean(),
+      debounceMs: z.number(),
+      throttleMs: z.number(),
       health: z.object({
         state: z.enum(["unknown", "ok", "error"]),
         checkedAt: z.number().nullable(),
@@ -326,6 +405,22 @@ export const rpcContract = defineRpcContract({
       latencyMs: z.number().nullable(),
       error: decisionErrorSchema.nullable(),
     }),
+  },
+  definition_of_done: {
+    input: z.null(),
+    output: z.object({ text: z.string(), isDefault: z.boolean() }),
+  },
+  thread_topology_get: {
+    input: z.object({ threadId: z.string().trim().min(1).max(128) }),
+    output: z.object({ lane: topologyLaneSchema.nullable(), updatedAt: z.number().nullable() }),
+  },
+  thread_topology_set: {
+    input: z.object({
+      threadId: z.string().trim().min(1).max(128),
+      lane: topologyLaneSchema,
+      notify: z.boolean().optional(),
+    }),
+    output: z.object({ lane: topologyLaneSchema, updatedAt: z.number(), notified: z.boolean() }),
   },
   kanvas_projects: {
     input: z.null(),
@@ -515,132 +610,208 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  const settings = bb.settings.define({
-    watchdogEnabled: {
-      type: "boolean",
-      label: "Watchdog enabled",
-      description:
-        "Resume a watched thread whose turn ended with no assistant output (thinking-only stop).",
-      default: true,
-    },
-    maxResumeAttempts: {
-      type: "number",
-      label: "Max resume attempts per thread",
-      description: "How many times the watchdog nudges the same thread before giving up.",
-      default: 2,
-    },
-    resumePrompt: {
-      type: "string",
-      label: "Resume prompt",
-      description: "Message sent when a watched thread ends a turn with no output.",
-      experimental_multiline: true,
-      default:
-        "Your last turn ended with no output (no text and no tool call). Continue the task from where you stopped; if it is finished, report the result and the evidence.",
-    },
-    kanvasBoardPath: {
-      type: "string",
-      label: "Kanvas board folder override",
-      description:
-        "Optional folder holding kanvas.json. Leave empty to use kanvas.json at the selected project's default source folder.",
-      default: "",
-    },
-    goalPlannerPrompt: {
-      type: "string",
-      label: "Goal planner prompt",
-      description:
-        "Prompt for the goal planning thread. Placeholders: {{objective}}, {{doneWhen}}, {{limits}}, {{projectRoot}}, {{goalId}}, {{feedback}}. Leave empty or reset with: bb plugin config orchestrate unset goalPlannerPrompt.",
-      experimental_multiline: true,
-      experimental_schema: promptSettingSchema(GOAL_PLANNER_PLACEHOLDERS),
-      default: DEFAULT_GOAL_PLANNER_PROMPT,
-    },
-    goalWorkerPrompt: {
-      type: "string",
-      label: "Goal worker prompt",
-      description:
-        "Prompt for each goal card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{cardDesc}}, {{doneWhen}}, {{objective}}, {{projectRoot}}, {{protectedPaths}}. Leave empty or reset with: bb plugin config orchestrate unset goalWorkerPrompt.",
-      experimental_multiline: true,
-      experimental_schema: promptSettingSchema(GOAL_WORKER_PLACEHOLDERS),
-      default: DEFAULT_GOAL_WORKER_PROMPT,
-    },
-    goalRetryPrompt: {
-      type: "string",
-      label: "Goal retry prompt",
-      description:
-        "Message sent to a worker after a failed verification. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}. Leave empty or reset with: bb plugin config orchestrate unset goalRetryPrompt.",
-      experimental_multiline: true,
-      experimental_schema: promptSettingSchema(GOAL_RETRY_PLACEHOLDERS),
-      default: DEFAULT_GOAL_RETRY_PROMPT,
-    },
-    kanvasCardPrompt: {
-      type: "string",
-      label: "Kanvas run-card prompt",
-      description:
-        "Prompt for Run card. Placeholders: {{cardId}}, {{cardTitle}}, {{boardPath}}, {{kanvas}}, {{script}}, {{fallbackScript}}. Leave empty or reset with: bb plugin config orchestrate unset kanvasCardPrompt.",
-      experimental_multiline: true,
-      experimental_schema: promptSettingSchema(KANVAS_CARD_PLACEHOLDERS),
-      default: DEFAULT_KANVAS_CARD_PROMPT,
-    },
-    decisionBaseUrl: {
-      type: "string",
-      label: "Decision model base URL (optional)",
-      description:
-        "Any endpoint that speaks TypeSafe's System One API (e.g. https://api.typesafe.ai/v1 or your own gateway); Orchestrate posts to {baseUrl}/systemone. Optional: leave the API key empty to disable all decision checks. When enabled, advisory checks send the prompt, goal fields, or a plan excerpt to this endpoint.",
-      default: "https://api.typesafe.ai/v1",
-      experimental_schema: z.string().refine(
-        (value) => {
+  // Legacy descriptors exist only to import values from the old declarative settings form.
+  const CONFIG_KV_KEY = "config:v1";
+  const SECRET_DIR = bb.storage.experimental_directory();
+  const SECRET_FILE = join(SECRET_DIR, "decision-api-key");
+  let configCache: OrchestrateConfig = configWithDefaults(null);
+  let decisionApiKeyCache = "";
+
+  async function readStoredSecret(): Promise<string> {
+    try {
+      return (await readFile(SECRET_FILE, "utf8")).trim();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+      throw error;
+    }
+  }
+
+  async function writeStoredSecret(value: string): Promise<void> {
+    if (value === "") {
+      await rm(SECRET_FILE, { force: true });
+      return;
+    }
+    await mkdir(SECRET_DIR, { recursive: true });
+    await writeFile(SECRET_FILE, value, { mode: 0o600 });
+    await chmod(SECRET_FILE, 0o600);
+  }
+
+  async function reloadConfig(): Promise<OrchestrateConfig> {
+    const stored = await bb.storage.kv.get<Partial<OrchestrateConfig>>(CONFIG_KV_KEY);
+    configCache = configWithDefaults(stored);
+    decisionApiKeyCache = await readStoredSecret();
+    return configCache;
+  }
+
+  async function getConfig(): Promise<OrchestrateConfig> {
+    return configCache;
+  }
+
+  function apiKeySet(): boolean {
+    return decisionApiKeyCache !== "";
+  }
+
+  function configView(config: OrchestrateConfig = configCache): OrchestrateConfig {
+    return { ...config };
+  }
+
+  async function readLegacyConfig(): Promise<Partial<OrchestrateConfig>> {
+    const migrated: Partial<OrchestrateConfig> = {};
+    const dataDir = resolve(SECRET_DIR, "../../..");
+    try {
+      const { DatabaseSync } = (await import("node:sqlite")) as typeof import("node:sqlite");
+      const db = new DatabaseSync(join(dataDir, "bb.db"), { readOnly: true });
+      try {
+        const rows = db
+          .prepare("SELECT key, value FROM plugin_settings WHERE plugin_id = ?")
+          .all(bb.pluginId) as Array<{ key: string; value: string }>;
+        for (const row of rows) {
+          if (!(CONFIG_KEYS as readonly string[]).includes(row.key)) continue;
           try {
-            const url = new URL(value);
-            return url.protocol === "http:" || url.protocol === "https:";
+            const parsed = JSON.parse(row.value);
+            if (parsed !== null && parsed !== undefined) (migrated as Record<string, unknown>)[row.key] = parsed;
           } catch {
-            return false;
+            // Ignore a malformed legacy row; the default covers it.
           }
-        },
-        { message: "Must be an http or https URL" },
-      ),
-    },
-    decisionModel: {
-      type: "string",
-      label: "Decision model",
-      description: "Model id sent to the System One endpoint, e.g. jev-latest.",
-      default: "jev-latest",
-    },
-    decisionApiKey: {
-      type: "string",
-      label: "Decision API key (optional)",
-      description:
-        "Bearer token for the decision endpoint. Stored as a secret. Leave empty to run Orchestrate without the decision model.",
-      secret: true,
-    },
-    decisionThreshold: {
-      type: "number",
-      label: "Decision confidence threshold",
-      description:
-        "A decision at or above this confidence is treated as confident (for example, the composer ask or a plan-review suggestion). Below it, advice stays uncertain.",
-      default: 0.7,
-      experimental_schema: z.number().min(0).max(1),
-    },
-    decisionGateEnabled: {
-      type: "boolean",
-      label: "Check /orchestrate prompts in the composer",
-      description:
-        "When the decision model is configured, check /orchestrate or explicit orchestrate prompts and ask before sending if the model confidently says a direct change is enough. Your choice always wins, and errors never block sending.",
-      default: true,
-    },
-    decisionSuggestEnabled: {
-      type: "boolean",
-      label: "Suggest Orchestrate for prompts without a mention",
-      description:
-        "When the decision model is configured, check settled drafts that do not mention Orchestrate and show a Use Orchestrate option when the model is confident it fits. Sends the draft to the decision endpoint; errors stay silent and never block sending.",
-      default: false,
-    },
-    decisionInstructions: {
-      type: "string",
-      label: "Extra decision model instructions",
-      description: "Appended to the model's instructions for every Orchestrate decision, in plain English.",
-      default: "",
-      experimental_multiline: true,
-    },
-  });
+        }
+      } finally {
+        db.close();
+      }
+    } catch {
+      // Fresh install or an older host without node:sqlite — nothing to migrate.
+    }
+    try {
+      const legacyKey = (await readFile(join(dataDir, "plugins", bb.pluginId, "secrets", "decisionApiKey"), "utf8")).trim();
+      if (legacyKey !== "") await writeStoredSecret(legacyKey);
+    } catch {
+      // No legacy secret.
+    }
+    return migrated;
+  }
+
+  async function initConfig(): Promise<void> {
+    const stored = await bb.storage.kv.get<Partial<OrchestrateConfig>>(CONFIG_KV_KEY);
+    if (stored === undefined) {
+      await bb.storage.kv.set(CONFIG_KV_KEY, await readLegacyConfig());
+    }
+    await reloadConfig();
+  }
+
+  await initConfig();
+
+  function validateConfigValues(values: OrchestrateConfig): string | null {
+    const placeholders: Partial<Record<ConfigKey, readonly string[]>> = {
+      goalPlannerPrompt: GOAL_PLANNER_PLACEHOLDERS,
+      goalWorkerPrompt: GOAL_WORKER_PLACEHOLDERS,
+      goalRetryPrompt: GOAL_RETRY_PLACEHOLDERS,
+      kanvasCardPrompt: KANVAS_CARD_PLACEHOLDERS,
+    };
+    for (const [key, names] of Object.entries(placeholders) as Array<[ConfigKey, readonly string[]]>) {
+      const value = values[key];
+      if (typeof value !== "string" || value === "") continue;
+      const issues = promptTemplateIssues(value, names);
+      if (issues.length > 0) return `${key}: ${issues.join("; ")}`;
+    }
+    try {
+      const url = new URL(values.decisionBaseUrl);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return "Decision base URL must use http or https.";
+    } catch {
+      return "Decision base URL must be a valid URL.";
+    }
+    if (JSON.stringify(values).length > 240000) return "Configuration is too large (max 240 KB).";
+    return null;
+  }
+
+  async function saveConfig(values: OrchestrateConfig, apiKey?: string | null) {
+    const normalized = configWithDefaults(values);
+    const problem = validateConfigValues(normalized);
+    if (problem !== null) throw new Error(problem);
+    await bb.storage.kv.set(CONFIG_KV_KEY, normalized);
+    configCache = normalized;
+    if (apiKey !== undefined) {
+      decisionApiKeyCache = apiKey === null ? "" : apiKey.trim();
+      await writeStoredSecret(decisionApiKeyCache);
+    }
+    bb.realtime.publish(CHANGED, { at: Date.now(), config: true });
+    return { values: configView(), apiKeySet: apiKeySet() };
+  }
+
+  async function resetConfig(args: { keys?: string[]; all?: boolean; clearApiKey?: boolean }) {
+    const next: OrchestrateConfig = { ...configCache };
+    const keys = args.all === true ? CONFIG_KEYS : ((args.keys ?? []) as ConfigKey[]);
+    for (const key of keys) {
+      if (Object.hasOwn(CONFIG_DEFAULTS, key)) {
+        (next as unknown as Record<string, unknown>)[key] = CONFIG_DEFAULTS[key];
+      }
+    }
+    return saveConfig(next, args.clearApiKey === true ? null : undefined);
+  }
+
+  function effectivePrompt(key: ConfigKey): string {
+    const value = configCache[key];
+    return typeof value === "string" && value.trim() !== "" ? value : String(CONFIG_DEFAULTS[key]);
+  }
+
+  function workflowPromptOverrides(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [workflowKey, configKey] of Object.entries(WORKFLOW_PROMPT_KEYS)) {
+      out[workflowKey] = effectivePrompt(configKey);
+    }
+    return out;
+  }
+
+  async function sharedDefinitionOfDone(): Promise<{ text: string; isDefault: boolean }> {
+    const cfg = await getConfig();
+    const configured = typeof cfg.definitionOfDone === "string" ? cfg.definitionOfDone.trim() : "";
+    return {
+      text: definitionOfDoneOf(configured),
+      isDefault: configured === "" || configured === DEFAULT_DEFINITION_OF_DONE,
+    };
+  }
+
+  type ThreadTopology = { lane: TopologyLane | null; updatedAt: number | null };
+  function parseThreadTopology(raw: unknown): ThreadTopology {
+    const root =
+      raw && typeof raw === "object" && "metadata" in raw
+        ? (raw as { metadata?: unknown }).metadata
+        : raw;
+    const candidate =
+      root && typeof root === "object" ? (root as Record<string, unknown>).topology : undefined;
+    const parsed = z
+      .object({ lane: topologyLaneSchema, updatedAt: z.number().optional() })
+      .safeParse(candidate);
+    if (!parsed.success) return { lane: null, updatedAt: null };
+    return { lane: parsed.data.lane, updatedAt: parsed.data.updatedAt ?? null };
+  }
+  async function readThreadTopology(threadId: string): Promise<ThreadTopology> {
+    try {
+      return parseThreadTopology(await bb.sdk.threads.getPluginMetadata({ threadId }));
+    } catch (error) {
+      bb.log.warn(`topology read failed: ${errorText(error)}`);
+      return { lane: null, updatedAt: null };
+    }
+  }
+  async function setThreadTopology(threadId: string, lane: TopologyLane, notify: boolean) {
+    const updatedAt = Date.now();
+    await bb.sdk.threads.updatePluginMetadata({
+      threadId,
+      set: { topology: { lane, updatedAt } },
+    });
+    bb.realtime.publish(CHANGED, { at: updatedAt, threadId });
+    let notified = false;
+    if (notify) {
+      try {
+        await sendText(
+          threadId,
+          `The human changed this thread's Orchestrate topology to ${lane}: ${TOPOLOGY_LANE_LABELS[lane]}. Follow this lane from now (adjust or stop remaining steps as needed), update the header badge if you choose a different lane, and confirm the change.`,
+        );
+        notified = true;
+      } catch (error) {
+        bb.log.warn(`topology notify failed: ${errorText(error)}`);
+      }
+    }
+    return { lane, updatedAt, notified };
+  }
 
   // ---- optional decision model -------------------------------------------
   type DecisionConfig = {
@@ -650,6 +821,8 @@ export default async function plugin(bb: BbPluginApi) {
     threshold: number;
     gateEnabled: boolean;
     suggestEnabled: boolean;
+    debounceMs: number;
+    throttleMs: number;
     instructions: string;
   };
   type DecisionHealth = { at: number; error: DecisionError | null };
@@ -665,16 +838,25 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : fallback;
+  }
+
   async function rawDecisionConfig(): Promise<DecisionConfig> {
-    const values = await settings.get();
-    const threshold = Number(values.decisionThreshold ?? 0.7);
+    const values = await getConfig();
     return {
       baseUrl: String(values.decisionBaseUrl ?? "").trim().replace(/\/+$/, ""),
       model: String(values.decisionModel ?? "").trim(),
-      apiKey: typeof values.decisionApiKey === "string" ? values.decisionApiKey.trim() : "",
-      threshold: Number.isFinite(threshold) ? Math.min(1, Math.max(0, threshold)) : 0.7,
+      apiKey: decisionApiKeyCache,
+      threshold: (() => {
+        const number = Number(values.decisionThreshold ?? 0.7);
+        return Number.isFinite(number) ? Math.min(1, Math.max(0, number)) : 0.7;
+      })(),
       gateEnabled: values.decisionGateEnabled !== false,
       suggestEnabled: values.decisionSuggestEnabled === true,
+      debounceMs: clampNumber(values.decisionDebounceMs, 300, 150, 5000),
+      throttleMs: clampNumber(values.decisionSuggestionThrottleMs, 5000, 3000, 120000),
       instructions: String(values.decisionInstructions ?? "").trim(),
     };
   }
@@ -857,6 +1039,8 @@ export default async function plugin(bb: BbPluginApi) {
       threshold: config.threshold,
       gateEnabled: config.gateEnabled,
       suggestEnabled: config.suggestEnabled,
+      debounceMs: config.debounceMs,
+      throttleMs: config.throttleMs,
       health: decisionHealthView(),
     };
   }
@@ -927,7 +1111,7 @@ export default async function plugin(bb: BbPluginApi) {
   type BoardLocation = { hostId: string | undefined; rootPath: string; path: string };
 
   async function boardLocation(projectId: string): Promise<BoardLocation> {
-    const override = (await settings.get()).kanvasBoardPath.trim();
+    const override = (await getConfig()).kanvasBoardPath.trim();
     if (override !== "") {
       return { hostId: undefined, rootPath: override, path: join(override, "kanvas.json") };
     }
@@ -1473,7 +1657,7 @@ export default async function plugin(bb: BbPluginApi) {
   // ---- settle handler ---------------------------------------------------
   async function handleSettled(event: PluginThreadSettledEvent): Promise<void> {
     if (await handleGoalSettled(event)) return;
-    const cfg = await settings.get();
+    const cfg = await getConfig();
     const maxAttempts = maxAttemptsOf(cfg.maxResumeAttempts);
     const prompt = typeof cfg.resumePrompt === "string" && cfg.resumePrompt.trim() !== ""
       ? cfg.resumePrompt
@@ -1755,22 +1939,25 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function goalPlannerPrompt(goal: GoalRecord): Promise<string> {
-    const cfg = await settings.get();
+    const cfg = await getConfig();
     const feedback =
       goal.plannerFeedback !== null
         ? `The human requested changes to the previous plan:\n${goal.plannerFeedback}\n\nPrevious plan:\n${goal.planMarkdown ?? "(none)"}`
         : "";
-    return renderPromptTemplate(
-      cfg.goalPlannerPrompt === "" ? DEFAULT_GOAL_PLANNER_PROMPT : cfg.goalPlannerPrompt,
-      {
-        objective: goal.objective,
-        doneWhen: goal.doneWhen !== "" ? goal.doneWhen : "all cards verified",
-        limits: goal.limits !== "" ? goal.limits : "(none)",
-        projectRoot: goal.location.rootPath,
-        goalId: goal.id,
-        feedback,
-      },
-      GOAL_PLANNER_PLACEHOLDERS,
+    return appendDefinitionOfDone(
+      renderPromptTemplate(
+        cfg.goalPlannerPrompt === "" ? DEFAULT_GOAL_PLANNER_PROMPT : cfg.goalPlannerPrompt,
+        {
+          objective: goal.objective,
+          doneWhen: goal.doneWhen !== "" ? goal.doneWhen : "all cards verified",
+          limits: goal.limits !== "" ? goal.limits : "(none)",
+          projectRoot: goal.location.rootPath,
+          goalId: goal.id,
+          feedback,
+        },
+        GOAL_PLANNER_PLACEHOLDERS,
+      ),
+      goal.definitionOfDone,
     );
   }
 
@@ -1779,25 +1966,29 @@ export default async function plugin(bb: BbPluginApi) {
     location: BoardLocation;
     card: GoalCardState;
     protectedPaths: string[];
+    definitionOfDone: string;
   }): Promise<string> {
-    const cfg = await settings.get();
+    const cfg = await getConfig();
     const { card } = prepared;
     const protectedPaths =
       prepared.protectedPaths.length === 0
         ? "none"
         : prepared.protectedPaths.map((path) => `\`${path}\``).join(", ");
-    return renderPromptTemplate(
-      cfg.goalWorkerPrompt === "" ? DEFAULT_GOAL_WORKER_PROMPT : cfg.goalWorkerPrompt,
-      {
-        cardId: card.id,
-        cardTitle: card.title,
-        cardDesc: card.desc,
-        doneWhen: card.doneWhen,
-        objective: prepared.objective,
-        projectRoot: prepared.location.rootPath,
-        protectedPaths,
-      },
-      GOAL_WORKER_PLACEHOLDERS,
+    return appendDefinitionOfDone(
+      renderPromptTemplate(
+        cfg.goalWorkerPrompt === "" ? DEFAULT_GOAL_WORKER_PROMPT : cfg.goalWorkerPrompt,
+        {
+          cardId: card.id,
+          cardTitle: card.title,
+          cardDesc: card.desc,
+          doneWhen: card.doneWhen,
+          objective: prepared.objective,
+          projectRoot: prepared.location.rootPath,
+          protectedPaths,
+        },
+        GOAL_WORKER_PLACEHOLDERS,
+      ),
+      prepared.definitionOfDone,
     );
   }
 
@@ -1807,7 +1998,7 @@ export default async function plugin(bb: BbPluginApi) {
     attempt: number;
     failure: string;
   }): Promise<string> {
-    const cfg = await settings.get();
+    const cfg = await getConfig();
     return renderPromptTemplate(
       cfg.goalRetryPrompt === "" ? DEFAULT_GOAL_RETRY_PROMPT : cfg.goalRetryPrompt,
       {
@@ -1827,8 +2018,8 @@ export default async function plugin(bb: BbPluginApi) {
     script: string;
     kanvas: string;
   }): Promise<string> {
-    const cfg = await settings.get();
-    return renderPromptTemplate(
+    const cfg = await getConfig();
+    const rendered = renderPromptTemplate(
       cfg.kanvasCardPrompt === "" ? DEFAULT_KANVAS_CARD_PROMPT : cfg.kanvasCardPrompt,
       {
         cardId: args.task.id,
@@ -1840,6 +2031,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       KANVAS_CARD_PLACEHOLDERS,
     );
+    return appendDefinitionOfDone(rendered, (await sharedDefinitionOfDone()).text);
   }
 
   function isMissingFileError(error: unknown): boolean {
@@ -2044,6 +2236,7 @@ export default async function plugin(bb: BbPluginApi) {
         location: boardLocationOfGoal(goal),
         card: { ...card },
         protectedPaths: goal.packet?.protectedPaths ?? [],
+        definitionOfDone: definitionOfDoneOf(goal.definitionOfDone),
       };
     });
     if (prepared === null) return;
@@ -2472,8 +2665,9 @@ export default async function plugin(bb: BbPluginApi) {
       throw new PluginCliError("Goal done-when must be at most 1000 characters.", { code: "goal_invalid_argument" });
     }
     if (limits.length > 1000) {
-      throw new PluginCliError("Goal limits must be at most 1000 characters.", { code: "goal_invalid_argument" });
+      throw new PluginCliError("Goal constraints must be at most 1000 characters.", { code: "goal_invalid_argument" });
     }
+    const definitionOfDone = (await sharedDefinitionOfDone()).text;
     const goal = await enqueue(async () => {
       const existing = goals[args.projectId];
       if (existing !== undefined && !goalIsTerminal(existing.status)) {
@@ -2489,6 +2683,7 @@ export default async function plugin(bb: BbPluginApi) {
         objective,
         doneWhen,
         limits,
+        definitionOfDone,
         status: "planning",
         error: null,
         createdAt: Date.now(),
@@ -2751,6 +2946,7 @@ export default async function plugin(bb: BbPluginApi) {
         objective: current.objective,
         doneWhen: current.doneWhen,
         limits: current.limits,
+        definitionOfDone: current.definitionOfDone,
         packet,
       });
       current.status = "awaiting_approval";
@@ -2870,13 +3066,20 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- RPC (the settings/app UI) ---------------------------------------
   bb.rpc.register(rpcContract, {
+    config_get: async () => ({
+      values: configView(),
+      defaults: { ...CONFIG_DEFAULTS },
+      apiKeySet: apiKeySet(),
+    }),
+    config_save: async ({ values, apiKey }) => saveConfig(values, apiKey),
+    config_reset: async (args) => resetConfig(args),
     roles_list: async () => ({ roles: await readRoles() }),
     roles_save: async ({ roles: next }) => ({ roles: await saveRoles(next) }),
     roles_defaults: () => defaultTuple(),
     stages_list: async () => ({ bindings: listStageBindings() }),
     stages_save: async ({ bindings }) => ({ bindings: await saveStageBindings(bindings) }),
     watch_list: async () => {
-      const cfg = await settings.get();
+      const cfg = await getConfig();
       const maxAttempts = maxAttemptsOf(cfg.maxResumeAttempts);
       return {
         watched: Object.values(watched).map((entry) => ({
@@ -2895,7 +3098,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
     orchestrate_config: async () => {
-      const cfg = await settings.get();
+      const cfg = await getConfig();
       return {
         watchdogEnabled: cfg.watchdogEnabled,
         maxResumeAttempts: maxAttemptsOf(cfg.maxResumeAttempts),
@@ -2906,10 +3109,10 @@ export default async function plugin(bb: BbPluginApi) {
     decision_goal: async ({ objective, doneWhen, limits }) => {
       const parts: string[] = [];
       if (doneWhen !== undefined && doneWhen.trim() !== "") {
-        parts.push(`Done when: ${doneWhen.trim()}`);
+        parts.push(`Final verification command: ${doneWhen.trim()}`);
       }
       if (limits !== undefined && limits.trim() !== "") {
-        parts.push(`Limits / non-goals: ${limits.trim()}`);
+        parts.push(`Constraints / non-goals: ${limits.trim()}`);
       }
       return runDecision("goal", objective, parts.join("\n"));
     },
@@ -2924,6 +3127,10 @@ export default async function plugin(bb: BbPluginApi) {
         return { cleared };
       });
     },
+    definition_of_done: async () => sharedDefinitionOfDone(),
+    thread_topology_get: async ({ threadId }) => readThreadTopology(threadId),
+    thread_topology_set: async ({ threadId, lane, notify }) =>
+      setThreadTopology(threadId, lane, notify === true),
     kanvas_projects: async () => ({
       projects: (await bb.sdk.projects.list({ includePersonal: false })).map(({ id, name }) => ({
         id,
@@ -3174,6 +3381,31 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const copy = decisionErrorCopy(result.error);
       return JSON.stringify({ ...result, hint: copy.hint });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_dod",
+    description:
+      "Return the shared Definition of Done configured in Orchestrate settings. Use it as the baseline for every /orchestrate task alongside the task-specific acceptance criteria; do not replace it.",
+    presentation: { label: { pending: "Reading shared Definition of Done", completed: "Read shared Definition of Done" } },
+    parameters: z.object({}),
+    async execute() {
+      return (await sharedDefinitionOfDone()).text;
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_topology",
+    description:
+      "Set this thread's Orchestrate topology badge so the human sees which lane is running (direct, lite or full) in the thread header. Advisory to the human; changing it from the UI notifies the orchestrator.",
+    presentation: { label: { pending: "Setting topology badge", completed: "Topology badge set" } },
+    parameters: z.object({ lane: topologyLaneSchema }),
+    async execute({ lane }, context) {
+      if (context.threadId === undefined) {
+        throw new Error("orchestrate_topology must run inside a thread.");
+      }
+      return JSON.stringify(await setThreadTopology(context.threadId, lane, false));
     },
   });
 
@@ -3448,6 +3680,73 @@ export default async function plugin(bb: BbPluginApi) {
             };
           },
         }),
+        prompts: cliCommand({
+          summary: "Print the effective workflow prompts as JSON (used by the /orchestrate workflows)",
+          options: { ...jsonOption },
+          async run(input) {
+            const overrides = workflowPromptOverrides();
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(overrides)
+                : Object.entries(overrides)
+                    .map(([key, value]) => `${key}: ${value.length} chars`)
+                    .join("\n"),
+            };
+          },
+        }),
+        dod: cliCommand({
+          summary: "Print the shared Definition of Done used by goals, Kanvas cards and /orchestrate",
+          options: { ...jsonOption },
+          async run(input) {
+            const dod = await sharedDefinitionOfDone();
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify(dod) : dod.text,
+            };
+          },
+        }),
+        topology: cliCommand({
+          summary: "Read or set this thread's Orchestrate topology badge (direct, lite or full)",
+          positionals: [
+            {
+              name: "lane",
+              description: "direct, lite or full (omit to read the current lane)",
+              required: false,
+            },
+          ],
+          options: { ...jsonOption },
+          async run(input, context) {
+            if (context.threadId === undefined) {
+              throw new PluginCliError("Topology belongs to a thread; run this inside a thread.", {
+                code: "thread_required",
+                hint: "Run this from the thread that is orchestrating the task.",
+              });
+            }
+            const rawLane = input.positionals.lane;
+            if (rawLane === undefined) {
+              const current = await readThreadTopology(context.threadId);
+              return {
+                exitCode: 0,
+                stdout: input.options.json ? JSON.stringify(current) : current.lane ?? "No topology set.",
+              };
+            }
+            const parsed = topologyLaneSchema.safeParse(rawLane);
+            if (!parsed.success) {
+              throw new PluginCliError(`Unknown topology "${rawLane}"`, {
+                code: "invalid_topology",
+                hint: "Use direct, lite or full.",
+              });
+            }
+            const result = await setThreadTopology(context.threadId, parsed.data, false);
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(result)
+                : `Orchestrate topology: ${result.lane}`,
+            };
+          },
+        }),
         goal: cliCommand({
           summary: "Start a goal: a planner decomposes it into a reviewed plan and the runner executes every card until done",
           positionals: [{ name: "objective", description: "The goal objective", required: true }],
@@ -3457,7 +3756,7 @@ export default async function plugin(bb: BbPluginApi) {
               type: "string",
               description: "Shell command that proves the whole goal (run from the project root)",
             },
-            limits: { type: "string", description: "Limits / non-goals for the planner" },
+            limits: { type: "string", description: "Constraints / non-goals for the planner (advisory)" },
             ...jsonOption,
           },
           async run(input, context) {
@@ -3707,7 +4006,7 @@ export default async function plugin(bb: BbPluginApi) {
             const copy = result.error !== null ? decisionErrorCopy(result.error) : null;
             return {
               exitCode: 1,
-              stdout: `${copy?.title ?? "Decision model check failed"} (${result.error?.kind ?? "unknown"}): ${result.error?.message ?? "unknown error"}\nHint: ${copy?.hint ?? "Check Settings → Orchestrate."}\n`,
+              stdout: `${copy?.title ?? "Decision model check failed"} (${result.error?.kind ?? "unknown"}): ${result.error?.message ?? "unknown error"}\nHint: ${copy?.hint ?? "Check Settings → Plugins → Orchestrate → Decision model."}\n`,
             };
           },
         }),

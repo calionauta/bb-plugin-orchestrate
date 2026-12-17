@@ -20,6 +20,8 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate spawn <role> --prompt <text> [--title <t>] [--project <id>] [--json]` | Spawn a child thread with the role's provider/model/reasoning; registered with the watchdog when a parent thread context is present. |
 | `bb orchestrate watch [--json]` | List threads tracked by the watchdog with resume attempt counts. |
 | `bb orchestrate watch-clear [--json]` | Stop watching every tracked thread. |
+| `bb orchestrate dod [--json]` | Print the shared Definition of Done (settings value, fallback to built-in default). |
+| `bb orchestrate topology [direct\|lite\|full] [--json]` | Read or set this thread's header topology badge; omit the lane to read it. |
 | `bb orchestrate plan-review --plan <markdown> [--title <t>]` | Open the plan review form in this thread and print the submitted verdict. |
 | `bb orchestrate goal <objective> [--doneWhen <cmd>] [--limits <text>] [--project <id>] [--json]` | Start a Goal: a `plan`-stage thread decomposes it into Kanvas cards and waits for approval. |
 | `bb orchestrate goal-status [--project <id>] [--json]` | Show the project's goal (status, progress, cards, plan). |
@@ -31,7 +33,8 @@ level (plus optional extra instructions) selected through BB's own picker in the
 
 Agent tools (preferred inside a thread — they get the thread/project from context):
 `orchestrate_roles`, `orchestrate_spawn({role|stage, prompt, title?, projectId?})`,
-`orchestrate_stage({stage})`, `orchestrate_watch`, `orchestrate_plan_review({plan, title?})`,
+`orchestrate_stage({stage})`, `orchestrate_watch`, `orchestrate_dod`,
+`orchestrate_topology({lane})`, `orchestrate_plan_review({plan, title?})`,
 `orchestrate_decide({kind, subject, context?})` (optional advisory decision),
 `orchestrate_goal({objective, doneWhen?, limits?, projectId?})`,
 `orchestrate_goal_packet({goalId, cards, protectedPaths?, verifyDone?, notes?})` (planner only).
@@ -49,11 +52,20 @@ single map lookup.
 ## Goals (goal mode)
 
 A goal is one objective run to completion without a human in the loop per card. Start it from
-the **Goal** button on the Kanvas toolbar or `bb orchestrate goal <objective>` (project needs or
-gets Kanvas initialized automatically).
+the **New goal** button on the Kanvas toolbar or `bb orchestrate goal <objective>` (project needs or
+gets Kanvas initialized automatically). Goals reuse the same stage bindings, roles and shared
+Definition of Done as `/orchestrate` (`definitionOfDone` in settings, or `bb orchestrate dod`).
+The goal snapshots the shared DoD at creation and appends it to the planner and card-worker
+prompts; the planner adds goal/card-specific acceptance criteria (`doneWhen`) and `verifyDone`
+checks on top. `limits` is advisory guidance for the planner; protected files are proposed in the
+plan and enforced by the runner. The final checks run `--doneWhen` (the final verification command)
+plus `verifyDone`.
 
 1. A `plan`-stage thread reads the repo and calls `orchestrate_goal_packet` with cards
    (`key`, `title`, `desc`, `deps`, `doneWhen`) plus `protectedPaths` and optional `verifyDone`.
+   The plan dialog shows the shared Definition of Done baseline plus the generated acceptance
+   criteria/cards before approval; `orchestrate_goal` accepts `doneWhen` (final verification
+   command) and `limits` (constraints / non-goals).
 2. The Goal bar opens the plan-review dialog (same Mermaid renderer as plan review). Approve or
    request changes; requesting changes respawns a fresh planner with the previous plan and your
    comment.
@@ -77,31 +89,51 @@ gets Kanvas initialized automatically).
 Goal state is stored in plugin kv (`goals`); cards and notes live in `kanvas.json`. The runner
 never edits tests or checks. The board is written in Kanvas's canonical JSON layout.
 
+## Thread topology badge
+
+The `/orchestrate` skill chooses a lane (`direct`, `lite` or `full`) and calls
+`bb orchestrate topology <lane>`; the thread header then shows a compact row with the lane label,
+the expected steps and a **Change** action. Changing the lane in the header updates the thread's
+plugin metadata and sends the orchestrator a message so it follows the new lane from the next
+step. Before each major step the skill reads `bb orchestrate topology` so a human change is not
+missed. The badge is omitted on threads that never set one.
+
 ## Optional decision model
 
-The decision model is not required: with no API key, Orchestrate behaves exactly as before. When configured (Settings → Orchestrate or `bb plugin config`), it speaks the same System One API as Project Router (`POST {decisionBaseUrl}/systemone`, `{model}`, `state`, one `choice` question with criteria) and returns `status:"ok"` with `choice`, `confidence`, `confident`, `threshold`, `probabilities`, `model`, `latencyMs`, or `status:"error"` with `kind`/`message`.
+The decision model is not required: with no API key, Orchestrate behaves exactly as before. When configured in **Settings → Plugins → Orchestrate → Decision model**, it speaks the same System One API as Project Router (`POST {decisionBaseUrl}/systemone`, `{model}`, `state`, one `choice` question with criteria) and returns `status:"ok"` with `choice`, `confidence`, `confident`, `threshold`, `probabilities`, `model`, `latencyMs`, or `status:"error"` with `kind`/`message`.
 
 - **Composer gate:** with `decisionGateEnabled`, `/orchestrate` or clear orchestrate intent in a new-thread/thread composer is checked once. If the model confidently says a direct change is enough, sending waits and a card offers **Use Orchestrate anyway** (honored) or **Send directly** (strips the invocation); otherwise the prompt sends normally. A **Send without checking** button bypasses the wait; errors never block sending, and unconfigured gates stay silent.
-- **Proactive suggestion:** with `decisionSuggestEnabled` (default off), settled drafts that do not mention Orchestrate and do not start with another slash command are checked; if the model is confident Orchestrate fits, a card offers **Use Orchestrate** (adds the invocation and sends) or **Send as is**. Sending is never blocked and errors stay silent.
+- **Proactive suggestion:** with `decisionSuggestEnabled` (default off), settled drafts that do not mention Orchestrate and do not start with another slash command are checked; if the model is confident Orchestrate fits, a card offers **Use Orchestrate** (adds the invocation and sends) or **Send as is**. Sending is never blocked and errors stay silent. At most one request is in flight per composer; the latest text trails it.
+- **Debounce and throttle:** composer checks debounce by `decisionDebounceMs` (default `300`, system minimum `150` ms, maximum `5000`); proactive suggestions throttle request starts by `decisionSuggestionThrottleMs` (default `5000`, system minimum `3000` ms, maximum `120000`). Settings values below the minimum are clamped by the server and the settings schema rejects them.
 - **Goal dialogs:** the Goal create dialog shows a debounced advisory hint (`goal` / `orchestrate` / `direct`); the plan-review dialog shows `looks_ready` / `needs_attention`. Both are hints only and never block Create or Approve and run.
-- **Skill/agent/CLI:** `orchestrate_decide` / `bb orchestrate decide` exposes `invocation`, `preflight`, `plan-review`, `goal` and `goal-plan`; the skill uses preflight and plan-review only as advisory extra signals. Errors are reported with plain-language title, hint and Retry/Open settings; `status:"error"` (including `setup`) means continue without the model.
-- **Settings:** `decisionBaseUrl` (default `https://api.typesafe.ai/v1`), `decisionModel` (`jev-latest`), `decisionApiKey` (secret; empty disables), `decisionThreshold` (default `0.7`), `decisionGateEnabled` (default `true`), `decisionSuggestEnabled` (default `false`), `decisionInstructions` (extra prompt text). `decide-check` tests connectivity; Settings shows Connection status. The API key is per plugin and never returned to the UI.
+- **Skill/agent/CLI:** `orchestrate_decide` / `bb orchestrate decide` exposes `invocation`, `preflight`, `plan-review`, `goal` and `goal-plan`. In `/orchestrate`, `preflight` is a separate advisory step before topology choice (skipped when the human names a lane or a hard trigger forces full); plan-review is only an extra trigger beyond deterministic lint. Hard triggers and explicit human choices always win. Errors are reported with plain-language title, hint and Retry/Open settings; `status:"error"` (including `setup`) means continue without the model.
+- **Settings:** `decisionBaseUrl` (default `https://api.typesafe.ai/v1`), `decisionModel` (`jev-latest`), `decisionApiKey` (secret; empty disables), `decisionThreshold` (default `0.7`), `decisionGateEnabled` (default `true`), `decisionSuggestEnabled` (default `false`), `decisionDebounceMs` (default `300`), `decisionSuggestionThrottleMs` (default `5000`), `decisionInstructions` (extra prompt text). `decide-check` tests connectivity; the Decision model tab shows Connection status and friendly verification notes. The API key is per plugin and never returned to the UI.
 
 ## Settings
 
-`bb plugin config orchestrate set watchdogEnabled false` | `maxResumeAttempts 2` |
-`resumePrompt "<text>"` | `kanvasBoardPath "<dir>"` |
-`decisionBaseUrl "<url>"` | `decisionModel jev-latest` | `decisionApiKey "<key>"` |
-`decisionThreshold 0.7` | `decisionGateEnabled true` | `decisionSuggestEnabled false` | `decisionInstructions "<text>"` |
+Open **Settings → Plugins → Orchestrate** for the grouped **Orchestrate settings** screen:
 
-Runtime prompts are settings stored in BB's settings DB with plugin defaults; each is validated on
-save against its placeholder set and resettable by clearing the field or with
-`bb plugin config orchestrate unset <key>`:
+- **General:** watchdog enable, max resume attempts, optional Kanvas board path.
+- **Decision model:** System One endpoint/model/API key, threshold, gate, suggestion and debounce settings, extra instructions, connection status and **Test decision model**.
+- **Prompts:** subtabs **Goal & Kanban**, **Workflow** and **Review**, each prompt with a confirmed **Reset to default**; **Reset all** is confirmed too and restores every setting/prompt plus removes the stored API key.
+
+BB's provider/model picker configures agent execution models, not System One decision endpoints, so this configuration stays explicit instead of reusing the execution picker. Use **Test decision model** to verify the configured endpoint/model actually answers as a decision model; errors explain what to fix.
+
+Settings keys: `watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `definitionOfDone`, `decisionBaseUrl`, `decisionModel`, `decisionApiKey`, `decisionThreshold`, `decisionGateEnabled`, `decisionSuggestEnabled`, `decisionDebounceMs`, `decisionSuggestionThrottleMs`, `decisionInstructions`, plus the prompt keys below.
+
+`definitionOfDone` is the shared Definition of Done baseline; an empty value falls back to the built-in default. It is appended automatically to goal planner, goal worker and Kanvas run-card prompts, and read by `/orchestrate` through `bb orchestrate dod`. Goals snapshot it at creation.
+
+Goal/Kanban prompt templates are validated on save against their placeholder sets (empty falls back to the default):
 
 - `goalPlannerPrompt`: `{{objective}}`, `{{doneWhen}}`, `{{limits}}`, `{{projectRoot}}`, `{{goalId}}`, `{{feedback}}`
 - `goalWorkerPrompt`: `{{cardId}}`, `{{cardTitle}}`, `{{cardDesc}}`, `{{doneWhen}}`, `{{objective}}`, `{{projectRoot}}`, `{{protectedPaths}}`
 - `goalRetryPrompt`: `{{cardId}}`, `{{cardTitle}}`, `{{attempt}}`, `{{maxAttempts}}`, `{{failure}}`
 - `kanvasCardPrompt`: `{{cardId}}`, `{{cardTitle}}`, `{{boardPath}}`, `{{kanvas}}`, `{{script}}`, `{{fallbackScript}}`
+
+Workflow prompt settings are read through `bb orchestrate prompts --json` and added to workflow args by `/orchestrate`; scripts fall back to defaults if unavailable:
+
+- **Workflow:** `shapePrompt`, `planPrompt`, `planCritiquePrompt`, `litePlanPrompt`, `interfaceProposalPrompt`, `interfaceHybridPrompt`, `interfaceContrastPrompt`, `planReviewPrompt`
+- **Review:** `reviewCorrectnessPrompt`, `reviewStandardsPrompt`, `reviewUiPrompt`, `reviewVerifyPrompt`, `reviewAcceptancePrompt`
 
 Per-role **instructions** remain the stage-prompt mechanism: edit them in the Flow tab (stored in
 plugin kv), not as global settings.
@@ -192,8 +224,8 @@ malformed — so the agent must not implement the plan without approval.
 The Orchestrate page's default **Kanvas** tab (the **Flow** tab holds this
 guide, roles and bindings) opens the [Kanvas](https://github.com/XMihura/Kanvas)
 `kanvas.json` from the selected project's
-default source folder (override with
-`bb plugin config orchestrate set kanvasBoardPath <dir>`; empty means
+default source folder (override with `kanvasBoardPath` in
+**Settings → Plugins → Orchestrate → General**; empty means
 project-resolved) and serves it through the plugin's own routes and
 `bb.sdk.files` (host-aware). The board store long-polls `/watch` instead of
 re-reading the file every second: a local file watcher wakes the request when

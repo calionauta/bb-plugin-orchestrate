@@ -402,6 +402,78 @@ function DecisionAdviceRow({
   );
 }
 
+function useSharedDod(enabled: boolean) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [dod, setDod] = useState<{ text: string; isDefault: boolean } | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    void rpc.call("definition_of_done", null).then(
+      (result) => {
+        if (!cancelled) setDod(result as { text: string; isDefault: boolean });
+      },
+      () => {
+        // The card stays explanatory even when the shared text cannot be read.
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc, enabled]);
+  return dod;
+}
+
+function DoneDefinitionCard({ dod, isDefault }: { dod: string; isDefault?: boolean }) {
+  const text = dod.trim();
+  return (
+    <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs">
+      <div className="grid gap-2 sm:grid-cols-2">
+        <div className="flex gap-2">
+          <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-background text-muted-foreground">
+            <Icon name="Check" aria-hidden className="size-3.5" />
+          </span>
+          <div className="min-w-0">
+            <p className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+              Definition of Done
+              <Badge variant="secondary" className="font-normal">
+                Shared · applied automatically
+              </Badge>
+            </p>
+            <p className="mt-0.5 leading-relaxed text-muted-foreground">
+              Project quality baseline from plugin settings; added to the planner and every worker.
+            </p>
+          </div>
+        </div>
+        <div className="flex gap-2">
+          <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-background text-muted-foreground">
+            <Icon name="FileText" aria-hidden className="size-3.5" />
+          </span>
+          <div className="min-w-0">
+            <p className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+              Acceptance criteria
+              <Badge variant="outline" className="font-normal">
+                Planner drafts · you approve
+              </Badge>
+            </p>
+            <p className="mt-0.5 leading-relaxed text-muted-foreground">
+              Task-specific checks per card plus the final verification command, on top of the shared baseline.
+            </p>
+          </div>
+        </div>
+      </div>
+      {text === "" ? null : (
+        <details className="mt-2">
+          <summary className="cursor-pointer select-none text-[11px] font-medium text-muted-foreground hover:text-foreground">
+            View shared Definition of Done
+            {isDefault === true ? " (built-in default)" : isDefault === false ? " (configured)" : ""}
+          </summary>
+          <p className="mt-1 whitespace-pre-wrap leading-relaxed text-muted-foreground">{text}</p>
+        </details>
+      )}
+    </div>
+  );
+}
+
 export function GoalCreateDialog({ goal }: { goal: GoalState }) {
   const [objective, setObjective] = useState("");
   const [doneWhen, setDoneWhen] = useState("");
@@ -410,11 +482,12 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
   const busy = goal.acting === "create";
   const rpc = useRpc<typeof rpcContract>();
   const { config } = useDecisionConfig();
+  const sharedDod = useSharedDod(goal.createOpen);
   const adviceKey = JSON.stringify([objective.trim(), doneWhen.trim(), limits.trim()]);
   const advice = useDecisionAdvice({
     enabled: goal.createOpen && config?.configured === true && objective.trim().length >= 3,
     key: adviceKey,
-    delay: 600,
+    delay: config?.debounceMs ?? 300,
     run: () =>
       rpc.call("decision_goal", {
         objective: objective.trim(),
@@ -444,12 +517,13 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
         if (!busy) goal.setCreateOpen(open);
       }}
     >
-      <DialogContent className="max-w-lg">
+      <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
         <DialogHeader>
           <DialogTitle>New goal</DialogTitle>
           <DialogDescription>
-            Orchestrate drafts a plan, shows it once for your approval, then materializes the cards
-            on the Kanvas board and runs every card with verified checks until the goal is proven.
+            Uses your configured plan and worker stages and the shared Definition of Done. The
+            planner drafts acceptance criteria and protected paths; approve them once, then the
+            runner executes the cards on Kanvas with verified checks.
           </DialogDescription>
         </DialogHeader>
         <form
@@ -459,6 +533,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
             void submit();
           }}
         >
+          <DoneDefinitionCard dod={sharedDod?.text ?? ""} isDefault={sharedDod?.isDefault} />
           <div className="grid gap-1.5">
             <label htmlFor="goal-objective" className="text-xs font-medium text-foreground">
               Goal
@@ -476,7 +551,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
           </div>
           <div className="grid gap-1.5">
             <label htmlFor="goal-done-when" className="text-xs font-medium text-foreground">
-              Done when (optional command)
+              Final verification command (optional)
             </label>
             <Input
               id="goal-done-when"
@@ -487,22 +562,27 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
               className="h-8 font-mono text-xs"
             />
             <p className="text-xs leading-relaxed text-muted-foreground">
-              Run from the project root; exit 0 proves the whole goal after every card is green.
+              One shell command run from the project root; exit 0 proves the whole goal after every
+              card is green. Per-card acceptance checks are drafted by the planner.
             </p>
           </div>
           <div className="grid gap-1.5">
             <label htmlFor="goal-limits" className="text-xs font-medium text-foreground">
-              Limits / non-goals (optional)
+              Constraints / non-goals (optional)
             </label>
             <Textarea
               id="goal-limits"
               rows={2}
               maxLength={1000}
-              placeholder="Scope boundaries, forbidden paths, constraints…"
+              placeholder="Scope boundaries, design constraints, things not to change…"
               value={limits}
               onChange={(event) => setLimits(event.target.value)}
               className="text-xs"
             />
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              Advisory guidance for the planner. Protected files are proposed in the plan and
+              enforced by the runner.
+            </p>
           </div>
           {config?.configured === true && goal.createOpen ? (
             <DecisionAdviceRow advice={advice} currentKey={adviceKey} mapOk={goalAdviceText} />
@@ -617,7 +697,7 @@ function GoalPlanDialog({
 
   return (
     <Dialog open={open && awaiting} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-3xl">
+      <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Review goal plan</DialogTitle>
           <DialogDescription>
@@ -625,6 +705,7 @@ function GoalPlanDialog({
             send the plan back to a fresh planner.
           </DialogDescription>
         </DialogHeader>
+        <DoneDefinitionCard dod={g?.definitionOfDone ?? ""} />
         {config?.configured === true && open && awaiting ? (
           <DecisionAdviceRow advice={advice} currentKey={planKey} mapOk={goalPlanAdviceText} />
         ) : null}

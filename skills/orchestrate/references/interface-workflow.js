@@ -185,7 +185,8 @@ const CONTEXT =
   "Surfaces touched:\n" + JSON.stringify(iface.surfaces || []) + "\n\n" +
   (Array.isArray(args.answers) && args.answers.length
     ? "Answers already given by the decision-maker (facts, not options):\n" + JSON.stringify(args.answers) + "\n\n"
-    : "");
+    : "") +
+  "Approved task id list:\n" + JSON.stringify(taskIds) + "\n\n";
 
 const METHOD =
   "Interface decision loop (80/20) — the standard every proposal and the contrast follows:\n" +
@@ -244,6 +245,24 @@ const RULES =
   "- evidence: real sources only (repo file paths, existing design system references, or URLs actually fetched); " +
   "empty array when the proposal rests on the archetype library alone.\n";
 
+const proposalPrompt =
+  typeof args.prompts?.interfaceProposal === "string" && args.prompts.interfaceProposal.trim() !== ""
+    ? args.prompts.interfaceProposal
+    : RULES + METHOD + DIAGRAM_RULES +
+      "\nGenerate exactly ONE proposal for the assigned archetype (or choose the best archetype when asked for \"best\"). Return the structured proposal only.";
+const hybridPrompt =
+  typeof args.prompts?.interfaceHybrid === "string" && args.prompts.interfaceHybrid.trim() !== ""
+    ? args.prompts.interfaceHybrid
+    : RULES + METHOD + DIAGRAM_RULES +
+      "\nCompose ONE hybrid recommendation AFTER reading all proposals in the context. Set id=\"hybrid\" and archetype=\"Hybrid\". " +
+      "It must carry its OWN composed wireframe (non-empty ASCII) and, when flow matters, its own Mermaid flow — " +
+      "a hybrid written only as prose is not reviewable. Name the proposals it composes in `composes` (their ids) and say what it gives up. " +
+      "Return the structured hybrid only.";
+const contrastPrompt =
+  typeof args.prompts?.interfaceContrast === "string" && args.prompts.interfaceContrast.trim() !== ""
+    ? args.prompts.interfaceContrast
+    : "You are the contrast / convergence pass over interface proposals. You did not write them. Do not edit files. Never create scratch files (including /tmp) or return fragments; compose the structured result once. Read ~/.agents/workflow-ui.md for the vocabulary if needed.\nDo the convergence work:\n- restate the decision question and the fixed constraints (never reopen a fixed constraint);\n- name the evaluation criteria the alternatives will be judged by;\n- for each option record: id, title, accepted sacrifice, scope served, scope friction, newScope ids, wireframeReady (non-empty ASCII), flowReady (empty or valid Mermaid for flowKind);\n- check the proposals against the distinctness rule: if two options differ in fewer than two of the fixed dimensions (interaction model, navigation structure, information architecture, primary metaphor, user agency, density strategy, feedback model, temporal flow), name the collision in tradeoffs, put the colliding option ids in repairIds, and route repair-brief with the ids in challenge \u2014 near-duplicates are not real alternatives;\n- validate each option's flowKind (allowed: none, flowchart, mindmap, swimlane-beta, sequenceDiagram, stateDiagram-v2, journey): when it is not none, flow must be non-empty and start with the matching header (flowchart / mindmap / swimlane-beta / sequenceDiagram / stateDiagram-v2 / journey); when it is none, flow must be empty; every option must carry a non-empty ASCII wireframe \u2014 list offending option ids in repairIds and route repair-brief;\n- write a readable trade-offs comparison (not a pros/cons dump of every option);\n- comparison diagram: when the criteria give evidenced axes or scores, set comparisonKind to quadrantChart (two criteria as axes, each option as `Option A: [x, y]` with x,y in 0..1) or radar-beta (an `axis` per criterion plus a `curve` per option), and put the raw Mermaid source in comparisonDiagram starting with that header (`quadrantChart` or `radar-beta`); otherwise comparisonKind='none' and comparisonDiagram='' \u2014 a mismatched or empty diagram when comparisonKind is not none lists the offending option ids in repairIds and routes repair-brief. Scores are judgment from the recorded criteria, never invented precision \u2014 prefer a table when they cannot be grounded;\n- missingEvidence: what still is not known and could change the choice;\n- recommendation: which option you would recommend and why \u2014 the agent may recommend, never approve; the human owns the pick;\n- provenance: which model reasoned this (use the model named in the context), how many proposals, which archetypes, and that no first reaction was shown to the generators;\n- route, exactly one of:\n  * pick-ready \u2014 options are comparable and can be shown to the human now;\n  * human-decision-required \u2014 a question must be answered by the human before options can be compared (put the question in challenge);\n  * research-needed \u2014 missing evidence blocks the comparison (name it in challenge);\n  * shape-required \u2014 the decision is really a product commitment/scope change shape must settle (name it in challenge);\n  * scope-map-challenge \u2014 every viable option needs newScope ids the approved map does not contain (name the ids and why in challenge);\n  * repair-brief \u2014 an option is missing its wireframe, names a task id not in the map, uses a flowKind outside the allowed list, or its flow header does not match its flowKind (list the ids to regenerate in repairIds and say what to fix in challenge).\n- routeReason: one sentence.\nCheck scope coverage ids against the approved task id list in the context below.";
+
 const proposalsRaw = await parallel(
   picks.map((pick) => () => {
     const kept =
@@ -254,8 +273,7 @@ const proposalsRaw = await parallel(
           : null;
     if (kept && !picksToGenerate.includes(pick)) return kept;
     return agent(
-      RULES + METHOD + DIAGRAM_RULES +
-      "\n" + challengeBlock(args.challenge) + repairBlock + CONTEXT +
+      proposalPrompt + "\n\n" + challengeBlock(args.challenge) + repairBlock + CONTEXT +
       "Generate exactly ONE proposal" +
       (pick === "best"
         ? ": choose the single archetype among A-E that best fits this work pattern; set id/archetype to that letter and say which one you chose."
@@ -288,16 +306,12 @@ if (proposals.length > 1) {
     hybrid = previousHybrid;
   } else {
     hybrid = await agent(
-      RULES + METHOD + DIAGRAM_RULES +
-      "\n" + challengeBlock(args.challenge) +
+      hybridPrompt + "\n\n" + challengeBlock(args.challenge) +
       (hybridRepair
         ? "\nRepair the hybrid recommendation only; the proposals above are preserved. Resolve: " + repairChallenge + "\n\n"
         : "") +
       CONTEXT +
       "Proposals generated (do not renumber or rename them):\n" + JSON.stringify(proposals) + "\n\n" +
-      "Compose ONE hybrid recommendation AFTER reading all proposals. Set id=\"hybrid\" and archetype=\"Hybrid\". " +
-      "It must carry its OWN composed wireframe (non-empty ASCII) and, when flow matters, its own Mermaid flow — " +
-      "a hybrid written only as prose is not reviewable. Name the proposals it composes in `composes` (their ids) and say what it gives up. " +
       "Return the structured hybrid only.",
       {
         label: "interface:hybrid",
@@ -314,46 +328,10 @@ if (proposals.length > 1) {
 const allOptions = hybrid ? [...proposals, hybrid] : [...proposals];
 
 const contrast = await agent(
-  "You are the contrast / convergence pass over interface proposals. You did not write them. Do not edit files. " +
-  "Never create scratch files (including /tmp) or return fragments; compose the structured result once.\n" +
-  "Read ~/.agents/workflow-ui.md for the vocabulary if needed.\n\n" +
-  challengeBlock(contrastChallenge) + CONTEXT +
+  contrastPrompt + "\n\n" + challengeBlock(contrastChallenge) + CONTEXT +
   "Proposals (JSON, each with its own wireframe/flow/states/scopeCoverage):\n" + JSON.stringify(allOptions) + "\n\n" +
-  "Do the convergence work:\n" +
-  "- restate the decision question and the fixed constraints (never reopen a fixed constraint);\n" +
-  "- name the evaluation criteria the alternatives will be judged by;\n" +
-  "- for each option record: id, title, accepted sacrifice, scope served, scope friction, newScope ids, " +
-  "wireframeReady (non-empty ASCII), flowReady (empty or valid Mermaid for flowKind);\n" +
-  "- check the proposals against the distinctness rule: if two options differ in fewer than two of the fixed dimensions " +
-  "(interaction model, navigation structure, information architecture, primary metaphor, user agency, density strategy, feedback model, temporal flow), " +
-  "name the collision in tradeoffs, put the colliding option ids in repairIds, and route repair-brief with the ids in challenge — near-duplicates are not real alternatives;\n" +
-  "- validate each option's flowKind (allowed: none, flowchart, mindmap, swimlane-beta, sequenceDiagram, stateDiagram-v2, journey): " +
-  "when it is not none, flow must be non-empty and start with the matching header (flowchart / mindmap / swimlane-beta / sequenceDiagram / stateDiagram-v2 / journey); " +
-  "when it is none, flow must be empty; every option must carry a non-empty ASCII wireframe — list offending option ids in repairIds and route repair-brief;\n" +
-  "- write a readable trade-offs comparison (not a pros/cons dump of every option);\n" +
-  "- comparison diagram: when the criteria give evidenced axes or scores, set comparisonKind to quadrantChart " +
-  "(two criteria as axes, each option as `Option A: [x, y]` with x,y in 0..1) or radar-beta (an `axis` per criterion plus a `curve` per option), " +
-  "and put the raw Mermaid source in comparisonDiagram starting with that header (`quadrantChart` or `radar-beta`); " +
-  "otherwise comparisonKind='none' and comparisonDiagram='' — a mismatched or empty diagram when comparisonKind is not none lists the offending option ids in repairIds and routes repair-brief. " +
-  "Scores are judgment from the recorded criteria, never invented precision — prefer a table when they cannot be grounded;\n" +
-  "- missingEvidence: what still is not known and could change the choice;\n" +
-  "- recommendation: which option you would recommend and why — the agent may recommend, never approve; " +
-  "the human owns the pick;\n" +
-  "- provenance: which model reasoned this (" + "__MODEL__" + "), how many proposals, which archetypes, " +
-  "and that no first reaction was shown to the generators;\n" +
-  "- route, exactly one of:\n" +
-  "  * pick-ready — options are comparable and can be shown to the human now;\n" +
-  "  * human-decision-required — a question must be answered by the human before options can be compared " +
-  "(put the question in challenge);\n" +
-  "  * research-needed — missing evidence blocks the comparison (name it in challenge);\n" +
-  "  * shape-required — the decision is really a product commitment/scope change shape must settle (name it in challenge);\n" +
-  "  * scope-map-challenge — every viable option needs newScope ids the approved map does not contain " +
-  "(name the ids and why in challenge);\n" +
-  "  * repair-brief — an option is missing its wireframe, names a task id not in the map, " +
-  "uses a flowKind outside the allowed list, or its flow header does not match its flowKind " +
-  "(list the ids to regenerate in repairIds and say what to fix in challenge).\n" +
-  "- routeReason: one sentence.\n" +
-  "Check scope coverage ids against the approved task id list " + JSON.stringify(taskIds) + ".",
+  "Model for provenance: __MODEL__\n" +
+  "Approved task id list: " + JSON.stringify(taskIds) + "\n",
   {
     label: "interface:contrast",
     phase: "Contrast",

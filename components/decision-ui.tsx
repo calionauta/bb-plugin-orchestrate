@@ -20,6 +20,8 @@ export type DecisionConfigView = {
   threshold: number;
   gateEnabled: boolean;
   suggestEnabled: boolean;
+  debounceMs: number;
+  throttleMs: number;
   health: DecisionHealthView;
 };
 

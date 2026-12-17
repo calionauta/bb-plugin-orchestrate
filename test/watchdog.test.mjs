@@ -6,14 +6,14 @@ import plugin from "../server.ts";
 async function setup(settings = {}) {
   const spawnCalls = [];
   const sendCalls = [];
+  const fixture = {
+    watchdogEnabled: true,
+    maxResumeAttempts: 2,
+    resumePrompt: "Continue from where you stopped.",
+    ...settings,
+  };
   const { bb, harness } = createFakePluginHost({
     pluginId: "orchestrate",
-    settings: {
-      watchdogEnabled: true,
-      maxResumeAttempts: 2,
-      resumePrompt: "Continue from where you stopped.",
-      ...settings,
-    },
     sdk: {
       threads: {
         spawn: async (args) => {
@@ -42,6 +42,8 @@ async function setup(settings = {}) {
     },
   });
   await plugin(bb);
+  const current = (await harness.behavior.callRpc("config_get", null)).values;
+  await harness.behavior.callRpc("config_save", { values: { ...current, ...fixture } });
   await harness.behavior.callRpc("roles_save", {
     roles: [
       {

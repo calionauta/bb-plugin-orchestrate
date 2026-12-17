@@ -9,6 +9,7 @@ import {
   isOrchestrateInvocation,
   percent,
   stripOrchestrateInvocation,
+  suggestionDelayMs,
 } from "../lib/decision-copy.ts";
 import { DECISION_OPTIONS, decisionFromAnswer } from "../lib/decision.ts";
 
@@ -18,18 +19,22 @@ function resultText(result) {
 }
 
 async function boot(settings = {}) {
-  const { bb, harness } = createFakePluginHost({
-    pluginId: "orchestrate",
-    settings: {
-      decisionBaseUrl: "https://decision.test/v1",
-      decisionModel: "test-model",
-      decisionApiKey: "",
-      decisionThreshold: 0.7,
-      decisionGateEnabled: true,
-      ...settings,
-    },
-  });
+  const fixture = {
+    decisionBaseUrl: "https://decision.test/v1",
+    decisionModel: "test-model",
+    decisionApiKey: "",
+    decisionThreshold: 0.7,
+    decisionGateEnabled: true,
+    ...settings,
+  };
+  const { bb, harness } = createFakePluginHost({ pluginId: "orchestrate" });
   await plugin(bb);
+  const current = (await harness.behavior.callRpc("config_get", null)).values;
+  const { decisionApiKey, ...values } = fixture;
+  await harness.behavior.callRpc("config_save", {
+    values: { ...current, ...values },
+    apiKey: decisionApiKey,
+  });
   return harness;
 }
 
@@ -164,6 +169,8 @@ test("without a key Orchestrate works normally and the decision tools explain se
       assert.equal(config.apiKeySet, false);
       assert.equal(config.gateEnabled, true);
       assert.equal(config.suggestEnabled, false);
+      assert.equal(config.debounceMs, 300);
+      assert.equal(config.throttleMs, 5000);
       assert.equal(config.health.state, "unknown");
 
       const invocation = await harness.behavior.callRpc("decision_invocation", {
@@ -280,8 +287,8 @@ test("goal, preflight and goal-plan decisions carry the right state and stay adv
       assert.equal(goal.status, "ok");
       assert.equal(goal.decision.choice, "orchestrate");
       assert.equal(calls[0].body.state.objective, "Ship export");
-      assert.match(calls[0].body.state.additional_context, /Done when: npm test/);
-      assert.match(calls[0].body.state.additional_context, /Limits \/ non-goals: No deps/);
+      assert.match(calls[0].body.state.additional_context, /Final verification command: npm test/);
+      assert.match(calls[0].body.state.additional_context, /Constraints \/ non-goals: No deps/);
 
       const plan = "1. Add tests\n2. Ship export";
       const goalPlan = await harness.behavior.callRpc("decision_goal_plan", { plan });
@@ -336,7 +343,7 @@ test("decision failures map to clear kinds and keep the plugin usable", async ()
     ["quota", async () => new Response("slow down", { status: 429 }), /quota/],
     ["endpoint", async () => new Response("bad model", { status: 400 }), /refused/],
     ["server", async () => new Response("oops", { status: 500 }), /failed/],
-    ["response", async () => new Response("not json", { status: 200 }), /readable/],
+    ["response", async () => new Response("not json", { status: 200 }), /decision model/],
     [
       "response",
       async () =>
@@ -346,7 +353,7 @@ test("decision failures map to clear kinds and keep the plugin usable", async ()
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         ),
-      /readable/,
+      /decision model/,
     ],
     ["network", async () => Promise.reject(new TypeError("fetch failed")), /endpoint/],
     ["network", async () => Promise.reject(new Error("EAI_AGAIN resolve failed")), /endpoint/],
@@ -384,4 +391,31 @@ test("decision settings expose the gate toggle and reset/validation defaults", a
   assert.equal(config.gateEnabled, false);
   assert.equal(config.configured, true);
   await harness.lifecycle.dispose();
+});
+
+test("decision timing settings expose safe defaults and cannot go below the system minimum", async () => {
+  const harness = await boot({ decisionApiKey: "secret-key" });
+  const current = (await harness.behavior.callRpc("config_get", null)).values;
+  await assert.rejects(
+    harness.behavior.callRpc("config_save", {
+      values: { ...current, decisionDebounceMs: 10, decisionSuggestionThrottleMs: 50 },
+    }),
+    /validation/i,
+  );
+  const saved = await harness.behavior.callRpc("config_save", {
+    values: { ...current, decisionDebounceMs: 150, decisionSuggestionThrottleMs: 3000 },
+  });
+  assert.equal(saved.values.decisionDebounceMs, 150);
+  assert.equal(saved.values.decisionSuggestionThrottleMs, 3000);
+  const config = await harness.behavior.callRpc("decision_config", null);
+  assert.equal(config.debounceMs, 150);
+  assert.equal(config.throttleMs, 3000);
+  await harness.lifecycle.dispose();
+});
+
+test("suggestion throttle delays the next check and never beats the debounce minimum", () => {
+  assert.equal(suggestionDelayMs({ now: 1000, lastStartedAt: 0, throttleMs: 5000, debounceMs: 300 }), 4000);
+  assert.equal(suggestionDelayMs({ now: 4500, lastStartedAt: 0, throttleMs: 5000, debounceMs: 300 }), 500);
+  assert.equal(suggestionDelayMs({ now: 6000, lastStartedAt: 0, throttleMs: 5000, debounceMs: 300 }), 300);
+  assert.equal(suggestionDelayMs({ now: 5900, lastStartedAt: 0, throttleMs: 5000, debounceMs: 300 }), 300);
 });

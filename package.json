@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-orchestrate",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "type": "module",
   "keywords": [
     "bb-plugin",
@@ -16,7 +16,7 @@
   },
   "bb": {
     "name": "Orchestrate",
-    "description": "Run multi-stage agent workflows with roles, a Kanvas board, commented plan approval (Mermaid rendered by pele.run) and verified goals.",
+    "description": "Run multi-stage agent workflows with roles, a topology badge, shared Definition of Done, a Kanvas board, commented plan approval (Mermaid rendered by pele.run) and verified goals.",
     "branding": {
       "icon": "Workflow"
     },

@@ -169,7 +169,7 @@ export function DecisionStatus() {
       {probe.state === "done" && probe.ok ? (
         <div className="flex items-center gap-2 rounded-lg bg-primary/10 px-3 py-2 text-xs text-foreground">
           <Icon name="CircleCheck" className="size-4 text-primary" />
-          Decision model answered in {probe.latencyMs ?? 0} ms.
+          This endpoint/model is a working System One decision model (answered in {probe.latencyMs ?? 0} ms).
         </div>
       ) : null}
 

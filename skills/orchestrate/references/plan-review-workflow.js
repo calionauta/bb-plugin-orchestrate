@@ -11,14 +11,16 @@ if (typeof args.planPath !== "string" || args.planPath.trim() === "") {
 }
 
 const result = await agent(
-  "Review this plan BEFORE implementation. Do not edit files or spawn workers; read the repository read-only to check feasibility.\n\n" +
+  (typeof args.prompts?.planReview === "string" && args.prompts.planReview.trim() !== ""
+    ? args.prompts.planReview
+    : `Review this plan BEFORE implementation. Do not edit files or spawn workers; read the repository read-only to check feasibility.
+Read the plan-review packet in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion, definitionOfDone).
+Check that the plan respects the packet's shared Definition of Done baseline in addition to its task-specific criteria.
+Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, assumptions are explicit and safe, and every criterion has a runnable verify.
+A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, or leave a criterion unverifiable.
+Return JSON with verdict 'approved' or 'blocked'; blocking items each need id, summary, evidence (file/line or missing check) and suggestedFix; non-blocking notes go in notes. Empty blocking list when approved.`) + "\n\n" +
   "The plan-review packet is the JSON file at:\n" + args.planPath + "\n" +
-  "Read it in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion).\n\n" +
-  "Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, " +
-  "assumptions are explicit and safe, and every criterion has a runnable verify.\n" +
-  "A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, or leave a criterion unverifiable.\n\n" +
-  "Return JSON with verdict 'approved' or 'blocked'; blocking items each need id, summary, evidence (file/line or missing check) and suggestedFix; " +
-  "non-blocking notes go in notes. Empty blocking list when approved.",
+  "Read it in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion, definitionOfDone).",
   {
     label: "plan-review",
     phase: "Plan review",

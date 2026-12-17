@@ -7,7 +7,8 @@ import { definePluginApp } from "@get-bb/plugin-sdk/app";
 import { OrchestrationPage } from "@/components/orchestration-page";
 import { PlanReviewForm } from "@/components/plan-review-form";
 import { OrchestrateDecisionBanner } from "@/components/decision-composer";
-import { DecisionStatus } from "@/components/decision-status";
+import { OrchestrateConfig } from "@/components/orchestrate-config";
+import { ThreadTopologyRow } from "@/components/thread-topology";
 
 export default definePluginApp((app) => {
   // One sidebar page: the Kanvas board (default tab) and the orchestration flow, roles and watchdog.
@@ -25,6 +26,13 @@ export default definePluginApp((app) => {
     component: PlanReviewForm,
   });
 
+  // Topology badge under the header of a thread that /orchestrate is driving; the human can change lane.
+  app.slots.experimental_threadHeaderRow({
+    id: "orchestrate-topology",
+    order: 50,
+    component: ThreadTopologyRow,
+  });
+
   // Optional decision model: confirm /orchestrate prompts in the composer and show status in Settings.
   app.composer.customize({
     id: "decision-gate",
@@ -32,10 +40,7 @@ export default definePluginApp((app) => {
     banners: [{ id: "decision-gate-banner", chrome: "bare", component: OrchestrateDecisionBanner }],
   });
   app.slots.settingsSection({
-    id: "decision-model",
-    title: "Decision model status",
-    description:
-      "Optional System One decision model used for advisory checks in the composer and goal dialogs. Orchestrate works normally without it.",
-    component: DecisionStatus,
+    id: "config",
+    component: OrchestrateConfig,
   });
 });

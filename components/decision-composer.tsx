@@ -7,6 +7,7 @@ import {
   isOrchestrateInvocation,
   percent,
   stripOrchestrateInvocation,
+  suggestionDelayMs,
 } from "@/lib/decision-copy";
 import { useDecisionConfig, type DecisionResult } from "@/components/decision-ui";
 import { ActivityMotion } from "@/components/ui/activity-motion";
@@ -85,6 +86,9 @@ export function OrchestrateDecisionBanner() {
   const holdRef = useRef(false);
   const seqRef = useRef(0);
   const suggestFailedAtRef = useRef(0);
+  const suggestInFlightRef = useRef(false);
+  const lastSuggestAtRef = useRef(0);
+  const [suggestTick, setSuggestTick] = useState(0);
   const [result, setResult] = useState<ResultRecord | null>(null);
   const [overrideText, setOverrideText] = useState<string | null>(null);
   const [approvedText, setApprovedText] = useState<string | null>(null);
@@ -97,6 +101,8 @@ export function OrchestrateDecisionBanner() {
   const trimmedStart = rawText.trimStart();
   const supported = composer.scope.kind === "new-thread" || composer.scope.kind === "thread";
   const configured = supported && config?.configured === true;
+  const debounceMs = config?.debounceMs ?? 300;
+  const throttleMs = config?.throttleMs ?? 5000;
   const invocation = isOrchestrateInvocation(rawText);
   const gateMode =
     configured && config?.gateEnabled === true && invocation && trimmed !== "";
@@ -115,24 +121,36 @@ export function OrchestrateDecisionBanner() {
   const request = useCallback(
     (text: string, mode: "gate" | "suggest") => {
       const seq = ++seqRef.current;
-      void rpc.call("decision_invocation", { text: text.slice(0, 4000) }).then(
-        (outcome) => {
-          if (seqRef.current !== seq || latestText.current !== text) return;
-          setResult({ text, mode, outcome: outcome as DecisionResult });
-        },
-        (cause: unknown) => {
-          if (seqRef.current !== seq || latestText.current !== text) return;
-          if (mode === "suggest") suggestFailedAtRef.current = Date.now();
-          setResult({
-            text,
-            mode,
-            outcome: {
-              status: "error",
-              error: { kind: "unknown", message: messageOf(cause) },
-            },
-          });
-        },
-      );
+      if (mode === "suggest") {
+        suggestInFlightRef.current = true;
+        lastSuggestAtRef.current = Date.now();
+      }
+      void rpc
+        .call("decision_invocation", { text: text.slice(0, 4000) })
+        .then(
+          (outcome) => {
+            if (seqRef.current !== seq || latestText.current !== text) return;
+            setResult({ text, mode, outcome: outcome as DecisionResult });
+          },
+          (cause: unknown) => {
+            if (seqRef.current !== seq || latestText.current !== text) return;
+            if (mode === "suggest") suggestFailedAtRef.current = Date.now();
+            setResult({
+              text,
+              mode,
+              outcome: {
+                status: "error",
+                error: { kind: "unknown", message: messageOf(cause) },
+              },
+            });
+          },
+        )
+        .finally(() => {
+          if (mode === "suggest") {
+            suggestInFlightRef.current = false;
+            setSuggestTick((value) => value + 1);
+          }
+        });
     },
     [rpc],
   );
@@ -153,18 +171,33 @@ export function OrchestrateDecisionBanner() {
     if (!gateMode || approvedInvocation) return;
     if (overrideText === trimmed || (result?.mode === "gate" && result.text === trimmed)) return;
     const text = trimmed;
-    const timer = setTimeout(() => request(text, "gate"), 300);
+    const timer = setTimeout(() => request(text, "gate"), debounceMs);
     return () => clearTimeout(timer);
-  }, [gateMode, trimmed, approvedInvocation, overrideText, result?.mode, result?.text, request]);
+  }, [gateMode, trimmed, approvedInvocation, overrideText, result?.mode, result?.text, request, debounceMs]);
 
-  // Proactive suggestion: only when the human did not mention orchestrate. Never blocks sending.
+  // Proactive suggestion: at most one request in flight; throttle starts, trailing the latest text.
   useEffect(() => {
-    if (!suggestionMode) return;
+    if (!suggestionMode || suggestInFlightRef.current) return;
     if (result?.mode === "suggest" && result.text === trimmed) return;
     const text = trimmed;
-    const timer = setTimeout(() => request(text, "suggest"), 500);
+    const wait = suggestionDelayMs({
+      now: Date.now(),
+      lastStartedAt: lastSuggestAtRef.current,
+      throttleMs,
+      debounceMs,
+    });
+    const timer = setTimeout(() => request(text, "suggest"), wait);
     return () => clearTimeout(timer);
-  }, [suggestionMode, trimmed, result?.mode, result?.text, request]);
+  }, [
+    suggestionMode,
+    trimmed,
+    result?.mode,
+    result?.text,
+    request,
+    debounceMs,
+    throttleMs,
+    suggestTick,
+  ]);
 
   const visibleGate = result?.mode === "gate" && result.text === trimmed ? result : null;
   const visibleSuggestion =
@@ -398,7 +431,7 @@ export function OrchestrateDecisionBanner() {
           <BannerCard
             tone="warning"
             icon={<Icon name="CircleQuestion" className="size-4" />}
-            title="This looks like a direct change"
+            title="You asked for Orchestrate, but this looks direct"
             subtitle={`${percent(decision.confidence)}% confident Orchestrate may be more than this needs`}
           >
             <p className="text-xs text-muted-foreground">

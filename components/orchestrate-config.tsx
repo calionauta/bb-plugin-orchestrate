@@ -1,0 +1,528 @@
+import { useCallback, useEffect, useState } from "react";
+import { useRpc } from "@get-bb/plugin-sdk/app";
+import type { rpcContract } from "../server";
+import {
+  CONFIG_DEFAULTS,
+  PROMPT_FIELDS,
+  type ConfigKey,
+  type OrchestrateConfig,
+} from "@/lib/config";
+import { DecisionStatus } from "@/components/decision-status";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Icon } from "@/components/ui/icon";
+import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
+
+type Confirm = {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  destructive?: boolean;
+  action: () => void;
+};
+
+const PROMPT_TABS = ["Goal & Kanban", "Workflow", "Review"] as const;
+
+function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function Field({
+  label,
+  description,
+  children,
+}: {
+  label: string;
+  description?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <label className="block space-y-1.5">
+      <span className="text-sm font-medium text-foreground">{label}</span>
+      {description === undefined ? null : (
+        <span className="block text-xs leading-relaxed text-muted-foreground">{description}</span>
+      )}
+      {children}
+    </label>
+  );
+}
+
+function Toggle({
+  checked,
+  onCheckedChange,
+  label,
+  description,
+}: {
+  checked: boolean;
+  onCheckedChange: (checked: boolean) => void;
+  label: string;
+  description: string;
+}) {
+  return (
+    <label className="flex items-start gap-2.5 rounded-lg border border-border p-3">
+      <Checkbox
+        className="mt-0.5"
+        checked={checked}
+        onCheckedChange={(value) => onCheckedChange(value === true)}
+      />
+      <span className="min-w-0 space-y-0.5">
+        <span className="block text-sm font-medium text-foreground">{label}</span>
+        <span className="block text-xs leading-relaxed text-muted-foreground">{description}</span>
+      </span>
+    </label>
+  );
+}
+
+export function OrchestrateConfig() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [draft, setDraft] = useState<OrchestrateConfig | null>(null);
+  const [saved, setSaved] = useState<OrchestrateConfig | null>(null);
+  const [apiKeySet, setApiKeySet] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState(false);
+  const [confirm, setConfirm] = useState<Confirm | null>(null);
+
+  const load = useCallback(() => {
+    setLoadError(null);
+    void rpc.call("config_get", null).then(
+      (next) => {
+        setDraft(next.values as OrchestrateConfig);
+        setSaved(next.values as OrchestrateConfig);
+        setApiKeySet(next.apiKeySet);
+        setApiKeyDraft(null);
+      },
+      (cause: unknown) => setLoadError(errorMessage(cause)),
+    );
+  }, [rpc]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const update = <K extends ConfigKey>(key: K, value: OrchestrateConfig[K]) => {
+    setDraft((previous) => (previous === null ? previous : { ...previous, [key]: value }));
+    setSavedNotice(false);
+  };
+
+  const dirty =
+    draft !== null &&
+    saved !== null &&
+    (JSON.stringify(draft) !== JSON.stringify(saved) || apiKeyDraft !== null);
+
+  const save = () => {
+    if (draft === null) return;
+    setBusy("save");
+    setActionError(null);
+    const input = apiKeyDraft === null ? { values: draft } : { values: draft, apiKey: apiKeyDraft };
+    void rpc.call("config_save", input as never).then(
+      (next) => {
+        setDraft(next.values as OrchestrateConfig);
+        setSaved(next.values as OrchestrateConfig);
+        setApiKeySet(next.apiKeySet);
+        setApiKeyDraft(null);
+        setBusy(null);
+        setSavedNotice(true);
+      },
+      (cause: unknown) => {
+        setBusy(null);
+        setActionError(errorMessage(cause));
+      },
+    );
+  };
+
+  const resetKeys = (keys: ConfigKey[]) => {
+    setBusy("reset");
+    setActionError(null);
+    void rpc.call("config_reset", { keys }).then(
+      (next) => {
+        const values = next.values as OrchestrateConfig;
+        setSaved(values);
+        setDraft((previous) => {
+          if (previous === null) return values;
+          const copy = { ...previous };
+          for (const key of keys) {
+            (copy as unknown as Record<string, unknown>)[key] = values[key];
+          }
+          return copy;
+        });
+        setApiKeySet(next.apiKeySet);
+        setBusy(null);
+        setConfirm(null);
+      },
+      (cause: unknown) => {
+        setBusy(null);
+        setConfirm(null);
+        setActionError(errorMessage(cause));
+      },
+    );
+  };
+
+  const resetAll = () => {
+    setBusy("reset-all");
+    setActionError(null);
+    void rpc.call("config_reset", { all: true, clearApiKey: true }).then(
+      (next) => {
+        const values = next.values as OrchestrateConfig;
+        setDraft(values);
+        setSaved(values);
+        setApiKeySet(next.apiKeySet);
+        setApiKeyDraft(null);
+        setBusy(null);
+        setConfirm(null);
+        setSavedNotice(true);
+      },
+      (cause: unknown) => {
+        setBusy(null);
+        setConfirm(null);
+        setActionError(errorMessage(cause));
+      },
+    );
+  };
+
+  if (loadError !== null) {
+    return (
+      <div className="space-y-3 rounded-xl border border-destructive/40 bg-destructive/5 p-4 text-sm">
+        <div className="flex items-start gap-2 text-destructive">
+          <Icon name="AlertCircle" className="mt-0.5 size-4 shrink-0" />
+          <div>
+            <p className="font-medium">Could not load Orchestrate settings</p>
+            <p className="mt-1 text-xs opacity-80">{loadError}</p>
+          </div>
+        </div>
+        <Button type="button" size="sm" variant="outline" onClick={load}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
+
+  if (draft === null || saved === null) {
+    return (
+      <div className="rounded-xl border border-border bg-card p-4 text-sm text-muted-foreground">
+        Loading Orchestrate settings…
+      </div>
+    );
+  }
+
+  const promptsByGroup = (group: (typeof PROMPT_TABS)[number]) =>
+    PROMPT_FIELDS.filter((field) => field.group === group);
+
+  return (
+    <div className="space-y-4 rounded-xl border border-border bg-card p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-semibold text-foreground">Orchestrate settings</h2>
+            {dirty ? <Badge variant="secondary">Unsaved changes</Badge> : null}
+            {!dirty && savedNotice ? <Badge variant="outline">Saved</Badge> : null}
+          </div>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            Grouped by concern. Every prompt has a default and can be reset without touching the rest.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              setConfirm({
+                title: "Reset all settings?",
+                description:
+                  "This restores every prompt, workflow, watchdog and decision-model setting to its default and removes the saved Decision API key. This cannot be undone.",
+                confirmLabel: "Reset all",
+                destructive: true,
+                action: resetAll,
+              })
+            }
+            disabled={busy !== null}
+          >
+            <Icon name="ArrowReloadHorizontal" className="size-3.5" />
+            Reset all
+          </Button>
+          <Button type="button" size="sm" onClick={save} disabled={!dirty || busy !== null}>
+            {busy === "save" ? "Saving…" : "Save changes"}
+          </Button>
+        </div>
+      </div>
+
+      {actionError === null ? null : (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+        >
+          <Icon name="AlertCircle" className="mt-0.5 size-3.5 shrink-0" />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      <Tabs defaultValue="general">
+        <TabsList className="h-auto flex-wrap justify-start">
+          <TabsTrigger value="general">General</TabsTrigger>
+          <TabsTrigger value="decision">Decision model</TabsTrigger>
+          <TabsTrigger value="prompts">Prompts</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="general" className="space-y-4">
+          <div className="grid gap-3 md:grid-cols-2">
+            <Toggle
+              label="Watchdog enabled"
+              description="Resume a watched thread whose turn ended with no assistant output (thinking-only stop)."
+              checked={draft.watchdogEnabled}
+              onCheckedChange={(checked) => update("watchdogEnabled", checked)}
+            />
+            <Field
+              label="Max resume attempts per thread"
+              description="How many times the watchdog nudges the same thread before giving up."
+            >
+              <Input
+                type="number"
+                min={0}
+                max={20}
+                value={draft.maxResumeAttempts}
+                onChange={(event) => update("maxResumeAttempts", Number(event.target.value))}
+              />
+            </Field>
+          </div>
+          <Field
+            label="Kanvas board folder override"
+            description="Optional folder holding kanvas.json. Leave empty to use the selected project's default source folder."
+          >
+            <Input
+              value={draft.kanvasBoardPath}
+              placeholder="/path/to/folder"
+              onChange={(event) => update("kanvasBoardPath", event.target.value)}
+            />
+          </Field>
+        </TabsContent>
+
+        <TabsContent value="decision" className="space-y-4">
+          <DecisionStatus />
+          <p className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+            Orchestrate calls an endpoint speaking TypeSafe's System One API ({`{baseUrl}/systemone`}).
+            BB's provider/model picker configures agent execution providers, not this classifier
+            catalog, so the endpoint, model and key stay explicit here. Use{" "}
+            <span className="font-medium text-foreground">Test decision model</span> to confirm the
+            endpoint answers as a decision model or get a friendly diagnosis.
+          </p>
+          <div className="grid gap-3 md:grid-cols-2">
+            <Field
+              label="Endpoint base URL"
+              description="HTTP(S) endpoint serving POST /systemone, e.g. https://api.typesafe.ai/v1"
+            >
+              <Input
+                value={draft.decisionBaseUrl}
+                onChange={(event) => update("decisionBaseUrl", event.target.value)}
+              />
+            </Field>
+            <Field label="Model" description="Classifier model id, e.g. jev-latest">
+              <Input
+                value={draft.decisionModel}
+                onChange={(event) => update("decisionModel", event.target.value)}
+              />
+            </Field>
+          </div>
+          <Field
+            label="Decision API key"
+            description={
+              apiKeySet
+                ? "A key is saved. Leave blank to keep it; type a new key to replace it."
+                : "Optional: without a key all decision checks stay off and Orchestrate works normally."
+            }
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                type="password"
+                className="min-w-48 flex-1"
+                autoComplete="off"
+                value={apiKeyDraft ?? ""}
+                placeholder={apiKeyDraft === "" ? "Will be cleared on Save" : apiKeySet ? "•••••••• (leave blank to keep)" : "Enter API key"}
+                onChange={(event) => {
+                  setApiKeyDraft(event.target.value);
+                  setSavedNotice(false);
+                }}
+              />
+              {apiKeySet || apiKeyDraft !== null ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    setConfirm({
+                      title: "Clear the Decision API key?",
+                      description:
+                        "The key will be removed from Orchestrate when you press Save changes. Advisory decision checks will stay off until a key is configured again.",
+                      confirmLabel: "Clear key",
+                      destructive: true,
+                      action: () => {
+                        setDraft((previous) => previous);
+                        setApiKeyDraft("");
+                        setSavedNotice(false);
+                        setConfirm(null);
+                      },
+                    })
+                  }
+                >
+                  Clear key
+                </Button>
+              ) : null}
+            </div>
+          </Field>
+          <div className="grid gap-3 md:grid-cols-2">
+            <Field label="Confidence threshold" description="0 to 1; a decision at or above this confidence is treated as confident.">
+              <Input
+                type="number"
+                min={0}
+                max={1}
+                step={0.05}
+                value={draft.decisionThreshold}
+                onChange={(event) => update("decisionThreshold", Number(event.target.value))}
+              />
+            </Field>
+            <Field label="Debounce (ms)" description="Wait before checking the composer prompt; 150–5000 ms.">
+              <Input
+                type="number"
+                min={150}
+                max={5000}
+                value={draft.decisionDebounceMs}
+                onChange={(event) => update("decisionDebounceMs", Number(event.target.value))}
+              />
+            </Field>
+          </div>
+          <Field label="Suggestion throttle (ms)" description="Minimum time between unprompted suggestions; 3000–120000 ms.">
+            <Input
+              type="number"
+              min={3000}
+              max={120000}
+              value={draft.decisionSuggestionThrottleMs}
+              onChange={(event) => update("decisionSuggestionThrottleMs", Number(event.target.value))}
+            />
+          </Field>
+          <Toggle
+            label="Check /orchestrate prompts in the composer"
+            description="When configured, check /orchestrate or explicit orchestrate prompts and ask before sending if the model confidently says a direct change is enough. Your choice always wins."
+            checked={draft.decisionGateEnabled}
+            onCheckedChange={(checked) => update("decisionGateEnabled", checked)}
+          />
+          <Toggle
+            label="Suggest Orchestrate without a mention"
+            description="Optionally recommend Orchestrate when a prompt does not name it. Advisory only; the model never blocks sending."
+            checked={draft.decisionSuggestEnabled}
+            onCheckedChange={(checked) => update("decisionSuggestEnabled", checked)}
+          />
+          <Field
+            label="Extra decision instructions"
+            description="Appended to the model instructions for every Orchestrate decision. Leave empty for defaults."
+          >
+            <Textarea
+              className="min-h-24 font-mono text-xs"
+              value={draft.decisionInstructions}
+              onChange={(event) => update("decisionInstructions", event.target.value)}
+            />
+          </Field>
+        </TabsContent>
+
+        <TabsContent value="prompts">
+          <p className="mb-3 text-xs text-muted-foreground">
+            Runtime prompts used by goal workers, workflows and reviews. Reset a prompt to its default,
+            then Save changes to apply edits across all tabs.
+          </p>
+          <Tabs defaultValue={PROMPT_TABS[0]}>
+            <TabsList className="h-auto flex-wrap justify-start">
+              {PROMPT_TABS.map((tab) => (
+                <TabsTrigger key={tab} value={tab}>
+                  {tab}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            {PROMPT_TABS.map((tab) => (
+              <TabsContent key={tab} value={tab} className="space-y-4">
+                {promptsByGroup(tab).map((field) => {
+                  const isDefault = draft[field.key] === CONFIG_DEFAULTS[field.key];
+                  return (
+                    <section key={field.key} className="space-y-1.5 rounded-lg border border-border p-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium">{field.label}</span>
+                            {isDefault ? <Badge variant="outline">Default</Badge> : <Badge variant="secondary">Custom</Badge>}
+                          </div>
+                          <p className="text-xs leading-relaxed text-muted-foreground">{field.description}</p>
+                        </div>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={isDefault || busy !== null}
+                          onClick={() =>
+                            setConfirm({
+                              title: `Reset “${field.label}”?`,
+                              description:
+                                "This restores the default prompt immediately. Your other unsaved edits are kept.",
+                              confirmLabel: "Reset prompt",
+                              action: () => resetKeys([field.key]),
+                            })
+                          }
+                        >
+                          <Icon name="ArrowReloadHorizontal" className="size-3.5" />
+                          Reset
+                        </Button>
+                      </div>
+                      <Textarea
+                        className={cn(
+                          "min-h-32 font-mono text-xs leading-relaxed",
+                          field.key === "definitionOfDone" ? "min-h-28" : "",
+                        )}
+                        value={String(draft[field.key] ?? "")}
+                        onChange={(event) => update(field.key, event.target.value)}
+                      />
+                    </section>
+                  );
+                })}
+              </TabsContent>
+            ))}
+          </Tabs>
+        </TabsContent>
+      </Tabs>
+
+      <Dialog open={confirm !== null} onOpenChange={(open) => (open ? undefined : setConfirm(null))}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{confirm?.title ?? "Confirm reset"}</DialogTitle>
+            <DialogDescription>{confirm?.description}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" size="sm" variant="outline" onClick={() => setConfirm(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={confirm?.destructive ? "destructive" : "default"}
+              disabled={busy !== null}
+              onClick={() => confirm?.action()}
+            >
+              {busy !== null ? "Working…" : confirm?.confirmLabel ?? "Confirm"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

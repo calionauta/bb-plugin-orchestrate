@@ -18,6 +18,10 @@ const shapeAssumptions = Array.isArray(args.assumptions) ? args.assumptions : []
 const shapeQuestions = Array.isArray(args.questions) ? args.questions : [];
 const shapeRisks = Array.isArray(args.risks) ? args.risks : [];
 const humanAnswers = Array.isArray(args.answers) ? args.answers : [];
+const dod = typeof args.definitionOfDone === "string" ? args.definitionOfDone.trim() : "";
+const dodBlock = dod
+  ? "Shared Definition of Done (baseline quality bar for every task; task-specific criteria add to it):\n" + dod + "\n\n"
+  : "";
 
 const criteriaSchema = {
   type: "array",
@@ -77,11 +81,29 @@ const tasksSchema = {
   },
 };
 
+const planPrompt =
+  typeof args.prompts?.plan === "string" && args.prompts.plan.trim() !== ""
+    ? args.prompts.plan
+    : `You are the technical planner for a shaped request. Do not edit files.\nInspect the repository read-only at the current checkout. Return:
+- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, and ui=true only when the task changes what a user sees or interacts with. Every criterion id must be covered by at least one task;
+- assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
+- scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.`;
+const critiquePrompt =
+  typeof args.prompts?.planCritique === "string" && args.prompts.planCritique.trim() !== ""
+    ? args.prompts.planCritique
+    : `One independent critic reviews BOTH the shaping draft and the delivery plan adversarially; do not edit files.
+Shaping checks: look for ambiguity, criteria that cannot be verified or miss behaviour in the request, scope creep, wrong assumptions about the code, and non-blocking ambiguities left as questions instead of explicit assumptions (a blocking decision hidden in assumptions without a safe default is also an issue; move it to questions).
+Interface brief checks: required=false while the request changes anything a user sees or interacts with is an issue; required=true with no concrete surfaces is an issue; comparisonRequired=true with no decisionQuestion or no reactionPrompt is an issue; comparisonRequired=false without a named existingPattern is an issue; a user-facing criterion without an observable verify is an issue; interface work missing an observable accessibility criterion where it reaches it is an issue; a reactionPrompt that names or implies generated options is an issue (reaction comes first).
+Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, wrong assumptions, missing doc/test/fixture updates, missing coverage of the shared Definition of Done baseline, unique task ids, ui=true exactly when the task changes what a user sees or interacts with.
+Do not add tasks or widen scope silently. Return the corrected shaping (scope, questions, assumptions, criteria, interface, risks) and the corrected plan; every criterion stays verifiable by a stranger and covered by at least one task. If a criterion cannot be met inside the approved scope, say what is missing in scopeChallenge.
+Return the issues, the corrected shaping and the corrected plan (keep scopeChallenge honest; never widen the scope silently).`;
+
 const plan = await agent(
   "You are the technical planner for a shaped request. Do not edit files.\n\n" +
   "Request:\n" + (args.request || "") + "\n\n" +
   "Approved scope:\n" + args.scope + "\n\n" +
   "Acceptance criteria:\n" + JSON.stringify(args.criteria) + "\n\n" +
+  dodBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Scope/plan challenge this pass must resolve (from interface contrast or a prior plan):\n" + args.challenge + "\n\n"
     : "") +
@@ -98,16 +120,7 @@ const plan = await agent(
       "Do not pick an interface direction here; the tasks must be decomposable under any direction the " +
       "interface decision produces, and each task's files are its declared edit surface.\n\n"
     : "") +
-  "Inspect the repository read-only at the current checkout. Return:\n" +
-  "- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), " +
-  "a title, a description with the goal and constraints, the files it may edit (declared edit surface; " +
-  "disjoint across tasks where possible, and note required order when two tasks share a file), " +
-  "which criteria ids it satisfies, and ui=true only when the task changes what a user sees or interacts with. " +
-  "Every criterion id must be covered by at least one task;\n" +
-  "- assumptions: every non-blocking ambiguity as an explicit default with why it is safe;\n" +
-  "- scopeChallenge: empty string when the scope can absorb every criterion. " +
-  "If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, " +
-  "say exactly what is missing here — do NOT expand the scope silently.",
+  planPrompt,
   {
     label: "plan",
     phase: "Plan",
@@ -127,21 +140,8 @@ const plan = await agent(
 );
 
 const critique = await agent(
-  "One independent critic reviews BOTH the shaping draft and the delivery plan adversarially; do not edit files.\n" +
-  "Shaping checks: look for ambiguity, criteria that cannot be verified or miss behaviour in the request, scope creep, " +
-  "wrong assumptions about the code, and non-blocking ambiguities left as questions instead of explicit assumptions " +
-  "(a blocking decision hidden in assumptions without a safe default is also an issue; move it to questions).\n" +
-  "Interface brief checks: required=false while the request changes anything a user sees or interacts with is an issue; " +
-  "required=true with no concrete surfaces is an issue; comparisonRequired=true with no decisionQuestion or no reactionPrompt is an issue; " +
-  "comparisonRequired=false without a named existingPattern is an issue; a user-facing criterion without an observable verify is an issue; " +
-  "interface work missing an observable accessibility criterion where it reaches it is an issue; " +
-  "a reactionPrompt that names or implies generated options is an issue (reaction comes first).\n" +
-  "Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, " +
-  "wrong assumptions, missing doc/test/fixture updates, unique task ids, ui=true exactly when the task changes what a user sees or interacts with.\n" +
-  "Do not add tasks or widen scope silently. Return the corrected shaping (scope, questions, assumptions, criteria, interface, risks) " +
-  "and the corrected plan; every criterion stays verifiable by a stranger and covered by at least one task. " +
-  "If a criterion cannot be met inside the approved scope, say what is missing in scopeChallenge.\n\n" +
   "Request:\n" + (args.request || "") + "\n\n" +
+  dodBlock +
   "Shaping draft to review/correct:\n" +
   JSON.stringify({
     scope: args.scope,
@@ -158,7 +158,7 @@ const critique = await agent(
     ? "Human answers to blocking questions (fold into tasks/assumptions):\n" + JSON.stringify(humanAnswers) + "\n\n"
     : "") +
   "Plan draft to review/correct:\n" + JSON.stringify(plan) + "\n\n" +
-  "Return the issues, the corrected shaping and the corrected plan (keep scopeChallenge honest; never widen the scope silently).",
+  critiquePrompt,
   {
     label: "plan:critique",
     phase: "Critique",

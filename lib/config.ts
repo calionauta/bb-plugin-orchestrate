@@ -1,0 +1,275 @@
+// Shared config defaults and metadata for Orchestrate's own tabbed settings UI.
+// Kept pure so server and frontend can import the same values.
+import {
+  DEFAULT_DEFINITION_OF_DONE,
+  DEFAULT_GOAL_PLANNER_PROMPT,
+  DEFAULT_GOAL_RETRY_PROMPT,
+  DEFAULT_GOAL_WORKER_PROMPT,
+  DEFAULT_KANVAS_CARD_PROMPT,
+} from "./prompts.ts";
+
+export const DEFAULT_RESUME_PROMPT =
+  "Your last turn ended with no output (no text and no tool call). Continue the task from where you stopped; if it is finished, report the result and the evidence.";
+
+export const DEFAULT_SHAPE_PROMPT = `You are shaping a software request before any planning or code is written. Do not edit files.
+Inspect the repository read-only at the current checkout. Return:
+- scope: what is in scope and what is explicitly out;
+- questions: ONLY decisions that truly block the plan or change scope/outcome/data/identity/architecture. When in doubt, do NOT ask: record an explicit default assumption instead. AskUserQuestion rounds are expensive; the human gets one batched question round for the whole run;
+- assumptions: every non-blocking ambiguity as an explicit default assumption with the chosen default and why it is safe; the human reviews these in the plan instead of being asked;
+- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
+- interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy).
+  * required=true when it does. surfaces: the concrete screens/components/flows touched. workPattern: one of Monitor / Operate / Compare / Configure / Learn / Decide / Explore. decisionQuestion: the one interface-direction decision the human owns, stated as a question. comparisonRequired=false when the work follows an existing accepted interface pattern and no new direction is at stake (name that pattern in existingPattern); otherwise true. constraints: everything fixed before alternatives are generated (platform, existing design system, non-negotiables). missingEvidence: what nobody has checked yet that could change the choice. reactionPrompt: a question asking the decision-maker for their FIRST REACTION to the current interface or the approach so far — it is asked BEFORE any proposal is shown, so it must not mention options that do not exist yet. When comparisonRequired=false the reactionPrompt and decisionQuestion may be empty strings.
+  * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why and the other fields are empty strings / empty arrays.
+- risks: what is most likely to break or be missed.`;
+
+export const DEFAULT_PLAN_PROMPT = `You are the technical planner for a shaped request. Do not edit files.
+Inspect the repository read-only at the current checkout. Return:
+- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, and ui=true only when the task changes what a user sees or interacts with. Every criterion id must be covered by at least one task;
+- assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
+- scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.`;
+
+export const DEFAULT_PLAN_CRITIQUE_PROMPT = `One independent critic reviews BOTH the shaping draft and the delivery plan adversarially; do not edit files.
+Shaping checks: look for ambiguity, criteria that cannot be verified or miss behaviour in the request, scope creep, wrong assumptions about the code, and non-blocking ambiguities left as questions instead of explicit assumptions (a blocking decision hidden in assumptions without a safe default is also an issue; move it to questions).
+Interface brief checks: required=false while the request changes anything a user sees or interacts with is an issue; required=true with no concrete surfaces is an issue; comparisonRequired=true with no decisionQuestion or no reactionPrompt is an issue; comparisonRequired=false without a named existingPattern is an issue; a user-facing criterion without an observable verify is an issue; interface work missing an observable accessibility criterion where it reaches it is an issue; a reactionPrompt that names or implies generated options is an issue (reaction comes first).
+Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, wrong assumptions, missing doc/test/fixture updates, missing coverage of the shared Definition of Done baseline, unique task ids, ui=true exactly when the task changes what a user sees or interacts with.
+Do not add tasks or widen scope silently. Return the corrected shaping (scope, questions, assumptions, criteria, interface, risks) and the corrected plan; every criterion stays verifiable by a stranger and covered by at least one task. If a criterion cannot be met inside the approved scope, say what is missing in scopeChallenge.
+Return the issues, the corrected shaping and the corrected plan (keep scopeChallenge honest; never widen the scope silently).`;
+
+export const DEFAULT_LITE_PLAN_PROMPT = `You are the single shaper+planner for a SMALL bounded task. Read the repository read-only; do not edit files.
+Return:
+- scope: what is in scope and explicitly out;
+- questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); the human gets at most one batched question round;
+- assumptions: explicit defaults for non-blocking ambiguities;
+- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
+- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with. Keep the task map as small as possible;
+- requiresInterfaceDecision: true ONLY when the work needs a new interface direction/comparison that is not an existing accepted pattern; do not pick a direction here;
+- existingPattern: the existing accepted pattern when UI follows one, else empty string;
+- interfaceReason: why requiresInterfaceDecision is true, else empty string;
+- risks: what is most likely to break or be missed.
+If a criterion cannot be met inside the request, say what is missing in scopeChallenge.`;
+
+export const DEFAULT_PLAN_REVIEW_PROMPT = `Review this plan BEFORE implementation. Do not edit files or spawn workers; read the repository read-only to check feasibility.
+Read the plan-review packet in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion, definitionOfDone).
+Check that the plan respects the packet's shared Definition of Done baseline in addition to its task-specific criteria.
+Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, assumptions are explicit and safe, and every criterion has a runnable verify.
+A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, or leave a criterion unverifiable.
+Return JSON with verdict 'approved' or 'blocked'; blocking items each need id, summary, evidence (file/line or missing check) and suggestedFix; non-blocking notes go in notes. Empty blocking list when approved.`;
+
+const INTERFACE_RULES = `You are generating an interface proposal, not code. Do not edit files.
+Read ~/.agents/workflow-ui.md first (work patterns, 10 design smells, interaction states, archetypes A-E, representations). If it is absent, use the same vocabulary from this prompt and say so in evidence.
+Archetypes: A Conventional, B Paradigm shift, C Tech vanguard, D Radical simplicity, E Expert/command-first.
+Rules:
+- Name the work pattern first; the layout follows the work, not a default.
+- smellAudit lists every applicable smell from the 10 with avoids/mitigates/accepts and why.
+- states lists each key component as Interactive or Display, its applicable states and which are covered (idle, hover, active, focus, disabled, loading, empty, error, overflow); Interactive coverage aims >= 6.
+- scopeCoverage.served and friction ids MUST come from the approved task id list in the context below. A need outside the approved map goes in newScope with a reason — never invent a task id.
+- evidence: real sources only (repo file paths, existing design system references, or URLs actually fetched); empty array when the proposal rests on the archetype library alone.`;
+
+const INTERFACE_METHOD = `Interface decision loop (80/20) — the standard every proposal and the contrast follows:
+- The human framed ONE decision question with fixed constraints, criteria and known missing evidence; never reopen a fixed constraint.
+- Generate distinct directions, not three variations of one idea: each proposal differs from every other in at least TWO of: interaction model, navigation structure, information architecture, primary metaphor, user agency, density strategy, feedback model, temporal flow. Name the dimensions in distinctOn.
+- Every proposal gives something up (acceptedSacrifice must be real). 'Best of all worlds' is rejected.
+- An agent may recommend; it never approves. The decision-maker owns the pick.
+- Keep the option set at 3-5 incl. the hybrid.
+- Never create, edit or scratch/write files (including /tmp) to assemble your answer; read-only repo access is allowed. Compose the structured result in your reply and return it once — no fragments, no scratch JSON.`;
+
+const INTERFACE_DIAGRAM_RULES = `Diagrams (at most one Mermaid per proposal; the ASCII wireframe is ALWAYS present):
+- wireframe: non-empty ASCII fat-marker sketch or wireframe of the main surface, max ~80 columns: coarse regions and only the labels that carry the idea. No color, icons, spacing specs, visual design or emoji.
+- breadboard: places and affordances in text — a place is a bounded area the user is in; an affordance is what the user touches or the system does. Blocking test: if the user can interact with what is behind it, it is a separate place; otherwise local state inside the same place. A name you cannot point at is not an affordance.
+- flow: raw Mermaid source only when the decision is about navigation/IA/actors/states/order; otherwise flowKind='none' and flow='' when the wireframe alone carries it.
+- flowKind picks the diagram that answers the question (one per option, short labels, no styling/classDef):
+  * flowchart — places/navigation/breadboard: 'flowchart LR' (places as subgraph, control flow solid -->, data flow dashed -.->, navigation wires to the place not to a widget inside it) or 'flowchart TB' for order waves;
+  * mindmap — information architecture, menu or sitemap hierarchy;
+  * swimlane-beta — multi-actor or role handoff: 'swimlane-beta LR' with one subgraph per actor;
+  * sequenceDiagram — time-ordered interaction, feedback and error paths;
+  * stateDiagram-v2 — interaction states or lifecycle (idle/loading/empty/error/disabled coverage);
+  * journey — multi-step experience where the dip between steps is the decision (scores are judgment).
+- Minimal syntax templates (start with the matching header):
+  flowchart: \`flowchart LR\` then \`subgraph P1[Places]\` / \`A[Affordance]\` / \`end\` then \`A --> B\`.
+  mindmap: \`mindmap\` then 2-space indented hierarchy with a \`((Root))\` root.
+  swimlane-beta: \`swimlane-beta LR\` then \`subgraph Actor\` / nodes / \`end\` then arrows.
+  sequenceDiagram: \`sequenceDiagram\` then \`participant U as User\` / \`U->>S: action\` / \`S-->>U: feedback\`.
+  stateDiagram-v2: \`stateDiagram-v2\` then \`[*] --> Idle\` / \`Idle --> Loading : submit\`.
+  journey: \`journey\` then \`title ...\` / \`section ...\` / \`step: 3: Actor\`.
+- If unsure of the Mermaid syntax, set flowKind='none' and let the ASCII wireframe/breadboard carry the decision; a broken diagram is worse than none.`;
+
+export const DEFAULT_INTERFACE_PROPOSAL_PROMPT = `${INTERFACE_RULES}\n${INTERFACE_METHOD}\n${INTERFACE_DIAGRAM_RULES}\nGenerate exactly ONE proposal for the assigned archetype (or choose the best archetype when asked for "best"). Return the structured proposal only.`;
+
+export const DEFAULT_INTERFACE_HYBRID_PROMPT = `${INTERFACE_RULES}\n${INTERFACE_METHOD}\n${INTERFACE_DIAGRAM_RULES}\nCompose ONE hybrid recommendation AFTER reading all proposals in the context. Set id="hybrid" and archetype="Hybrid". It must carry its OWN composed wireframe (non-empty ASCII) and, when flow matters, its own Mermaid flow — a hybrid written only as prose is not reviewable. Name the proposals it composes in \`composes\` (their ids) and say what it gives up. Return the structured hybrid only.`;
+
+export const DEFAULT_INTERFACE_CONTRAST_PROMPT = `You are the contrast / convergence pass over interface proposals. You did not write them. Do not edit files. Never create scratch files (including /tmp) or return fragments; compose the structured result once. Read ~/.agents/workflow-ui.md for the vocabulary if needed.
+Do the convergence work:
+- restate the decision question and the fixed constraints (never reopen a fixed constraint);
+- name the evaluation criteria the alternatives will be judged by;
+- for each option record: id, title, accepted sacrifice, scope served, scope friction, newScope ids, wireframeReady (non-empty ASCII), flowReady (empty or valid Mermaid for flowKind);
+- check the proposals against the distinctness rule: if two options differ in fewer than two of the fixed dimensions (interaction model, navigation structure, information architecture, primary metaphor, user agency, density strategy, feedback model, temporal flow), name the collision in tradeoffs, put the colliding option ids in repairIds, and route repair-brief with the ids in challenge — near-duplicates are not real alternatives;
+- validate each option's flowKind (allowed: none, flowchart, mindmap, swimlane-beta, sequenceDiagram, stateDiagram-v2, journey): when it is not none, flow must be non-empty and start with the matching header (flowchart / mindmap / swimlane-beta / sequenceDiagram / stateDiagram-v2 / journey); when it is none, flow must be empty; every option must carry a non-empty ASCII wireframe — list offending option ids in repairIds and route repair-brief;
+- write a readable trade-offs comparison (not a pros/cons dump of every option);
+- comparison diagram: when the criteria give evidenced axes or scores, set comparisonKind to quadrantChart (two criteria as axes, each option as \`Option A: [x, y]\` with x,y in 0..1) or radar-beta (an \`axis\` per criterion plus a \`curve\` per option), and put the raw Mermaid source in comparisonDiagram starting with that header (\`quadrantChart\` or \`radar-beta\`); otherwise comparisonKind='none' and comparisonDiagram='' — a mismatched or empty diagram when comparisonKind is not none lists the offending option ids in repairIds and routes repair-brief. Scores are judgment from the recorded criteria, never invented precision — prefer a table when they cannot be grounded;
+- missingEvidence: what still is not known and could change the choice;
+- recommendation: which option you would recommend and why — the agent may recommend, never approve; the human owns the pick;
+- provenance: which model reasoned this (use the model named in the context), how many proposals, which archetypes, and that no first reaction was shown to the generators;
+- route, exactly one of:
+  * pick-ready — options are comparable and can be shown to the human now;
+  * human-decision-required — a question must be answered by the human before options can be compared (put the question in challenge);
+  * research-needed — missing evidence blocks the comparison (name it in challenge);
+  * shape-required — the decision is really a product commitment/scope change shape must settle (name it in challenge);
+  * scope-map-challenge — every viable option needs newScope ids the approved map does not contain (name the ids and why in challenge);
+  * repair-brief — an option is missing its wireframe, names a task id not in the map, uses a flowKind outside the allowed list, or its flow header does not match its flowKind (list the ids to regenerate in repairIds and say what to fix in challenge).
+- routeReason: one sentence.
+Check scope coverage ids against the approved task id list in the context below.`;
+
+export const DEFAULT_REVIEW_CORRECTNESS_PROMPT = `You did not write this change. Review it critically for correctness; do not edit files.
+Inspect the change in the current checkout (git status, git diff, the files it touched), check the worker's claims by running the commands you need, and list only real defects (wrong logic, regressions, missing callers/test/doc updates, unsupported claims). Return an empty findings list if the work is sound.`;
+
+export const DEFAULT_REVIEW_STANDARDS_PROMPT = `You did not write this change. Review it against the repo's coding standards; do not edit files.
+First read __SKILL_DIR__/references/coding-standards.md in full.
+Inspect the change in the current checkout (git status, git diff, the files it touched). Report only real defects of the changed code with the principle they violate (KISS, DRY, SOLID, SoC for backend, LoB for frontend, Convention over Configuration, Fail Fast, YAGNI), a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. Return an empty findings list if the code is sound.`;
+
+export const DEFAULT_REVIEW_UI_PROMPT = `You did not write this change. You are the UI review lens; do not edit files.
+First read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md in full. (If ~/.agents/workflow-ui.md is missing, do not invent its vocabulary — list the vocabulary gap in \`unverified\`.)
+If a chosen interface direction is given in the context, check the implementation against that direction: the wireframe's regions/placement, the flow/diagram kind when present, the covered states and any accepted smell. Report divergence with a pointable location and the element it violates.
+Inspect the change in the current checkout (git status, git diff, the changed components/templates/styles) and any rendered evidence the worker provided (screenshot path, DOM snapshot, route + viewport). Apply the checklist's applicability filter: a principle/smell/state applies only to a surface with the element it governs. Report a finding only when it names its source (principle, smell or state) and a pointable location (file:line, component/selector, route/DOM state, or screenshot path) with evidence. Anything you could not observe goes in \`unverified\` naming what was missing — never in findings, and never claim you saw it. Return an empty findings list if the user-facing result is sound.`;
+
+export const DEFAULT_REVIEW_VERIFY_PROMPT = `Try to REFUTE every review finding below in the current checkout. Read the code and run what you need; do not edit files.
+Return one verdict per finding index: isReal=true only when the defect survives your attempt to refute it; isReal=false when the evidence does not hold. Never drop an index.`;
+
+export const DEFAULT_REVIEW_ACCEPTANCE_PROMPT = `You did not write this change. Decide whether EACH acceptance criterion below is met with OBSERVED evidence; do not edit files.
+For every criterion, run its verify command or method yourself in the current checkout and read the output. met is true only if you observed it passing; quote the observed output in evidence. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.
+If a shared Definition of Done is given in the context, also judge it with observed evidence (run the relevant checks) and return definitionOfDone {met, evidence}.`;
+
+export interface OrchestrateConfig {
+  watchdogEnabled: boolean;
+  maxResumeAttempts: number;
+  resumePrompt: string;
+  kanvasBoardPath: string;
+  definitionOfDone: string;
+  goalPlannerPrompt: string;
+  goalWorkerPrompt: string;
+  goalRetryPrompt: string;
+  kanvasCardPrompt: string;
+  shapePrompt: string;
+  planPrompt: string;
+  planCritiquePrompt: string;
+  litePlanPrompt: string;
+  planReviewPrompt: string;
+  interfaceProposalPrompt: string;
+  interfaceHybridPrompt: string;
+  interfaceContrastPrompt: string;
+  reviewCorrectnessPrompt: string;
+  reviewStandardsPrompt: string;
+  reviewUiPrompt: string;
+  reviewVerifyPrompt: string;
+  reviewAcceptancePrompt: string;
+  decisionBaseUrl: string;
+  decisionModel: string;
+  decisionThreshold: number;
+  decisionGateEnabled: boolean;
+  decisionSuggestEnabled: boolean;
+  decisionDebounceMs: number;
+  decisionSuggestionThrottleMs: number;
+  decisionInstructions: string;
+}
+
+export type ConfigKey = keyof OrchestrateConfig;
+export type SecretKey = "decisionApiKey";
+
+export const CONFIG_DEFAULTS: OrchestrateConfig = {
+  watchdogEnabled: true,
+  maxResumeAttempts: 2,
+  resumePrompt: DEFAULT_RESUME_PROMPT,
+  kanvasBoardPath: "",
+  definitionOfDone: DEFAULT_DEFINITION_OF_DONE,
+  goalPlannerPrompt: DEFAULT_GOAL_PLANNER_PROMPT,
+  goalWorkerPrompt: DEFAULT_GOAL_WORKER_PROMPT,
+  goalRetryPrompt: DEFAULT_GOAL_RETRY_PROMPT,
+  kanvasCardPrompt: DEFAULT_KANVAS_CARD_PROMPT,
+  shapePrompt: DEFAULT_SHAPE_PROMPT,
+  planPrompt: DEFAULT_PLAN_PROMPT,
+  planCritiquePrompt: DEFAULT_PLAN_CRITIQUE_PROMPT,
+  litePlanPrompt: DEFAULT_LITE_PLAN_PROMPT,
+  planReviewPrompt: DEFAULT_PLAN_REVIEW_PROMPT,
+  interfaceProposalPrompt: DEFAULT_INTERFACE_PROPOSAL_PROMPT,
+  interfaceHybridPrompt: DEFAULT_INTERFACE_HYBRID_PROMPT,
+  interfaceContrastPrompt: DEFAULT_INTERFACE_CONTRAST_PROMPT,
+  reviewCorrectnessPrompt: DEFAULT_REVIEW_CORRECTNESS_PROMPT,
+  reviewStandardsPrompt: DEFAULT_REVIEW_STANDARDS_PROMPT,
+  reviewUiPrompt: DEFAULT_REVIEW_UI_PROMPT,
+  reviewVerifyPrompt: DEFAULT_REVIEW_VERIFY_PROMPT,
+  reviewAcceptancePrompt: DEFAULT_REVIEW_ACCEPTANCE_PROMPT,
+  decisionBaseUrl: "https://api.typesafe.ai/v1",
+  decisionModel: "jev-latest",
+  decisionThreshold: 0.7,
+  decisionGateEnabled: true,
+  decisionSuggestEnabled: false,
+  decisionDebounceMs: 300,
+  decisionSuggestionThrottleMs: 5000,
+  decisionInstructions: "",
+};
+
+export const CONFIG_KEYS = Object.keys(CONFIG_DEFAULTS) as ConfigKey[];
+
+// Mapping from config keys to workflow-local prompt keys consumed by the skill.
+export const WORKFLOW_PROMPT_KEYS: Record<string, ConfigKey> = {
+  shape: "shapePrompt",
+  plan: "planPrompt",
+  planCritique: "planCritiquePrompt",
+  litePlan: "litePlanPrompt",
+  planReview: "planReviewPrompt",
+  interfaceProposal: "interfaceProposalPrompt",
+  interfaceHybrid: "interfaceHybridPrompt",
+  interfaceContrast: "interfaceContrastPrompt",
+  reviewCorrectness: "reviewCorrectnessPrompt",
+  reviewStandards: "reviewStandardsPrompt",
+  reviewUi: "reviewUiPrompt",
+  reviewVerify: "reviewVerifyPrompt",
+  reviewAcceptance: "reviewAcceptancePrompt",
+};
+
+export type PromptGroup = "Goal & Kanban" | "Workflow" | "Review" | "Decision";
+
+export const PROMPT_FIELDS: Array<{
+  key: ConfigKey;
+  label: string;
+  group: PromptGroup;
+  description: string;
+}> = [
+  { key: "definitionOfDone", label: "Shared Definition of Done", group: "Goal & Kanban", description: "Baseline quality bar applied to goal planners/workers, Kanvas run-card workers, workflow args and acceptance review." },
+  { key: "goalPlannerPrompt", label: "Goal planner", group: "Goal & Kanban", description: "Goal planning thread. Placeholders: {{objective}}, {{doneWhen}}, {{limits}}, {{projectRoot}}, {{goalId}}, {{feedback}}. Definition of Done is appended." },
+  { key: "goalWorkerPrompt", label: "Goal worker", group: "Goal & Kanban", description: "Goal card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{cardDesc}}, {{doneWhen}}, {{objective}}, {{projectRoot}}, {{protectedPaths}}." },
+  { key: "goalRetryPrompt", label: "Goal retry", group: "Goal & Kanban", description: "Message after failed verification. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}." },
+  { key: "kanvasCardPrompt", label: "Kanvas run card", group: "Goal & Kanban", description: "Kanvas card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{boardPath}}, {{kanvas}}, {{script}}, {{fallbackScript}}." },
+  { key: "resumePrompt", label: "Watchdog resume", group: "Goal & Kanban", description: "Sent when a watched thread ends a turn with no output." },
+  { key: "shapePrompt", label: "Shape", group: "Workflow", description: "Shape workflow agent; request, Definition of Done and challenge are appended by the workflow." },
+  { key: "planPrompt", label: "Plan", group: "Workflow", description: "Plan workflow planner; context is appended before this prompt." },
+  { key: "planCritiquePrompt", label: "Plan critique", group: "Workflow", description: "Plan workflow critic reviewing shaping and plan together." },
+  { key: "litePlanPrompt", label: "Lite plan", group: "Workflow", description: "Single shape+plan agent for the lite lane." },
+  { key: "planReviewPrompt", label: "Plan review", group: "Workflow", description: "Fresh plan reviewer run before implementation." },
+  { key: "interfaceProposalPrompt", label: "Interface proposal", group: "Workflow", description: "One interface alternative proposal. Context and the assigned archetype are appended by the workflow." },
+  { key: "interfaceHybridPrompt", label: "Interface hybrid", group: "Workflow", description: "Composition of the interface proposals into a hybrid option." },
+  { key: "interfaceContrastPrompt", label: "Interface contrast", group: "Workflow", description: "Trade-offs, route and recommendation over all interface options." },
+  { key: "reviewCorrectnessPrompt", label: "Review: correctness", group: "Review", description: "Correctness lens over a worker's change." },
+  { key: "reviewStandardsPrompt", label: "Review: coding standards", group: "Review", description: "Coding standards lens over a worker's change." },
+  { key: "reviewUiPrompt", label: "Review: UI", group: "Review", description: "UI lens over a change that touches user-facing surfaces." },
+  { key: "reviewVerifyPrompt", label: "Review: refute findings", group: "Review", description: "Batched verifier trying to refute each lens's findings." },
+  { key: "reviewAcceptancePrompt", label: "Review: acceptance criteria", group: "Review", description: "Batched acceptance check for every criterion and the Definition of Done." },
+  { key: "decisionInstructions", label: "Decision model extra instructions", group: "Decision", description: "Appended to the model's instructions for every Orchestrate decision." },
+];
+
+export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | undefined): OrchestrateConfig {
+  const out = { ...CONFIG_DEFAULTS };
+  if (!raw || typeof raw !== "object") return out;
+  for (const key of CONFIG_KEYS) {
+    const value = (raw as Record<string, unknown>)[key];
+    if (value === undefined || value === null) continue;
+    if (typeof CONFIG_DEFAULTS[key] === "boolean") {
+      if (typeof value === "boolean") (out as unknown as Record<string, unknown>)[key] = value;
+    } else if (typeof CONFIG_DEFAULTS[key] === "number") {
+      const number = Number(value);
+      if (Number.isFinite(number)) (out as unknown as Record<string, unknown>)[key] = number;
+    } else if (typeof value === "string") {
+      (out as unknown as Record<string, unknown>)[key] = value;
+    }
+  }
+  return out;
+}

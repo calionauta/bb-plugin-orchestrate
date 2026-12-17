@@ -2,12 +2,12 @@ Orchestrate runs multi-stage work in BB and proves outcomes with checks, using [
 
 ## What you get
 
-- **Verified goal runner:** a planner turns an objective into Kanvas cards. Comment on or approve the Mermaid plan; the runner runs ready cards, checks protected files, `doneWhen` and earlier green cards, retries once, blocks, and continues other cards. Goal bar: pause, resume, retry blocked or stop.
+- **Verified goal runner:** a planner turns an objective into Kanvas cards, adding goal-specific acceptance criteria on top of the shared Definition of Done. The goal dialog shows the DoD/acceptance split and uses clear Final verification command and Constraints fields. Comment on or approve the Mermaid plan; the runner runs ready cards, checks protected files, `doneWhen` and earlier green cards, retries once, blocks, and continues other cards. Goal bar: pause, resume, retry blocked or stop.
 - **Roles and stages:** provider/model/reasoning/instructions profiles bound to shape, plan, interface, plan-review, worker, review and verify in Flow; inherit follows the thread tuple.
 - **Plan approval:** `orchestrate_plan_review` opens a thread form with Markdown, Mermaid, annotations, a comment, maximize and approve / request changes / cancel verdicts; Goal plans use it too.
 - **Kanvas board:** view the project's `kanvas.json`, create one when missing, and run a ready card in a worker thread.
-- **Delivery skill:** `/orchestrate` runs direct, lite or full workflow (shape -> plan -> questions -> optional interface pick -> plan review -> workers -> fresh review -> verify); an optional System One decision model adds advisory composer, goal and review checks without blocking.
-- **Watchdog and prompts:** resumes silent threads, stops at the attempt cap and notifies the parent; goal planner, worker, retry and Kanvas prompts are settings with validated placeholders and defaults.
+- **Delivery skill:** `/orchestrate` runs direct, lite or full workflow (shape -> plan -> questions -> optional interface pick -> plan review -> workers -> fresh review -> verify). The lane is shown in a thread-header badge with expected steps, readable and changeable mid-run; the shared Definition of Done is passed to planning, workers and review. An optional System One decision model adds advisory preflight/composer/goal/review checks with configurable debounce and throttled suggestions, never blocking.
+- **Watchdog and prompts:** resumes silent threads, stops at the attempt cap and notifies the parent; grouped Settings tabs edit goal/Kanban, workflow and review prompts with per-prompt reset confirmation, a confirmed Reset all, and validated placeholders for goal/Kanban templates.
 
 ## Requirements
 

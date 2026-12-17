@@ -12,6 +12,10 @@ const criteria = Array.isArray(args.criteria) ? args.criteria : [];
 if (criteria.length === 0) {
   throw new Error("orchestrate-review requires args.criteria: a non-empty list of {id, criterion, verify}");
 }
+const dod = typeof args.definitionOfDone === "string" ? args.definitionOfDone.trim() : "";
+const dodBlock = dod
+  ? "Shared Definition of Done (baseline quality bar; check it in addition to the task-specific criteria):\n" + dod + "\n\n"
+  : "";
 
 const findingsSchema = {
   type: "object",
@@ -37,54 +41,37 @@ const findingsSchema = {
 
 const taskBlock =
   "Task:\n" + (args.task || "") + "\n\n" +
-  "Acceptance criteria:\n" + JSON.stringify(criteria) + "\n\n";
+  "Acceptance criteria:\n" + JSON.stringify(criteria) + "\n\n" +
+  dodBlock;
+
+const promptText = (value, fallback) =>
+  typeof value === "string" && value.trim() !== "" ? value : fallback;
+const correctnessPrompt = promptText(args.prompts?.reviewCorrectness, "You did not write this change. Review it critically for correctness; do not edit files.\nInspect the change in the current checkout (git status, git diff, the files it touched), check the worker's claims by running the commands you need, and list only real defects (wrong logic, regressions, missing callers/test/doc updates, unsupported claims). Return an empty findings list if the work is sound.");
+const standardsPrompt = promptText(args.prompts?.reviewStandards, "You did not write this change. Review it against the repo's coding standards; do not edit files.\nFirst read __SKILL_DIR__/references/coding-standards.md in full.\nInspect the change in the current checkout (git status, git diff, the files it touched). Report only real defects of the changed code with the principle they violate (KISS, DRY, SOLID, SoC for backend, LoB for frontend, Convention over Configuration, Fail Fast, YAGNI), a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. Return an empty findings list if the code is sound.");
+const uiPrompt = promptText(args.prompts?.reviewUi, "You did not write this change. You are the UI review lens; do not edit files.\nFirst read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md in full. (If ~/.agents/workflow-ui.md is missing, do not invent its vocabulary \u2014 list the vocabulary gap in `unverified`.)\nIf a chosen interface direction is given in the context, check the implementation against that direction: the wireframe's regions/placement, the flow/diagram kind when present, the covered states and any accepted smell. Report divergence with a pointable location and the element it violates.\nInspect the change in the current checkout (git status, git diff, the changed components/templates/styles) and any rendered evidence the worker provided (screenshot path, DOM snapshot, route + viewport). Apply the checklist's applicability filter: a principle/smell/state applies only to a surface with the element it governs. Report a finding only when it names its source (principle, smell or state) and a pointable location (file:line, component/selector, route/DOM state, or screenshot path) with evidence. Anything you could not observe goes in `unverified` naming what was missing \u2014 never in findings, and never claim you saw it. Return an empty findings list if the user-facing result is sound.");
+const verifyPrompt = promptText(args.prompts?.reviewVerify, "Try to REFUTE every review finding below in the current checkout. Read the code and run what you need; do not edit files.\nReturn one verdict per finding index: isReal=true only when the defect survives your attempt to refute it; isReal=false when the evidence does not hold. Never drop an index.");
+const acceptancePrompt = promptText(args.prompts?.reviewAcceptance, "You did not write this change. Decide whether EACH acceptance criterion below is met with OBSERVED evidence; do not edit files.\nFor every criterion, run its verify command or method yourself in the current checkout and read the output. met is true only if you observed it passing; quote the observed output in evidence. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.\nIf a shared Definition of Done is given in the context, also judge it with observed evidence (run the relevant checks) and return definitionOfDone {met, evidence}.");
 
 const lenses = [
   {
     key: "correctness",
-    prompt:
-      "You did not write this change. Review it critically for correctness; do not edit files.\n\n" +
-      taskBlock +
-      "Inspect the change in the current checkout (git status, git diff, the files it touched), " +
-      "check the worker's claims by running the commands you need, and list only real defects " +
-      "(wrong logic, regressions, missing callers/test/doc updates, unsupported claims). " +
-      "Return an empty findings list if the work is sound.",
+    prompt: correctnessPrompt + "\n\n" + taskBlock,
   },
   {
     key: "standards",
-    prompt:
-      "You did not write this change. Review it against the repo's coding standards; do not edit files.\n" +
-      "First read __SKILL_DIR__/references/coding-standards.md in full.\n\n" +
-      taskBlock +
-      "Inspect the change in the current checkout (git status, git diff, the files it touched). " +
-      "Report only real defects of the changed code with the principle they violate " +
-      "(KISS, DRY, SOLID, SoC for backend, LoB for frontend, Convention over Configuration, Fail Fast, YAGNI), " +
-      "a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. " +
-      "Return an empty findings list if the code is sound.",
+    prompt: standardsPrompt + "\n\n" + taskBlock,
   },
 ];
-
 if (args.ui === true) {
   const iface = args.interface && typeof args.interface === "object" ? args.interface : null;
   lenses.push({
     key: "ui",
     prompt:
-      "You did not write this change. You are the UI review lens; do not edit files.\n" +
-      "First read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md in full. (If ~/.agents/workflow-ui.md is missing, do not invent its vocabulary — list the vocabulary gap in `unverified`.)\n\n" +
-      taskBlock +
+      uiPrompt + "\n\n" + taskBlock +
       (iface
         ? "Chosen interface direction (the human pick this change must implement, do not substitute another direction):\n" +
-          JSON.stringify(iface) + "\n\n" +
-          "Check the implementation against that direction: the wireframe's regions/placement, the flow/diagram kind when present, " +
-          "the covered states and any accepted smell. Report divergence with a pointable location and the element it violates.\n\n"
-        : "") +
-      "Inspect the change in the current checkout (git status, git diff, the changed components/templates/styles) " +
-      "and any rendered evidence the worker provided (screenshot path, DOM snapshot, route + viewport). " +
-      "Apply the checklist's applicability filter: a principle/smell/state applies only to a surface with the element it governs. " +
-      "Report a finding only when it names its source (principle, smell or state) and a pointable location " +
-      "(file:line, component/selector, route/DOM state, or screenshot path) with evidence. " +
-      "Anything you could not observe goes in `unverified` naming what was missing — never in findings, and never claim you saw it. " +
-      "Return an empty findings list if the user-facing result is sound.",
+          JSON.stringify(iface) + "\n\n"
+        : ""),
   });
 }
 
@@ -124,11 +111,9 @@ const results = await pipeline(
     if (list.length === 0) return Promise.resolve(finish([], []));
     const numbered = list.map((f, index) => ({ index, ...f }));
     return agent(
-      "Try to REFUTE every review finding below in the current checkout. Read the code and run what you need; do not edit files.\n" +
       "Lens: " + lens.key + "\n" +
       "Findings (JSON, each with an index):\n" + JSON.stringify(numbered) + "\n\n" +
-      "Return one verdict per finding index: isReal=true only when the defect survives your attempt to refute it; " +
-      "isReal=false when the evidence does not hold. Never drop an index.",
+      verifyPrompt,
       {
         label: "verify:" + lens.key,
         phase: "Verify",
@@ -175,12 +160,34 @@ const results = await pipeline(
 const findings = results.filter(Boolean).flatMap((r) => r.findings);
 const unverified = results.filter(Boolean).flatMap((r) => r.unverified);
 
+const acceptanceProperties = {
+  acceptance: {
+    type: "array",
+    items: {
+      type: "object",
+      required: ["id", "met", "evidence"],
+      properties: {
+        id: { type: "string" },
+        met: { type: "boolean" },
+        evidence: { type: "string" },
+      },
+    },
+  },
+};
+if (dod) {
+  acceptanceProperties.definitionOfDone = {
+    type: "object",
+    required: ["met", "evidence"],
+    properties: { met: { type: "boolean" }, evidence: { type: "string" } },
+  };
+}
 const acceptanceOut = await agent(
-  "You did not write this change. Decide whether EACH acceptance criterion below is met with OBSERVED evidence; do not edit files.\n\n" +
+  acceptancePrompt + "\n\n" +
   "Criteria:\n" + JSON.stringify(criteria) + "\n\n" +
-  "For every criterion, run its verify command or method yourself in the current checkout and read the output. " +
-  "met is true only if you observed it passing; quote the observed output in evidence. " +
-  "Return exactly one entry per criterion, with its own id; do not skip or merge criteria.",
+  dodBlock +
+  (dod
+    ? "A shared Definition of Done is included above: also judge it with observed evidence and return definitionOfDone {met, evidence}."
+    : ""),
   {
     label: "accept:all",
     phase: "Acceptance",
@@ -189,27 +196,22 @@ const acceptanceOut = await agent(
     reasoningLevel: "__REASONING__",
     schema: {
       type: "object",
-      required: ["acceptance"],
-      properties: {
-        acceptance: {
-          type: "array",
-          items: {
-            type: "object",
-            required: ["id", "met", "evidence"],
-            properties: {
-              id: { type: "string" },
-              met: { type: "boolean" },
-              evidence: { type: "string" },
-            },
-          },
-        },
-      },
+      required: dod ? ["acceptance", "definitionOfDone"] : ["acceptance"],
+      properties: acceptanceProperties,
     },
   },
 );
 
 const rawAcceptance =
   acceptanceOut && Array.isArray(acceptanceOut.acceptance) ? acceptanceOut.acceptance : [];
+const definitionOfDone = dod
+  ? acceptanceOut && acceptanceOut.definitionOfDone && typeof acceptanceOut.definitionOfDone === "object"
+    ? {
+        met: acceptanceOut.definitionOfDone.met === true,
+        evidence: String(acceptanceOut.definitionOfDone.evidence || "no Definition of Done evidence observed"),
+      }
+    : { met: false, evidence: "no Definition of Done verdict observed" }
+  : null;
 const acceptanceList = criteria.map((c, i) => {
   const id = c.id || String(i);
   const match = rawAcceptance.find((a) => a && a.id === id);
@@ -224,8 +226,10 @@ return {
   findings,
   unverified,
   acceptance: acceptanceList,
+  definitionOfDone,
   allMet:
     findings.length === 0 &&
     acceptanceList.length === criteria.length &&
-    acceptanceList.every((a) => a.met),
+    acceptanceList.every((a) => a.met) &&
+    (definitionOfDone === null || definitionOfDone.met),
 };

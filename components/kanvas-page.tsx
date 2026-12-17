@@ -235,7 +235,7 @@ export function KanvasControls({ kanvas, goal }: { kanvas: KanvasState; goal: Go
               onClick={() => goal.setCreateOpen(true)}
             >
               <Icon name="Target" aria-hidden className="size-3.5" />
-              Goal
+              New goal
             </Button>
           ) : null}
           {cards.length > 0 ? (

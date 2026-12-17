@@ -56,6 +56,7 @@ export type GoalRecord = {
   objective: string;
   doneWhen: string;
   limits: string;
+  definitionOfDone: string;
   status: GoalStatus;
   error: string | null;
   createdAt: number;
@@ -86,6 +87,7 @@ export type GoalView = {
   objective: string;
   doneWhen: string;
   limits: string;
+  definitionOfDone: string;
   status: GoalStatus;
   error: string | null;
   planMarkdown: string | null;
@@ -174,15 +176,19 @@ export function buildPlanMarkdown(args: {
   objective: string;
   doneWhen: string;
   limits: string;
+  definitionOfDone?: string;
   packet: GoalPacket;
 }): string {
   const { packet } = args;
   const lines: string[] = [`# Goal: ${cleanLine(args.objective)}`, ""];
-  if (args.doneWhen !== "") lines.push(`**Done when:** \`${cleanLine(args.doneWhen)}\``, "");
-  if (args.limits !== "") lines.push(`**Limits / non-goals:** ${args.limits.trim()}`, "");
+  if (args.doneWhen !== "") lines.push(`**Final verification command:** \`${cleanLine(args.doneWhen)}\``, "");
+  if (args.limits !== "") lines.push(`**Constraints / non-goals:** ${args.limits.trim()}`, "");
   if (packet.notes !== "") lines.push("**Planner notes:**", "", packet.notes, "");
+  if (args.definitionOfDone?.trim()) {
+    lines.push("## Definition of Done (shared baseline)", "", args.definitionOfDone.trim(), "");
+  }
 
-  lines.push(`## Cards (${packet.cards.length})`, "");
+  lines.push(`## Acceptance criteria & cards (${packet.cards.length})`, "");
   packet.cards.forEach((card, index) => {
     const deps = card.deps.length === 0 ? "none" : card.deps.join(", ");
     lines.push(
@@ -343,6 +349,7 @@ export function goalView(goal: GoalRecord): GoalView {
     objective: goal.objective,
     doneWhen: goal.doneWhen,
     limits: goal.limits,
+    definitionOfDone: goal.definitionOfDone,
     status: goal.status,
     error: goal.error,
     planMarkdown: goal.planMarkdown,

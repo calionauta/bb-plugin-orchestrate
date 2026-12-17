@@ -1,6 +1,13 @@
 // Runtime prompt templates used by Orchestrate. Settings expose these strings with plugin defaults;
 // placeholders in {{name}} form are filled from the run context.
 
+export const DEFAULT_DEFINITION_OF_DONE = `Every change is complete only when:
+- the requested behavior is implemented and edge cases named in the task are handled;
+- relevant tests are added or updated and pass, together with affected regression checks;
+- existing tests and checks are not weakened or edited just to pass;
+- lint, typecheck and build pass when the project configures them;
+- docs are updated when behavior, configuration or usage changes.`;
+
 export const GOAL_PLANNER_PLACEHOLDERS = [
   "objective",
   "doneWhen",
@@ -39,8 +46,8 @@ export const KANVAS_CARD_PLACEHOLDERS = [
 
 export const DEFAULT_GOAL_PLANNER_PROMPT = `You are planning an Orchestrate goal. Inspect the repository read-only; do not implement anything and do not modify repository files.
 Goal: {{objective}}
-Done when (whole goal): {{doneWhen}}
-Limits / non-goals: {{limits}}
+Final verification command (whole goal): {{doneWhen}}
+Constraints / non-goals: {{limits}}
 Project root: {{projectRoot}}
 Goal id: {{goalId}}
 {{feedback}}
@@ -97,6 +104,18 @@ export function promptTemplateIssues(template: string, placeholders: readonly st
     issues.push(`unknown placeholder(s): ${unknown.map((name) => `{{${name}}}`).join(", ")}`);
   }
   return issues;
+}
+
+export function definitionOfDoneOf(raw: string | undefined): string {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  return text === "" ? DEFAULT_DEFINITION_OF_DONE : text;
+}
+
+export function appendDefinitionOfDone(prompt: string, raw: string | undefined): string {
+  const base = prompt.trim();
+  const marker = "Shared Definition of Done (baseline for every task; task- or goal-specific acceptance criteria add to it):";
+  if (base.includes(marker)) return base;
+  return `${base}\n\n${marker}\n${definitionOfDoneOf(raw)}`;
 }
 
 export function renderPromptTemplate(

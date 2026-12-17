@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import {
+  DEFAULT_DEFINITION_OF_DONE,
   DEFAULT_GOAL_PLANNER_PROMPT,
   DEFAULT_GOAL_RETRY_PROMPT,
   DEFAULT_GOAL_WORKER_PROMPT,
@@ -41,6 +42,15 @@ async function waitFor(check, label = "condition", timeout = 3000) {
 
 function packet(goalId, cards, extra = {}) {
   return { goalId, cards, ...extra };
+}
+
+async function patchConfig(harness, patch) {
+  const resets = Object.entries(patch).filter(([, value]) => value === null).map(([key]) => key);
+  const values = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== null));
+  if (resets.length > 0) await harness.behavior.callRpc("config_reset", { keys: resets });
+  if (Object.keys(values).length === 0) return;
+  const current = (await harness.behavior.callRpc("config_get", null)).values;
+  return harness.behavior.callRpc("config_save", { values: { ...current, ...values } });
 }
 
 test("goal helpers validate packets, derive plans and materialize Kanvas cards", () => {
@@ -126,6 +136,7 @@ test("goal helpers validate packets, derive plans and materialize Kanvas cards",
     objective: "Ship it",
     doneWhen: "",
     limits: "",
+    definitionOfDone: DEFAULT_DEFINITION_OF_DONE,
     status: "running",
     error: null,
     createdAt: 1,
@@ -203,6 +214,7 @@ async function setup({
   const stopCalls = [];
   const commands = [];
   const commandQueues = new Map();
+  const threadMetadata = new Map();
   const files = new Map(Object.entries(initialFiles));
   const hooks = {
     beforeSpawn: null,
@@ -297,6 +309,14 @@ async function setup({
           if (override === "throw") throw new Error("thread not found");
           return makeThreadResponse({ id: threadId, providerId: "pi", ...(override ?? {}) });
         },
+        getPluginMetadata: async ({ threadId }) => {
+          return threadMetadata.get(threadId) ?? {};
+        },
+        updatePluginMetadata: async ({ threadId, set }) => {
+          const next = { ...(threadMetadata.get(threadId) ?? {}), ...(set ?? {}) };
+          threadMetadata.set(threadId, next);
+          return next;
+        },
       },
       providers: {
         list: async () => [{ id: "pi" }],
@@ -354,6 +374,14 @@ async function setup({
     },
   });
   await plugin(bb);
+  if (Object.keys(extraSettings).length > 0) {
+    const current = (await harness.behavior.callRpc("config_get", null)).values;
+    const { decisionApiKey, ...values } = extraSettings;
+    await harness.behavior.callRpc("config_save", {
+      values: { ...current, ...values },
+      ...(decisionApiKey === undefined ? {} : { apiKey: decisionApiKey }),
+    });
+  }
   await harness.behavior.callRpc("roles_save", {
     roles: [
       {
@@ -1328,6 +1356,104 @@ test("goal CLI honors --project, validates input, notifies origin threads, and t
   await harness.lifecycle.dispose();
 });
 
+test("shared Definition of Done is snapshotted into goals, appended to prompts and shown in the plan", async () => {
+  const custom = "SHIP ONLY WHEN tests, lint and docs are verified.";
+  const env = await setup({ settings: { definitionOfDone: custom } });
+  const { harness, spawnCalls, queueCommand, settle } = env;
+
+  const config = await harness.behavior.callRpc("definition_of_done", null);
+  assert.deepEqual(config, { text: custom, isDefault: false });
+
+  const created = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Shared baseline goal",
+    doneWhen: "check-final",
+  });
+  assert.equal(created.goal.definitionOfDone, custom);
+  assert.match(spawnCalls[0].prompt, /Shared Definition of Done/);
+  assert.match(spawnCalls[0].prompt, /SHIP ONLY WHEN tests, lint and docs are verified\./);
+
+  // The goal keeps its DoD snapshot even if settings change before planning/execution.
+  await patchConfig(harness, { definitionOfDone: "CHANGED LATER" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(created.goal.id, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  const planned = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.match(planned.planMarkdown, /## Definition of Done \(shared baseline\)/);
+  assert.match(planned.planMarkdown, /SHIP ONLY WHEN tests, lint and docs are verified\./);
+  assert.match(planned.planMarkdown, /## Acceptance criteria & cards \(1\)/);
+  assert.match(planned.planMarkdown, /Final verification command/);
+  assert.doesNotMatch(planned.planMarkdown, /CHANGED LATER/);
+
+  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await waitFor(() => spawnCalls.length === 2, "goal worker spawned for DoD test");
+  assert.match(spawnCalls[1].prompt, /SHIP ONLY WHEN tests, lint and docs are verified\./);
+  queueCommand("check-a");
+  await settle("th_2", "completed", { lastAssistantText: "Done" });
+  await waitFor(
+    async () => (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status === "complete",
+    "shared DoD goal complete",
+  );
+
+  // Clearing the setting falls back to the built-in Definition of Done.
+  await patchConfig(harness, { definitionOfDone: "" });
+  const fallback = await harness.behavior.callRpc("definition_of_done", null);
+  assert.deepEqual(fallback, { text: DEFAULT_DEFINITION_OF_DONE, isDefault: true });
+  const toolDod = await harness.behavior.callAgentTool("orchestrate_dod", {});
+  const toolDodText = typeof toolDod === "string" ? toolDod : JSON.stringify(toolDod);
+  assert.match(toolDodText, /requested behavior is implemented/);
+  await harness.lifecycle.dispose();
+});
+
+test("thread topology RPC, CLI and tool set the badge and notify the orchestrator when the human changes it", async () => {
+  const env = await setup();
+  const { harness, sendCalls } = env;
+
+  const set = await harness.behavior.callRpc("thread_topology_set", {
+    threadId: "thr_main",
+    lane: "lite",
+    notify: true,
+  });
+  assert.equal(set.lane, "lite");
+  assert.equal(set.notified, true);
+  assert.equal(sendCalls.length, 1);
+  assert.equal(sendCalls[0].threadId, "thr_main");
+  assert.match(sendCalls[0].input[0].text, /topology to lite/);
+  assert.match(sendCalls[0].input[0].text, /lite lane/);
+
+  const got = await harness.behavior.callRpc("thread_topology_get", { threadId: "thr_main" });
+  assert.equal(got.lane, "lite");
+  assert.ok(got.updatedAt > 0);
+  assert.equal((await harness.behavior.callRpc("thread_topology_get", { threadId: "thr_other" })).lane, null);
+
+  const cli = await harness.behavior.runCli(["topology", "full", "--json"], { threadId: "thr_cli" });
+  assert.equal(cli.exitCode, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).lane, "full");
+  assert.equal(sendCalls.length, 1, "the orchestrator setting its own badge does not notify");
+
+  const read = await harness.behavior.runCli(["topology", "--json"], { threadId: "thr_cli" });
+  assert.equal(read.exitCode, 0, read.stderr);
+  assert.equal(JSON.parse(read.stdout).lane, "full");
+
+  const invalid = await harness.behavior.runCli(["topology", "banana"], { threadId: "thr_cli" });
+  assert.equal(invalid.exitCode, 1);
+  assert.match(invalid.stderr, /Unknown topology/);
+
+  const toolRaw = await harness.behavior.callAgentTool(
+    "orchestrate_topology",
+    { lane: "direct" },
+    { threadId: "thr_tool", projectId: "p1", signal: new AbortController().signal },
+  );
+  const tool = JSON.parse(typeof toolRaw === "string" ? toolRaw : JSON.stringify(toolRaw));
+  assert.equal(tool.lane, "direct");
+  assert.equal((await harness.behavior.callRpc("thread_topology_get", { threadId: "thr_tool" })).lane, "direct");
+  await harness.lifecycle.dispose();
+});
+
 test("prompt templates validate placeholders, runtime prompt settings override and reset to plugin defaults", async () => {
   const samples = [
     [DEFAULT_GOAL_PLANNER_PROMPT, GOAL_PLANNER_PLACEHOLDERS],
@@ -1396,11 +1522,11 @@ test("prompt templates validate placeholders, runtime prompt settings override a
 
   // Settings validation rejects a template missing its required placeholders; null resets to plugin default.
   await assert.rejects(
-    harness.behavior.setSettings({ goalPlannerPrompt: "No placeholders at all" }),
+    patchConfig(harness, { goalPlannerPrompt: "No placeholders at all" }),
     /placeholder/,
   );
   // Clearing the field (empty string) also falls back to the plugin default.
-  await harness.behavior.setSettings({ goalPlannerPrompt: "" });
+  await patchConfig(harness, { goalPlannerPrompt: "" });
   await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
   await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Empty prompt goal" });
   assert.match(spawnCalls.at(-1).prompt, /Decompose the goal .* orchestrate_goal_packet/);
@@ -1408,7 +1534,7 @@ test("prompt templates validate placeholders, runtime prompt settings override a
   await harness.behavior.callRpc("goal_stop", { projectId: "p1" });
   await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
 
-  await harness.behavior.setSettings({ goalPlannerPrompt: null });
+  await patchConfig(harness, { goalPlannerPrompt: null });
   await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Reset prompt goal" });
   assert.match(spawnCalls.at(-1).prompt, /Decompose the goal .* orchestrate_goal_packet/);
   assert.match(spawnCalls.at(-1).prompt, /Goal: Reset prompt goal/);
@@ -1444,4 +1570,44 @@ test("prompt templates validate placeholders, runtime prompt settings override a
     /G-01 :: Todo card :: \/repo\/kanvas\.json :: python3 \/repo\/\.agents\/skills\/kanvas\/kanvas\.py -b \/repo\/kanvas\.json :: \/repo\/\.agents\/skills\/kanvas\/kanvas\.py :: \/repo\/kanvas\.py/,
   );
   await envKanvas.harness.lifecycle.dispose();
+});
+
+test("config RPC saves, exposes to workflow CLI, and resets individual keys or all", async () => {
+  const env = await setup();
+  const { harness } = env;
+  const initial = await harness.behavior.callRpc("config_get", null);
+  assert.equal(initial.values.shapePrompt, initial.defaults.shapePrompt);
+  assert.equal(initial.values.reviewUiPrompt, initial.defaults.reviewUiPrompt);
+  assert.equal(initial.apiKeySet, false);
+
+  const saved = await harness.behavior.callRpc("config_save", {
+    values: { ...initial.values, shapePrompt: "CUSTOM SHAPE PROMPT", maxResumeAttempts: 7 },
+    apiKey: "test-secret-key",
+  });
+  assert.equal(saved.values.shapePrompt, "CUSTOM SHAPE PROMPT");
+  assert.equal(saved.apiKeySet, true);
+
+  const prompts = await harness.behavior.runCli(["prompts", "--json"], {});
+  assert.equal(prompts.exitCode, 0, prompts.stderr);
+  const parsed = JSON.parse(prompts.stdout);
+  assert.equal(parsed.shape, "CUSTOM SHAPE PROMPT");
+  assert.equal(parsed.reviewUi, initial.defaults.reviewUiPrompt);
+
+  const resetKey = await harness.behavior.callRpc("config_reset", { keys: ["shapePrompt"] });
+  assert.equal(resetKey.values.shapePrompt, initial.defaults.shapePrompt);
+  assert.equal(resetKey.values.maxResumeAttempts, 7);
+  assert.equal(resetKey.apiKeySet, true);
+
+  await assert.rejects(
+    harness.behavior.callRpc("config_save", {
+      values: { ...resetKey.values, goalPlannerPrompt: "No placeholders at all" },
+    }),
+    /placeholder/,
+  );
+
+  const resetAll = await harness.behavior.callRpc("config_reset", { all: true, clearApiKey: true });
+  assert.equal(resetAll.values.maxResumeAttempts, initial.defaults.maxResumeAttempts);
+  assert.equal(resetAll.values.goalPlannerPrompt, initial.defaults.goalPlannerPrompt);
+  assert.equal(resetAll.apiKeySet, false);
+  await harness.lifecycle.dispose();
 });
