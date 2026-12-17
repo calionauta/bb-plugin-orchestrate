@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { register as registerMermaid, render as renderMermaid } from "pele/core";
 import flowchart from "pele/diagrams/flowchart";
@@ -19,6 +19,18 @@ import { Markdown } from "@get-bb/plugin-sdk/app";
 import type { JsonValue, PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { ANNOTATION_FORM_LIMIT, anchorFor, resolve, type PlanAnchor } from "@/lib/plan-anchor";
+import { usePortalScopeProps } from "@/lib/portal-scope";
+import {
+  PlanMarks,
+  domRangeFromFlat,
+  flatRangeFromDom,
+  hitTestPlanMarks,
+  measurePlanMarks,
+  planDomModel,
+  samePlanMarks,
+  type ResolvedPlanMark,
+} from "./plan-review-marks";
 
 registerMermaid(
   flowchart,
@@ -37,7 +49,7 @@ registerMermaid(
   kanban,
 );
 
-type Annotation = { quote: string; note: string };
+type Annotation = PlanAnchor & { id: string; note: string };
 type PlanPayload = { plan: string; title?: string };
 
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
@@ -93,10 +105,15 @@ function MermaidDiagram({ source }: { source: string }) {
     }
   }, [source]);
   if (rendered.svg === null) {
-    return <pre className="overflow-x-auto rounded-md border border-border p-2 text-xs">{source}</pre>;
+    return (
+      <pre data-mermaid="" className="overflow-x-auto rounded-md border border-border p-2 text-xs">
+        {source}
+      </pre>
+    );
   }
   return (
     <div
+      data-mermaid=""
       className="pele-diagram my-2 flex justify-center overflow-x-auto"
       style={{
         // Map Pele's theme variables onto BB's tokens.
@@ -131,14 +148,19 @@ export function PlanBody({ plan }: { plan: string }) {
 /** Pending interaction renderer: plan in the thread composer with contextual annotations. */
 export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const parsed = parsePayload(interaction.payload);
+  const portalScopeProps = usePortalScopeProps();
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
-  const [quote, setQuote] = useState<string | null>(null);
+  const [pending, setPending] = useState<PlanAnchor | null>(null);
   const [note, setNote] = useState("");
   const [comment, setComment] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [maximized, setMaximized] = useState(false);
+  const [marks, setMarks] = useState<ResolvedPlanMark[]>([]);
+  const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
+  const nextAnnotationId = useRef(0);
   const planRef = useRef<HTMLDivElement>(null);
+  const planContentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!maximized) return;
@@ -149,39 +171,69 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     return () => removeEventListener("keydown", onKey);
   }, [maximized]);
 
+  useLayoutEffect(() => {
+    const container = planRef.current;
+    const content = planContentRef.current;
+    if (container === null || content === null) return;
+    const markInputs = annotations.map((annotation) => ({ id: annotation.id, anchor: annotation }));
+    const recompute = () => {
+      const next = measurePlanMarks(container, content, markInputs);
+      setMarks((previous) => (samePlanMarks(previous, next) ? previous : next));
+    };
+    recompute();
+    const observer = new ResizeObserver(recompute);
+    observer.observe(container);
+    observer.observe(content);
+    return () => observer.disconnect();
+  });
+
   const captureSelection = () => {
-    const selected = window.getSelection()?.toString().trim() ?? "";
-    if (selected.length >= 3 && selected.length <= 1000) {
-      setQuote(selected);
-      setNote("");
-    }
+    const content = planContentRef.current;
+    if (content === null) return;
+    const selection = window.getSelection();
+    if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return;
+    const model = planDomModel(content);
+    const range = flatRangeFromDom(model, content, selection.getRangeAt(0));
+    if (range === null) return;
+    const anchor = anchorFor(model.segments, range);
+    if (anchor === null) return;
+    setPending(anchor);
+    setNote("");
   };
 
   const addAnnotation = () => {
     const trimmed = note.trim();
-    if (quote === null || trimmed === "") return;
-    setAnnotations((previous) => [...previous, { quote, note: trimmed }].slice(0, 20));
-    setQuote(null);
+    if (pending === null || trimmed === "") return;
+    const annotation: Annotation = {
+      ...pending,
+      id: `a${++nextAnnotationId.current}`,
+      note: trimmed,
+    };
+    setAnnotations((previous) => [...previous, annotation].slice(0, ANNOTATION_FORM_LIMIT));
+    setPending(null);
     setNote("");
   };
 
-  const revealAnnotation = (wanted: string) => {
-    const root = planRef.current;
-    if (root === null) return;
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
-      const text = node.textContent ?? "";
-      const at = text.indexOf(wanted);
-      if (at < 0) continue;
-      const range = document.createRange();
-      range.setStart(node, at);
-      range.setEnd(node, at + wanted.length);
-      node.parentElement?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-      return;
-    }
+  const revealAnnotation = (anchor: PlanAnchor) => {
+    const container = planRef.current;
+    const content = planContentRef.current;
+    if (container === null || content === null) return;
+    const model = planDomModel(content);
+    const range = resolve(model.segments, anchor);
+    if (range === null) return;
+    const domRange = domRangeFromFlat(model, range);
+    if (domRange === null) return;
+    domRange.startContainer.parentElement?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(domRange);
+  };
+
+  const pickAnnotationAt = (clientX: number, clientY: number) => {
+    const container = planRef.current;
+    if (container === null || marks.length === 0) return;
+    const id = hitTestPlanMarks(marks, container, clientX, clientY);
+    if (id !== null) setActiveAnnotationId(id);
   };
 
   // Any verdict resolves the interaction, so the maximized overlay closes right away.
@@ -214,7 +266,14 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     const trimmedComment = comment.trim();
     void answer({
       verdict: "changes_requested",
-      annotations,
+      // Client-only id/range stay local; the wire keeps quote, note and locator.
+      annotations: annotations.map((annotation) => ({
+        quote: annotation.quote,
+        note: annotation.note,
+        occurrence: annotation.occurrence,
+        ...(annotation.prefix === undefined ? {} : { prefix: annotation.prefix }),
+        ...(annotation.suffix === undefined ? {} : { suffix: annotation.suffix }),
+      })),
       ...(trimmedComment === "" ? {} : { comment: trimmedComment }),
     });
   };
@@ -230,6 +289,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
 
   const body = (
     <div
+      {...(maximized ? portalScopeProps : {})}
       role={maximized ? "dialog" : undefined}
       aria-label={maximized ? "Plan review (maximized)" : undefined}
       className={
@@ -263,16 +323,20 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
           data-testid="plan-view"
           onMouseUp={captureSelection}
           onKeyUp={captureSelection}
-          className="min-h-8 min-w-0 flex-1 overflow-y-auto rounded-md border border-border bg-background px-3 py-2"
+          onClick={(event) => pickAnnotationAt(event.clientX, event.clientY)}
+          className="relative min-h-8 min-w-0 flex-1 overflow-y-auto rounded-md border border-border bg-background py-2 pl-8 pr-3"
         >
-          <PlanBody plan={parsed.plan} />
+          <div ref={planContentRef}>
+            <PlanBody plan={parsed.plan} />
+          </div>
+          <PlanMarks marks={marks} activeId={activeAnnotationId} onPick={setActiveAnnotationId} />
         </div>
 
         <aside
           aria-label="Annotations"
           className="flex w-64 shrink-0 flex-col gap-2 overflow-y-auto border-l border-border pl-3"
         >
-          {quote !== null ? (
+          {pending !== null ? (
             <form
               className="flex flex-col gap-1 rounded-md border border-border p-2"
               onSubmit={(event) => {
@@ -280,7 +344,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
                 addAnnotation();
               }}
             >
-              <p className="line-clamp-2 text-xs text-muted-foreground">“{quote}”</p>
+              <p className="line-clamp-2 text-xs text-muted-foreground">“{pending.quote}”</p>
               <textarea
                 autoFocus
                 aria-label="Annotation"
@@ -296,7 +360,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
                   size="sm"
                   variant="ghost"
                   onClick={() => {
-                    setQuote(null);
+                    setPending(null);
                     setNote("");
                   }}
                 >
@@ -312,11 +376,11 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
           ) : null}
 
           {annotations.map((annotation, index) => (
-            <div key={index} className="rounded-md border border-border p-2">
+            <div key={annotation.id} className="rounded-md border border-border p-2">
               <button
                 type="button"
                 className="line-clamp-2 text-left text-xs text-muted-foreground underline-offset-2 hover:underline"
-                onClick={() => revealAnnotation(annotation.quote)}
+                onClick={() => revealAnnotation(annotation)}
               >
                 “{annotation.quote}”
               </button>
