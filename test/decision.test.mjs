@@ -6,6 +6,7 @@ import {
   addOrchestrateInvocation,
   DECISION_ERROR_KINDS,
   decisionErrorCopy,
+  detectorActive,
   isOrchestrateInvocation,
   percent,
   stripOrchestrateInvocation,
@@ -418,4 +419,12 @@ test("suggestion throttle delays the next check and never beats the debounce min
   assert.equal(suggestionDelayMs({ now: 4500, lastStartedAt: 0, throttleMs: 5000, debounceMs: 300 }), 500);
   assert.equal(suggestionDelayMs({ now: 6000, lastStartedAt: 0, throttleMs: 5000, debounceMs: 300 }), 300);
   assert.equal(suggestionDelayMs({ now: 5900, lastStartedAt: 0, throttleMs: 5000, debounceMs: 300 }), 300);
+});
+
+test("detector active needs a configured model and at least one composer mode on", () => {
+  assert.equal(detectorActive(null), false);
+  assert.equal(detectorActive({ configured: false, gateEnabled: true, suggestEnabled: true }), false);
+  assert.equal(detectorActive({ configured: true, gateEnabled: false, suggestEnabled: false }), false);
+  assert.equal(detectorActive({ configured: true, gateEnabled: true, suggestEnabled: false }), true);
+  assert.equal(detectorActive({ configured: true, gateEnabled: false, suggestEnabled: true }), true);
 });

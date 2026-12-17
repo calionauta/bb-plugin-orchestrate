@@ -20,6 +20,17 @@ export type DecisionError = {
   message: string;
 };
 
+export type DecisionDetectorConfig = {
+  configured: boolean;
+  gateEnabled: boolean;
+  suggestEnabled: boolean;
+};
+
+/** Whether the composer detector has a configured model and at least one mode enabled. */
+export function detectorActive(config: DecisionDetectorConfig | null | undefined): boolean {
+  return config?.configured === true && (config.gateEnabled === true || config.suggestEnabled === true);
+}
+
 export function decisionErrorCopy(error: DecisionError): {
   title: string;
   hint: string;

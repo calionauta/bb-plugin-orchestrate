@@ -4,12 +4,14 @@ import type { rpcContract } from "../server";
 import {
   addOrchestrateInvocation,
   decisionErrorCopy,
+  detectorActive,
   isOrchestrateInvocation,
   percent,
   stripOrchestrateInvocation,
   suggestionDelayMs,
 } from "@/lib/decision-copy";
 import { useDecisionConfig, type DecisionResult } from "@/components/decision-ui";
+import { useComposerDetectorMuted } from "@/components/detector-state";
 import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -100,14 +102,15 @@ export function OrchestrateDecisionBanner() {
   const trimmed = rawText.trim();
   const trimmedStart = rawText.trimStart();
   const supported = composer.scope.kind === "new-thread" || composer.scope.kind === "thread";
-  const configured = supported && config?.configured === true;
+  const muted = useComposerDetectorMuted(composer.key);
+  const detectorOn = supported && detectorActive(config) && !muted;
   const debounceMs = config?.debounceMs ?? 300;
   const throttleMs = config?.throttleMs ?? 5000;
   const invocation = isOrchestrateInvocation(rawText);
   const gateMode =
-    configured && config?.gateEnabled === true && invocation && trimmed !== "";
+    detectorOn && config?.gateEnabled === true && invocation && trimmed !== "";
   const suggestionMode =
-    configured &&
+    detectorOn &&
     config?.suggestEnabled === true &&
     Date.now() - suggestFailedAtRef.current > SUGGEST_FAILURE_COOLDOWN_MS &&
     trimmed !== "" &&
@@ -165,6 +168,16 @@ export function OrchestrateDecisionBanner() {
     setApprovedText(null);
     setDismissedSuggestion(null);
   }, [trimmed]);
+
+  // Muting the detector drops pending/visible checks for this composer.
+  useEffect(() => {
+    if (detectorOn) return;
+    seqRef.current++;
+    setResult(null);
+    setOverrideText(null);
+    setApprovedText(null);
+    setDismissedSuggestion(null);
+  }, [detectorOn]);
 
   // Explicit invocation: one decision per settled draft, then ask if it looks direct.
   useEffect(() => {

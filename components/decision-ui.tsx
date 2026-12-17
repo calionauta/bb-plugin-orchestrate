@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useBbNavigate, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
+import { useBbNavigate, useRealtime, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server";
 import { decisionErrorCopy, type DecisionError } from "@/lib/decision-copy";
 import { Button } from "@/components/ui/button";
@@ -61,6 +61,8 @@ export function useDecisionConfig() {
     window.addEventListener("focus", reload);
     return () => window.removeEventListener("focus", reload);
   }, [reload, settingsKey]);
+
+  useRealtime("orchestrate-changed", reload);
 
   return { config, reload };
 }
