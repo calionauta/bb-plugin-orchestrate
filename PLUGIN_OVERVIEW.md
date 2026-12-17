@@ -1,19 +1,18 @@
-Turn one objective into reviewed Kanvas cards that run to verified completion. Orchestrate brings multi-stage roles, commented plan review, a deterministic goal runner and a watchdog to BB, integrating [Kanvas](https://github.com/XMihura/Kanvas) for the board and card workflow and [pele.run](https://pele.run) for local Mermaid rendering.
+Orchestrate runs multi-stage agent work in BB and proves outcomes with real checks, integrating [Kanvas](https://github.com/XMihura/Kanvas) for board cards and [pele.run](https://pele.run) for Mermaid rendering.
 
 ## What you get
 
-- **Goal mode with verified runner.** Start from the Goal button or `bb orchestrate goal`. A planner decomposes the objective into Kanvas cards; you approve or comment in a Markdown/Mermaid plan dialog. The runner executes workers in dependency order and verifies each card with shell checks, reruns finished cards' checks for regressions, guards protected files, retries once, blocks honestly and continues independent cards. Control progress from the Goal bar.
-- **Roles and stages.** Roles carry provider, model, reasoning and instructions from BB; bind them to shape, plan, interface, plan-review, worker, review and verify stages in the Flow tab. An inherit role follows the orchestrating thread's model tuple.
-- **Plan review with comments and approval.** `orchestrate_plan_review` opens an in-thread form with Markdown, Mermaid rendered locally by [pele.run](https://pele.run), contextual annotations, a general comment, maximize, and approve/request-changes/cancel verdicts. The same dialog reviews goal plans.
-- **Kanvas board.** Browse the project's `kanvas.json`, create a board when missing, see ready cards and spawn a worker for a card. Goal cards, states and notes are written in [Kanvas](https://github.com/XMihura/Kanvas)'s canonical format; board scripts come from the same upstream project.
-- **Delivery skill.** The bundled `/orchestrate` skill runs the full direct/lite/full delivery workflow (shape → plan → questions → optional interface pick → plan review → workers → fresh review → verify) and exposes direct plugin controls.
-- **Watchdog.** Passively resumes watched threads that stop silently, stops tracking at the attempt cap and notifies the parent.
-- **Tunable prompts.** Goal planner, worker, retry and Kanvas prompts are settings with validated placeholders, stored by BB and resettable to plugin defaults. Role instructions stay on each role.
+- **Goal mode with verified runner:** a planner turns an objective into Kanvas cards. You comment on or approve the Mermaid plan, then the runner runs ready cards in order, checks protected files, `doneWhen` and earlier green cards, retries once, blocks and continues independent cards. Goal bar: pause, resume, retry blocked or stop.
+- **Roles and stages:** provider/model/reasoning/instructions profiles bound to shape, plan, interface, plan-review, worker, review and verify in Flow; inherit follows the thread tuple.
+- **Commented plan approval:** `orchestrate_plan_review` opens a thread form with Markdown, Mermaid, annotations, a comment, maximize and approve / request changes / cancel verdicts; Goal plans use it too.
+- **Kanvas board:** view the project's `kanvas.json`, create one when missing, see ready cards and run one in a worker thread.
+- **Delivery skill:** `/orchestrate` runs direct, lite or full workflow (shape -> plan -> questions -> optional interface pick -> plan review -> workers -> fresh review -> verify) and exposes plugin controls.
+- **Watchdog and prompts:** resumes silent stopped threads, stops at the attempt cap and notifies the parent; goal planner, worker, retry and Kanvas prompts are settings with validated placeholders and defaults.
 
 ## Requirements
 
-Requires BB >= 0.52 with plugin SDK >= 0.6.255, Python 3 on the project host for the Kanvas CLI, and a Kanvas board (the plugin can create one). Goal checks use BB's host terminal API. Model usage is billed by your configured providers.
+BB >= 0.52, plugin SDK >= 0.6.255, Python 3 on the host for Kanvas CLI, and a board (create one in the plugin). Checks use BB's host terminal API; model usage is billed by your providers.
 
 ## Learn more
 
-https://github.com/calionauta/bb-plugin-orchestrate
+[GitHub repository](https://github.com/calionauta/bb-plugin-orchestrate)

@@ -24,7 +24,11 @@
     "app": "./app.tsx"
   },
   "bbMarketplace": {
-    "category": "tasks-and-workflows"
+    "category": "tasks-and-workflows",
+    "screenshots": [
+      "./screenshots/kanvas-board.jpg",
+      "./screenshots/flow-stages.jpg"
+    ]
   },
   "dependencies": {
     "@radix-ui/react-checkbox": "^1.4.2",
