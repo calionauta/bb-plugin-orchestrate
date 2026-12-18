@@ -148,3 +148,24 @@ test("orchestrate_plan_review distinguishes equal quotes by their locators", asy
   );
   await harness.lifecycle.dispose();
 });
+
+test("orchestrate_plan_review rejects a whitespace-only general comment", async () => {
+  const harness = await boot();
+  const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan" });
+  const pending = await pendingForm(harness);
+  harness.behavior.submitInteraction(pending.id, { verdict: "changes_requested", comment: "   " });
+  await assert.rejects(call, /outside the contract/i);
+  await harness.lifecycle.dispose();
+});
+
+test("orchestrate_plan_review rejects a quote shorter than the anchor minimum", async () => {
+  const harness = await boot();
+  const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan" });
+  const pending = await pendingForm(harness);
+  harness.behavior.submitInteraction(pending.id, {
+    verdict: "changes_requested",
+    annotations: [{ quote: "Do", note: "Fix it" }],
+  });
+  await assert.rejects(call, /outside the contract/i);
+  await harness.lifecycle.dispose();
+});

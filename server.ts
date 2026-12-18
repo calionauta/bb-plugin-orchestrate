@@ -37,6 +37,7 @@ import {
   ANCHOR_CONTEXT_MAX,
   ANCHOR_MAX_NOTE_LENGTH,
   ANCHOR_MAX_QUOTE_LENGTH,
+  ANCHOR_MIN_QUOTE_LENGTH,
   ANNOTATION_SERVER_LIMIT,
 } from "./lib/plan-anchor.ts";
 import {
@@ -505,7 +506,7 @@ export const rpcContract = defineRpcContract({
 
 // ---- plan review ---------------------------------------------------------
 const annotationSchema = z.object({
-  quote: z.string().trim().min(1).max(ANCHOR_MAX_QUOTE_LENGTH),
+  quote: z.string().trim().min(ANCHOR_MIN_QUOTE_LENGTH).max(ANCHOR_MAX_QUOTE_LENGTH),
   note: z.string().trim().min(1).max(ANCHOR_MAX_NOTE_LENGTH),
   // Optional additive locator; zod strips undeclared keys, so declare each bound.
   occurrence: z.number().int().min(0).optional(),
@@ -520,6 +521,13 @@ const reviewSchema = z
     comment: z.string().trim().max(4000).optional(),
   })
   .superRefine((value, ctx) => {
+    if (value.comment === "") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["comment"],
+        message: "A general comment cannot be empty.",
+      });
+    }
     if (
       value.verdict === "changes_requested" &&
       value.annotations.length === 0 &&
