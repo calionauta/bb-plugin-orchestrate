@@ -9,6 +9,7 @@ import {
   hitTestPlanMarks,
   measurePlanMarks,
   planDomModel,
+  PlanMarks,
 } from "../components/plan-review-marks.ts";
 
 globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
@@ -259,4 +260,29 @@ test("identical ranges get distinct stacked gutter markers and hit-testing picks
   // " text" only overlaps the long range.
   assert.equal(hitTestPlanMarks(marks, container, 185, 105), "long");
   assert.equal(hitTestPlanMarks(marks, container, 50, 50), null);
+});
+
+test("PlanMarks disables marker buttons while busy and keeps numbered labels and visible focus styling", () => {
+  const marks = [
+    {
+      id: "alpha",
+      index: 1,
+      span: 5,
+      quote: "Alpha",
+      rects: [{ left: 0, top: 0, width: 50, height: 20 }],
+      marker: { left: MARKER_GUTTER_LEFT, top: 10 },
+      connector: null,
+    },
+  ];
+  const busyTree = PlanMarks({ marks, activeId: null, onPick: () => {}, disabled: true });
+  const busyButton = busyTree.props.children.find((child) => child.type === "button");
+  assert.equal(busyButton.props.disabled, true);
+  assert.equal(busyButton.props["aria-label"], "Annotation 1");
+  assert.equal(busyButton.props.children, "1");
+  assert.match(busyButton.props.className, /focus-visible:ring-offset-2/);
+  assert.match(busyButton.props.className, /border-primary/);
+  const activeTree = PlanMarks({ marks, activeId: "alpha", onPick: () => {} });
+  const activeButton = activeTree.props.children.find((child) => child.type === "button");
+  assert.equal(activeButton.props.disabled, false);
+  assert.equal(activeButton.props["aria-pressed"], true);
 });

@@ -20,6 +20,7 @@ import type { JsonValue, PluginPendingInteractionProps } from "@get-bb/plugin-sd
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Textarea } from "@/components/ui/textarea";
+import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 import {
   ANCHOR_MAX_NOTE_LENGTH,
   ANNOTATION_FORM_LIMIT,
@@ -67,6 +68,7 @@ registerMermaid(
 
 type Annotation = PlanReviewAnnotation;
 type EditorDraft = { anchor: PlanAnchor; editId: string | null; note: string; token: number };
+type EditorPosition = { left: number; top: number; maxWidth: number; maxHeight: number };
 type PlanPayload = { plan: string; title?: string };
 
 const sameDomRange = (left: Range, right: Range): boolean =>
@@ -171,11 +173,12 @@ export function PlanBody({ plan }: { plan: string }) {
 /** Pending interaction renderer: plan in the thread composer with contextual annotations. */
 export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const parsed = parsePayload(interaction.payload);
+  const isCompactViewport = useIsCompactViewport();
   const portalScopeProps = usePortalScopeProps();
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [editor, setEditor] = useState<EditorDraft | null>(null);
   const [editorMessage, setEditorMessage] = useState<string | null>(null);
-  const [editorPosition, setEditorPosition] = useState<{ left: number; top: number } | null>(null);
+  const [editorPosition, setEditorPosition] = useState<EditorPosition | null>(null);
   const [comment, setComment] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -187,7 +190,17 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const nextEditorToken = useRef(0);
   const submittingRef = useRef(false);
   const capturedSelectionRef = useRef(false);
+  const touchPointerActiveRef = useRef(false);
+  const touchSelectionChangedRef = useRef(false);
+  const isRecentTouch = () =>
+    lastTouchInputAtRef.current !== 0 && performance.now() - lastTouchInputAtRef.current < 500;
+  const lastTouchInputAtRef = useRef(0);
+  const touchSelectionTimerRef = useRef<number | null>(null);
+  const captureSelectionRef = useRef<() => void>(() => {});
   const focusMarkRef = useRef<string | null>(null);
+  const maximizeButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreMaximizeFocusRef = useRef(false);
+  const rootRef = useRef<HTMLDivElement>(null);
   const draftsRef = useRef(new Map<string, string>());
   const lastCapturedRangeRef = useRef<Range | null>(null);
   const editorBoxRef = useRef<HTMLFormElement>(null);
@@ -232,7 +245,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   };
 
   const closeEditor = (
-    focus: "marker" | "plan" | null = "plan",
+    focus: "marker" | "plan" | "toggle" | null = "plan",
     draft: "stash" | "discard" = "stash",
   ) => {
     if (busy) return;
@@ -245,6 +258,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     setEditor(null);
     setEditorMessage(null);
     if (focus === "marker" && editId !== null) focusMarker(editId);
+    else if (focus === "toggle") (summaryToggleRef.current ?? planRef.current)?.focus();
     else if (focus === "plan") planRef.current?.focus();
   };
 
@@ -327,8 +341,9 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     setEditor({ anchor, editId: null, note, token: ++nextEditorToken.current });
     setEditorMessage(null);
   };
+  captureSelectionRef.current = captureSelection;
 
-  const captureKeyboardSelection = () => {
+  const captureSelectionIfChanged = () => {
     if (busy) return;
     const content = planContentRef.current;
     if (content === null) return;
@@ -364,26 +379,73 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
 
   const removeAnnotation = (id: string) => {
     if (busy) return;
+    const index = annotations.findIndex((annotation) => annotation.id === id);
+    const remaining = annotations.length - 1;
     draftsRef.current.delete(`id:${id}`);
     setAnnotations((previous) => removePlanAnnotation(previous, id));
     setEditorMessage(null);
-    if (editor !== null && editor.editId === id) closeEditor("plan", "discard");
-    else if (editor !== null) noteRef.current?.focus();
-    else planRef.current?.focus();
     if (activeAnnotationId === id) setActiveAnnotationId(null);
+    const editingThis = editor !== null && editor.editId === id;
+    if (editingThis) {
+      if (summaryVisible && remaining > 0) {
+        focusSummaryEntryRef.current = Math.min(Math.max(index, 0), remaining - 1);
+        closeEditor("plan", "discard");
+      } else {
+        closeEditor(remaining > 0 ? "toggle" : "plan", "discard");
+      }
+      return;
+    }
+    if (editor !== null) {
+      noteRef.current?.focus();
+      return;
+    }
+    if (remaining === 0) planRef.current?.focus();
+    else if (summaryVisible) focusSummaryEntryRef.current = Math.min(Math.max(index, 0), remaining - 1);
+    else summaryToggleRef.current?.focus();
   };
 
   const repositionEditor = () => {
     const box = editorBoxRef.current;
     if (box === null || editor === null) return;
     const rect = box.getBoundingClientRect();
-    const viewport = {
-      width: document.documentElement.clientWidth || window.innerWidth,
-      height: window.innerHeight,
+    const visualViewport = window.visualViewport;
+    const viewport = visualViewport
+      ? {
+          width: visualViewport.width,
+          height: visualViewport.height,
+          offsetLeft: visualViewport.offsetLeft,
+          offsetTop: visualViewport.offsetTop,
+        }
+      : {
+          width: document.documentElement.clientWidth || window.innerWidth,
+          height: window.innerHeight,
+          offsetLeft: 0,
+          offsetTop: 0,
+        };
+    const rawSelection = anchorClientRect(editor.anchor);
+    const selection =
+      rawSelection === null
+        ? null
+        : {
+            left: rawSelection.left - viewport.offsetLeft,
+            right: rawSelection.right - viewport.offsetLeft,
+            top: rawSelection.top - viewport.offsetTop,
+          };
+    const placed = placeEditorNear(selection, rect, viewport);
+    const next: EditorPosition = {
+      left: placed.left + viewport.offsetLeft,
+      top: placed.top + viewport.offsetTop,
+      maxWidth: Math.max(0, viewport.width - VIEWPORT_MARGIN * 2),
+      maxHeight: Math.max(0, viewport.height - VIEWPORT_MARGIN * 2),
     };
-    const next = placeEditorNear(anchorClientRect(editor.anchor), rect, viewport);
     setEditorPosition((previous) =>
-      previous !== null && previous.left === next.left && previous.top === next.top ? previous : next,
+      previous !== null &&
+      previous.left === next.left &&
+      previous.top === next.top &&
+      previous.maxWidth === next.maxWidth &&
+      previous.maxHeight === next.maxHeight
+        ? previous
+        : next,
     );
   };
   repositionRef.current = repositionEditor;
@@ -406,11 +468,75 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
         if (focusInside) summaryToggleRef.current?.focus();
         return;
       }
+      restoreMaximizeFocusRef.current = true;
       setMaximized(false);
     };
     addEventListener("keydown", onKey, true);
     return () => removeEventListener("keydown", onKey, true);
   }, [editor, summaryOpen, maximized, busy]);
+
+  // The portal remounts the header on maximize/restore, so move focus back to the toggle.
+  useEffect(() => {
+    if (!restoreMaximizeFocusRef.current) return;
+    restoreMaximizeFocusRef.current = false;
+    maximizeButtonRef.current?.focus();
+  }, [maximized]);
+
+  // Keep Tab inside the full-screen dialog while it is open.
+  useEffect(() => {
+    if (!maximized) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
+      const root = rootRef.current;
+      if (root === null) return;
+      const focusable = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter(
+        (element) =>
+          element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden",
+      );
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (first === undefined || last === undefined) return;
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !root.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !root.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    addEventListener("keydown", onKey, true);
+    return () => removeEventListener("keydown", onKey, true);
+  }, [maximized]);
+
+  // Mirror Radix's modal background hiding for the portaled full-screen dialog.
+  useEffect(() => {
+    if (!maximized) return;
+    const root = rootRef.current;
+    if (root === null) return;
+    const hidden: Array<{ element: HTMLElement; ariaHidden: string | null; inert: boolean }> = [];
+    for (const child of Array.from(document.body.children)) {
+      if (child === root || !(child instanceof HTMLElement)) continue;
+      if (["SCRIPT", "STYLE", "LINK", "META", "TEMPLATE", "NOSCRIPT"].includes(child.tagName)) continue;
+      hidden.push({ element: child, ariaHidden: child.getAttribute("aria-hidden"), inert: child.hasAttribute("inert") });
+      child.setAttribute("aria-hidden", "true");
+      child.setAttribute("inert", "");
+    }
+    return () => {
+      for (const entry of hidden) {
+        if (entry.ariaHidden === null) entry.element.removeAttribute("aria-hidden");
+        else entry.element.setAttribute("aria-hidden", entry.ariaHidden);
+        if (entry.inert) entry.element.setAttribute("inert", "");
+        else entry.element.removeAttribute("inert");
+      }
+    };
+  }, [maximized]);
 
   useEffect(() => {
     if (annotations.length === 0) setSummaryOpen(false);
@@ -430,18 +556,78 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   }, [annotations, summaryVisible]);
 
   useEffect(() => {
+    const cancelTouchTimer = () => {
+      if (touchSelectionTimerRef.current !== null) {
+        window.clearTimeout(touchSelectionTimerRef.current);
+        touchSelectionTimerRef.current = null;
+      }
+    };
+    const scheduleTouchCapture = () => {
+      if (touchPointerActiveRef.current || lastTouchInputAtRef.current === 0) return;
+      cancelTouchTimer();
+      touchSelectionTimerRef.current = window.setTimeout(() => {
+        touchSelectionTimerRef.current = null;
+        if (touchPointerActiveRef.current || lastTouchInputAtRef.current === 0) return;
+        const selection = window.getSelection();
+        if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) return;
+        const currentRange = selection.getRangeAt(0);
+        const captured = lastCapturedRangeRef.current;
+        if (captured !== null && sameDomRange(currentRange, captured)) return;
+        captureSelectionRef.current();
+      }, 300);
+    };
     const onSelectionChange = () => {
-      const last = lastCapturedRangeRef.current;
-      if (last === null) return;
+      if (touchPointerActiveRef.current) touchSelectionChangedRef.current = true;
       const selection = window.getSelection();
-      if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) {
+      const range =
+        selection !== null && selection.rangeCount > 0 && !selection.isCollapsed
+          ? selection.getRangeAt(0)
+          : null;
+      const last = lastCapturedRangeRef.current;
+      if (last !== null && (range === null || !sameDomRange(range, last))) {
         lastCapturedRangeRef.current = null;
+      }
+      if (range === null || touchPointerActiveRef.current || lastTouchInputAtRef.current === 0) {
         return;
       }
-      if (!sameDomRange(selection.getRangeAt(0), last)) lastCapturedRangeRef.current = null;
+      if (last !== null && sameDomRange(range, last)) return;
+      scheduleTouchCapture();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      touchSelectionChangedRef.current = false;
+      if (event.pointerType === "mouse") {
+        lastTouchInputAtRef.current = 0;
+        touchPointerActiveRef.current = false;
+        cancelTouchTimer();
+        return;
+      }
+      touchPointerActiveRef.current = true;
+      lastTouchInputAtRef.current = performance.now();
+      cancelTouchTimer();
+    };
+    const onPointerEnd = (event: PointerEvent) => {
+      if (event.pointerType === "mouse") return;
+      touchPointerActiveRef.current = false;
+      lastTouchInputAtRef.current = performance.now();
+      if (touchSelectionChangedRef.current) scheduleTouchCapture();
+    };
+    const onKeyDown = () => {
+      lastTouchInputAtRef.current = 0;
+      cancelTouchTimer();
     };
     document.addEventListener("selectionchange", onSelectionChange);
-    return () => document.removeEventListener("selectionchange", onSelectionChange);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("pointerup", onPointerEnd, true);
+    document.addEventListener("pointercancel", onPointerEnd, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("pointerup", onPointerEnd, true);
+      document.removeEventListener("pointercancel", onPointerEnd, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      cancelTouchTimer();
+    };
   }, []);
 
   useLayoutEffect(() => {
@@ -471,11 +657,16 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   useEffect(() => {
     if (!editorOpen) return;
     const onViewportChange = () => repositionRef.current();
+    const visualViewport = window.visualViewport;
     window.addEventListener("resize", onViewportChange);
     window.addEventListener("scroll", onViewportChange, true);
+    visualViewport?.addEventListener("resize", onViewportChange);
+    visualViewport?.addEventListener("scroll", onViewportChange);
     return () => {
       window.removeEventListener("resize", onViewportChange);
       window.removeEventListener("scroll", onViewportChange, true);
+      visualViewport?.removeEventListener("resize", onViewportChange);
+      visualViewport?.removeEventListener("scroll", onViewportChange);
     };
   }, [editorOpen]);
 
@@ -564,9 +755,11 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
 
   const body = (
     <div
+      ref={rootRef}
       {...(maximized ? portalScopeProps : {})}
       role={maximized ? "dialog" : undefined}
       aria-label={maximized ? "Plan review (maximized)" : undefined}
+      aria-modal={maximized ? "true" : undefined}
       aria-busy={busy || undefined}
       className={
         maximized
@@ -596,11 +789,15 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
             </Button>
           ) : null}
           <Button
+            ref={maximizeButtonRef}
             type="button"
             size="sm"
             variant="ghost"
             disabled={busy}
-            onClick={() => setMaximized((value) => !value)}
+            onClick={() => {
+              restoreMaximizeFocusRef.current = true;
+              setMaximized((value) => !value);
+            }}
             aria-label={maximized ? "Restore plan review" : "Maximize plan review"}
           >
             <Icon name={maximized ? "Minimize2" : "Maximize2"} aria-hidden className="size-3.5" />
@@ -609,18 +806,33 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
         </span>
       </div>
 
-      <div className="relative flex min-h-0 flex-1">
+      <div
+        className={
+          isCompactViewport
+            ? "relative flex min-h-[min(20rem,60vh)] min-w-0 flex-1"
+            : "relative flex min-h-0 min-w-0 flex-1"
+        }
+      >
         <div
           ref={planRef}
           data-testid="plan-view"
           tabIndex={0}
           onMouseDown={() => {
+            if (isRecentTouch()) return;
             capturedSelectionRef.current = false;
           }}
-          onMouseUp={captureSelection}
+          onPointerUp={(event) => {
+            if (event.pointerType === "mouse") return;
+            capturedSelectionRef.current = false;
+            if (touchSelectionChangedRef.current) captureSelectionIfChanged();
+          }}
+          onMouseUp={() => {
+            if (isRecentTouch()) return;
+            captureSelectionIfChanged();
+          }}
           onKeyUp={(event) => {
             if (event.shiftKey) return;
-            captureKeyboardSelection();
+            captureSelectionIfChanged();
           }}
           onClick={(event) => {
             if (capturedSelectionRef.current) {
@@ -629,12 +841,17 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
             }
             pickAnnotationAt(event.clientX, event.clientY);
           }}
-          className="relative min-h-8 min-w-0 flex-1 overflow-y-auto rounded-md border border-border bg-background py-2 pl-8 pr-3 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+          className="relative min-h-8 min-w-0 flex-1 overflow-y-auto rounded-md border border-muted-foreground bg-background py-2 pl-8 pr-3 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
         >
-          <div ref={planContentRef}>
+          <div ref={planContentRef} className="min-w-0">
             <PlanBody plan={parsed.plan} />
           </div>
-          <PlanMarks marks={marks} activeId={activeAnnotationId} onPick={openAnnotation} />
+          <PlanMarks
+            marks={marks}
+            activeId={activeAnnotationId}
+            onPick={openAnnotation}
+            disabled={busy}
+          />
         </div>
 
         {summaryVisible ? (
@@ -643,14 +860,18 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
             id={summaryId}
             role="region"
             aria-label="Annotation summary"
-            className="absolute right-2 top-2 z-20 flex max-h-[calc(100%-1rem)] w-64 max-w-[calc(100%-1rem)] flex-col gap-2 overflow-y-auto rounded-md border border-border bg-background p-2 text-sm shadow-md"
+            className={
+              isCompactViewport
+                ? "absolute inset-x-2 bottom-2 z-20 flex max-h-[70%] min-w-0 flex-col gap-2 overflow-y-auto rounded-md border border-muted-foreground bg-background p-2 text-sm shadow-md"
+                : "absolute right-2 top-2 z-20 flex max-h-[calc(100%-1rem)] w-64 max-w-[calc(100%-1rem)] min-w-0 flex-col gap-2 overflow-y-auto rounded-md border border-muted-foreground bg-background p-2 text-sm shadow-md"
+            }
           >
             <p className="text-xs font-medium text-muted-foreground">
               Annotations ({annotations.length})
             </p>
             <ul className="flex flex-col gap-2">
               {annotations.map((annotation, index) => (
-                <li key={annotation.id} className="rounded-md border border-border p-2">
+                <li key={annotation.id} className="rounded-md border border-muted-foreground p-2">
                   <button
                     type="button"
                     disabled={busy}
@@ -687,11 +908,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
                       variant="ghost"
                       aria-label={`Remove annotation ${index + 1}`}
                       disabled={busy}
-                      onClick={() => {
-                        const remaining = annotations.length - 1;
-                        if (remaining > 0) focusSummaryEntryRef.current = Math.min(index, remaining - 1);
-                        removeAnnotation(annotation.id);
-                      }}
+                      onClick={() => removeAnnotation(annotation.id)}
                     >
                       <Icon name="Trash2" aria-hidden className="size-3.5" />
                       Remove
@@ -715,8 +932,11 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
           style={{
             left: editorPosition?.left ?? VIEWPORT_MARGIN,
             top: editorPosition?.top ?? VIEWPORT_MARGIN,
+            ...(editorPosition === null
+              ? {}
+              : { maxWidth: editorPosition.maxWidth, maxHeight: editorPosition.maxHeight }),
           }}
-          className="fixed z-50 flex max-h-[calc(100vh-1rem)] w-80 max-w-[calc(100vw-1rem)] flex-col gap-2 overflow-y-auto rounded-md border border-border bg-background p-2 text-sm shadow-md"
+          className="fixed z-50 flex max-h-[calc(100vh-1rem)] w-80 max-w-[calc(100vw-1rem)] flex-col gap-2 overflow-y-auto rounded-md border border-muted-foreground bg-background p-2 text-sm shadow-md"
         >
           <div className="flex items-start justify-between gap-2">
             <p
@@ -758,6 +978,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
             maxLength={ANCHOR_MAX_NOTE_LENGTH}
             placeholder="What should change here?"
             disabled={busy}
+            className="border-muted-foreground"
           />
           {editorMessage !== null ? (
             <p id={editorMessageId} role="alert" className="text-xs text-destructive">
@@ -801,7 +1022,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
         </form>
       ) : null}
 
-      <div className="flex flex-col gap-2 rounded-md border border-border p-2">
+      <div className="flex flex-col gap-2 rounded-md border border-muted-foreground p-2">
         <label htmlFor={commentFieldId} className="text-xs font-medium">
           General comment
         </label>
@@ -809,7 +1030,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
           id={commentFieldId}
           disabled={busy}
           maxLength={4000}
-          className="resize-y text-sm"
+          className="resize-y border-muted-foreground text-sm"
           placeholder="Optional general comment"
           rows={2}
           value={comment}
@@ -836,6 +1057,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
             size="sm"
             disabled={busy || !canRequestChanges}
             onClick={requestChanges}
+            className="border-muted-foreground"
           >
             <Icon name="MessageSquare" aria-hidden className="size-3.5" />
             Request changes

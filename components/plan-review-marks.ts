@@ -242,10 +242,11 @@ export type PlanMarksProps = {
   marks: readonly ResolvedPlanMark[];
   activeId: string | null;
   onPick: (id: string) => void;
+  disabled?: boolean;
 };
 
 /** Overlay layer: translucent highlight boxes plus numbered marker buttons. */
-export function PlanMarks({ marks, activeId, onPick }: PlanMarksProps): ReactElement {
+export function PlanMarks({ marks, activeId, onPick, disabled = false }: PlanMarksProps): ReactElement {
   const children = [];
   for (const mark of marks) {
     const active = mark.id === activeId;
@@ -285,13 +286,14 @@ export function PlanMarks({ marks, activeId, onPick }: PlanMarksProps): ReactEle
           type: "button",
           "aria-label": `Annotation ${mark.index}`,
           "aria-pressed": active,
+          disabled,
           title: `Annotation ${mark.index}: ${mark.quote}`,
           "data-annotation-id": mark.id,
           onClick: (event: MouseEvent<HTMLButtonElement>) => {
             event.stopPropagation();
             onPick(mark.id);
           },
-          className: `pointer-events-auto absolute flex size-6 max-md:pointer-coarse:size-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-background bg-primary leading-none text-primary-foreground shadow-sm transition-all hover:bg-primary/90 active:bg-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+          className: `pointer-events-auto absolute flex size-6 max-md:pointer-coarse:size-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-primary bg-primary leading-none text-primary-foreground shadow-sm transition-all hover:bg-primary/90 active:bg-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-60 ${
             active ? "scale-110 font-bold text-[11px] ring-2 ring-primary/50" : "font-medium text-[11px]"
           }`,
           style: { left: mark.marker.left, top: mark.marker.top },

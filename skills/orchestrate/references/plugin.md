@@ -215,9 +215,13 @@ marker, 20-annotation cap; unsupported, Mermaid or cross-diagram selections are
 ignored). Clicking a highlight or annotation entry (or Enter/Space on it) edits
 or removes that annotation; once annotations exist a compact count toggle opens
 the annotation summary on demand as an overlay that never narrows the plan.
-The optional labelled General comment and **Cancel** / **Request changes** /
-**Approve plan** share the bottom action area. Esc closes the open editor first,
-then an open summary, then restores a maximized review. **Request changes** needs
+At compact widths the composer and editor stay clamped inside the visual
+viewport and the summary docks inside the plan area; every annotation control
+is keyboard reachable with distinct accessible names, visible focus rings and
+numbered non-colour markers. The optional labelled General comment and
+**Cancel** / **Request changes** / **Approve plan** share the bottom action
+area. Esc closes the open editor first, then an open summary, then restores a
+maximized review. **Request changes** needs
 at least one annotation or a general comment. Maximize opens a full-screen
 dialog; Esc or any verdict closes it. The tool returns the verdict as text —
 approved with optional notes, changes requested with the annotations, or an
