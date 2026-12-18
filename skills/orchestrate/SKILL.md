@@ -66,7 +66,7 @@ Provider/model/reasoning for each stage comes from the **Orchestrate plugin stag
 - **Topology is visible:** set the thread header badge with `bb orchestrate topology <direct|lite|full>` as soon as the lane is chosen (and again whenever it changes). The badge shows the expected steps; the human can change it from the header, which sends you a message — honor their choice from the next step and confirm it. Check `bb orchestrate topology` before each major phase (after plan review, before delegation) so a mid-run human change is not missed. If work turns out simpler than planned (for example plan shows one trivial task), you may drop to `direct`/`lite` by updating the badge and saying why.
 - Acceptance criteria first: one per observable behaviour, each with a check a stranger could run.
 - Read the code before editing; fix the root cause once in the shared code.
-- A new test or check is seen to fail for the right reason (red), then pass (green).
+- **Test value + red proof:** a new test/check earns its place only by proving an observable behaviour or a real regression risk; skip tests that only restate implementation details, assert mocks, or duplicate an existing proof. See it fail first for the expected assertion (red — not import/setup/syntax error), then pass (green).
 - Evidence is observed output, never the author's claim; the author is never their own evidence.
 - **Deterministic checks stay in the shell:** `rg`, tests, build, lint and every `verify` command run directly in the orchestrator/worker shell. Never spawn a subagent or workflow agent to do a search or check a script can answer.
 - Re-run the checks after the change; doc/test/fixture updates are part of the change.

@@ -67,8 +67,8 @@ const findingsSchema = {
 
 const blockingRule = [
   "Finding severity policy (mandatory):",
-  "- critical/high = blocking ONLY for a verified concrete reachable correctness bug, regression, security/data-loss issue, public-contract/DoD violation, or failing test/build on this change; include the concrete trigger/evidence.",
-  "- medium/low = non-blocking follow-up (standards, maintainability, style, hypothetical edge case, or UI polish without a demonstrated blocking failure); report it as backlog, do not force another fix round.",
+  "- critical/high = blocking ONLY for a verified concrete reachable correctness bug, regression, security/data-loss issue, public-contract/DoD violation, failing test/build on this change, or a fake/tautological/mock-only test used to satisfy an acceptance criterion; include the concrete trigger/evidence.",
+  "- medium/low = non-blocking follow-up (standards, maintainability, style, hypothetical edge case, UI polish without a demonstrated blocking failure, or a low-value test not used as proof); report it as backlog, do not force another fix round.",
   "- pre-existing or unverified findings never block; put them in unverified instead.",
 ].join("\n");
 const taskBlock =
@@ -202,14 +202,14 @@ for (const finding of confirmedFindings) {
     backlogFindings.push({
       lens: finding.lens,
       severity,
-      file: finding.file,
-      summary: finding.summary,
-      evidence: finding.evidence,
+      file: String(finding.file ?? "").trim().slice(0, 1000),
+      summary: (String(finding.summary ?? "").trim() || "(no summary)").slice(0, 1200),
+      evidence: String(finding.evidence ?? "").trim().slice(0, 2000),
     });
   }
 }
 const findings = blockingFindings;
-const backlog = backlogFindings.slice(0, 40);
+const backlog = backlogFindings.slice(0, 30);
 const unverified = results.filter(Boolean).flatMap((r) => r.unverified);
 
 // In digest mode, command-backed criteria are proven by the runner's exit codes;

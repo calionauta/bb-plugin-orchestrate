@@ -20,6 +20,7 @@ import {
   goalCardIsLeaf,
   goalReadyCard,
   goalView,
+  mergeReviewBacklog,
   normalizeProtectedPath,
   serializeBoard,
 } from "../lib/goal.ts";
@@ -3560,6 +3561,7 @@ test("fresh worker context retries in a new thread with the structured failure b
   await waitFor(() => spawnCalls.length === 3, "fresh retry worker spawn");
   assert.match(spawnCalls[2].prompt, /Previous attempt\/review feedback to address/);
   assert.match(spawnCalls[2].prompt, /assertion failed: C/);
+  assert.match(spawnCalls[2].prompt, /Test value \+ red proof: add only tests\/checks that prove an observable behaviour or a real regression risk/);
   assert.equal(sendCalls.filter((call) => /Previous attempt/.test(call.input[0].text)).length, 0, "legacy resume prompt not sent");
   const afterRetry = await waitFor(async () => {
     const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
@@ -3603,6 +3605,10 @@ test("fresh review round spawns a new worker with structured context and keeps v
   assert.match(spawnCalls[1].prompt, /Fresh worker context for review round 1/);
   assert.match(spawnCalls[1].prompt, /## Task contract \(runner-owned\)/);
   assert.match(spawnCalls[1].prompt, /Review round 1\/2 — runner-owned digest/);
+  assert.match(spawnCalls[1].prompt, /Objective: Fresh review/);
+  assert.match(spawnCalls[1].prompt, /Task description: Change control/);
+  assert.match(spawnCalls[1].prompt, /Project root: \/repo/);
+  assert.match(spawnCalls[1].prompt, /Shared Definition of Done:/);
   assert.equal(sendCalls.some((call) => /Review round/.test(call.input[0].text)), false, "no legacy handoff text to old worker");
   const reviewerThread = await waitFor(async () => {
     const res = await harness.behavior.callRpc("run_get", { runId });
@@ -3637,6 +3643,20 @@ test("fresh review round spawns a new worker with structured context and keeps v
   const finalMessage = await waitFor(() => sendCalls.find((call) => /non-blocking follow-up/.test((call.input[0].text))), "goal summary includes backlog follow-up");
   assert.match(finalMessage.input[0].text, /Minor spacing polish/);
   await harness.lifecycle.dispose();
+});
+
+test("mergeReviewBacklog keeps prior follow-ups deduped and capped at 30", () => {
+  const prior = Array.from({ length: 30 }, (_, index) => ({
+    lens: "standards",
+    severity: "low",
+    file: "src/a.ts",
+    summary: `repeat ${index}`,
+  }));
+  const incoming = [{ lens: "ui", severity: "medium", file: "src/a.ts", summary: "new follow-up" }];
+  const merged = mergeReviewBacklog([...prior, prior[0], ...incoming]);
+  assert.equal(merged.length, 30);
+  assert.equal(merged.at(-1).summary, "new follow-up");
+  assert.equal(new Set(merged.map((item) => item.summary)).size, 30);
 });
 
 test("run-level verification cache reuses a green command result across independent cards on the same tree", async () => {

@@ -315,15 +315,27 @@ export function runLabel(run: { origin?: { kind: "board" } | { kind: "thread"; t
   return run.origin?.kind === "thread" ? "Run" : "Goal";
 }
 
+export function mergeReviewBacklog(items: ReviewBacklogItem[]): ReviewBacklogItem[] {
+  const byKey = new Map<string, ReviewBacklogItem>();
+  for (const item of items) {
+    const key = `${item.lens}|${(item.file ?? "").trim().toLowerCase()}|${item.summary.trim().toLowerCase()}`;
+    byKey.set(key, item);
+  }
+  return [...byKey.values()].slice(-30);
+}
+
 export function goalFollowUps(goal: GoalRecord): Array<ReviewBacklogItem & { cardKey: string }> {
   const seen = new Set<string>();
   const out: Array<ReviewBacklogItem & { cardKey: string }> = [];
   for (const card of goal.cards) {
-    for (const item of card.review?.backlog ?? []) {
-      const key = `${card.key}|${item.lens}|${(item.file ?? "").toLowerCase()}|${item.summary.toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ ...item, cardKey: card.key });
+    const reviews = [...(card.reviewHistory ?? []), ...(card.review ? [card.review] : [])];
+    for (const review of reviews) {
+      for (const item of review.backlog ?? []) {
+        const key = `${card.key}|${item.lens}|${(item.file ?? "").toLowerCase()}|${item.summary.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ ...item, cardKey: card.key });
+      }
     }
   }
   return out;

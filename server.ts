@@ -125,6 +125,7 @@ import {
   goalReadyCard,
   goalSummary,
   goalView,
+  mergeReviewBacklog,
   runLabel,
   serializeBoard,
   type CardVerification,
@@ -3244,10 +3245,15 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const sentinel = `starting-review:${args.cardKey}:${args.roundPlan.round}`;
     const contextBrief = runTaskBrief(active, card);
+    const taskDescription = active.plan?.tasks.find((item) => item.id === card.key)?.description ?? card.desc;
     const freshPrompt = [
       `## Fresh worker context for review round ${args.roundPlan.round}`,
       "You are a fresh worker thread; use only the structured task brief and bounded digest below plus the checkout state.",
       contextBrief,
+      `Objective: ${active.objective.slice(0, 600)}`,
+      `Task description: ${taskDescription.slice(0, 1500)}`,
+      `Project root: ${active.location.rootPath}`,
+      `Shared Definition of Done:\n${definitionOfDoneOf(active.definitionOfDone).slice(0, 2000)}`,
       prepared.prompt,
     ]
       .filter((part) => part.trim() !== "")
@@ -3766,6 +3772,7 @@ export default async function plugin(bb: BbPluginApi) {
       lines.push(`Previous attempt/review feedback to address:\n${card.lastError}`);
     }
     lines.push(
+      "Test value + red proof: add only tests/checks that prove an observable behaviour or a real regression risk; no mock-only or implementation-only tests, and no duplicate proof. Red means the expected assertion fails, not setup/import/syntax; do not add tests with no value.",
       "The runner owns kanvas.json and verification; do not update Kanvas cards, do not spawn orchestrator gates, and report your diff and observed checks.",
     );
     return lines.join("\n");
@@ -4022,7 +4029,14 @@ export default async function plugin(bb: BbPluginApi) {
           })),
         };
       });
-      if (cached !== null) verification = cached;
+      if (cached !== null) {
+        const guardFailure = await guardProtectedFiles(location, goal.protectedFiles);
+        if (!(await verificationStillOwned())) return;
+        verification =
+          guardFailure === null
+            ? cached
+            : { ok: false, evidence: null, failure: guardFailure, results: [] };
+      }
     }
     if (verification === null) {
       const verificationController = new AbortController();
@@ -5790,6 +5804,11 @@ export default async function plugin(bb: BbPluginApi) {
           code: "review_invalid_verdict",
         });
       }
+      const mergedBacklog = mergeReviewBacklog([
+        ...(card.reviewHistory ?? []).flatMap((entry) => entry.backlog ?? []),
+        ...(card.review?.backlog ?? []),
+        ...backlog,
+      ]);
       const review = {
         policy: "lenses" as const,
         at: Date.now(),
@@ -5805,7 +5824,7 @@ export default async function plugin(bb: BbPluginApi) {
         ...(treeHash === null ? {} : { treeHash }),
         round,
         ...(input.acceptanceFailed === undefined ? {} : { acceptanceFailed: input.acceptanceFailed }),
-        ...(backlog.length === 0 ? {} : { backlog }),
+        ...(mergedBacklog.length === 0 ? {} : { backlog: mergedBacklog }),
         via: pending === null ? ("direct" as const) : ("handoff" as const),
       };
       card.review = review;

@@ -262,6 +262,36 @@ test("verified medium/low findings become non-blocking backlog without failing a
   assert.deepEqual(result.backlog.map((item) => [item.lens, item.severity]), [["ui", "medium"]]);
   assert.equal(result.allMet, true);
   assert.ok(prompts.some((prompt) => prompt.includes("Finding severity policy")));
+  assert.ok(prompts.some((prompt) => prompt.includes("fake/tautological/mock-only test used to satisfy an acceptance criterion")));
+});
+
+test("workflow backlog stays within the server cap and field limits", async () => {
+  const findings = Array.from({ length: 35 }, (_, index) => ({
+    severity: "medium",
+    file: "src/a.ts",
+    summary: `item ${index} ${"x".repeat(1400)}`,
+    evidence: `evidence ${"y".repeat(2300)}`,
+  }));
+  const agent = async (prompt, options) => {
+    if (options.label === "review:correctness") return { findings, unverified: [] };
+    if (options.label === "verify:correctness") {
+      return { verdicts: findings.map((_, index) => ({ index, isReal: true, reason: "verified" })) };
+    }
+    if (options.label === "accept:all") return { definitionOfDone: { met: true, evidence: "ok" } };
+    return { findings: [], unverified: [] };
+  };
+  const result = await execute(
+    {
+      task: "T",
+      criteria: [{ id: "C1", criterion: "command works", verify: "check-a", command: "check-a" }],
+      definitionOfDone: "done",
+      lenses: ["correctness", "standards"],
+      evidence: { treeHash: "git:abc", digest: "D", commands: [{ command: "check-a", exitCode: 0, outputTail: "ok" }] },
+    },
+    agent,
+  );
+  assert.equal(result.backlog.length, 30);
+  assert.ok(result.backlog.every((item) => item.summary.length <= 1200 && item.evidence.length <= 2000));
 });
 
 test("verified high findings stay blocking and are not counted as backlog", async () => {
