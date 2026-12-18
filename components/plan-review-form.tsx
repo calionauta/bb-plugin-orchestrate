@@ -714,17 +714,19 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     }
   };
 
-  const closeAndCancel = () => {
+  const closeAndCancel = async () => {
     if (submittingRef.current) return;
     submittingRef.current = true;
     setMaximized(false);
     setBusy(true);
     setError(null);
-    Promise.resolve(cancel()).catch((cause) => {
+    try {
+      await cancel();
+    } catch (cause) {
       setError(errorMessage(cause));
       setBusy(false);
       submittingRef.current = false;
-    });
+    }
   };
 
   const approve = () => answer({ verdict: "approved" });
@@ -769,7 +771,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     >
       <div className="flex flex-wrap items-center gap-2">
         <span className="font-medium">{parsed.title ?? "Plan review"}</span>
-        <span className="hidden text-xs text-muted-foreground sm:inline">
+        <span className="order-last w-full text-xs text-muted-foreground sm:order-none sm:w-auto">
           Select text in the plan to comment on it.
         </span>
         <span className="ml-auto flex items-center gap-1">
@@ -815,6 +817,8 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
       >
         <div
           ref={planRef}
+          role="region"
+          aria-label="Plan"
           data-testid="plan-view"
           tabIndex={0}
           onMouseDown={() => {
@@ -1047,7 +1051,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
           </p>
         ) : null}
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={closeAndCancel}>
+          <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => { void closeAndCancel(); }}>
             <Icon name="X" aria-hidden className="size-3.5" />
             Cancel
           </Button>

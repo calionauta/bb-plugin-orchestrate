@@ -286,3 +286,29 @@ test("PlanMarks disables marker buttons while busy and keeps numbered labels and
   assert.equal(activeButton.props.disabled, false);
   assert.equal(activeButton.props["aria-pressed"], true);
 });
+
+test("PlanMarks gives inactive highlights a >=3:1 theme-token boundary distinct from active", () => {
+  const marks = [
+    {
+      id: "alpha",
+      index: 1,
+      span: 5,
+      quote: "Alpha",
+      rects: [{ left: 0, top: 0, width: 50, height: 20 }],
+      marker: { left: MARKER_GUTTER_LEFT, top: 10 },
+      connector: { left: 0, top: 20, height: 10 },
+    },
+  ];
+  const inactiveBox = PlanMarks({ marks, activeId: null, onPick: () => {} }).props.children.find(
+    (child) => child.type === "span" && child.props.style?.width === 50,
+  );
+  assert.match(inactiveBox.props.className, /border-muted-foreground/);
+  assert.match(inactiveBox.props.className, /ring-muted-foreground/);
+  assert.doesNotMatch(inactiveBox.props.className, /border-transparent|ring-primary/);
+  const activeBox = PlanMarks({ marks, activeId: "alpha", onPick: () => {} }).props.children.find(
+    (child) => child.type === "span" && child.props.style?.width === 50,
+  );
+  assert.match(activeBox.props.className, /border-primary/);
+  assert.match(activeBox.props.className, /ring-primary\/50/);
+  assert.notEqual(inactiveBox.props.className, activeBox.props.className);
+});

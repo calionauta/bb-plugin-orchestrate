@@ -258,7 +258,7 @@ export function PlanMarks({ marks, activeId, onPick, disabled = false }: PlanMar
           className: `pointer-events-none absolute rounded-[2px] border-b-2 ${
             active
               ? "border-primary bg-primary/25 ring-1 ring-primary/50"
-              : "border-transparent bg-primary/15 ring-1 ring-primary/25"
+              : "border-muted-foreground bg-primary/15 ring-1 ring-muted-foreground"
           }`,
           style: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
         }),
