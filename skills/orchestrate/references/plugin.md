@@ -209,24 +209,53 @@ the binding and the next run follows the new role without editing the skill.
 
 `orchestrate_plan_review({plan, title?})` opens a pending interaction in the
 thread composer: the plan renders as Markdown with Mermaid fences rendered
-locally by [pele.run](https://pele.run), selecting text opens a composer that
-saves a contextual annotation anchored to that range (highlight + numbered
-marker, 20-annotation cap; unsupported, Mermaid or cross-diagram selections are
-ignored). Clicking a highlight or annotation entry (or Enter/Space on it) edits
-or removes that annotation; once annotations exist a compact count toggle opens
-the annotation summary on demand as an overlay that never narrows the plan.
+locally by [pele.run](https://pele.run); Mermaid diagrams are display-only and
+never anchorable. Selecting text in the rendered plan (mouse, touch or a
+keyboard caret selection such as Shift+arrows) opens an annotation composer
+beside the selection, clamped inside the visual viewport. Saving the note
+highlights that range with a numbered marker (numbered in annotation order and
+renumbered on removal). Selections shorter than 3 or longer than 1000
+characters, outside the plan container, inside a Mermaid diagram or crossing a
+diagram boundary are ignored and create no annotation. At most 20 annotations
+can be saved per review; a further save is refused with a visible message and
+existing annotations stay. Clicking a highlight, a numbered marker or a summary
+entry (or Enter/Space on a marker/entry) edits or removes that annotation;
+selecting an already-annotated exact range opens it instead of duplicating.
+
+A fresh review has no annotation region: the compact `Annotations (N)` count
+toggle appears only once at least one annotation exists. It opens and closes the
+collapsible annotation summary on demand as an overlay over the plan that never
+reserves or narrows plan width; collapsing or closing it keeps in-plan
+highlights visible. The optional labelled **General comment** field sits in the
+bottom action area with **Cancel**, **Request changes** and **Approve plan**.
 At compact widths the composer and editor stay clamped inside the visual
 viewport and the summary docks inside the plan area; every annotation control
 is keyboard reachable with distinct accessible names, visible focus rings and
-numbered non-colour markers. The optional labelled General comment and
-**Cancel** / **Request changes** / **Approve plan** share the bottom action
-area. Esc closes the open editor first, then an open summary, then restores a
-maximized review. **Request changes** needs
-at least one annotation or a general comment. Maximize opens a full-screen
-dialog; Esc or any verdict closes it. The tool returns the verdict as text —
-approved with optional notes, changes requested with the annotations, or an
-error when cancelled or malformed — so the agent must not implement the plan
-without approval.
+numbered non-colour markers. **Request changes** needs at least one annotation
+or a general comment. **Maximize** opens a full-screen dialog with focus kept
+inside; Esc closes the open inline editor first, then an open summary, then
+restores a maximized review, and any verdict closes it. The tool returns the
+verdict as text — approved with optional notes, changes requested with the
+annotations, or an error when cancelled or malformed — so the agent must not
+implement the plan without approval.
+
+The submitted payload keeps the unchanged top-level shape
+`{verdict, annotations, comment}`: **Approve plan** submits
+`{verdict: "approved"}` and **Request changes** submits
+`{verdict: "changes_requested", annotations, comment?}`. Each annotation keeps
+`quote` and `note` (quote 3..1000 characters, note at most 1000) and may carry an
+additive, optional, bounded locator — `occurrence` (non-negative integer index
+among identical occurrences of the quote in the flattened plan text) plus
+`prefix`/`suffix` context of at most 60 characters — so the planner can tell
+repeated quotes apart. The locator is advisory and never changes the verdict
+contract; legacy `{quote, note}` annotations remain valid and the server
+accepts at most 30 annotations. Client-only ids and ranges are never serialized.
+
+The Goal plan dialog uses the same Markdown/Mermaid renderer but stays
+display-only: it has no inline annotation controls, and its Request changes
+field sends the plan back to a fresh planner. The inline-comments marketplace
+plugin is neither required nor installed — the flow is implemented in-house
+with no added dependency.
 
 `bb orchestrate plan-review --plan ...` exercises the same form from the CLI
 (prints the submitted value).
