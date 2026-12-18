@@ -45,9 +45,9 @@ export function useGoal(projectId: string) {
       const id = forProject ?? projectRef.current;
       if (id === "" || id !== projectRef.current) return;
       try {
-        const result = await rpc.call("goal_get", { projectId: id });
+        const result = await rpc.call("run_get", { projectId: id });
         if (id !== projectRef.current) return;
-        setGoal(result.goal);
+        setGoal(result.run);
       } catch {
         // Keep the last known goal; transient read errors should not blank the bar.
       } finally {
@@ -92,16 +92,21 @@ export function useGoal(projectId: string) {
   );
 
   const approve = useCallback(async (): GoalActionResult => {
+    const current = goalRef.current;
+    if (current === null) return "No active run";
+    const planVersion = current.planVersion ?? undefined;
+    const planGeneration = current.planGeneration;
+    if (planVersion === undefined || planGeneration === undefined) {
+      return "This run has no plan awaiting approval.";
+    }
     setActing("approve");
     try {
-      const planVersion = goalRef.current?.planVersion ?? undefined;
-      const planGeneration = goalRef.current?.planGeneration;
-      const result = await rpc.call("goal_approve", {
-        projectId: projectRef.current,
-        ...(planVersion === undefined ? {} : { planVersion }),
-        ...(planGeneration === undefined ? {} : { planGeneration }),
+      const result = await rpc.call("run_approve", {
+        runId: current.id,
+        planVersion,
+        planGeneration,
       });
-      setGoal(result.goal);
+      setGoal(result.run);
       return null;
     } catch (cause) {
       return errorMessage(cause);
@@ -112,13 +117,12 @@ export function useGoal(projectId: string) {
 
   const requestChanges = useCallback(
     async (comment: string): GoalActionResult => {
+      const runId = goalRef.current?.id;
+      if (runId === undefined) return "No active run";
       setActing("changes");
       try {
-        const result = await rpc.call("goal_request_changes", {
-          projectId: projectRef.current,
-          comment,
-        });
-        setGoal(result.goal);
+        const result = await rpc.call("run_request_changes", { runId, comment });
+        setGoal(result.run);
         return null;
       } catch (cause) {
         return errorMessage(cause);
@@ -132,12 +136,14 @@ export function useGoal(projectId: string) {
   const action = useCallback(
     async (
       label: string,
-      method: "goal_pause" | "goal_resume" | "goal_stop" | "goal_retry_blocked",
+      method: "run_pause" | "run_resume" | "run_cancel" | "run_retry_blocked",
     ): GoalActionResult => {
+      const runId = goalRef.current?.id;
+      if (runId === undefined) return "No active run";
       setActing(label);
       try {
-        const result = await rpc.call(method, { projectId: projectRef.current });
-        setGoal(result.goal);
+        const result = await rpc.call(method, { runId });
+        setGoal(result.run);
         return null;
       } catch (cause) {
         return errorMessage(cause);
@@ -204,9 +210,11 @@ export function useGoal(projectId: string) {
   }, [rpc]);
 
   const clear = useCallback(async (): GoalActionResult => {
+    const runId = goalRef.current?.id;
+    if (runId === undefined) return "No active run";
     setActing("clear");
     try {
-      await rpc.call("goal_clear", { projectId: projectRef.current });
+      await rpc.call("run_clear", { runId });
       setGoal(null);
       return null;
     } catch (cause) {
@@ -228,10 +236,10 @@ export function useGoal(projectId: string) {
     requestChanges,
     accept,
     reject,
-    pause: () => action("pause", "goal_pause"),
-    resume: () => action("resume", "goal_resume"),
-    stop: () => action("stop", "goal_stop"),
-    retryBlocked: () => action("retry", "goal_retry_blocked"),
+    pause: () => action("pause", "run_pause"),
+    resume: () => action("resume", "run_resume"),
+    stop: () => action("stop", "run_cancel"),
+    retryBlocked: () => action("retry", "run_retry_blocked"),
     replan,
     clear,
   };
@@ -266,6 +274,17 @@ const statusLabel = (status: string): string => {
       return status;
   }
 };
+
+function cardHasJudgedCriteria(g: GoalView, cardKey: string, fallbackProof?: string): boolean {
+  if (fallbackProof === "judged") return true;
+  const task = g.plan?.tasks.find((item) => item.id === cardKey);
+  if (task === undefined) return false;
+  const byId = new Map((g.plan?.criteria ?? []).map((criterion) => [criterion.id, criterion]));
+  return task.criteriaIds.some((id) => {
+    const criterion = byId.get(id);
+    return criterion !== undefined && (criterion.command === undefined || criterion.command.trim() === "");
+  });
+}
 
 function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => void }) {
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -397,7 +416,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             variant="outline"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
-            onClick={() => void run(goal.pause(), "Could not pause the goal")}
+            onClick={() => void run(goal.pause(), "Could not pause the run")}
           >
             <Icon name="Pause" aria-hidden className="size-3.5" />
             Pause
@@ -411,7 +430,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
               className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
               disabled={busy}
               onClick={() => {
-                if (current?.proof === "judged") {
+                if (current !== undefined && cardHasJudgedCriteria(g, current.key, current.proof)) {
                   setAcceptComment("");
                   setAcceptOpen(true);
                   return;
@@ -444,7 +463,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             size="sm"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
-            onClick={() => void run(goal.resume(), "Could not resume the goal")}
+            onClick={() => void run(goal.resume(), "Could not resume the run")}
           >
             <Icon name="Play" aria-hidden className="size-3.5" />
             Resume
@@ -456,7 +475,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             size="sm"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
-            onClick={() => void run(goal.retryBlocked(), "Could not retry the goal")}
+            onClick={() => void run(goal.retryBlocked(), "Could not retry the blocked card")}
           >
             <Icon name="RotateCcw" aria-hidden className="size-3.5" />
             Retry blocked
@@ -469,7 +488,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             variant="ghost"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
-            onClick={() => void run(goal.clear(), "Could not dismiss the goal")}
+            onClick={() => void run(goal.clear(), "Could not dismiss the run")}
           >
             <Icon name="X" aria-hidden className="size-3.5" />
             Dismiss
@@ -481,7 +500,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             variant="ghost"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs text-muted-foreground"
             disabled={busy}
-            onClick={() => void run(goal.stop(), "Could not stop the goal")}
+            onClick={() => void run(goal.stop(), "Could not stop the run")}
           >
             <Icon name="Square" aria-hidden className="size-3" />
             Stop
@@ -922,6 +941,7 @@ function GoalPlanDialog({
   const g = goal.goal;
   const busy = goal.acting !== null;
   const awaiting = g !== null && g.status === "awaiting_approval";
+  const threadRun = g?.origin?.kind === "thread";
   const rpc = useRpc<typeof rpcContract>();
   const { config } = useDecisionConfig();
   const planKey = open && awaiting ? (g?.planMarkdown ?? "") : "";
@@ -965,10 +985,10 @@ function GoalPlanDialog({
     <Dialog open={open && awaiting} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Review goal plan</DialogTitle>
+          <DialogTitle>{threadRun ? "Review Run plan" : "Review goal plan"}</DialogTitle>
           <DialogDescription>
             Approving promotes the proposed draft cards on the Kanvas board and starts the runner. Comment to
-            send the plan back to a fresh planner.
+            send the plan back {threadRun ? "to this thread to re-plan" : "to a fresh planner"}.
             {g?.planVersion ? ` Plan version ${g.planVersion} · generation ${g.planGeneration ?? 1}.` : ""}
           </DialogDescription>
         </DialogHeader>

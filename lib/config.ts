@@ -250,8 +250,8 @@ export const PROMPT_FIELDS: Array<{
 }> = [
   { key: "definitionOfDone", label: "Shared Definition of Done", group: "Goal & Kanban", description: "Baseline quality bar applied to goal planners/workers, Kanvas run-card workers, workflow args and acceptance review." },
   { key: "goalPlannerPrompt", label: "Goal planner", group: "Goal & Kanban", description: "Goal planning thread. Placeholders: {{objective}}, {{doneWhen}}, {{limits}}, {{projectRoot}}, {{goalId}}, {{feedback}}. Definition of Done is appended." },
-  { key: "goalWorkerPrompt", label: "Goal worker", group: "Goal & Kanban", description: "Goal card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{cardDesc}}, {{doneWhen}}, {{objective}}, {{projectRoot}}, {{protectedPaths}}." },
-  { key: "goalRetryPrompt", label: "Goal retry", group: "Goal & Kanban", description: "Message after failed verification. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}." },
+  { key: "goalWorkerPrompt", label: "Worker (Run & Goal)", group: "Goal & Kanban", description: "Runner worker for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{cardDesc}}, {{doneWhen}}, {{objective}}, {{projectRoot}}, {{protectedPaths}}." },
+  { key: "goalRetryPrompt", label: "Worker retry (Run & Goal)", group: "Goal & Kanban", description: "Message after failed verification for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}." },
   { key: "kanvasCardPrompt", label: "Kanvas run card", group: "Goal & Kanban", description: "Kanvas card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{boardPath}}, {{kanvas}}, {{script}}, {{fallbackScript}}." },
   { key: "resumePrompt", label: "Watchdog resume", group: "Goal & Kanban", description: "Sent when a watched thread ends a turn with no output." },
   { key: "shapePrompt", label: "Shape", group: "Workflow", description: "Shape workflow agent; request, Definition of Done and challenge are appended by the workflow." },

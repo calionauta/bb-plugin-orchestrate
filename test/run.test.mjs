@@ -15,7 +15,6 @@ import {
   laneLockedReason,
   lintRunPlan,
   normalizeRunPlan,
-  planToGoalPacket,
   planVersionOf,
   planningReset,
   regressionCommands,
@@ -103,23 +102,21 @@ test("Goal packets project into Run plans preserving per-card, verifyDone and fi
   };
   const plan = goalPacketToPlan({ packet, doneWhen: "npm run e2e", planGeneration: 1 });
   assert.deepEqual(
-    plan.tasks.map((item) => [item.id, item.deps]),
+    plan.tasks.map((item) => [item.id, item.deps, item.criteriaIds]),
     [
-      ["a", []],
-      ["b", ["a"]],
+      ["a", [], ["c-a"]],
+      ["b", ["a"], ["c-b"]],
     ],
   );
   assert.deepEqual(
-    plan.criteria.map((item) => item.command),
-    ["check-a", "check-b"],
+    plan.criteria.map((item) => [item.id, item.command]),
+    [
+      ["c-a", "check-a"],
+      ["c-b", "check-b"],
+    ],
   );
   assert.deepEqual(plan.verifyDone, ["npm run test"]);
   assert.deepEqual(plan.finalChecks, ["npm run e2e", "npm run test"]);
-  const back = planToGoalPacket(plan);
-  assert.deepEqual(
-    back.cards.map((item) => item.doneWhen),
-    ["check-a", "check-b"],
-  );
   assert.ok(
     buildRunPlanMarkdown({
       objective: "Ship A and B",
@@ -127,7 +124,19 @@ test("Goal packets project into Run plans preserving per-card, verifyDone and fi
       limits: "keep scope",
       definitionOfDone: "tests pass",
       plan,
+      label: "Goal",
     }).includes("### 1. a"),
+  );
+  assert.match(
+    buildRunPlanMarkdown({
+      objective: "Ship A and B",
+      doneWhen: "",
+      limits: "",
+      definitionOfDone: "",
+      plan,
+      label: "Goal",
+    }),
+    /^# Goal: Ship A and B/,
   );
 });
 
