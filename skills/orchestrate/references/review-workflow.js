@@ -4,7 +4,7 @@ export const meta = {
   phases: [
     { title: "Review", detail: "Fresh correctness, coding-standards and UI (when requested) reviewers" },
     { title: "Verify", detail: "Refute each lens's findings in one batched verifier" },
-    { title: "Acceptance", detail: "Check all acceptance criteria in one batched verifier" },
+    { title: "Acceptance", detail: "Check acceptance criteria and Definition of Done from runner evidence or observed commands" },
   ],
 };
 
@@ -16,6 +16,32 @@ const dod = typeof args.definitionOfDone === "string" ? args.definitionOfDone.tr
 const dodBlock = dod
   ? "Shared Definition of Done (baseline quality bar; check it in addition to the task-specific criteria):\n" + dod + "\n\n"
   : "";
+const evidence = args.evidence && typeof args.evidence === "object" ? args.evidence : null;
+const digest = evidence && typeof evidence.digest === "string" ? evidence.digest.trim() : "";
+const mode = digest === "" ? "full" : "digest";
+const digestBlock =
+  digest === ""
+    ? ""
+    : "\n\n" +
+      "Runner evidence digest (authoritative for this exact tree): use it first; review only the changed files/diff in it; do NOT rerun runner verification commands, do NOT scan unrelated files, and run at most 2 commands only when a concrete defect cannot be decided from it.\n\n" +
+      digest +
+      "\n";
+const levels =
+  args.reasoningLevels && typeof args.reasoningLevels === "object" ? args.reasoningLevels : {};
+const models = args.models && typeof args.models === "object" ? args.models : {};
+const modelFor = (scope, fallbackReasoning) => {
+  const entry = models[scope] && typeof models[scope] === "object" ? models[scope] : null;
+  return {
+    provider: entry && typeof entry.providerId === "string" && entry.providerId !== "" ? entry.providerId : "__PROVIDER__",
+    model: entry && typeof entry.model === "string" && entry.model !== "" ? entry.model : "__MODEL__",
+    reasoningLevel:
+      entry && typeof entry.reasoningLevel === "string" && entry.reasoningLevel !== ""
+        ? entry.reasoningLevel
+        : fallbackReasoning,
+  };
+};
+const levelFor = (key, fallback) =>
+  typeof levels[key] === "string" && levels[key] !== "" ? levels[key] : fallback;
 
 const findingsSchema = {
   type: "object",
@@ -55,11 +81,11 @@ const acceptancePrompt = promptText(args.prompts?.reviewAcceptance, "You did not
 const lenses = [
   {
     key: "correctness",
-    prompt: correctnessPrompt + "\n\n" + taskBlock,
+    prompt: correctnessPrompt + "\n\n" + taskBlock + digestBlock,
   },
   {
     key: "standards",
-    prompt: standardsPrompt + "\n\n" + taskBlock,
+    prompt: standardsPrompt + "\n\n" + taskBlock + digestBlock,
   },
 ];
 if (args.ui === true) {
@@ -71,7 +97,7 @@ if (args.ui === true) {
       (iface
         ? "Chosen interface direction (the human pick this change must implement, do not substitute another direction):\n" +
           JSON.stringify(iface) + "\n\n"
-        : ""),
+        : "") + digestBlock,
   });
 }
 
@@ -85,15 +111,17 @@ if (activeLenses.length === 0) {
 
 const results = await pipeline(
   activeLenses,
-  (lens) =>
-    agent(lens.prompt, {
+  (lens) => {
+    const reviewModel = modelFor("review", levelFor(lens.key, levelFor("review", "__REASONING__")));
+    return agent(lens.prompt, {
       label: "review:" + lens.key,
       phase: "Review",
-      provider: "__PROVIDER__",
-      model: "__MODEL__",
-      reasoningLevel: "__REASONING__",
+      provider: reviewModel.provider,
+      model: reviewModel.model,
+      reasoningLevel: levelFor(lens.key, reviewModel.reasoningLevel),
       schema: findingsSchema,
-    }),
+    });
+  },
   (review, lens) => {
     if (!review) return null;
     const list = Array.isArray(review.findings) ? review.findings : [];
@@ -110,16 +138,17 @@ const results = await pipeline(
     });
     if (list.length === 0) return Promise.resolve(finish([], []));
     const numbered = list.map((f, index) => ({ index, ...f }));
+    const verifyModel = modelFor("verify", levelFor("verify", "__REASONING__"));
     return agent(
       "Lens: " + lens.key + "\n" +
       "Findings (JSON, each with an index):\n" + JSON.stringify(numbered) + "\n\n" +
-      verifyPrompt,
+      verifyPrompt + digestBlock,
       {
         label: "verify:" + lens.key,
         phase: "Verify",
-        provider: "__PROVIDER__",
-        model: "__MODEL__",
-        reasoningLevel: "__REASONING__",
+        provider: verifyModel.provider,
+        model: verifyModel.model,
+        reasoningLevel: levelFor("verify", verifyModel.reasoningLevel),
         schema: {
           type: "object",
           required: ["verdicts"],
@@ -160,6 +189,45 @@ const results = await pipeline(
 const findings = results.filter(Boolean).flatMap((r) => r.findings);
 const unverified = results.filter(Boolean).flatMap((r) => r.unverified);
 
+// In digest mode, command-backed criteria are proven by the runner's exit codes;
+// the acceptance agent only judges criteria without a command and the shared DoD.
+const evidenceCommands =
+  evidence && Array.isArray(evidence.commands)
+    ? evidence.commands.filter((entry) => entry && typeof entry.command === "string")
+    : null;
+const digestProofMode = mode === "digest" && evidenceCommands !== null;
+const deterministicAcceptance = [];
+const judgedCriteria = [];
+if (digestProofMode) {
+  for (const criterion of criteria) {
+    const command = typeof criterion.command === "string" ? criterion.command.trim() : "";
+    if (command === "") {
+      judgedCriteria.push(criterion);
+      continue;
+    }
+    const match = evidenceCommands.find((entry) => String(entry.command).trim() === command);
+    if (!match) {
+      deterministicAcceptance.push({
+        id: criterion.id,
+        met: false,
+        evidence: "Runner did not report command `" + command + "`; criterion cannot be proven.",
+      });
+      continue;
+    }
+    const exitCode = Number(match.exitCode);
+    const tail = typeof match.outputTail === "string" ? match.outputTail.trim() : "";
+    deterministicAcceptance.push({
+      id: criterion.id,
+      met: exitCode === 0,
+      evidence:
+        "Runner ran `" + command + "` on this tree: exit " + exitCode + "." +
+        (tail === "" ? "" : " Observed: " + tail.slice(0, 500)),
+    });
+  }
+} else {
+  judgedCriteria.push(...criteria);
+}
+
 const acceptanceProperties = {
   acceptance: {
     type: "array",
@@ -181,26 +249,47 @@ if (dod) {
     properties: { met: { type: "boolean" }, evidence: { type: "string" } },
   };
 }
-const acceptanceOut = await agent(
-  acceptancePrompt + "\n\n" +
-  "Criteria:\n" + JSON.stringify(criteria) + "\n\n" +
-  dodBlock +
-  (dod
-    ? "A shared Definition of Done is included above: also judge it with observed evidence and return definitionOfDone {met, evidence}."
-    : ""),
-  {
-    label: "accept:all",
-    phase: "Acceptance",
-    provider: "__PROVIDER__",
-    model: "__MODEL__",
-    reasoningLevel: "__REASONING__",
-    schema: {
-      type: "object",
-      required: dod ? ["acceptance", "definitionOfDone"] : ["acceptance"],
-      properties: acceptanceProperties,
+
+let acceptanceOut = null;
+if (judgedCriteria.length > 0 || dod !== "") {
+  const acceptanceModel = modelFor("acceptance", levelFor("acceptance", "__REASONING__"));
+  const provenBlock =
+    digestProofMode && deterministicAcceptance.length > 0
+      ? "Command-backed criteria already proven by the runner (authoritative, do not re-judge):\n" +
+        JSON.stringify(deterministicAcceptance) + "\n\n"
+      : "";
+  const digestAcceptanceRule =
+    digestProofMode
+      ? "\n\nDo NOT run commands or inspect files: use ONLY the evidence digest above. Judge only the criteria listed for your judgment and the shared Definition of Done; when the digest cannot prove a criterion or DoD item, mark it met=false and name what is missing."
+      : "";
+  acceptanceOut = await agent(
+    acceptancePrompt + "\n\n" +
+    provenBlock +
+    (judgedCriteria.length > 0
+      ? "Criteria needing your judgment:\n" + JSON.stringify(judgedCriteria) + "\n\n"
+      : "No judged criteria remain; judge only the shared Definition of Done from the evidence digest.\n\n") +
+    dodBlock +
+    (dod
+      ? "A shared Definition of Done is included above: judge it with the allowed evidence and return definitionOfDone {met, evidence}."
+      : "") +
+    digestAcceptanceRule + digestBlock,
+    {
+      label: "accept:all",
+      phase: "Acceptance",
+      provider: acceptanceModel.provider,
+      model: acceptanceModel.model,
+      reasoningLevel: levelFor("acceptance", acceptanceModel.reasoningLevel),
+      schema: {
+        type: "object",
+        required: [
+          ...(judgedCriteria.length > 0 ? ["acceptance"] : []),
+          ...(dod ? ["definitionOfDone"] : []),
+        ],
+        properties: acceptanceProperties,
+      },
     },
-  },
-);
+  );
+}
 
 const rawAcceptance =
   acceptanceOut && Array.isArray(acceptanceOut.acceptance) ? acceptanceOut.acceptance : [];
@@ -214,19 +303,31 @@ const definitionOfDone = dod
   : null;
 const acceptanceList = criteria.map((c, i) => {
   const id = c.id || String(i);
+  const deterministic = deterministicAcceptance.find((entry) => entry.id === id);
+  if (deterministic) return deterministic;
   const match = rawAcceptance.find((a) => a && a.id === id);
   return match
     ? { ...match, id }
     : { id, met: false, evidence: "no acceptance verdict observed for this criterion" };
 });
 
+const deterministicIds = new Set(deterministicAcceptance.map((entry) => entry.id));
+const commandFailed = deterministicAcceptance.some((entry) => entry.met !== true);
+const acceptanceFailed =
+  acceptanceList.some((entry) => entry.met !== true && !deterministicIds.has(entry.id)) ||
+  (definitionOfDone !== null && definitionOfDone.met !== true);
+
 return {
   reviewed: true,
+  mode,
+  treeHash: evidence ? evidence.treeHash ?? null : null,
   lenses: activeLenses.map((lens) => lens.key),
   findings,
   unverified,
   acceptance: acceptanceList,
   definitionOfDone,
+  commandFailed,
+  acceptanceFailed,
   allMet:
     findings.length === 0 &&
     acceptanceList.length === criteria.length &&

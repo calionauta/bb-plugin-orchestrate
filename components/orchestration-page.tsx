@@ -31,7 +31,19 @@ type StageMeta = {
   summary: string;
 };
 
-const STAGE_ORDER = ["shape", "plan", "interface", "plan-review", "worker", "review", "verify"] as const;
+const STAGE_ORDER = [
+  "shape",
+  "plan",
+  "interface",
+  "plan-review",
+  "worker",
+  "review",
+  "review-delta",
+  "verify",
+  "acceptance",
+] as const;
+
+const REASONING_OPTIONS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 const STAGE_META: Record<string, StageMeta> = {
   shape: {
@@ -76,17 +88,31 @@ const STAGE_META: Record<string, StageMeta> = {
     summary:
       "Fresh lenses on the worker's change — correctness, coding standards and UI — with batched finding verification and acceptance checks.",
   },
-  verify: {
+  "review-delta": {
     order: 7,
+    title: "Review delta",
+    lane: "worker",
+    summary:
+      "Localized re-review after fixes: only affected lenses that found real issues, driven by the runner digest and round cap.",
+  },
+  verify: {
+    order: 8,
     title: "Verify & close",
     lane: "worker",
     summary:
-      "Reserved verification stage; currently bound to the review role. The orchestrator confirms observed evidence and closes the task.",
+      "Bats evidence from lens findings and the runner verification digest; low reasoning by default, no repository scans.",
+  },
+  acceptance: {
+    order: 9,
+    title: "Acceptance",
+    lane: "worker",
+    summary:
+      "Judges judged criteria and the shared Definition of Done from the runner digest; command-backed criteria are proven by exit codes.",
   },
 };
 
 const PLAN_STAGES = ["shape", "plan", "interface", "plan-review"] as const;
-const WORKER_STAGES = ["worker", "review", "verify"] as const;
+const WORKER_STAGES = ["worker", "review", "review-delta", "verify", "acceptance"] as const;
 
 function stageOrder(stages: string[]): string[] {
   return [...stages].sort((a, b) => {
@@ -530,15 +556,17 @@ const LANES: Array<{
   stages: readonly string[];
 }> = [
   { lane: "plan", title: "Before implementation", range: "Steps 1–4", stages: PLAN_STAGES },
-  { lane: "worker", title: "Worker output", range: "Steps 5–7", stages: WORKER_STAGES },
+  { lane: "worker", title: "Worker output", range: "Steps 5–9", stages: WORKER_STAGES },
 ];
 
 /** Pipeline: every stage in execution order with its bound role, editable in place. */
 function PipelineSection() {
   const rpc = useRpc<typeof rpcContract>();
   const [roles, setRoles] = useState<Role[]>([]);
-  const [bindings, setBindings] = useState<Array<{ stage: string; role: string }> | null>(null);
-  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [bindings, setBindings] = useState<
+    Array<{ stage: string; role: string; reasoningLevel?: string }> | null
+  >(null);
+  const [draft, setDraft] = useState<Record<string, { role: string; reasoningLevel: string }>>({});
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -549,8 +577,13 @@ function PipelineSection() {
         ([rolesResult, stagesResult]) => {
           setRoles(rolesResult.roles);
           setBindings(stagesResult.bindings);
-          const map: Record<string, string> = {};
-          for (const binding of stagesResult.bindings) map[binding.stage] = binding.role;
+          const map: Record<string, { role: string; reasoningLevel: string }> = {};
+          for (const binding of stagesResult.bindings) {
+            map[binding.stage] = {
+              role: binding.role,
+              reasoningLevel: binding.reasoningLevel ?? "",
+            };
+          }
           setDraft(map);
           setError(null);
           if (!keepSaved) setSaved(false);
@@ -574,10 +607,15 @@ function PipelineSection() {
     if (bindings === null || busy) return;
     setBusy(true);
     rpc.call("stages_save", {
-      bindings: bindings.map((binding) => ({
-        stage: binding.stage,
-        role: draft[binding.stage] ?? "",
-      })),
+      bindings: bindings.map((binding) => {
+        const entry = draft[binding.stage];
+        const reasoningLevel = entry?.reasoningLevel.trim() ?? "";
+        return {
+          stage: binding.stage,
+          role: entry?.role ?? "",
+          ...(reasoningLevel === "" ? {} : { reasoningLevel }),
+        };
+      }),
     }).then(
       (result) => {
         setBindings(result.bindings);
@@ -594,7 +632,8 @@ function PipelineSection() {
 
   const renderStage = (stage: string) => {
     const meta = stageMeta(stage);
-    const selectedName = draft[stage] ?? "";
+    const selectedName = draft[stage]?.role ?? "";
+    const selectedReasoning = draft[stage]?.reasoningLevel ?? "";
     const selectedRole = roles.find((role) => role.name === selectedName);
     return (
       <li
@@ -623,7 +662,13 @@ function PipelineSection() {
           <Select
             value={selectedName === "" ? UNBOUND : selectedName}
             onValueChange={(next) => {
-              setDraft((current) => ({ ...current, [stage]: next === UNBOUND ? "" : next }));
+              setDraft((current) => ({
+                ...current,
+                [stage]: {
+                  role: next === UNBOUND ? "" : next,
+                  reasoningLevel: current[stage]?.reasoningLevel ?? "",
+                },
+              }));
               setSaved(false);
             }}
           >
@@ -640,6 +685,36 @@ function PipelineSection() {
               {orderRoles(roles, bindings ?? []).map(({ role }) => (
                 <SelectItem key={role.name} value={role.name} className="font-mono text-xs">
                   {role.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select
+            value={selectedReasoning === "" ? "__role_default__" : selectedReasoning}
+            onValueChange={(next) => {
+              setDraft((current) => ({
+                ...current,
+                [stage]: {
+                  role: current[stage]?.role ?? "",
+                  reasoningLevel: next === "__role_default__" ? "" : next,
+                },
+              }));
+              setSaved(false);
+            }}
+          >
+            <SelectTrigger
+              aria-label={`Reasoning override for ${meta.title}`}
+              className="h-8 w-full gap-1.5 rounded-lg text-xs"
+            >
+              <SelectValue placeholder="Role reasoning default" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__role_default__" className="text-xs text-muted-foreground">
+                Role reasoning default
+              </SelectItem>
+              {REASONING_OPTIONS.map((level) => (
+                <SelectItem key={level} value={level} className="font-mono text-xs">
+                  {level}
                 </SelectItem>
               ))}
             </SelectContent>

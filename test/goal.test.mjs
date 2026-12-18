@@ -26,6 +26,10 @@ import {
   normalizeProtectedPath,
   serializeBoard,
 } from "../lib/goal.ts";
+import {
+  parseWorktreeSnapshot,
+  worktreeSnapshotCommand,
+} from "../lib/review.ts";
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -405,11 +409,11 @@ async function setup({
     },
   });
   await plugin(bb);
-  if (Object.keys(extraSettings).length > 0) {
+  {
     const current = (await harness.behavior.callRpc("config_get", null)).values;
-    const { decisionApiKey, ...values } = extraSettings;
+    const { decisionApiKey, ...values } = extraSettings ?? {};
     await harness.behavior.callRpc("config_save", {
-      values: { ...current, ...values },
+      values: { ...current, reviewMode: "full", ...values },
       ...(decisionApiKey === undefined ? {} : { apiKey: decisionApiKey }),
     });
   }
@@ -1886,7 +1890,7 @@ test("thread-origin Run lifecycle: gates, lint, runner execution, supervised acc
   assert.match(spawnCalls[0].prompt, /Task contract \(runner-owned\)/);
   assert.match(spawnCalls[0].prompt, /\[C1\] Behavior works — verify: run check-a \(command `check-a`\)/);
   assert.match(spawnCalls[0].prompt, /tests\/keep\.py/);
-  assert.match(spawnCalls[0].prompt, /Review lens obligation/);
+  assert.match(spawnCalls[0].prompt, /Review lens obligation \(required before you finish\)/);
   assert.match(spawnCalls[0].prompt, /orchestrate_run_review/);
   await waitForWorker(harness, runId, "th_1");
   const savedReview = await recordRunReview(harness, ctx, runId, "th_1");
@@ -2260,8 +2264,8 @@ test("review lenses validate required lenses and judged acceptance records a cit
     planGeneration: 1,
   });
   await waitFor(() => spawnCalls.length === 1, "UI worker spawned");
-  assert.match(spawnCalls[0].prompt, /Review lens obligation/);
-  assert.match(spawnCalls[0].prompt, /lenses=\["correctness","standards","ui"\]/);
+  assert.match(spawnCalls[0].prompt, /Review lens obligation \(required before you finish\)/);
+  assert.match(spawnCalls[0].prompt, /Execution budget \(runner policy\)/);
   await waitForWorker(harness, runId, "th_1");
   const baseReview = {
     runId,
@@ -2315,7 +2319,7 @@ test("review lenses validate required lenses and judged acceptance records a cit
   });
   assert.equal(savedReview.saved, true);
   assert.equal(savedReview.run.cards[0].review.verdict, "fixed");
-  assert.match(boardTasks()[0].notes.at(-1).text, /Review lenses \(fixed\)/);
+  assert.match(boardTasks()[0].notes.at(-1).text, /Review lenses round 1 \(fixed\)/);
 
   await settle("th_1", "completed", { lastAssistantText: "Done" });
   await waitFor(async () => {
@@ -2333,7 +2337,7 @@ test("review lenses validate required lenses and judged acceptance records a cit
 });
 
 test("runner blocks a card that never records review evidence", async () => {
-  const env = await setup();
+  const env = await setup({ settings: { reviewMode: "digest" } });
   const { harness, spawnCalls, sendCalls, settle } = env;
   const ctx = { threadId: "thr_missing_review", projectId: "p1", signal: new AbortController().signal };
   const createdRaw = await harness.behavior.callAgentTool(
@@ -2372,18 +2376,329 @@ test("runner blocks a card that never records review evidence", async () => {
   await waitFor(() => spawnCalls.length === 1, "worker spawned");
   await waitForWorker(harness, runId, "th_1");
   await settle("th_1", "completed", { lastAssistantText: "Done without review" });
+  const handoff = await waitFor(
+    () => sendCalls.find((call) => /Review round 1\/2 — runner-owned digest/.test(call.input[0].text)),
+    "runner sends review digest handoff",
+  );
+  assert.match(handoff.input[0].text, /\/tmp\/orchestrate-review-.*\.json/);
+  assert.equal(
+    sendCalls.some((call) => /Review evidence missing for task T1/.test(call.input[0].text)),
+    false,
+    "first settle hands off the review digest instead of failing immediately",
+  );
+  await settle("th_1", "completed", { lastAssistantText: "Workflow started" });
+  await settle("th_1", "completed", { lastAssistantText: "Still no review" });
   const retrySend = await waitFor(
     () => sendCalls.find((call) => /Review evidence missing for task T1/.test(call.input[0].text)),
     "retry send for missing review",
   );
   assert.match(retrySend.input[0].text, /Review evidence missing for task T1/);
   await settle("th_1", "completed", { lastAssistantText: "Still no review" });
+  await waitFor(
+    () => sendCalls.filter((call) => /Review round 1\/2 — runner-owned digest/.test(call.input[0].text)).length === 2,
+    "second review handoff after retry",
+  );
+  await settle("th_1", "completed", { lastAssistantText: "Workflow started" });
+  await settle("th_1", "completed", { lastAssistantText: "Never records review" });
   const blocked = await waitFor(async () => {
     const res = await harness.behavior.callRpc("run_get", { runId });
     return res.run.status === "blocked" ? res.run : null;
   }, "Run blocks without review evidence");
   assert.match(blocked.error, /Review evidence missing for task T1/);
-  assert.equal(spawnCalls.length, 1, "the same worker gets only the retry turn");
+  assert.equal(spawnCalls.length, 1, "the same worker gets only handoff/retry turns");
+});
+
+
+test("stage reasoning override and adaptive toggle control Run review workflow args", async () => {
+  const env = await setup();
+  const { harness, commands, queueCommand, sendCalls, settle, spawnCalls } = env;
+  const currentRoles = (await harness.behavior.callRpc("roles_list", null)).roles;
+  await harness.behavior.callRpc("roles_save", {
+    roles: [
+      ...currentRoles,
+      {
+        name: "review",
+        providerId: "pi",
+        model: "harness-coding",
+        reasoningLevel: "high",
+        inherit: false,
+        instructions: "Review it.",
+      },
+    ],
+  });
+  const savedStages = await harness.behavior.callRpc("stages_save", {
+    bindings: [
+      { stage: "plan", role: "plan" },
+      { stage: "worker", role: "worker" },
+      { stage: "review", role: "review", reasoningLevel: "low" },
+    ],
+  });
+  assert.equal(savedStages.bindings.find((binding) => binding.stage === "review").reasoningLevel, "low");
+  const currentConfig = (await harness.behavior.callRpc("config_get", null)).values;
+  const savedConfig = await harness.behavior.callRpc("config_save", {
+    values: { ...currentConfig, adaptiveReasoning: false, reviewMode: "digest", reviewRoundCap: 2 },
+  });
+  assert.equal(savedConfig.values.adaptiveReasoning, false);
+  assert.equal(savedConfig.values.reviewRoundCap, 2);
+  assert.equal(savedConfig.values.reviewMode, "digest");
+
+  const snap = "@@ORCH_SNAPSHOT_BEGIN@@\n@@HEAD@@\nabc\n@@FILES@@\nsrc/a.ts\n@@DIFFSTAT@@\n 1 file changed\n@@DIFF@@\n+const a = 1;\n@@UNTRACKED@@\n\n@@ORCH_SNAPSHOT_END@@\n";
+  queueCommand(worktreeSnapshotCommand(), ...[[snap], [snap]].map(([output]) => ({ exitCode: 0, output })));
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+
+  const ctx = { threadId: "thr_stage_config", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Stage reasoning run", lane: "lite", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const submittedRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    {
+      runId,
+      planGeneration: 1,
+      lane: "lite",
+      tasks: [
+        {
+          id: "T1",
+          title: "Task",
+          description: "Change src/a.ts",
+          files: ["src/a.ts"],
+          constraints: "",
+          criteriaIds: ["C1"],
+          ui: true,
+          deps: [],
+        },
+      ],
+      criteria: [{ id: "C1", criterion: "Works", verify: "check-a", command: "check-a" }],
+      protectedPaths: [],
+      verifyDone: [],
+    },
+    ctx,
+  );
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  await waitFor(() => spawnCalls.length === 1, "stage config worker spawned");
+  await waitForWorker(harness, runId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Implemented" });
+  await waitFor(
+    () => sendCalls.some((call) => /Review round 1\/2 — runner-owned digest/.test(call.input[0].text)),
+    "stage config review handoff",
+  );
+  const argsCommand = commands.find((entry) => entry.command.startsWith("printf %s '"));
+  const match = /^printf %s '([^']+)' \| base64 -d/.exec(argsCommand.command);
+  const args = JSON.parse(Buffer.from(match[1], "base64").toString("utf8"));
+  assert.deepEqual(args.reasoningLevels, {
+    correctness: "low",
+    standards: "low",
+    ui: "low",
+    verify: "low",
+    acceptance: "low",
+  });
+  assert.match(
+    sendCalls.map((call) => call.input[0].text).join("\n"),
+    /s\|__REASONING__\|low\|g/,
+  );
+  const stageRaw = await harness.behavior.callAgentTool("orchestrate_stage", { stage: "review" }, ctx);
+  const stage = JSON.parse(typeof stageRaw === "string" ? stageRaw : JSON.stringify(stageRaw));
+  assert.equal(stage.reasoningLevel, "low");
+  const stagesCli = await harness.behavior.runCli(["stages", "--json"], {});
+  assert.equal(stagesCli.exitCode, 0, stagesCli.stderr);
+  const stageRow = JSON.parse(stagesCli.stdout).find((row) => row.stage === "review");
+  assert.equal(stageRow.reasoningLevel, "low");
+});
+
+test("runner-owned digest rounds localize review, cap confirmation for blocking findings, reuse verification and escalate reasoning", async () => {
+  const env = await setup({ settings: { reviewMode: "digest" } });
+  const { harness, commands, queueCommand, sendCalls, settle, spawnCalls } = env;
+  const snapshotOutput = (files, diff) =>
+    [
+      "@@ORCH_SNAPSHOT_BEGIN@@",
+      "@@HEAD@@",
+      "head123",
+      "@@FILES@@",
+      ...files,
+      "@@DIFFSTAT@@",
+      " 1 file changed",
+      "@@DIFF@@",
+      diff,
+      "@@UNTRACKED@@",
+      "",
+      "@@ORCH_SNAPSHOT_END@@",
+    ].join("\n");
+  const snapA = snapshotOutput(["src/a.ts"], "+const a = 1;");
+  const snapB = snapshotOutput(["styles.css"], "+a { color: red; }");
+  const snapC = snapshotOutput(["styles.css"], "+a { color: blue; }");
+  const hashA = parseWorktreeSnapshot(snapA).treeHash;
+  const hashB = parseWorktreeSnapshot(snapB).treeHash;
+  const hashC = parseWorktreeSnapshot(snapC).treeHash;
+  queueCommand(
+    worktreeSnapshotCommand(),
+    ...[[snapA], [snapA], [snapB], [snapB], [snapC], [snapC], [snapC]].map(([output]) => ({
+      exitCode: 0,
+      output,
+    })),
+  );
+  queueCommand("check-a", { exitCode: 0, output: "ok" }, { exitCode: 0, output: "ok" }, { exitCode: 0, output: "ok" });
+
+  const ctx = { threadId: "thr_digest_run", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Digest review run", lane: "lite", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const plan = {
+    planGeneration: 1,
+    lane: "lite",
+    tasks: [
+      {
+        id: "T1",
+        title: "UI fix",
+        description: "Change the visible control",
+        files: ["src/a.ts"],
+        constraints: "",
+        criteriaIds: ["C1"],
+        ui: true,
+        deps: [],
+      },
+    ],
+    criteria: [{ id: "C1", criterion: "Control works", verify: "check-ui", command: "check-a" }],
+    protectedPaths: [],
+    verifyDone: [],
+  };
+  const submittedRaw = await harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...plan }, ctx);
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  await waitFor(() => spawnCalls.length === 1, "digest worker spawned");
+  await waitForWorker(harness, runId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Implemented" });
+  await waitFor(
+    () => sendCalls.some((call) => /Review round 1\/2 — runner-owned digest \(correctness, standards, ui\)/.test(call.input[0].text)),
+    "round 1 digest handoff",
+  );
+  const decodeArgs = (command) => {
+    const match = /^printf %s '([^']+)' \| base64 -d/.exec(command);
+    return match ? JSON.parse(Buffer.from(match[1], "base64").toString("utf8")) : null;
+  };
+  const argsCommands = () => commands.map((entry) => decodeArgs(entry.command)).filter(Boolean);
+  const round1Args = argsCommands()[0];
+  assert.deepEqual(round1Args.reasoningLevels, {
+    correctness: "high",
+    standards: "medium",
+    ui: "medium",
+    verify: "low",
+    acceptance: "low",
+  });
+  assert.deepEqual(round1Args.lenses, ["correctness", "standards", "ui"]);
+  assert.equal(round1Args.evidence.treeHash, hashA);
+  assert.equal(round1Args.evidence.commands[0].criterionId, "C1");
+  assert.equal(round1Args.evidence.commands[0].exitCode, 0);
+  assert.match(round1Args.evidence.digest, /src\/a\.ts/);
+  assert.match(round1Args.evidence.digest, /exit 0/);
+  assert.match(round1Args.prompts.reviewCorrectness, /runner evidence digest/i);
+
+  const reviewTool = async (payload) => {
+    const raw = await harness.behavior.callAgentTool(
+      "orchestrate_run_review",
+      {
+        runId,
+        taskKey: "T1",
+        summary: "Reviewed on the runner digest.",
+        citations: ["src/a.ts:1"],
+        ...payload,
+      },
+      { ...ctx, threadId: "th_1" },
+    );
+    return JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw));
+  };
+  await reviewTool({
+    treeHash: hashA,
+    round: 1,
+    verdict: "fixed",
+    lenses: [
+      { lens: "correctness", findings: 0, unverified: [] },
+      { lens: "standards", findings: 0, unverified: [] },
+      { lens: "ui", findings: 1, blocking: 0, unverified: [] },
+    ],
+  });
+
+  await settle("th_1", "completed", { lastAssistantText: "Fixed UI finding" });
+  await waitFor(
+    () => sendCalls.some((call) => /Review round 2\/2 — runner-owned digest \(ui\)/.test(call.input[0].text)),
+    "localized delta round",
+  );
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.cards[0].reviewRounds === 1;
+  }, "round 1 recorded");
+  const round2Args = argsCommands().at(-1);
+  assert.deepEqual(round2Args.lenses, ["ui"]);
+  assert.equal(round2Args.evidence.treeHash, hashB);
+  assert.match(round2Args.evidence.digest, /styles\.css/);
+  assert.equal(round2Args.reasoningLevels.ui, "medium", "adaptive policy raises the verified UI lens one rung");
+  const afterRound2 = await harness.behavior.callRpc("run_get", { runId });
+  assert.equal(afterRound2.run.cards[0].pendingReview.round, 2);
+
+  await reviewTool({
+    treeHash: hashB,
+    round: 2,
+    verdict: "fixed",
+    lenses: [{ lens: "ui", findings: 1, blocking: 1, unverified: [] }],
+  });
+  await settle("th_1", "completed", { lastAssistantText: "Fixed blocking UI finding" });
+  const confirmSend = await waitFor(
+    () => sendCalls.find((call) => /Review round 3\/2 — runner-owned digest \(ui\)[\s\S]*confirmation round for blocking findings/.test(call.input[0].text)),
+    "blocking confirmation handoff",
+  );
+  assert.match(confirmSend.input[0].text, /pass confirm: true/);
+  const round3Args = argsCommands().at(-1);
+  assert.deepEqual(round3Args.lenses, ["ui"]);
+  assert.equal(round3Args.evidence.treeHash, hashC);
+  assert.equal(round3Args.reasoningLevels.ui, "high", "second verified finding escalates again within maxSteps");
+
+  await assert.rejects(
+    () =>
+      reviewTool({
+        treeHash: hashC,
+        round: 3,
+        verdict: "passed",
+        lenses: [{ lens: "ui", findings: 0, unverified: [] }],
+      }),
+    /confirmation round for blocking findings; pass confirm: true/,
+  );
+  await reviewTool({
+    treeHash: hashC,
+    round: 3,
+    confirm: true,
+    verdict: "passed",
+    lenses: [{ lens: "ui", findings: 0, unverified: [] }],
+  });
+
+  // Verification commands ran once per changed tree (3), not again on the unchanged cache hit.
+  assert.equal(commands.filter((entry) => entry.command === "check-a").length, 3);
+  await settle("th_1", "completed", { lastAssistantText: "Confirmed clean" });
+  const finished = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review" ? res.run : null;
+  }, "Run awaits acceptance after clean confirmation");
+  const card = finished.cards[0];
+  assert.equal(card.reviewRounds, 3);
+  assert.equal(card.review.round, 3);
+  assert.equal(card.review.treeHash, hashC);
+  assert.equal(card.review.verdict, "passed");
+  assert.equal(card.pendingReview, undefined);
 });
 
 test("guard before spawn restores protected drift and blocks without spawning a worker", async () => {

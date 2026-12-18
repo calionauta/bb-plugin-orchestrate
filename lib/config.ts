@@ -120,23 +120,25 @@ Do the convergence work:
 Check scope coverage ids against the approved task id list in the context below.`;
 
 export const DEFAULT_REVIEW_CORRECTNESS_PROMPT = `You did not write this change. Review it critically for correctness; do not edit files.
-Inspect the change in the current checkout (git status, git diff, the files it touched), check the worker's claims by running the commands you need, and list only real defects (wrong logic, regressions, missing callers/test/doc updates, unsupported claims). Return an empty findings list if the work is sound.`;
+When a runner evidence digest is provided, it is authoritative: review only the changed files and diff in the digest, do NOT rerun runner verification commands or scan unrelated files, and run at most 2 commands only if a concrete defect cannot be decided from the digest. Without a digest, inspect the current checkout (git status, git diff, files it touched), check the worker's claims by running the commands you need, and list only real defects (wrong logic, regressions, missing callers/test/doc updates, unsupported claims). Return an empty findings list if the work is sound.`;
 
 export const DEFAULT_REVIEW_STANDARDS_PROMPT = `You did not write this change. Review it against the repo's coding standards; do not edit files.
 First read __SKILL_DIR__/references/coding-standards.md in full.
-Inspect the change in the current checkout (git status, git diff, the files it touched). Report only real defects of the changed code with the principle they violate (KISS, DRY, SOLID, SoC for backend, LoB for frontend, Convention over Configuration, Fail Fast, YAGNI), a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. Return an empty findings list if the code is sound.`;
+When a runner evidence digest is provided, it is authoritative: inspect only the diff and changed files in the digest (do NOT run git status/diff on the whole repo, rerun verification commands, or scan unrelated files) and run at most 2 commands only when a concrete defect cannot be decided from the digest. Without a digest, inspect the current checkout (git status, git diff, files it touched). Report only real defects of the changed code with the principle they violate (KISS, DRY, SOLID, SoC for backend, LoB for frontend, Convention over Configuration, Fail Fast, YAGNI), a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. Return an empty findings list if the code is sound.`;
 
 export const DEFAULT_REVIEW_UI_PROMPT = `You did not write this change. You are the UI review lens; do not edit files.
 First read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md in full. (If ~/.agents/workflow-ui.md is missing, do not invent its vocabulary — list the vocabulary gap in \`unverified\`.)
 If a chosen interface direction is given in the context, check the implementation against that direction: the wireframe's regions/placement, the flow/diagram kind when present, the covered states and any accepted smell. Report divergence with a pointable location and the element it violates.
-Inspect the change in the current checkout (git status, git diff, the changed components/templates/styles) and any rendered evidence the worker provided (screenshot path, DOM snapshot, route + viewport). Apply the checklist's applicability filter: a principle/smell/state applies only to a surface with the element it governs. Report a finding only when it names its source (principle, smell or state) and a pointable location (file:line, component/selector, route/DOM state, or screenshot path) with evidence. Anything you could not observe goes in \`unverified\` naming what was missing — never in findings, and never claim you saw it. Return an empty findings list if the user-facing result is sound.`;
+When a runner evidence digest is provided, it is authoritative: inspect only changed UI files/diff in the digest and the rendered evidence mentioned there; do NOT rerun runner verification commands or scan unrelated files, and run at most 2 commands only when a concrete UI defect cannot be decided from the digest. Without a digest, inspect the current checkout (git status, git diff, changed components/templates/styles) and any rendered evidence the worker provided (screenshot path, DOM snapshot, route + viewport). Apply the checklist's applicability filter: a principle/smell/state applies only to a surface with the element it governs. Report a finding only when it names its source (principle, smell or state) and a pointable location (file:line, component/selector, route/DOM state, or screenshot path) with evidence. Anything you could not observe goes in \`unverified\` naming what was missing — never in findings, and never claim you saw it. Return an empty findings list if the user-facing result is sound.`;
 
-export const DEFAULT_REVIEW_VERIFY_PROMPT = `Try to REFUTE every review finding below in the current checkout. Read the code and run what you need; do not edit files.
+export const DEFAULT_REVIEW_VERIFY_PROMPT = `Try to REFUTE every review finding below in the current checkout. Do not edit files.
+When a runner evidence digest is provided, use it first (authoritative runner command results; do not rerun verification commands) and run at most 2 commands only when a finding needs a concrete check the digest cannot settle. Without a digest, read the code and run what you need.
 Return one verdict per finding index: isReal=true only when the defect survives your attempt to refute it; isReal=false when the evidence does not hold. Never drop an index.`;
 
 export const DEFAULT_REVIEW_ACCEPTANCE_PROMPT = `You did not write this change. Decide whether EACH acceptance criterion below is met with OBSERVED evidence; do not edit files.
-For every criterion, run its verify command or method yourself in the current checkout and read the output. met is true only if you observed it passing; quote the observed output in evidence. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.
-If a shared Definition of Done is given in the context, also judge it with observed evidence (run the relevant checks) and return definitionOfDone {met, evidence}.`;
+When a runner evidence digest is provided, command-backed criteria were already decided by the runner: judge ONLY the remaining judged criteria and the shared Definition of Done from the digest. Do NOT run commands or inspect files when a digest is provided; quote the digest output in evidence; when digest evidence cannot prove a criterion or DoD item, mark it met=false and name what is missing.
+Without a digest, run each criterion's verify command or method yourself in the current checkout and read the output; met is true only if you observed it passing; quote the observed output in evidence. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.
+If a shared Definition of Done is given in the context, also judge it with observed evidence and return definitionOfDone {met, evidence}.`;
 
 export interface OrchestrateConfig {
   watchdogEnabled: boolean;
@@ -169,6 +171,12 @@ export interface OrchestrateConfig {
   decisionDebounceMs: number;
   decisionSuggestionThrottleMs: number;
   decisionInstructions: string;
+  reviewMode: "digest" | "full";
+  reviewRoundCap: number;
+  adaptiveReasoning: boolean;
+  maxReasoningSteps: number;
+  workerTurnBudget: number;
+  workerTimeBudgetMinutes: number;
 }
 
 export type ConfigKey = keyof OrchestrateConfig;
@@ -205,6 +213,12 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   decisionDebounceMs: 3000,
   decisionSuggestionThrottleMs: 15000,
   decisionInstructions: "",
+  reviewMode: "digest",
+  reviewRoundCap: 2,
+  adaptiveReasoning: true,
+  maxReasoningSteps: 2,
+  workerTurnBudget: 60,
+  workerTimeBudgetMinutes: 45,
 };
 
 export const CONFIG_KEYS = Object.keys(CONFIG_DEFAULTS) as ConfigKey[];
@@ -268,6 +282,7 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
       const number = Number(value);
       if (Number.isFinite(number)) (out as unknown as Record<string, unknown>)[key] = number;
     } else if (typeof value === "string") {
+      if (key === "reviewMode" && value !== "digest" && value !== "full") continue;
       (out as unknown as Record<string, unknown>)[key] = value;
     }
   }

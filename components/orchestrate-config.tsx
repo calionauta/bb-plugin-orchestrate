@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
@@ -324,6 +325,79 @@ export function OrchestrateConfig() {
               />
             </Field>
           </div>
+          <div className="grid gap-3 md:grid-cols-3">
+            <Field
+              label="Review mode"
+              description="Digest sends reviewers a bounded runner digest (diff, changed files, command exit codes); full keeps the legacy worker-driven workflow."
+            >
+              <Select
+                value={draft.reviewMode}
+                onValueChange={(value) => update("reviewMode", value === "full" ? "full" : "digest")}
+              >
+                <SelectTrigger className="h-9 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="digest" className="text-xs">Digest (recommended)</SelectItem>
+                  <SelectItem value="full" className="text-xs">Full (legacy)</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field
+              label="Review round cap"
+              description="Complete round + localized delta round; one extra confirmation round only for blocking findings. 1–4."
+            >
+              <Input
+                type="number"
+                min={1}
+                max={4}
+                value={draft.reviewRoundCap}
+                onChange={(event) => update("reviewRoundCap", Number(event.target.value))}
+              />
+            </Field>
+            <Field
+              label="Max reasoning escalations"
+              description="Degrees the adaptive policy may raise a stage/lens above its configured baseline when verified findings recur. 0–4."
+            >
+              <Input
+                type="number"
+                min={0}
+                max={4}
+                value={draft.maxReasoningSteps}
+                onChange={(event) => update("maxReasoningSteps", Number(event.target.value))}
+              />
+            </Field>
+            <Field
+              label="Worker turn budget"
+              description="Advisory assistant-turn budget in worker and retry prompts; workers stop and report a blocker when reached."
+            >
+              <Input
+                type="number"
+                min={10}
+                max={400}
+                value={draft.workerTurnBudget}
+                onChange={(event) => update("workerTurnBudget", Number(event.target.value))}
+              />
+            </Field>
+            <Field
+              label="Worker time budget (min)"
+              description="Advisory wall-clock budget in worker and retry prompts; 5–240 minutes."
+            >
+              <Input
+                type="number"
+                min={5}
+                max={240}
+                value={draft.workerTimeBudgetMinutes}
+                onChange={(event) => update("workerTimeBudgetMinutes", Number(event.target.value))}
+              />
+            </Field>
+          </div>
+          <Toggle
+            label="Adaptive review reasoning"
+            description="Start at each stage/role's configured level and raise it one rung per lens only after verified findings (or after an acceptance failure), resetting on a clean round. Off keeps configured levels static."
+            checked={draft.adaptiveReasoning}
+            onCheckedChange={(checked) => update("adaptiveReasoning", checked)}
+          />
         </TabsContent>
 
         <TabsContent value="decision" className="space-y-4">

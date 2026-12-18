@@ -1,6 +1,7 @@
 // Pure goal helpers shared by the Orchestrate goal runner, RPCs, CLI and tests.
 
 import { materializeCards } from "./kanvas.ts";
+import type { EscalationRecord } from "./review.ts";
 import { canReplan, laneLockedReason, type RunApproval, type RunPlan, type RunProvenance } from "./run.ts";
 
 export type ReviewPolicy = "lenses" | "commands-only";
@@ -8,10 +9,43 @@ export type RunCardReviewLens = "correctness" | "standards" | "ui";
 export type RunCardReview = {
   policy: "lenses";
   at: number;
-  verdict: "passed" | "fixed";
+  verdict: "passed" | "fixed" | "failed";
   summary: string;
   citations: string[];
-  lenses: Array<{ lens: RunCardReviewLens; findings: number; unverified: string[] }>;
+  lenses: Array<{ lens: RunCardReviewLens; findings: number; blocking?: number; unverified: string[] }>;
+  treeHash?: string | null;
+  round?: number;
+  acceptanceFailed?: boolean;
+  via?: "handoff" | "direct";
+};
+
+export type CardPendingReview = {
+  treeHash: string;
+  round: number;
+  lenses: RunCardReviewLens[];
+  confirm: boolean;
+  at: number;
+  awaitingSettles: number;
+  restarts: number;
+};
+
+export type CardVerification = {
+  treeHash: string;
+  commands: string[];
+  at: number;
+  evidence: string | null;
+  results: Array<{ command: string; exitCode: number; outputTail: string }>;
+};
+
+export type ReasoningEscalation = {
+  stage: string;
+  lens?: string;
+  from: string;
+  to: string;
+  trigger: string;
+  round?: number;
+  evidenceRef?: string;
+  at?: number;
 };
 
 export type GoalStatus =
@@ -54,6 +88,11 @@ export type GoalCardState = GoalCardSpec & {
   criteriaIds?: string[];
   proof?: "observed" | "judged";
   review?: RunCardReview | null;
+  reviewRounds?: number;
+  reviewHistory?: RunCardReview[];
+  pendingReview?: CardPendingReview | null;
+  verification?: CardVerification | null;
+  reasoningEscalations?: ReasoningEscalation[];
 };
 
 export type GoalProtectedFile = {
@@ -113,6 +152,9 @@ export type GoalCardView = {
   proof?: "observed" | "judged";
   everStarted?: boolean;
   review?: RunCardReview | null;
+  reviewRounds?: number;
+  pendingReview?: { round: number; treeHash: string; lenses: string[]; at: number } | null;
+  reasoningEscalations?: EscalationRecord[];
   threadId?: string | null;
   evidence?: string | null;
 };
@@ -387,6 +429,20 @@ export function goalView(goal: GoalRecord): GoalView {
       ...(card.proof !== undefined ? { proof: card.proof } : {}),
       ...(card.everStarted !== undefined ? { everStarted: card.everStarted } : {}),
       ...(card.review !== undefined && card.review !== null ? { review: card.review } : {}),
+      ...(card.reviewRounds !== undefined ? { reviewRounds: card.reviewRounds } : {}),
+      ...(card.pendingReview !== undefined && card.pendingReview !== null
+        ? {
+            pendingReview: {
+              round: card.pendingReview.round,
+              treeHash: card.pendingReview.treeHash,
+              lenses: card.pendingReview.lenses,
+              at: card.pendingReview.at,
+            },
+          }
+        : {}),
+      ...(card.reasoningEscalations !== undefined && card.reasoningEscalations.length > 0
+        ? { reasoningEscalations: card.reasoningEscalations }
+        : {}),
       threadId: card.threadId ?? null,
       evidence: card.evidence ?? null,
     })),

@@ -15,7 +15,7 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate role-set <name> --inherit [--instructions <text>]` | Role uses the spawning thread's provider/model/reasoning at spawn time (e.g. a plan review that matches the orchestrator). |
 | `bb orchestrate role-remove <name> [--json]` | Remove a role. |
 | `bb orchestrate stages [--json]` | List stages with their bound role and resolved provider/model/reasoning tuple. |
-| `bb orchestrate stage-set <stage> <role> [--json]` | Bind an orchestration stage to a role (`none` unbinds). |
+| `bb orchestrate stage-set <stage> <role> [--reasoning <level>] [--json]` | Bind an orchestration stage to a role (`none` unbinds), optionally overriding the role's reasoning level for that stage (empty clears the override). |
 | `bb orchestrate spawn --stage <stage> --prompt <text> [--title <t>] [--project <id>] [--json]` | Spawn a stage, or `bb orchestrate spawn <role> --prompt <text>`. |
 | `bb orchestrate spawn <role> --prompt <text> [--title <t>] [--project <id>] [--json]` | Spawn a child thread with the role's provider/model/reasoning; registered with the watchdog when a parent thread context is present. |
 | `bb orchestrate watch [--json]` | List threads tracked by the watchdog with resume attempt counts. |
@@ -118,13 +118,13 @@ The decision model is not required: with no API key, Orchestrate behaves exactly
 
 Open **Settings → Plugins → Orchestrate** for the grouped **Orchestrate settings** screen:
 
-- **General:** watchdog enable, max resume attempts, optional Kanvas board path.
+- **General:** watchdog enable, max resume attempts, optional Kanvas board path. Review policy: `reviewMode` (`digest` default, `full` legacy rollback), `reviewRoundCap` (default 2; plus one confirmation round only for blocking findings), `adaptiveReasoning` (default on: start at the configured stage/role level and escalate by evidence), `maxReasoningSteps` (default 2), and the worker budget (`workerTurnBudget` default 60, `workerTimeBudgetMinutes` default 45).
 - **Decision model:** System One endpoint/model/API key, threshold, detector toggle, the lane/autonomy inference toggle (visible with the detector and editable when the model is configured), debounce/throttle settings, extra instructions, connection status and **Test decision model**.
 - **Prompts:** subtabs **Goal & Kanban**, **Workflow** and **Review**, each prompt with a confirmed **Reset to default**; **Reset all** is confirmed too and restores every setting/prompt plus removes the stored API key.
 
 BB's provider/model picker configures agent execution models, not System One decision endpoints, so this configuration stays explicit instead of reusing the execution picker. Use **Test decision model** to verify the configured endpoint/model actually answers as a decision model; errors explain what to fix.
 
-Settings keys: `watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `definitionOfDone`, `decisionBaseUrl`, `decisionModel`, `decisionApiKey`, `decisionThreshold`, `decisionDetectorEnabled`, `decisionInferRunConfigEnabled`, `decisionDebounceMs`, `decisionSuggestionThrottleMs`, `decisionInstructions`, plus the prompt keys below.
+Settings keys: `watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `definitionOfDone`, `reviewMode`, `reviewRoundCap`, `adaptiveReasoning`, `maxReasoningSteps`, `workerTurnBudget`, `workerTimeBudgetMinutes`, `decisionBaseUrl`, `decisionModel`, `decisionApiKey`, `decisionThreshold`, `decisionDetectorEnabled`, `decisionInferRunConfigEnabled`, `decisionDebounceMs`, `decisionSuggestionThrottleMs`, `decisionInstructions`, plus the prompt keys below.
 
 `definitionOfDone` is the shared Definition of Done baseline; an empty value falls back to the built-in default. It is appended automatically to goal planner, goal worker and Kanvas run-card prompts, and read by `/orchestrate` through `bb orchestrate dod`. Goals snapshot it at creation.
 
@@ -179,10 +179,18 @@ spawns with exactly that tuple (`executionInputSources` explicit), so a
 without duplicating the config. Calling such a role with no parent thread
 errors with `inherit_no_thread`.
 
-Recommended bindings shipped by experience: `shape/plan/interface -> planning`
-(medium reasoning), `worker -> worker` (medium), `plan-review -> plan-review`
-(inherit), `review/verify -> review` (inherit, same provider/model/reasoning as
-the orchestrator).
+Recommended bindings shipped by experience: `shape -> shape`, `plan` (including
+lite) -> `plan`, `interface -> interface` and `plan-review -> plan-review` at
+medium reasoning; `worker -> worker` at medium (raise to high for risky code);
+`review -> review`: correctness lens high, standards/UI lenses medium; delta
+rounds use `review-delta` (correctness medium, standards/UI low) when bound, or
+the review binding with its lens defaults; `verify` and `acceptance` default to
+low. A stage binding's `--reasoning` override beats the role level, which beats
+the lens default; `adaptiveReasoning` escalates one rung per verified finding,
+failing command or judged gap (capped by `maxReasoningSteps`) and resets on a
+clean round or task close. Setting `adaptiveReasoning: false` or
+`reviewMode: "full"` is a one-toggle rollback to static levels / legacy
+acceptance.
 
 ## Stage -> role bindings
 

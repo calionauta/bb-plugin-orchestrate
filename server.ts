@@ -32,6 +32,19 @@ import {
   type OrchestrateConfig,
 } from "./lib/config.ts";
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
+import {
+  affectedLenses,
+  buildReviewDigest,
+  escalateReasoning,
+  parseWorktreeSnapshot,
+  planReviewRound,
+  resolveReasoningPlan,
+  worktreeSnapshotCommand,
+  type DigestCommandEvidence,
+  type EscalationRecord,
+  type ReviewLens,
+  type WorktreeSnapshot,
+} from "./lib/review.ts";
 import { decisionErrorCopy, type DecisionError, type DecisionErrorKind } from "./lib/decision-copy.ts";
 import {
   AUTONOMY_OPTIONS,
@@ -64,6 +77,7 @@ import {
   snapshotProtectedFiles as snapshotProtectedFilesHelper,
   tailText,
   type ProtectedFileIo,
+  type VerificationOutcome,
 } from "./lib/verify.ts";
 import {
   buildRunPlanMarkdown,
@@ -145,15 +159,26 @@ export const DEFAULT_STAGES = [
   "interface",
   "worker",
   "review",
+  "review-delta",
   "verify",
+  "acceptance",
 ] as const;
 
 const stageBindingSchema = z.object({
   stage: z.string().trim().min(1).max(48),
   role: z.string().trim().max(48),
+  reasoningLevel: z.string().trim().max(32).optional(),
 });
 export type StageBinding = z.infer<typeof stageBindingSchema>;
-const stageMapSchema = z.record(z.string(), z.string());
+const stageMapValueSchema = z.union([
+  z.string(),
+  z.object({
+    role: z.string().trim().max(48),
+    reasoningLevel: z.string().trim().max(32).optional(),
+  }),
+]);
+const stageMapSchema = z.record(z.string(), stageMapValueSchema);
+type StageMapValue = { role: string; reasoningLevel?: string };
 
 export type WatchedThread = {
   threadId: string;
@@ -232,23 +257,66 @@ const runCriterionSchema = z.object({
 const runCardReviewLensSchema = z.object({
   lens: z.enum(["correctness", "standards", "ui"]),
   findings: z.number().int().min(0).max(1000),
+  blocking: z.number().int().min(0).max(1000).optional(),
   unverified: z.array(z.string().trim().min(1).max(2000)).max(20).default([]),
 });
 const runCardReviewSchema = z.object({
   policy: z.literal("lenses"),
   at: z.number(),
-  verdict: z.enum(["passed", "fixed"]),
+  verdict: z.enum(["passed", "fixed", "failed"]),
   summary: z.string().min(1).max(4000),
   citations: z.array(z.string().min(1).max(4000)).min(1).max(60),
   lenses: z.array(runCardReviewLensSchema).min(1).max(10),
+  treeHash: z.string().max(128).nullable().optional(),
+  round: z.number().int().min(1).max(10).optional(),
+  acceptanceFailed: z.boolean().optional(),
+  via: z.enum(["handoff", "direct"]).optional(),
 });
 const runReviewInputSchema = z.object({
   runId: z.string().trim().min(1).max(128),
   taskKey: z.string().trim().min(1).max(64),
-  verdict: z.enum(["passed", "fixed"]),
+  verdict: z.enum(["passed", "fixed", "failed"]),
   summary: z.string().trim().min(1).max(4000),
   citations: z.array(z.string().trim().min(1).max(4000)).min(1).max(60),
   lenses: z.array(runCardReviewLensSchema).min(1).max(10),
+  treeHash: z.string().trim().max(128).optional(),
+  round: z.number().int().min(1).max(10).optional(),
+  confirm: z.boolean().optional(),
+  acceptanceFailed: z.boolean().optional(),
+});
+const pendingReviewSchema = z.object({
+  treeHash: z.string().max(128),
+  round: z.number().int().min(1).max(10),
+  lenses: z.array(z.enum(["correctness", "standards", "ui"])).min(1).max(3),
+  confirm: z.boolean().default(false),
+  at: z.number(),
+  awaitingSettles: z.number().int().min(0).max(20).default(0),
+  restarts: z.number().int().min(0).max(10).default(0),
+});
+const cardVerificationSchema = z.object({
+  treeHash: z.string().max(128),
+  commands: z.array(z.string()).default([]),
+  at: z.number(),
+  evidence: z.string().nullable().default(null),
+  results: z
+    .array(
+      z.object({
+        command: z.string(),
+        exitCode: z.number(),
+        outputTail: z.string(),
+      }),
+    )
+    .default([]),
+});
+const reasoningEscalationSchema = z.object({
+  stage: z.string(),
+  lens: z.string().optional(),
+  from: z.string(),
+  to: z.string(),
+  trigger: z.string(),
+  round: z.number().optional(),
+  evidenceRef: z.string().optional(),
+  at: z.number().optional(),
 });
 const reviewPolicySchema = z.enum(["lenses", "commands-only"]);
 const runTaskInputSchema = z.object({
@@ -389,6 +457,11 @@ const goalCardStateSchema = z.object({
   criteriaIds: z.array(z.string()).default([]),
   proof: z.enum(["observed", "judged"]).default("observed"),
   review: runCardReviewSchema.nullable().default(null),
+  reviewRounds: z.number().int().min(0).default(0),
+  reviewHistory: z.array(runCardReviewSchema).default([]),
+  pendingReview: pendingReviewSchema.nullable().default(null),
+  verification: cardVerificationSchema.nullable().default(null),
+  reasoningEscalations: z.array(reasoningEscalationSchema).default([]),
 });
 const goalProtectedFileSchema = z.object({
   path: z.string(),
@@ -459,6 +532,17 @@ const goalViewSchema = z.object({
       proof: z.enum(["observed", "judged"]).optional(),
       everStarted: z.boolean().optional(),
       review: runCardReviewSchema.nullable().optional(),
+      reviewRounds: z.number().optional(),
+      pendingReview: z
+        .object({
+          round: z.number(),
+          treeHash: z.string(),
+          lenses: z.array(z.string()),
+          at: z.number(),
+        })
+        .nullable()
+        .optional(),
+      reasoningEscalations: z.array(reasoningEscalationSchema).optional(),
       threadId: z.string().nullable().optional(),
       evidence: z.string().nullable().optional(),
     }),
@@ -520,6 +604,12 @@ const configViewSchema = z.object({
   decisionDebounceMs: z.number().int().min(150).max(5000),
   decisionSuggestionThrottleMs: z.number().int().min(3000).max(120000),
   decisionInstructions: z.string().max(60000),
+  reviewMode: z.enum(["digest", "full"]),
+  reviewRoundCap: z.number().int().min(1).max(4),
+  adaptiveReasoning: z.boolean(),
+  maxReasoningSteps: z.number().int().min(0).max(4),
+  workerTurnBudget: z.number().int().min(10).max(400),
+  workerTimeBudgetMinutes: z.number().int().min(5).max(240),
 });
 
 export const rpcContract = defineRpcContract({
@@ -1914,7 +2004,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- state (loaded from kv at startup, persisted on change) -----------
   let roles: Role[] = [];
-  let stages: Record<string, string> = {};
+  let stages: Record<string, StageMapValue> = {};
   let watched: Record<string, WatchedRecord> = {};
   let orchestrators: Record<string, OrchestratorRecord> = {};
   let queue: Promise<void> = Promise.resolve();
@@ -1998,7 +2088,7 @@ export default async function plugin(bb: BbPluginApi) {
   function dropStageBindingsFor(roleName: string): boolean {
     let changed = false;
     for (const stage of Object.keys(stages)) {
-      if (stages[stage] === roleName) {
+      if (stages[stage]?.role === roleName) {
         delete stages[stage];
         changed = true;
       }
@@ -2011,14 +2101,29 @@ export default async function plugin(bb: BbPluginApi) {
     const extra = Object.keys(stages).filter(
       (stage) => !(DEFAULT_STAGES as readonly string[]).includes(stage),
     );
-    return [...DEFAULT_STAGES, ...extra].map((stage) => ({
-      stage,
-      role: stages[stage] ?? "",
-    }));
+    return [...DEFAULT_STAGES, ...extra].map((stage) => {
+      const binding = stages[stage];
+      const reasoningLevel = binding?.reasoningLevel?.trim() ?? "";
+      return {
+        stage,
+        role: binding?.role ?? "",
+        ...(reasoningLevel === "" ? {} : { reasoningLevel }),
+      };
+    });
+  }
+
+  function stageReasoningOverride(stage: string, fallbackStage?: string): string | undefined {
+    const direct = stages[stage]?.reasoningLevel?.trim() ?? "";
+    if (direct !== "") return direct;
+    if (fallbackStage !== undefined) {
+      const fallback = stages[fallbackStage]?.reasoningLevel?.trim() ?? "";
+      if (fallback !== "") return fallback;
+    }
+    return undefined;
   }
 
   async function saveStageBindings(next: StageBinding[]): Promise<StageBinding[]> {
-    const map: Record<string, string> = {};
+    const map: Record<string, StageMapValue> = {};
     for (const binding of next) {
       if (binding.role === "") continue;
       if (!roles.some((role) => role.name === binding.role)) {
@@ -2030,7 +2135,9 @@ export default async function plugin(bb: BbPluginApi) {
           },
         );
       }
-      map[binding.stage] = binding.role;
+      const reasoningLevel = binding.reasoningLevel?.trim() ?? "";
+      map[binding.stage] =
+        reasoningLevel === "" ? { role: binding.role } : { role: binding.role, reasoningLevel };
     }
     return enqueue(async () => {
       stages = map;
@@ -2043,7 +2150,7 @@ export default async function plugin(bb: BbPluginApi) {
   function roleForSpawn(roleName: string | undefined, stage: string | undefined): Role {
     let effectiveName = roleName;
     if (effectiveName === undefined && stage !== undefined) {
-      const bound = stages[stage];
+      const bound = stages[stage]?.role;
       if (bound === undefined || bound === "") {
         throw new PluginCliError(`No role bound to orchestration stage "${stage}"`, {
           code: "stage_unbound",
@@ -2579,12 +2686,533 @@ export default async function plugin(bb: BbPluginApi) {
       .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))[0];
   }
 
-  function notifyGoalOrigin(goal: GoalRecord, text: string): void {
+  type GoalNotice = { sig: string; at: number; text: string };
+  const recentGoalNotices = new Map<string, GoalNotice>();
+  const reviewHandoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const REVIEW_HANDOFF_TIMEOUT_MS = 90 * 60 * 1000;
+  const REVIEW_DIGEST_MAX_CHARS = 16000;
+
+  function notifyGoalOrigin(
+    goal: GoalRecord,
+    text: string,
+    opts?: { kind?: "action" | "progress" },
+  ): void {
+    if (opts?.kind === "progress") return;
+    if (/plan approved|executing \d+ card/i.test(text)) return;
+    const actionableStatus =
+      goal.status === "awaiting_review" ||
+      goal.status === "blocked" ||
+      goal.status === "complete" ||
+      goal.status === "failed" ||
+      goal.status === "paused";
+    const actionableCard = goal.cards.some((card) => card.status === "blocked" || card.status === "awaiting_review");
+    const actionablePlanning = /requested changes|replan requested/i.test(text);
+    if (!actionableStatus && !actionableCard && !actionablePlanning) return;
     const threadId = originThreadOf(goal) ?? goal.originThreadId;
     if (threadId === null) return;
-    void sendText(threadId, text).catch((error: unknown) => {
+    const compactText =
+      (text.length > 900 ? `${text.slice(0, 900)}…` : text) +
+      `\n— inspect: bb orchestrate goal-status --project ${goal.projectId} --json`;
+    const now = Date.now();
+    const sig = compactText.replace(/\s+/g, " ").trim().slice(0, 2000);
+    const recent = recentGoalNotices.get(goal.id);
+    if (recent !== undefined && recent.sig === sig && now - recent.at < 120_000) return;
+    if (
+      recent !== undefined &&
+      now - recent.at < 15_000 &&
+      /^(Goal|Run) .+ blocked/i.test(text) &&
+      /(blocked:|awaiting_review|needs your review)/i.test(recent.text)
+    ) {
+      return;
+    }
+    recentGoalNotices.set(goal.id, { sig, at: now, text: compactText });
+    void sendText(threadId, compactText).catch((error: unknown) => {
       bb.log.warn(`goal origin notify failed: ${errorText(error)}`);
     });
+  }
+
+  function reviewHandoffTimerKey(runId: string, cardKey: string): string {
+    return `${runId}:${cardKey}`;
+  }
+
+  function clearReviewHandoffTimer(runId: string, cardKey: string): void {
+    const key = reviewHandoffTimerKey(runId, cardKey);
+    const timer = reviewHandoffTimers.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      reviewHandoffTimers.delete(key);
+    }
+  }
+
+  function scheduleReviewHandoffTimeout(
+    runId: string,
+    projectId: string,
+    cardKey: string,
+    pendingAt: number,
+  ): void {
+    const key = reviewHandoffTimerKey(runId, cardKey);
+    clearReviewHandoffTimer(runId, cardKey);
+    const timer = setTimeout(() => {
+      reviewHandoffTimers.delete(key);
+      void (async () => {
+        const reason = `review workflow did not return evidence within ${Math.round(REVIEW_HANDOFF_TIMEOUT_MS / 60_000)} minutes`;
+        const applied = await enqueue(async () => {
+          const current = goals[runId];
+          if (current === undefined || current.projectId !== projectId || current.status !== "running") {
+            return null;
+          }
+          const card = current.cards.find((candidate) => candidate.key === cardKey || candidate.id === cardKey);
+          if (
+            card === undefined ||
+            card.status !== "running" ||
+            (card.pendingReview ?? null) === null ||
+            card.pendingReview?.at !== pendingAt
+          ) {
+            return null;
+          }
+          card.pendingReview = null;
+          card.status = "blocked";
+          card.lastError = reason;
+          const owner = card.threadId ?? null;
+          card.threadId = null;
+          if (current.currentWorkerThreadId === owner || current.currentWorkerThreadId !== null) {
+            current.currentWorkerThreadId = null;
+          }
+          current.updatedAt = Date.now();
+          await persistGoals();
+          return { goal: current, card };
+        });
+        if (applied === null) return;
+        await updateGoalBoard(
+          applied.goal,
+          (board) => {
+            const task = boardTaskObject(board, applied.card.id);
+            if (task === undefined) return;
+            task.state = "todo";
+            delete task.started;
+            const label = applied.goal.origin.kind === "thread" ? "Run" : "Goal";
+            addBoardTaskNote(task, `${label} blocked: ${reason}\\n\\nThe review handoff timed out.`);
+          },
+          applied.card.id,
+        );
+        const label = applied.goal.origin.kind === "thread" ? "Run" : "Goal";
+        notifyGoalOrigin(applied.goal, `${label} ${applied.goal.id}: card ${applied.card.key} blocked: ${reason}`);
+        requestKick(projectId);
+      })().catch((error: unknown) => {
+        bb.log.warn(`review handoff timeout failed: ${errorText(error)}`);
+      });
+    }, REVIEW_HANDOFF_TIMEOUT_MS);
+    timer.unref?.();
+    reviewHandoffTimers.set(key, timer);
+  }
+
+  async function blockCardWithReason(
+    runId: string,
+    projectId: string,
+    cardKey: string,
+    reason: string,
+  ): Promise<void> {
+    const applied = await enqueue(async () => {
+      const current = goals[runId];
+      if (current === undefined || current.projectId !== projectId || current.status !== "running") {
+        return null;
+      }
+      const card = current.cards.find((candidate) => candidate.key === cardKey || candidate.id === cardKey);
+      if (card === undefined || card.status !== "running") return null;
+      clearReviewHandoffTimer(runId, card.key);
+      card.pendingReview = null;
+      card.status = "blocked";
+      card.lastError = reason;
+      card.threadId = null;
+      if (current.currentWorkerThreadId !== null) current.currentWorkerThreadId = null;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return { goal: current, card };
+    });
+    if (applied === null) return;
+    await updateGoalBoard(
+      applied.goal,
+      (board) => {
+        const task = boardTaskObject(board, applied.card.id);
+        if (task === undefined) return;
+        task.state = "todo";
+        delete task.started;
+        const label = applied.goal.origin.kind === "thread" ? "Run" : "Goal";
+        addBoardTaskNote(task, `${label} blocked: ${reason}`);
+      },
+      applied.card.id,
+    );
+    const label = applied.goal.origin.kind === "thread" ? "Run" : "Goal";
+    notifyGoalOrigin(applied.goal, `${label} ${applied.goal.id}: card ${applied.card.key} blocked: ${reason}`);
+    requestKick(projectId);
+  }
+
+  async function inspectWorktreeForGoal(goal: GoalRecord): Promise<WorktreeSnapshot> {
+    try {
+      const location = { ...goal.location, hostId: goal.location.hostId ?? undefined };
+      const result = await runHostCommand(location, worktreeSnapshotCommand(), 45_000, undefined, 131_072);
+      return parseWorktreeSnapshot(result.output);
+    } catch (error) {
+      bb.log.warn(`worktree snapshot unavailable: ${errorText(error)}`);
+      return parseWorktreeSnapshot("");
+    }
+  }
+
+  function digestCommands(
+    results: Array<{ command: string; exitCode: number; output: string }>,
+    criteria: Array<{ id: string; criterion: string; verify: string; command?: string }>,
+  ): DigestCommandEvidence[] {
+    return results.map((result) => {
+      const command = result.command.trim();
+      const criterion = criteria.find((candidate) => (candidate.command ?? "").trim() === command);
+      return {
+        ...(criterion === undefined ? {} : { criterionId: criterion.id }),
+        command: result.command,
+        exitCode: result.exitCode,
+        outputTail: tailText(result.output, 600),
+      };
+    });
+  }
+
+  type StageHarness = {
+    stage: string | null;
+    roleName: string | null;
+    providerId: string;
+    model: string;
+    reasoningLevel: string;
+    explicitReasoning?: string;
+  };
+
+  async function resolveStageHarness(
+    stageCandidates: string[],
+    originThreadId: string | null,
+  ): Promise<StageHarness> {
+    let lastError: unknown = null;
+    for (const stageName of stageCandidates) {
+      const binding = stages[stageName];
+      if (binding?.role === undefined || binding.role === "") continue;
+      const role = roles.find((candidate) => candidate.name === binding.role);
+      if (role === undefined) continue;
+      try {
+        const tuple = await resolveRoleTuple(role, originThreadId);
+        return {
+          stage: stageName,
+          roleName: role.name,
+          ...tuple,
+          explicitReasoning:
+            role.inherit === true ? undefined : role.reasoningLevel.trim() || undefined,
+        };
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lastError !== null) {
+      bb.log.warn(`review stage tuple fallback: ${errorText(lastError)}`);
+    }
+    const fallback = await defaultTuple();
+    return {
+      stage: null,
+      roleName: null,
+      ...fallback,
+      explicitReasoning: undefined,
+    };
+  }
+
+  function shellDoubleQuote(text: string): string {
+    return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\|/g, "\\|").replace(/&/g, "\\&");
+  }
+
+  function reviewArgsPath(goal: GoalRecord, cardKey: string, round: number): string {
+    const clean = `${goal.id}-${cardKey}-r${round}`.replace(/[^A-Za-z0-9_-]/g, "_");
+    return `/tmp/orchestrate-review-${clean}.json`;
+  }
+
+  async function writeReviewArgsFile(goal: GoalRecord, path: string, args: unknown): Promise<void> {
+    const base64 = Buffer.from(JSON.stringify(args), "utf8").toString("base64");
+    const location = { ...goal.location, hostId: goal.location.hostId ?? undefined };
+    const result = await runHostCommand(
+      location,
+      `printf %s '${base64}' | base64 -d > '${path}'`,
+      15_000,
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(`could not write review args file: ${tailText(result.output, 400)}`);
+    }
+  }
+
+  async function prepareReviewHandoff(args: {
+    goal: GoalRecord;
+    card: GoalCardState;
+    threadId: string;
+    task: { id: string; title: string; description: string; ui?: boolean };
+    plan: RunPlan;
+    criteria: Array<{ id: string; criterion: string; verify: string; command?: string }>;
+    snapshot: WorktreeSnapshot;
+    verification: VerificationOutcome;
+    cfg: OrchestrateConfig;
+    roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean };
+    lastReview: GoalCardState["review"];
+    priorRounds: number;
+  }): Promise<{
+    argsPath: string;
+    prompt: string;
+    escalations: EscalationRecord[];
+    models: Record<string, { providerId: string; model: string }>;
+    levels: Record<string, string>;
+  }> {
+    const { goal, card, task, plan, criteria, snapshot, verification, cfg, roundPlan, lastReview } = args;
+    const originThreadId = originThreadOf(goal);
+    const reviewHarness = await resolveStageHarness(
+      roundPlan.round === 1 ? ["review"] : ["review-delta", "review"],
+      originThreadId,
+    );
+    const verifyHarness = await resolveStageHarness(["verify", "review"], originThreadId);
+    const acceptanceHarness = await resolveStageHarness(["acceptance", "verify", "review"], originThreadId);
+    const reviewStageName =
+      roundPlan.round === 1
+        ? "review"
+        : (stages["review-delta"]?.role ?? "") !== ""
+          ? "review-delta"
+          : "review";
+    const reviewOverride = stageReasoningOverride(reviewStageName) ?? null;
+    const verifyOverride = stageReasoningOverride("verify") ?? null;
+    const acceptanceOverride = stageReasoningOverride("acceptance") ?? null;
+    const reasoning = resolveReasoningPlan({
+      round: roundPlan.round,
+      lensKeys: roundPlan.lenses,
+      reviewOverride,
+      roleReasoning: reviewHarness.explicitReasoning ?? null,
+      verifyOverride,
+      verifyRoleReasoning: verifyHarness.stage === "verify" ? (verifyHarness.explicitReasoning ?? null) : null,
+      acceptanceOverride,
+      acceptanceRoleReasoning: acceptanceHarness.stage === "acceptance" ? (acceptanceHarness.explicitReasoning ?? null) : null,
+      adaptive: cfg.adaptiveReasoning !== false,
+      maxSteps: cfg.maxReasoningSteps ?? 2,
+      lastReview:
+        lastReview === null || lastReview === undefined
+          ? null
+          : {
+              verdict: lastReview.verdict,
+              lenses: lastReview.lenses,
+              acceptanceFailed: lastReview.acceptanceFailed === true,
+            },
+      escalations: card.reasoningEscalations ?? [],
+    });
+    const models = {
+      review: { providerId: reviewHarness.providerId, model: reviewHarness.model },
+      verify: { providerId: verifyHarness.providerId, model: verifyHarness.model },
+      acceptance: { providerId: acceptanceHarness.providerId, model: acceptanceHarness.model },
+    };
+    const commands = digestCommands(verification.results, criteria);
+    const digest = buildReviewDigest({
+      snapshot,
+      commands,
+      criteria: criteria.map(({ id, criterion, verify, command }) => ({
+        id,
+        criterion,
+        verify,
+        command: command?.trim() ?? undefined,
+      })),
+      maxChars: REVIEW_DIGEST_MAX_CHARS,
+    });
+    const workflowArgs = {
+      task: task.description,
+      criteria: criteria.map(({ id, criterion, verify, command }) => ({
+        id,
+        criterion,
+        verify,
+        ...(command === undefined || command.trim() === "" ? {} : { command: command.trim() }),
+      })),
+      ui: task.ui === true,
+      interface: plan.interface ?? null,
+      lenses: roundPlan.lenses,
+      definitionOfDone: goal.definitionOfDone,
+      round: roundPlan.round,
+      evidence: {
+        mode: "digest",
+        treeHash: snapshot.treeHash,
+        digest,
+        commands,
+      },
+      models,
+      reasoningLevels: reasoning.levels,
+      prompts: {
+        reviewCorrectness: cfg.reviewCorrectnessPrompt,
+        reviewStandards: cfg.reviewStandardsPrompt,
+        reviewUi: cfg.reviewUiPrompt,
+        reviewVerify: cfg.reviewVerifyPrompt,
+        reviewAcceptance: cfg.reviewAcceptancePrompt,
+      },
+    };
+    const argsPath = reviewArgsPath(goal, card.key, roundPlan.round);
+    await writeReviewArgsFile(goal, argsPath, workflowArgs);
+    const escalations: EscalationRecord[] = reasoning.escalations.map((entry) => ({
+      ...entry,
+      round: roundPlan.round,
+      evidenceRef: `round:${roundPlan.round - 1}/${snapshot.treeHash.slice(0, 16)}`,
+      at: Date.now(),
+    }));
+    const roundCap = Math.max(1, Math.min(4, Math.floor(cfg.reviewRoundCap ?? 2)));
+    const baseReasoning = reasoning.levels[roundPlan.lenses[0] ?? "correctness"] ?? reviewHarness.reasoningLevel;
+    const commandLine = `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty)'); SKILL_DIR=$(dirname "$f"); src=$(mktemp); sed -e "s|__PROVIDER__|${shellDoubleQuote(reviewHarness.providerId)}|g" -e "s|__MODEL__|${shellDoubleQuote(reviewHarness.model)}|g" -e "s|__REASONING__|${shellDoubleQuote(baseReasoning)}|g" "$SKILL_DIR/references/review-workflow.js" > "$src"; bb workflows validate --script "$(cat "$src")" && bb workflows run --script "$(cat "$src")" --args "$(cat "${argsPath}")" --json`;
+    const lensLine = roundPlan.lenses.join(", ");
+    const confirmNote = roundPlan.confirm
+      ? ` This is the single confirmation round for blocking findings (pass confirm: true).`
+      : "";
+    const prompt = [
+      `## Review round ${roundPlan.round}/${roundCap} — runner-owned digest (${lensLine})`,
+      `Tree: \`${snapshot.treeHash}\`.${confirmNote} The runner verified this tree and wrote bounded review args to \`${argsPath}\` (changed-file diff + runner command exit codes). Do not scan unrelated files, do not run git status/diff, and do NOT rerun the runner verification commands in the digest.`,
+      "Run this exact command, then END YOUR TURN while the workflow runs:",
+      "```bash",
+      commandLine,
+      "```",
+      `When BB wakes you with the workflow result: if findings are empty and allMet is true and acceptanceFailed is false, call \`orchestrate_run_review\` with runId \`${goal.id}\`, taskKey \`${card.key}\`, treeHash \`${snapshot.treeHash}\`, round ${roundPlan.round}, verdict \`passed\`, summary, non-empty citations (file:line or command evidence), lenses [${roundPlan.lenses.map((lens) => `{lens:"${lens}", findings:0, blocking:0, unverified:[]}`).join(", ")}].`,
+      `If findings exist: fix them in scope, then call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`fixed\`, findings counts and \`blocking\` counts (only findings verified as blocking/critical), citations, summary, and acceptanceFailed from the workflow; then end your turn. The runner will verify your fix and start the next delta review.`,
+      `If there are no findings but a runner command criterion failed (commandFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed false, summary/citations naming the failed command.`,
+      `If there are no findings but a judged criterion / DoD failed (acceptanceFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed true, summary/citations explaining the failed acceptance item.`,
+      "Never start another review round yourself; wait for the runner's next digest. If the review cannot run, report that and end.",
+    ].join("\n");
+    return { argsPath, prompt, escalations, models, levels: reasoning.levels };
+  }
+
+  async function dispatchGoalReviewHandoff(args: {
+    projectId: string;
+    runId: string;
+    cardKey: string;
+    threadId: string;
+    roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean };
+    snapshot: WorktreeSnapshot;
+    verification: VerificationOutcome;
+    priorRounds: number;
+  }): Promise<void> {
+    const active = activeGoal(args.projectId);
+    if (active === undefined || active.id !== args.runId) return;
+    const card = active.cards.find((item) => item.key === args.cardKey);
+    const plan = active.plan;
+    if (card === undefined || card.status !== "running" || plan === null) return;
+    const task = plan.tasks.find((item) => item.id === card.key);
+    if (task === undefined) return;
+    const cfg = await getConfig();
+    const lastReview =
+      card.review ?? ((card.reviewHistory ?? []).length > 0 ? (card.reviewHistory ?? [])[(card.reviewHistory ?? []).length - 1] : null);
+    let prepared: Awaited<ReturnType<typeof prepareReviewHandoff>>;
+    try {
+      prepared = await prepareReviewHandoff({
+        goal: active,
+        card,
+        threadId: args.threadId,
+        task,
+        plan,
+        criteria: criteriaForTask(plan, task.id).map(({ id, criterion, verify, command }) => ({
+          id,
+          criterion,
+          verify,
+          ...(command === undefined || command.trim() === "" ? {} : { command: command.trim() }),
+        })),
+        snapshot: args.snapshot,
+        verification: args.verification,
+        cfg,
+        roundPlan: args.roundPlan,
+        lastReview,
+        priorRounds: args.priorRounds,
+      });
+    } catch (error) {
+      await blockCardWithReason(
+        args.runId,
+        args.projectId,
+        args.cardKey,
+        `Could not prepare the review handoff: ${errorText(error)}`,
+      );
+      return;
+    }
+    const stored = await enqueue(async () => {
+      const current = activeGoal(args.projectId);
+      if (
+        current === undefined ||
+        current.id !== args.runId ||
+        current.status !== "running" ||
+        current.currentWorkerThreadId !== args.threadId
+      ) {
+        return null;
+      }
+      const currentCard = current.cards.find((item) => item.key === args.cardKey);
+      if (
+        currentCard === undefined ||
+        currentCard.status !== "running" ||
+        currentCard.threadId !== args.threadId
+      ) {
+        return null;
+      }
+      const previousPending = currentCard.pendingReview ?? null;
+      const restarts =
+        previousPending !== null && previousPending.treeHash !== args.snapshot.treeHash
+          ? previousPending.restarts + 1
+          : (previousPending?.restarts ?? 0);
+      if (restarts > 2) {
+        return { tooManyRestarts: true as const };
+      }
+      if ((currentCard.review ?? null) !== null && currentCard.review?.via === "handoff") {
+        currentCard.review = null;
+      }
+      const pendingAt = Date.now();
+      currentCard.pendingReview = {
+        treeHash: args.snapshot.treeHash,
+        round: args.roundPlan.round,
+        lenses: args.roundPlan.lenses,
+        confirm: args.roundPlan.confirm,
+        at: pendingAt,
+        awaitingSettles: 0,
+        restarts,
+      };
+      if (prepared.escalations.length > 0) {
+        currentCard.reasoningEscalations = [
+          ...(currentCard.reasoningEscalations ?? []),
+          ...prepared.escalations,
+        ].slice(-40);
+      }
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return { pendingAt };
+    });
+    if (stored === null) return;
+    if ("tooManyRestarts" in stored) {
+      await blockCardWithReason(
+        args.runId,
+        args.projectId,
+        args.cardKey,
+        "Review handoff restarted too many times without a review result.",
+      );
+      return;
+    }
+    try {
+      await sendText(args.threadId, prepared.prompt);
+    } catch (error) {
+      await blockCardWithReason(
+        args.runId,
+        args.projectId,
+        args.cardKey,
+        `Could not send the review handoff to the worker: ${errorText(error)}`,
+      );
+      return;
+    }
+    const stillOwned = await enqueue(async () => {
+      const current = activeGoal(args.projectId);
+      const currentCard = current?.cards.find((item) => item.key === args.cardKey);
+      return (
+        current !== undefined &&
+        current.id === args.runId &&
+        current.status === "running" &&
+        current.currentWorkerThreadId === args.threadId &&
+        currentCard !== undefined &&
+        currentCard.status === "running" &&
+        currentCard.threadId === args.threadId &&
+        (currentCard.pendingReview ?? null) !== null &&
+        currentCard.pendingReview?.at === stored.pendingAt
+      );
+    });
+    if (stillOwned) {
+      scheduleReviewHandoffTimeout(args.runId, args.projectId, args.cardKey, stored.pendingAt);
+    }
   }
 
   function boardTaskObject(board: Record<string, unknown>, id: string): Record<string, unknown> | undefined {
@@ -2734,7 +3362,7 @@ export default async function plugin(bb: BbPluginApi) {
     const lenses = ui ? ["correctness", "standards", "ui"] : ["correctness", "standards"];
     return [
       "## Review lens obligation (required before you finish)",
-      "This Run has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through `orchestrate_run_review`.",
+      "This Run has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through 'orchestrate_run_review'.",
       "1. Resolve the orchestrate plugin skill directory: `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name==\"orchestrate\" and .scope==\"plugin\") | .filePath) // empty)'); SKILL_DIR=$(dirname \"$f\")`. Copy `$SKILL_DIR/references/review-workflow.js` to a temp script, substituting `__PROVIDER__`, `__MODEL__`, `__REASONING__`, `__SKILL_DIR__`.",
       tupleLine,
       `2. Build args JSON with: task=${JSON.stringify(task.description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=\`bb orchestrate prompts --json\`. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
@@ -2777,10 +3405,23 @@ export default async function plugin(bb: BbPluginApi) {
       ),
       prepared.definitionOfDone,
     );
+    const budgetLines = [
+      "## Execution budget (runner policy)",
+      `- Aim to finish within ${cfg.workerTimeBudgetMinutes} minutes or ${cfg.workerTurnBudget} assistant turns, whichever comes first. Work only in this task's declared files and stop when the acceptance checks pass.`,
+      "- If the same command/check fails twice with the same error, stop and report the blocker and the observed output; do not loop.",
+      "- Run expensive build/test/render checks at most once after your last code change; reuse the runner's verification evidence and the last review digest. Do not re-render screenshots when UI files did not change; write long outputs under `$BB_THREAD_STORAGE` and cite the path instead of pasting them.",
+      "- At most one budget extension, and only when a check shows real progress; otherwise stop and report `blocked` with the partial evidence and next step.",
+      "- Do not run review or acceptance workflows unless the runner's handoff message asks you to; implementation output is verified by the runner.",
+    ];
     if (prepared.reviewPolicy === "lenses") {
-      const reviewBrief = await reviewObligationBrief(prepared);
-      if (reviewBrief !== "") prompt = `${prompt}\n\n${reviewBrief}`;
+      if (cfg.reviewMode === "full") {
+        const reviewBrief = await reviewObligationBrief(prepared);
+        if (reviewBrief !== "") prompt = `${prompt}\n\n${reviewBrief}`;
+      } else {
+        prompt = `${prompt}\n\n## Review handoff (runner-owned digest)\nThis Run has reviewPolicy=lenses. The runner verify pass runs after you end this turn, snapshots your worktree, and sends you a bounded review digest plus the exact workflow command and 'orchestrate_run_review' instructions. Do not start the review yourself before that message: just implement, run your local checks, and end your turn. Fresh lens reviews still remain mandatory; after the digest message, run exactly that review round and record its evidence through 'orchestrate_run_review'. If the runner sends a delta round after your fixes, only the affected lenses are re-reviewed.`;
+      }
     }
+    prompt = `${prompt}\n\n${budgetLines.join("\n")}`;
     return prompt;
   }
 
@@ -2791,7 +3432,7 @@ export default async function plugin(bb: BbPluginApi) {
     failure: string;
   }): Promise<string> {
     const cfg = await getConfig();
-    return renderPromptTemplate(
+    const rendered = renderPromptTemplate(
       cfg.goalRetryPrompt === "" ? DEFAULT_GOAL_RETRY_PROMPT : cfg.goalRetryPrompt,
       {
         cardId: args.cardId,
@@ -2802,6 +3443,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       GOAL_RETRY_PLACEHOLDERS,
     );
+    return `${rendered}\n\nBudget: ${cfg.workerTimeBudgetMinutes} minutes / ${cfg.workerTurnBudget} turns; if the same check fails twice with the same output, stop and report the blocker instead of looping.`;
   }
 
   async function kanvasCardPrompt(args: {
@@ -2918,6 +3560,7 @@ export default async function plugin(bb: BbPluginApi) {
     command: string,
     timeoutMs: number,
     signal?: AbortSignal,
+    tailBytes = 16384,
   ): Promise<{ exitCode: number; output: string }> {
     const cancelled = (): Error => new Error("Verification cancelled: the card is no longer running in this worker thread.");
     if (signal?.aborted) throw cancelled();
@@ -2977,7 +3620,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (signal?.aborted) throw cancelled();
       const output = await bb.sdk.terminals.output({
         terminalId: session.id,
-        tailBytes: 16384,
+        tailBytes,
       });
       const text = output.chunks
         .map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8"))
@@ -3219,6 +3862,15 @@ export default async function plugin(bb: BbPluginApi) {
       return;
     }
 
+    const cfg = await getConfig();
+    const reviewDigestMode = cfg.reviewMode !== "full";
+    const handoffEnabled =
+      reviewDigestMode &&
+      (goal.reviewPolicy ?? (goal.origin.kind === "thread" ? "lenses" : "commands-only")) === "lenses" &&
+      goal.origin.kind === "thread";
+    const verificationCommands = regressionCommands(goal, cardKey);
+    let snapshot: WorktreeSnapshot | null = handoffEnabled ? await inspectWorktreeForGoal(goal) : null;
+
     const verificationStillOwned = async (): Promise<boolean> =>
       enqueue(async () => {
         const current = activeGoal(projectId);
@@ -3234,55 +3886,100 @@ export default async function plugin(bb: BbPluginApi) {
         return currentCard !== undefined && currentCard.status === "running" && currentCard.threadId === threadId;
       });
     if (!(await verificationStillOwned())) return;
-    const verificationController = new AbortController();
-    let verificationCancelled = false;
-    let resolveVerificationDone!: () => void;
-    const verificationDone = new Promise<void>((resolve) => {
-      resolveVerificationDone = resolve;
-    });
-    const verificationEntry = {
-      cancel: () => {
-        verificationCancelled = true;
-        verificationController.abort();
-      },
-      done: verificationDone,
-    };
-    activeVerifications.set(goalId, verificationEntry);
-    let verification: Awaited<ReturnType<typeof runVerification>>;
-    try {
-      verification = await runVerification({
-        commands: regressionCommands(goal, cardKey),
-        guard: async () => {
-          if (
-            verificationController.signal.aborted ||
-            !(await verificationStillOwned()) ||
-            verificationController.signal.aborted
-          ) {
-            verificationCancelled = true;
-            verificationController.abort();
-            return "Verification cancelled: the card is no longer running in this worker thread.";
-          }
-          return guardProtectedFiles(location, goal.protectedFiles);
-        },
-        runCommand: async (command) => {
-          if (
-            verificationController.signal.aborted ||
-            !(await verificationStillOwned()) ||
-            verificationController.signal.aborted
-          ) {
-            verificationCancelled = true;
-            verificationController.abort();
-            throw new Error("Verification cancelled: the card is no longer running in this worker thread.");
-          }
-          return runHostCommand(location, command, GOAL_COMMAND_TIMEOUT_MS, verificationController.signal);
-        },
-        header: goal.origin.kind === "thread" ? "Verification passed" : "Goal verification passed",
+
+    let verification: VerificationOutcome | null = null;
+    if (handoffEnabled && snapshot !== null) {
+      const snapshotHash = snapshot.treeHash;
+      const cached = await enqueue(async (): Promise<VerificationOutcome | null> => {
+        const current = activeGoal(projectId);
+        if (
+          current === undefined ||
+          current.id !== goalId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== threadId
+        ) {
+          return null;
+        }
+        const currentCard = current.cards.find((item) => item.key === cardKey);
+        if (currentCard === undefined || currentCard.status !== "running") return null;
+        const cachedVerification = currentCard.verification ?? null;
+        if (
+          cachedVerification === null ||
+          cachedVerification.evidence === null ||
+          cachedVerification.treeHash !== snapshotHash ||
+          cachedVerification.commands.length !== verificationCommands.length ||
+          !cachedVerification.commands.every((command, index) => command === verificationCommands[index])
+        ) {
+          return null;
+        }
+        return {
+          ok: true,
+          evidence: cachedVerification.evidence,
+          failure: null,
+          results: cachedVerification.results.map((row) => ({
+            command: row.command,
+            exitCode: row.exitCode,
+            output: row.outputTail,
+          })),
+        };
       });
-    } finally {
-      if (activeVerifications.get(goalId) === verificationEntry) activeVerifications.delete(goalId);
-      resolveVerificationDone();
+      if (cached !== null) verification = cached;
     }
-    if (verificationCancelled || verificationController.signal.aborted) return;
+    if (verification === null) {
+      const verificationController = new AbortController();
+      let verificationCancelled = false;
+      let resolveVerificationDone!: () => void;
+      const verificationDone = new Promise<void>((resolve) => {
+        resolveVerificationDone = resolve;
+      });
+      const verificationEntry = {
+        cancel: () => {
+          verificationCancelled = true;
+          verificationController.abort();
+        },
+        done: verificationDone,
+      };
+      activeVerifications.set(goalId, verificationEntry);
+      let freshVerification: Awaited<ReturnType<typeof runVerification>> | null = null;
+      try {
+        freshVerification = await runVerification({
+          commands: verificationCommands,
+          guard: async () => {
+            if (
+              verificationController.signal.aborted ||
+              !(await verificationStillOwned()) ||
+              verificationController.signal.aborted
+            ) {
+              verificationCancelled = true;
+              verificationController.abort();
+              return "Verification cancelled: the card is no longer running in this worker thread.";
+            }
+            return guardProtectedFiles(location, goal.protectedFiles);
+          },
+          runCommand: async (command) => {
+            if (
+              verificationController.signal.aborted ||
+              !(await verificationStillOwned()) ||
+              verificationController.signal.aborted
+            ) {
+              verificationCancelled = true;
+              verificationController.abort();
+              throw new Error("Verification cancelled: the card is no longer running in this worker thread.");
+            }
+            return runHostCommand(location, command, GOAL_COMMAND_TIMEOUT_MS, verificationController.signal);
+          },
+          header: goal.origin.kind === "thread" ? "Verification passed" : "Goal verification passed",
+        });
+      } finally {
+        if (activeVerifications.get(goalId) === verificationEntry) activeVerifications.delete(goalId);
+        resolveVerificationDone();
+      }
+      if (verificationCancelled || verificationController.signal.aborted || freshVerification === null) return;
+      verification = freshVerification;
+      if (handoffEnabled) {
+        snapshot = await inspectWorktreeForGoal(goal);
+      }
+    }
     const failure = verification.failure;
 
     const applied = await enqueue(async () => {
@@ -3300,13 +3997,144 @@ export default async function plugin(bb: BbPluginApi) {
         return { kind: "discard" as const };
       }
       let effectiveFailure = failure;
+      let roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean } | null = null;
+      const taskDef = current.plan?.tasks.find((item) => item.id === currentCard.key);
+      const taskUi = taskDef?.ui === true;
+      const taskFiles =
+        taskDef !== undefined && taskDef.files.length > 0
+          ? taskDef.files
+          : (current.plan?.tasks.find((item) => item.id === currentCard.key)?.files ?? []);
+      if (handoffEnabled && verification.ok && snapshot !== null) {
+        currentCard.verification = {
+          treeHash: snapshot.treeHash,
+          commands: verificationCommands,
+          at: Date.now(),
+          evidence: verification.evidence ?? "",
+          results: verification.results.map((result) => ({
+            command: result.command,
+            exitCode: result.exitCode,
+            outputTail: tailText(result.output, 600),
+          })),
+        };
+      }
+      const history = currentCard.reviewHistory ?? [];
+      const latestHistoryReview = history.length > 0 ? history[history.length - 1] : null;
+      const lastReview = currentCard.review ?? latestHistoryReview;
+      const filesForLocalization =
+        snapshot !== null && snapshot.files.length > 0 ? snapshot.files : taskFiles;
+      const startReviewHandoff = (): { kind: "review"; roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean }; priorRounds: number } => {
+        const planned = planReviewRound({
+          roundCap: cfg.reviewRoundCap ?? 2,
+          taskUi,
+          files: filesForLocalization,
+          priorRounds: currentCard.reviewRounds ?? 0,
+          lastReview:
+            lastReview === null
+              ? null
+              : {
+                  verdict: lastReview.verdict,
+                  lenses: lastReview.lenses,
+                  acceptanceFailed: lastReview.acceptanceFailed === true,
+                },
+        });
+        if (!planned.ok) {
+          throw new PluginCliError(planned.reason, { code: "review_round_cap" });
+        }
+        return { kind: "review", roundPlan: planned, priorRounds: currentCard.reviewRounds ?? 0 };
+      };
       if (
         effectiveFailure === null &&
         current.reviewPolicy === "lenses" &&
-        current.origin.kind === "thread" &&
-        currentCard.review === null
+        current.origin.kind === "thread"
       ) {
-        effectiveFailure = `Review evidence missing for task ${currentCard.key}: run the review workflow and call orchestrate_run_review before finishing.`;
+        if (!reviewDigestMode || snapshot === null) {
+          if (currentCard.review === null) {
+            effectiveFailure = `Review evidence missing for task ${currentCard.key}: run the review workflow and call orchestrate_run_review before finishing.`;
+          }
+        } else {
+          const pending = currentCard.pendingReview ?? null;
+          let needsHandoff = false;
+          if (pending !== null) {
+            const recordedForPending =
+              (currentCard.review ?? null) !== null &&
+              currentCard.review?.via === "handoff" &&
+              currentCard.review?.treeHash === pending.treeHash;
+            if (recordedForPending) {
+              currentCard.pendingReview = null;
+              clearReviewHandoffTimer(goalId, cardKey);
+            } else if (pending.treeHash !== snapshot.treeHash) {
+              if (pending.restarts > 2) {
+                effectiveFailure = "Review handoff restarted too many times without a review result.";
+                currentCard.pendingReview = null;
+                clearReviewHandoffTimer(goalId, cardKey);
+              }
+              // else: stale pending tree; fall through to plan a fresh handoff below
+            } else if (pending.awaitingSettles === 0) {
+              pending.awaitingSettles = 1;
+              current.updatedAt = Date.now();
+              await persistGoals();
+              scheduleReviewHandoffTimeout(goalId, projectId, cardKey, pending.at);
+              return { kind: "waiting" as const };
+            } else {
+              effectiveFailure = `Review evidence missing for task ${currentCard.key}: run the review workflow and call orchestrate_run_review before finishing.`;
+              currentCard.pendingReview = null;
+              clearReviewHandoffTimer(goalId, cardKey);
+            }
+          }
+          if (effectiveFailure === null) {
+            const recorded = currentCard.review ?? null;
+            if (recorded !== null && recorded.via !== "handoff") {
+              if (recorded.verdict === "failed") {
+                effectiveFailure = `Review/acceptance failed for task ${currentCard.key} (round ${recorded.round ?? 1}): ${recorded.summary.slice(0, 1200)}`;
+                currentCard.review = null;
+              }
+            } else if (recorded !== null && recorded.via === "handoff") {
+              const matchesTree =
+                recorded.treeHash === null ||
+                recorded.treeHash === undefined ||
+                recorded.treeHash === snapshot.treeHash;
+              if (recorded.verdict === "passed" && matchesTree) {
+                // accepted review evidence for the current tree; proceed to completion checks
+              } else if (recorded.verdict === "failed") {
+                effectiveFailure = `Review/acceptance failed for task ${currentCard.key} (round ${recorded.round ?? 1}): ${recorded.summary.slice(0, 1200)}`;
+                currentCard.review = null;
+              } else {
+                // fixed findings, or passed evidence from an older tree -> delta/confirm round
+                needsHandoff = true;
+              }
+            } else {
+              needsHandoff = true;
+            }
+            if (needsHandoff) {
+              try {
+                roundPlan = startReviewHandoff().roundPlan;
+              } catch (error) {
+                const reason = errorText(error);
+                currentCard.pendingReview = null;
+                currentCard.review = null;
+                clearReviewHandoffTimer(goalId, cardKey);
+                currentCard.status = "blocked";
+                currentCard.threadId = null;
+                current.currentWorkerThreadId = null;
+                currentCard.lastError = reason;
+                current.updatedAt = Date.now();
+                await updateGoalBoard(current, (board) => {
+                  const task = boardTaskObject(board, currentCard.id);
+                  if (task === undefined) return;
+                  task.state = "todo";
+                  delete task.started;
+                  addBoardTaskNote(task, `Review round cap reached: ${reason}`);
+                }, currentCard.id);
+                await persistGoals();
+                notifyGoalOrigin(current, `${current.origin.kind === "thread" ? "Run" : "Goal"} ${current.id}: card ${currentCard.key} blocked: ${reason}`);
+                return { kind: "blocked" as const };
+              }
+            }
+          }
+        }
+      }
+      if (roundPlan !== null) {
+        return { kind: "review" as const, roundPlan, priorRounds: currentCard.reviewRounds ?? 0 };
       }
       if (effectiveFailure === null) {
         const evidence = verification.evidence ?? "";
@@ -3383,6 +4211,8 @@ export default async function plugin(bb: BbPluginApi) {
       currentCard.attempts += 1;
       currentCard.lastError = effectiveFailure;
       currentCard.review = null;
+      currentCard.pendingReview = null;
+      clearReviewHandoffTimer(goalId, cardKey);
       current.updatedAt = Date.now();
       if (currentCard.attempts >= GOAL_MAX_FAILS) {
         currentCard.status = "blocked";
@@ -3410,11 +4240,25 @@ export default async function plugin(bb: BbPluginApi) {
       };
     });
 
+    if (applied.kind === "review") {
+      if (!handoffEnabled || snapshot === null) return;
+      await dispatchGoalReviewHandoff({
+        projectId,
+        runId: goalId,
+        cardKey,
+        threadId,
+        roundPlan: applied.roundPlan,
+        snapshot,
+        verification,
+        priorRounds: applied.priorRounds,
+      });
+      return;
+    }
     if (applied.kind === "green" || applied.kind === "blocked") {
       requestKick(projectId);
       return;
     }
-    if (applied.kind === "discard" || applied.kind === "awaiting_review") return;
+    if (applied.kind === "discard" || applied.kind === "awaiting_review" || applied.kind === "waiting") return;
 
     const retryPrompt = await goalRetryPrompt({
       cardId: cardKey,
@@ -4062,7 +4906,7 @@ export default async function plugin(bb: BbPluginApi) {
     });
     requestKick(approved.projectId);
     if (approved.origin.kind === "thread") {
-      notifyGoalOrigin(approved, planApprovedMessage(approved, approved.cards.length));
+      notifyGoalOrigin(approved, planApprovedMessage(approved, approved.cards.length), { kind: "progress" });
     }
     return requireGoal(approved.projectId);
   }
@@ -4234,7 +5078,7 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.warn(`goal stop failed: ${errorText(error)}`);
       });
     }
-    if (newlyStopped) notifyGoalOrigin(stopped, goalSummary(stopped));
+    if (newlyStopped) notifyGoalOrigin(stopped, goalSummary(stopped), { kind: "progress" });
     return stopped;
   }
 
@@ -4592,6 +5436,7 @@ export default async function plugin(bb: BbPluginApi) {
         code: "thread_required",
       });
     }
+    const cfg = await getConfig();
     return enqueue(async () => {
       const current = requireRunById(input.runId);
       if (current.origin.kind !== "thread" || current.reviewPolicy !== "lenses") {
@@ -4628,14 +5473,106 @@ export default async function plugin(bb: BbPluginApi) {
             code: "review_lens_duplicate",
           });
         }
+        if ((entry.blocking ?? 0) > entry.findings) {
+          throw new PluginCliError(
+            `Review lens ${entry.lens} reports ${entry.blocking ?? 0} blocking finding(s) but only ${entry.findings} total finding(s).`,
+            { code: "review_blocking_exceeds_findings" },
+          );
+        }
         seen.add(entry.lens);
       }
-      const required = ["correctness", "standards", ...(task.ui ? ["ui"] : [])];
-      const missing = required.filter((lens) => !seen.has(lens));
-      if (missing.length > 0) {
-        throw new PluginCliError(`Review evidence is missing required lens(es): ${missing.join(", ")}.`, {
-          code: "review_lenses_missing",
-        });
+      const pending = card.pendingReview ?? null;
+      if (pending === null && cfg.reviewMode !== "full") {
+        throw new PluginCliError(
+          "Review evidence must come from the runner's review handoff in digest mode.",
+          { code: "review_handoff_required" },
+        );
+      }
+      const priorHistory = card.reviewHistory ?? [];
+      const historyLast = priorHistory.length > 0 ? priorHistory[priorHistory.length - 1] : null;
+      const lastReviewBefore = card.review ?? historyLast;
+      const roundCap = Math.max(1, Math.min(4, Math.floor(cfg.reviewRoundCap ?? 2)));
+      let round = input.round ?? pending?.round ?? (card.reviewRounds ?? 0) + 1;
+      let treeHash: string | null = input.treeHash?.trim() || pending?.treeHash || null;
+      if (pending !== null) {
+        if (input.treeHash !== undefined && input.treeHash.trim() !== pending.treeHash) {
+          throw new PluginCliError(
+            `Review evidence treeHash ${input.treeHash.trim()} does not match the runner handoff tree ${pending.treeHash}.`,
+            { code: "review_tree_mismatch" },
+          );
+        }
+        if (input.round !== undefined && input.round !== pending.round) {
+          throw new PluginCliError(
+            `Review evidence round ${input.round} does not match the runner handoff round ${pending.round}.`,
+            { code: "review_round_mismatch" },
+          );
+        }
+        if (pending.confirm && input.confirm !== true) {
+          throw new PluginCliError(
+            `Round ${pending.round} is the confirmation round for blocking findings; pass confirm: true.`,
+            { code: "review_confirm_required" },
+          );
+        }
+        round = pending.round;
+        treeHash = pending.treeHash;
+        const expected = new Set<string>(pending.lenses);
+        const missing = pending.lenses.filter((lens) => !seen.has(lens));
+        const extra = [...seen].filter((lens) => !expected.has(lens));
+        if (missing.length > 0) {
+          throw new PluginCliError(`Review evidence is missing handoff lens(es): ${missing.join(", ")}.`, {
+            code: "review_lenses_missing",
+          });
+        }
+        if (extra.length > 0) {
+          throw new PluginCliError(
+            `Review evidence reports lens(es) not allowed for this localized round: ${extra.join(", ")}.`,
+            { code: "review_lenses_unexpected" },
+          );
+        }
+      } else {
+        if (round > roundCap) {
+          const hasBlocking =
+            lastReviewBefore !== null &&
+            lastReviewBefore.verdict === "fixed" &&
+            lastReviewBefore.lenses.some((entry) => (entry.blocking ?? 0) > 0);
+          if (!(round === roundCap + 1 && input.confirm === true && hasBlocking)) {
+            throw new PluginCliError(
+              `Review round cap reached (${roundCap} round(s) configured; requested round ${round}).`,
+              { code: "review_round_cap" },
+            );
+          }
+        }
+        if (round === 1) {
+          const required = ["correctness", "standards", ...(task.ui ? ["ui"] : [])];
+          const missing = required.filter((lens) => !seen.has(lens));
+          if (missing.length > 0) {
+            throw new PluginCliError(`Review evidence is missing required lens(es): ${missing.join(", ")}.`, {
+              code: "review_lenses_missing",
+            });
+          }
+        } else {
+          const priorLenses = (lastReviewBefore?.lenses ?? [])
+            .filter((entry) => entry.findings > 0)
+            .map((entry) => entry.lens);
+          const allowed =
+            priorLenses.length > 0
+              ? priorLenses
+              : ["correctness", "standards", ...(task.ui ? ["ui"] : [])];
+          const allowedSet = new Set<string>(allowed);
+          const missing = allowed.filter((lens) => !seen.has(lens));
+          const extra = [...seen].filter((lens) => !allowedSet.has(lens));
+          if (missing.length > 0) {
+            throw new PluginCliError(`Review evidence is missing delta lens(es): ${missing.join(", ")}.`, {
+              code: "review_lenses_missing",
+            });
+          }
+          if (extra.length > 0) {
+            throw new PluginCliError(
+              `Review evidence reports lens(es) not allowed for this delta round: ${extra.join(", ")}.`,
+              { code: "review_lenses_unexpected" },
+            );
+          }
+        }
       }
       const findings = input.lenses.reduce((total, entry) => total + entry.findings, 0);
       if (input.verdict === "passed" && findings > 0) {
@@ -4657,17 +5594,26 @@ export default async function plugin(bb: BbPluginApi) {
         lenses: input.lenses.map((entry) => ({
           lens: entry.lens,
           findings: entry.findings,
+          ...(entry.blocking === undefined ? {} : { blocking: entry.blocking }),
           unverified: entry.unverified.map((item) => item.trim()).filter((item) => item !== ""),
         })),
+        ...(treeHash === null ? {} : { treeHash }),
+        round,
+        ...(input.acceptanceFailed === undefined ? {} : { acceptanceFailed: input.acceptanceFailed }),
+        via: pending === null ? ("direct" as const) : ("handoff" as const),
       };
       card.review = review;
+      card.reviewHistory = [...(card.reviewHistory ?? []), review].slice(-4);
+      card.reviewRounds = Math.max(card.reviewRounds ?? 0, round);
+      card.pendingReview = null;
+      clearReviewHandoffTimer(current.id, card.key);
       current.updatedAt = Date.now();
       await updateGoalBoard(current, (board) => {
         const taskRecord = boardTaskObject(board, card.id);
         if (taskRecord === undefined) return;
         addBoardTaskNote(
           taskRecord,
-          `Review lenses (${review.verdict}): ${review.summary.slice(0, 1000)}\nCitations: ${review.citations.join(" | ")}`,
+          `Review lenses round ${round} (${review.verdict}${treeHash === null ? "" : `, tree ${treeHash.slice(0, 16)}`}): ${review.summary.slice(0, 1000)}\nCitations: ${review.citations.join(" | ")}`,
         );
       }, card.id);
       await persistGoals();
@@ -4918,6 +5864,10 @@ export default async function plugin(bb: BbPluginApi) {
       } else {
         throw error;
       }
+    }
+    if (args.stage !== undefined) {
+      const stageOverride = stageReasoningOverride(args.stage);
+      if (stageOverride !== undefined) tuple = { ...tuple, reasoningLevel: stageOverride };
     }
     const { providerId, model, reasoningLevel } = tuple;
     const thread = await bb.sdk.threads.spawn({
@@ -5241,7 +6191,9 @@ export default async function plugin(bb: BbPluginApi) {
     parameters: z.object({ stage: z.string().min(1) }),
     async execute({ stage }, context) {
       const role = roleForSpawn(undefined, stage);
-      const tuple = await resolveRoleTuple(role, context.threadId ?? null);
+      let tuple = await resolveRoleTuple(role, context.threadId ?? null);
+      const stageOverride = stageReasoningOverride(stage);
+      if (stageOverride !== undefined) tuple = { ...tuple, reasoningLevel: stageOverride };
       return JSON.stringify({
         stage,
         role: role.name,
@@ -5595,6 +6547,8 @@ export default async function plugin(bb: BbPluginApi) {
                   // inherit roles cannot resolve without a parent thread
                 }
               }
+              const stageOverride = stageReasoningOverride(binding.stage);
+              if (stageOverride !== undefined) tuple = { ...tuple, reasoningLevel: stageOverride };
               described.push({
                 stage: binding.stage,
                 role: binding.role,
@@ -5602,6 +6556,7 @@ export default async function plugin(bb: BbPluginApi) {
                 providerId: tuple.providerId,
                 model: tuple.model,
                 reasoningLevel: tuple.reasoningLevel,
+                reasoningOverride: binding.reasoningLevel ?? "",
                 instructions: role?.instructions ?? "",
               });
             }
@@ -5609,7 +6564,7 @@ export default async function plugin(bb: BbPluginApi) {
               .map((stage) =>
                 stage.role === ""
                   ? `${stage.stage} -> (unbound)`
-                  : `${stage.stage} -> ${stage.role} ${stage.inherit ? "inherit" : `${stage.providerId}/${stage.model} reasoning=${stage.reasoningLevel}`}`,
+                  : `${stage.stage} -> ${stage.role} ${stage.inherit ? "inherit" : `${stage.providerId}/${stage.model} reasoning=${stage.reasoningLevel}`}${stage.reasoningOverride === "" ? "" : ` (stage override reasoning=${stage.reasoningOverride})`}`,
               )
               .join("\n");
             return { exitCode: 0, stdout: input.options.json ? JSON.stringify(described) : text };
@@ -5621,14 +6576,34 @@ export default async function plugin(bb: BbPluginApi) {
             { name: "stage", description: "Stage name", required: true },
             { name: "role", description: "Role name, or none", required: true },
           ],
-          options: { ...jsonOption },
+          options: {
+            reasoning: {
+              type: "string",
+              description: "Optional reasoning override for this stage (empty clears it)",
+            },
+            ...jsonOption,
+          },
           async run(input) {
             const stage = input.positionals.stage;
             const wanted = input.positionals.role;
             const role = wanted === "none" || wanted === "-" ? "" : wanted;
+            const existing = listStageBindings().find((binding) => binding.stage === stage);
+            const reasoningOption = input.options.reasoning;
+            const reasoningLevel =
+              role === ""
+                ? ""
+                : reasoningOption === undefined
+                  ? (existing?.reasoningLevel ?? "")
+                  : reasoningOption.trim();
             const next = listStageBindings()
               .filter((binding) => binding.stage !== stage)
-              .concat([{ stage, role }]);
+              .concat([
+                {
+                  stage,
+                  role,
+                  ...(reasoningLevel === "" ? {} : { reasoningLevel }),
+                },
+              ]);
             const bindings = await saveStageBindings(next);
             const bound = bindings.find((binding) => binding.stage === stage);
             return {
@@ -5637,7 +6612,7 @@ export default async function plugin(bb: BbPluginApi) {
                 ? JSON.stringify(bound ?? { stage, role: "" })
                 : bound?.role === ""
                   ? `${stage} -> (unbound)`
-                  : `${stage} -> ${bound?.role}`,
+                  : `${stage} -> ${bound?.role}${bound?.reasoningLevel ? ` (reasoning override ${bound.reasoningLevel})` : ""}`,
             };
           },
         }),
@@ -6407,9 +7382,14 @@ export default async function plugin(bb: BbPluginApi) {
 
     const rawStages = await bb.storage.kv.get<unknown>(STAGES_KEY);
     const parsedStages = stageMapSchema.safeParse(rawStages);
-    stages = parsedStages.success ? parsedStages.data : {};
-    for (const stage of Object.keys(stages)) {
-      if (!roles.some((role) => role.name === stages[stage])) delete stages[stage];
+    stages = {};
+    if (parsedStages.success) {
+      for (const [stage, value] of Object.entries(parsedStages.data)) {
+        const role = typeof value === "string" ? value : value.role;
+        const reasoningLevel = typeof value === "string" ? "" : (value.reasoningLevel?.trim() ?? "");
+        if (role === "" || !roles.some((candidate) => candidate.name === role)) continue;
+        stages[stage] = reasoningLevel === "" ? { role } : { role, reasoningLevel };
+      }
     }
 
     const rawWatched = await bb.storage.kv.get<unknown>(WATCHED_KEY);
