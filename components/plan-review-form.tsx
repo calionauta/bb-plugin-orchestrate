@@ -180,6 +180,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [maximized, setMaximized] = useState(false);
+  const [summaryOpen, setSummaryOpen] = useState(false);
   const [marks, setMarks] = useState<ResolvedPlanMark[]>([]);
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const nextAnnotationId = useRef(0);
@@ -191,10 +192,15 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const lastCapturedRangeRef = useRef<Range | null>(null);
   const editorBoxRef = useRef<HTMLFormElement>(null);
   const noteRef = useRef<HTMLTextAreaElement>(null);
+  const summaryToggleRef = useRef<HTMLButtonElement>(null);
+  const summaryPanelRef = useRef<HTMLDivElement>(null);
+  const focusSummaryEntryRef = useRef<number | null>(null);
   const repositionRef = useRef<() => void>(() => {});
   const noteFieldId = useId();
   const quoteFieldId = useId();
   const editorMessageId = useId();
+  const commentFieldId = useId();
+  const summaryId = useId();
   const planRef = useRef<HTMLDivElement>(null);
   const planContentRef = useRef<HTMLDivElement>(null);
   const editorKey =
@@ -202,6 +208,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
       ? null
       : `${editor.editId ?? `new:${editor.anchor.start}:${editor.anchor.end}`}:${editor.token}`;
   const editorOpen = editor !== null;
+  const summaryVisible = annotations.length > 0 && summaryOpen;
 
   const focusMarker = (id: string) => {
     planRef.current
@@ -228,6 +235,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     focus: "marker" | "plan" | null = "plan",
     draft: "stash" | "discard" = "stash",
   ) => {
+    if (busy) return;
     const editId = editor?.editId ?? null;
     if (editor !== null) {
       const key = draftKeyFor(editor.anchor, editor.editId);
@@ -380,22 +388,46 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   };
   repositionRef.current = repositionEditor;
 
-  // Escape closes the open editor first; only then does it restore a maximized review.
+  // Escape closes the editor first, then the annotation summary, then restores a maximized review.
   useEffect(() => {
-    if (editor === null && !maximized) return;
+    if (editor === null && !summaryOpen && !maximized) return;
     const onKey = (event: KeyboardEvent) => {
       if (!isNonImeKey(event, "Escape")) return;
       event.preventDefault();
       event.stopPropagation();
+      if (busy) return;
       if (editor !== null) {
         closeEditor(editor.editId !== null ? "marker" : "plan");
+        return;
+      }
+      if (summaryOpen) {
+        const focusInside = summaryPanelRef.current?.contains(document.activeElement) ?? false;
+        setSummaryOpen(false);
+        if (focusInside) summaryToggleRef.current?.focus();
         return;
       }
       setMaximized(false);
     };
     addEventListener("keydown", onKey, true);
     return () => removeEventListener("keydown", onKey, true);
-  }, [editor, maximized]);
+  }, [editor, summaryOpen, maximized, busy]);
+
+  useEffect(() => {
+    if (annotations.length === 0) setSummaryOpen(false);
+  }, [annotations.length]);
+
+  // Removing an entry from the open summary keeps keyboard focus in the remaining list.
+  useEffect(() => {
+    const index = focusSummaryEntryRef.current;
+    if (index === null) return;
+    focusSummaryEntryRef.current = null;
+    if (!summaryVisible) return;
+    const editButtons = summaryPanelRef.current?.querySelectorAll<HTMLButtonElement>(
+      "[data-summary-entry]",
+    );
+    if (editButtons === undefined || editButtons.length === 0) return;
+    editButtons[Math.min(index, editButtons.length - 1)]?.focus();
+  }, [annotations, summaryVisible]);
 
   useEffect(() => {
     const onSelectionChange = () => {
@@ -535,22 +567,39 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
       {...(maximized ? portalScopeProps : {})}
       role={maximized ? "dialog" : undefined}
       aria-label={maximized ? "Plan review (maximized)" : undefined}
+      aria-busy={busy || undefined}
       className={
         maximized
           ? "fixed inset-0 z-50 flex flex-col gap-3 bg-background p-4 text-sm"
           : "flex max-h-[70vh] min-h-0 flex-col gap-3 text-sm"
       }
     >
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <span className="font-medium">{parsed.title ?? "Plan review"}</span>
         <span className="hidden text-xs text-muted-foreground sm:inline">
           Select text in the plan to comment on it.
         </span>
-        <span className="ml-auto">
+        <span className="ml-auto flex items-center gap-1">
+          {annotations.length > 0 ? (
+            <Button
+              ref={summaryToggleRef}
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-expanded={summaryVisible}
+              aria-controls={summaryVisible ? summaryId : undefined}
+              disabled={busy}
+              onClick={() => setSummaryOpen((value) => !value)}
+            >
+              <Icon name="LayoutList" aria-hidden className="size-3.5" />
+              Annotations ({annotations.length})
+            </Button>
+          ) : null}
           <Button
             type="button"
             size="sm"
             variant="ghost"
+            disabled={busy}
             onClick={() => setMaximized((value) => !value)}
             aria-label={maximized ? "Restore plan review" : "Maximize plan review"}
           >
@@ -560,7 +609,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
         </span>
       </div>
 
-      <div className="flex min-h-0 flex-1 gap-3">
+      <div className="relative flex min-h-0 flex-1">
         <div
           ref={planRef}
           data-testid="plan-view"
@@ -588,50 +637,71 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
           <PlanMarks marks={marks} activeId={activeAnnotationId} onPick={openAnnotation} />
         </div>
 
-        <aside
-          aria-label="Annotations"
-          className="flex w-64 shrink-0 flex-col gap-2 overflow-y-auto border-l border-border pl-3"
-        >
-          {annotations.map((annotation, index) => (
-            <div key={annotation.id} className="rounded-md border border-border p-2">
-              <button
-                type="button"
-                disabled={busy}
-                className="block w-full cursor-pointer rounded-sm text-left transition-colors hover:bg-muted/50 active:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-                onClick={() => openAnnotation(annotation.id)}
-              >
-                <span className="line-clamp-2 block text-xs text-muted-foreground underline underline-offset-2">
-                  “{annotation.quote}”
-                </span>
-                <span className="mt-1 block whitespace-pre-wrap text-sm">{annotation.note}</span>
-              </button>
-              <div className="mt-1 flex justify-end">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Remove annotation ${index + 1}`}
-                  disabled={busy}
-                  onClick={() => removeAnnotation(annotation.id)}
-                >
-                  <Icon name="Trash2" aria-hidden className="size-3.5" />
-                  Remove
-                </Button>
-              </div>
-            </div>
-          ))}
-
-          <textarea
-            aria-label="General comment"
-            disabled={busy}
-            maxLength={4000}
-            className="w-full resize-y rounded-md border border-input bg-background px-2 py-1 text-sm disabled:cursor-not-allowed disabled:opacity-50"
-            placeholder="General comment (optional)"
-            rows={2}
-            value={comment}
-            onChange={(event) => setComment(event.target.value)}
-          />
-        </aside>
+        {summaryVisible ? (
+          <div
+            ref={summaryPanelRef}
+            id={summaryId}
+            role="region"
+            aria-label="Annotation summary"
+            className="absolute right-2 top-2 z-20 flex max-h-[calc(100%-1rem)] w-64 max-w-[calc(100%-1rem)] flex-col gap-2 overflow-y-auto rounded-md border border-border bg-background p-2 text-sm shadow-md"
+          >
+            <p className="text-xs font-medium text-muted-foreground">
+              Annotations ({annotations.length})
+            </p>
+            <ul className="flex flex-col gap-2">
+              {annotations.map((annotation, index) => (
+                <li key={annotation.id} className="rounded-md border border-border p-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    data-summary-entry
+                    aria-label={`Edit annotation ${index + 1}: “${annotation.quote}” — ${annotation.note}`}
+                    className="block w-full cursor-pointer rounded-sm text-left transition-colors hover:bg-muted/50 active:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() => openAnnotation(annotation.id)}
+                  >
+                    <span className="flex items-start gap-2">
+                      <span
+                        aria-hidden
+                        className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-[11px] font-medium leading-none text-primary-foreground"
+                      >
+                        {index + 1}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="line-clamp-2 block text-xs text-muted-foreground underline underline-offset-2">
+                          “{annotation.quote}”
+                        </span>
+                        <span className="mt-1 block whitespace-pre-wrap text-sm">
+                          {annotation.note}
+                        </span>
+                      </span>
+                    </span>
+                    <span className="mt-1 flex items-center justify-end gap-1 text-xs text-muted-foreground">
+                      <Icon name="Edit" aria-hidden className="size-3.5" />
+                      Edit
+                    </span>
+                  </button>
+                  <div className="mt-1 flex justify-end">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      aria-label={`Remove annotation ${index + 1}`}
+                      disabled={busy}
+                      onClick={() => {
+                        const remaining = annotations.length - 1;
+                        if (remaining > 0) focusSummaryEntryRef.current = Math.min(index, remaining - 1);
+                        removeAnnotation(annotation.id);
+                      }}
+                    >
+                      <Icon name="Trash2" aria-hidden className="size-3.5" />
+                      Remove
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
       </div>
 
       {editor !== null ? (
@@ -731,31 +801,50 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
         </form>
       ) : null}
 
-      <div className="flex items-center gap-2">
-        {error !== null ? (
-          <span role="alert" className="text-xs text-destructive">
-            {error}
-          </span>
+      <div className="flex flex-col gap-2 rounded-md border border-border p-2">
+        <label htmlFor={commentFieldId} className="text-xs font-medium">
+          General comment
+        </label>
+        <Textarea
+          id={commentFieldId}
+          disabled={busy}
+          maxLength={4000}
+          className="resize-y text-sm"
+          placeholder="Optional general comment"
+          rows={2}
+          value={comment}
+          onChange={(event) => setComment(event.target.value)}
+        />
+        {busy ? (
+          <p role="status" aria-live="polite" className="text-xs text-muted-foreground">
+            Submitting…
+          </p>
         ) : null}
-        <span className="ml-auto" />
-        <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={closeAndCancel}>
-          <Icon name="X" aria-hidden className="size-3.5" />
-          Cancel
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={busy || !canRequestChanges}
-          onClick={requestChanges}
-        >
-          <Icon name="MessageSquare" aria-hidden className="size-3.5" />
-          Request changes
-        </Button>
-        <Button type="button" size="sm" disabled={busy} onClick={approve}>
-          <Icon name="Check" aria-hidden className="size-3.5" />
-          Approve plan
-        </Button>
+        {error !== null ? (
+          <p role="alert" className="text-xs text-destructive">
+            {error}
+          </p>
+        ) : null}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={closeAndCancel}>
+            <Icon name="X" aria-hidden className="size-3.5" />
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy || !canRequestChanges}
+            onClick={requestChanges}
+          >
+            <Icon name="MessageSquare" aria-hidden className="size-3.5" />
+            Request changes
+          </Button>
+          <Button type="button" size="sm" disabled={busy} onClick={approve}>
+            <Icon name="Check" aria-hidden className="size-3.5" />
+            Approve plan
+          </Button>
+        </div>
       </div>
     </div>
   );

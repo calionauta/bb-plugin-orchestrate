@@ -213,12 +213,16 @@ locally by [pele.run](https://pele.run), selecting text opens a composer that
 saves a contextual annotation anchored to that range (highlight + numbered
 marker, 20-annotation cap; unsupported, Mermaid or cross-diagram selections are
 ignored). Clicking a highlight or annotation entry (or Enter/Space on it) edits
-or removes that annotation, and Esc closes the open editor before restoring a
-maximized review. The human answers **Approve plan**, **Request changes** (needs
-at least one annotation or a general comment) or **Cancel**. Maximize opens a
-full-screen dialog; Esc or any verdict closes it. The tool returns the verdict as text — approved with optional notes,
-changes requested with the annotations, or an error when cancelled or
-malformed — so the agent must not implement the plan without approval.
+or removes that annotation; once annotations exist a compact count toggle opens
+the annotation summary on demand as an overlay that never narrows the plan.
+The optional labelled General comment and **Cancel** / **Request changes** /
+**Approve plan** share the bottom action area. Esc closes the open editor first,
+then an open summary, then restores a maximized review. **Request changes** needs
+at least one annotation or a general comment. Maximize opens a full-screen
+dialog; Esc or any verdict closes it. The tool returns the verdict as text —
+approved with optional notes, changes requested with the annotations, or an
+error when cancelled or malformed — so the agent must not implement the plan
+without approval.
 
 `bb orchestrate plan-review --plan ...` exercises the same form from the CLI
 (prints the submitted value).
