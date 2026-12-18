@@ -65,10 +65,16 @@ const findingsSchema = {
   },
 };
 
+const blockingRule = [
+  "Finding severity policy (mandatory):",
+  "- critical/high = blocking ONLY for a verified concrete reachable correctness bug, regression, security/data-loss issue, public-contract/DoD violation, or failing test/build on this change; include the concrete trigger/evidence.",
+  "- medium/low = non-blocking follow-up (standards, maintainability, style, hypothetical edge case, or UI polish without a demonstrated blocking failure); report it as backlog, do not force another fix round.",
+  "- pre-existing or unverified findings never block; put them in unverified instead.",
+].join("\n");
 const taskBlock =
   "Task:\n" + (args.task || "") + "\n\n" +
   "Acceptance criteria:\n" + JSON.stringify(criteria) + "\n\n" +
-  dodBlock;
+  dodBlock + blockingRule + "\n\n";
 
 const promptText = (value, fallback) =>
   typeof value === "string" && value.trim() !== "" ? value : fallback;
@@ -186,7 +192,24 @@ const results = await pipeline(
   },
 );
 
-const findings = results.filter(Boolean).flatMap((r) => r.findings);
+const confirmedFindings = results.filter(Boolean).flatMap((r) => r.findings);
+const blockingFindings = [];
+const backlogFindings = [];
+for (const finding of confirmedFindings) {
+  const severity = String(finding.severity || "medium").toLowerCase();
+  if (severity === "critical" || severity === "high") blockingFindings.push(finding);
+  else {
+    backlogFindings.push({
+      lens: finding.lens,
+      severity,
+      file: finding.file,
+      summary: finding.summary,
+      evidence: finding.evidence,
+    });
+  }
+}
+const findings = blockingFindings;
+const backlog = backlogFindings.slice(0, 40);
 const unverified = results.filter(Boolean).flatMap((r) => r.unverified);
 
 // In digest mode, command-backed criteria are proven by the runner's exit codes;
@@ -323,6 +346,7 @@ return {
   treeHash: evidence ? evidence.treeHash ?? null : null,
   lenses: activeLenses.map((lens) => lens.key),
   findings,
+  backlog,
   unverified,
   acceptance: acceptanceList,
   definitionOfDone,

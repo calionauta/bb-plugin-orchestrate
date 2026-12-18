@@ -14,6 +14,13 @@ export { normalizeProtectedPath } from "./run.ts";
 
 export type ReviewPolicy = "lenses" | "commands-only";
 export type RunCardReviewLens = "correctness" | "standards" | "ui";
+export type ReviewBacklogItem = {
+  lens: RunCardReviewLens;
+  severity: "medium" | "low";
+  file?: string;
+  summary: string;
+  evidence?: string;
+};
 export type RunCardReview = {
   policy: "lenses";
   at: number;
@@ -24,6 +31,7 @@ export type RunCardReview = {
   treeHash?: string | null;
   round?: number;
   acceptanceFailed?: boolean;
+  backlog?: ReviewBacklogItem[];
   via?: "handoff" | "direct";
 };
 
@@ -137,6 +145,7 @@ export type GoalRecord = {
   cards: GoalCardState[];
   protectedFiles: GoalProtectedFile[];
   finalChecks: string[];
+  verificationCache?: CardVerification[];
   currentWorkerThreadId: string | null;
   origin: { kind: "board" } | { kind: "thread"; threadId: string };
   reviewPolicy: ReviewPolicy;
@@ -306,11 +315,33 @@ export function runLabel(run: { origin?: { kind: "board" } | { kind: "thread"; t
   return run.origin?.kind === "thread" ? "Run" : "Goal";
 }
 
+export function goalFollowUps(goal: GoalRecord): Array<ReviewBacklogItem & { cardKey: string }> {
+  const seen = new Set<string>();
+  const out: Array<ReviewBacklogItem & { cardKey: string }> = [];
+  for (const card of goal.cards) {
+    for (const item of card.review?.backlog ?? []) {
+      const key = `${card.key}|${item.lens}|${(item.file ?? "").toLowerCase()}|${item.summary.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ ...item, cardKey: card.key });
+    }
+  }
+  return out;
+}
+
 export function goalSummary(goal: GoalRecord): string {
   const view = goalView(goal);
   const blocked = view.progress.blocked > 0 ? `, ${view.progress.blocked} blocked` : "";
   const label = runLabel(goal);
-  return `${label} "${cleanLine(goal.objective).slice(0, 80)}" — ${goal.status} (${view.progress.green}/${view.progress.total} verified${blocked})${goal.error ? `: ${goal.error}` : ""}`;
+  const followUps = goalFollowUps(goal);
+  const followUpNote =
+    followUps.length === 0
+      ? ""
+      : `; ${followUps.length} non-blocking follow-up(s) pending your decision: ${followUps
+          .slice(0, 3)
+          .map((item) => `[${item.cardKey}/${item.lens}/${item.severity}] ${cleanLine(item.summary).slice(0, 100)}`)
+          .join(" | ")}${followUps.length > 3 ? " | …" : ""}`;
+  return `${label} "${cleanLine(goal.objective).slice(0, 80)}" — ${goal.status} (${view.progress.green}/${view.progress.total} verified${blocked})${goal.error ? `: ${goal.error}` : ""}${followUpNote}`;
 }
 
 

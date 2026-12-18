@@ -222,3 +222,78 @@ test("digest review mode flags judged and DoD gaps as acceptanceFailed", async (
   assert.equal(result.commandFailed, false);
   assert.equal(result.acceptanceFailed, true);
 });
+
+test("verified medium/low findings become non-blocking backlog without failing allMet", async () => {
+  const prompts = [];
+  const agent = async (prompt, options) => {
+    prompts.push(prompt);
+    if (options.label === "review:ui") {
+      return {
+        findings: [
+          { severity: "medium", file: "src/ui.tsx", summary: "minor polish", evidence: "line 3" },
+        ],
+        unverified: [],
+      };
+    }
+    if (options.label === "verify:ui") {
+      return { verdicts: [{ index: 0, isReal: true, reason: "verified" }] };
+    }
+    if (options.label === "accept:all") {
+      return { definitionOfDone: { met: true, evidence: "digest ok" } };
+    }
+    return { findings: [], unverified: [] };
+  };
+  const result = await execute(
+    {
+      task: "T",
+      criteria: [{ id: "C1", criterion: "command works", verify: "check-a", command: "check-a" }],
+      definitionOfDone: "done",
+      ui: true,
+      lenses: ["correctness", "standards", "ui"],
+      evidence: {
+        treeHash: "git:abc",
+        digest: "D",
+        commands: [{ command: "check-a", exitCode: 0, outputTail: "ok" }],
+      },
+    },
+    agent,
+  );
+  assert.equal(result.findings.length, 0);
+  assert.deepEqual(result.backlog.map((item) => [item.lens, item.severity]), [["ui", "medium"]]);
+  assert.equal(result.allMet, true);
+  assert.ok(prompts.some((prompt) => prompt.includes("Finding severity policy")));
+});
+
+test("verified high findings stay blocking and are not counted as backlog", async () => {
+  const agent = async (prompt, options) => {
+    if (options.label === "review:correctness") {
+      return {
+        findings: [
+          { severity: "high", file: "src/a.ts", summary: "reachable bug", evidence: "line 1" },
+        ],
+        unverified: [],
+      };
+    }
+    if (options.label === "verify:correctness") {
+      return { verdicts: [{ index: 0, isReal: true, reason: "reproduced" }] };
+    }
+    return { findings: [], unverified: [] };
+  };
+  const result = await execute(
+    {
+      task: "T",
+      criteria: [{ id: "C1", criterion: "command works", verify: "check-a", command: "check-a" }],
+      definitionOfDone: "done",
+      lenses: ["correctness", "standards"],
+      evidence: {
+        treeHash: "git:abc",
+        digest: "D",
+        commands: [{ command: "check-a", exitCode: 0, outputTail: "ok" }],
+      },
+    },
+    agent,
+  );
+  assert.equal(result.findings.length, 1);
+  assert.equal(result.backlog.length, 0);
+  assert.equal(result.allMet, false);
+});

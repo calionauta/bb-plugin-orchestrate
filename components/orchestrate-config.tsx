@@ -398,6 +398,12 @@ export function OrchestrateConfig() {
             checked={draft.adaptiveReasoning}
             onCheckedChange={(checked) => update("adaptiveReasoning", checked)}
           />
+          <Toggle
+            label="Fresh worker context per retry / review round"
+            description="Spawn a fresh worker thread carrying the structured task brief, feedback and bounded review digest each retry or review round. Off reuses the same thread and accumulates its context."
+            checked={draft.freshWorkerContext}
+            onCheckedChange={(checked) => update("freshWorkerContext", checked)}
+          />
         </TabsContent>
 
         <TabsContent value="decision" className="space-y-4">

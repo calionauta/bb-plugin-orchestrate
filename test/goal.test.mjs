@@ -456,7 +456,7 @@ async function setup({
     const current = (await harness.behavior.callRpc("config_get", null)).values;
     const { decisionApiKey, ...values } = extraSettings ?? {};
     await harness.behavior.callRpc("config_save", {
-      values: { ...current, reviewMode: "full", ...values },
+      values: { ...current, reviewMode: "full", freshWorkerContext: false, ...values },
       ...(decisionApiKey === undefined ? {} : { apiKey: decisionApiKey }),
     });
   }
@@ -3540,4 +3540,131 @@ test("final checks come from the approved plan: explicit wins and doneWhen + ver
   const stored2 = await env2.api.storage.kv.get("runs");
   assert.deepEqual(stored2[created2.run.id].plan.finalChecks, ["check-explicit"]);
   await env2.harness.lifecycle.dispose();
+});
+
+test("fresh worker context retries in a new thread with the structured failure brief", async () => {
+  const env = await setup({ settings: { freshWorkerContext: true } });
+  const { harness, spawnCalls, sendCalls, queueCommand, settle } = env;
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Fresh retry" });
+  const goalId = created.goal.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [{ key: "c", title: "Card C", desc: "Do C", deps: [], doneWhen: "check-c" }]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "initial worker spawn after planner");
+  assert.equal(spawnCalls[1].pluginMetadata.orchestrateGoalCard, "c");
+  queueCommand("check-c", { exitCode: 1, output: "assertion failed: C" }, { exitCode: 0, output: "C green" });
+  await settle("th_2", "completed", { lastAssistantText: "Claimed done without fix" });
+  await waitFor(() => spawnCalls.length === 3, "fresh retry worker spawn");
+  assert.match(spawnCalls[2].prompt, /Previous attempt\/review feedback to address/);
+  assert.match(spawnCalls[2].prompt, /assertion failed: C/);
+  assert.equal(sendCalls.filter((call) => /Previous attempt/.test(call.input[0].text)).length, 0, "legacy resume prompt not sent");
+  const afterRetry = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    const card = res.goal.cards[0];
+    return card.threadId && card.threadId !== "th_2" ? card.threadId : null;
+  }, "fresh retry thread id");
+  await settle(afterRetry, "completed", { lastAssistantText: "Fixed C" });
+  const complete = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal completed after fresh retry");
+  assert.equal(complete.cards[0].review ?? null, null);
+  await harness.lifecycle.dispose();
+});
+
+test("fresh review round spawns a new worker with structured context and keeps verified medium backlog", async () => {
+  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: true } });
+  const { harness, spawnCalls, sendCalls, commands, queueCommand, settle, boardTasks } = env;
+  const snapshot = ["@@ORCH_SNAPSHOT_BEGIN@@", "@@HEAD@@", "head-fresh", "@@FILES@@", "src/a.ts", "@@DIFFSTAT@@", "1 file changed", "@@DIFF@@", "+const a = 1;", "@@UNTRACKED@@", "", "@@ORCH_SNAPSHOT_END@@"].join("\n");
+  const treeHash = parseWorktreeSnapshot(snapshot).treeHash;
+  queueCommand(worktreeSnapshotCommand(), ...Array.from({ length: 4 }, () => ({ exitCode: 0, output: snapshot })));
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  const ctx = { threadId: "thr_fresh_review", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool("orchestrate_run", { objective: "Fresh review", lane: "lite", autonomy: "supervised" }, ctx);
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const submittedRaw = await harness.behavior.callAgentTool("orchestrate_run_plan", {
+    runId,
+    planGeneration: 1,
+    lane: "lite",
+    tasks: [{ id: "T1", title: "UI fix", description: "Change control", files: ["src/a.ts"], constraints: "", criteriaIds: ["C1"], ui: true, deps: [] }],
+    criteria: [{ id: "C1", criterion: "Control works", verify: "check-ui", command: "check-a" }],
+    protectedPaths: [],
+    verifyDone: [],
+  }, ctx);
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", { runId, planVersion: submitted.run.planVersion, planGeneration: 1 });
+  await waitFor(() => spawnCalls.length === 1, "initial worker spawn");
+  await settle("th_1", "completed", { lastAssistantText: "Implemented" });
+  await waitFor(() => spawnCalls.length === 2, "fresh review worker spawn");
+  assert.match(spawnCalls[1].prompt, /Fresh worker context for review round 1/);
+  assert.match(spawnCalls[1].prompt, /## Task contract \(runner-owned\)/);
+  assert.match(spawnCalls[1].prompt, /Review round 1\/2 — runner-owned digest/);
+  assert.equal(sendCalls.some((call) => /Review round/.test(call.input[0].text)), false, "no legacy handoff text to old worker");
+  const reviewerThread = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.cards[0].threadId && res.run.cards[0].threadId !== "th_1" ? res.run.cards[0].threadId : null;
+  }, "fresh reviewer thread id");
+  const raw = await harness.behavior.callAgentTool("orchestrate_run_review", {
+    runId,
+    taskKey: "T1",
+    verdict: "passed",
+    summary: "Blocking findings are zero; one medium UI polish item is backlog.",
+    citations: ["src/a.ts:1"],
+    treeHash,
+    round: 1,
+    lenses: [
+      { lens: "correctness", findings: 0, blocking: 0, unverified: [] },
+      { lens: "standards", findings: 0, blocking: 0, unverified: [] },
+      { lens: "ui", findings: 0, blocking: 0, unverified: [] },
+    ],
+    backlog: [{ lens: "ui", severity: "medium", file: "src/a.ts", summary: "Minor spacing polish", evidence: "line 1" }],
+  }, { ...ctx, threadId: reviewerThread });
+  const recorded = JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw));
+  assert.equal(recorded.run.cards[0].review.backlog.length, 1);
+  await settle(reviewerThread, "completed", { lastAssistantText: "Recorded passed review with backlog" });
+  const awaiting = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review" ? res.run : null;
+  }, "awaiting acceptance after fresh review");
+  assert.equal(awaiting.cards[0].review.backlog[0].summary, "Minor spacing polish");
+  assert.match(boardTasks()[0].notes.at(-1).text, /Non-blocking follow-ups \(1, pending your decision\)/);
+  assert.equal(commands.filter((entry) => entry.command === "check-a").length, 1, "verification result reused from the tree cache");
+  await harness.behavior.callRpc("run_accept", { runId });
+  const finalMessage = await waitFor(() => sendCalls.find((call) => /non-blocking follow-up/.test((call.input[0].text))), "goal summary includes backlog follow-up");
+  assert.match(finalMessage.input[0].text, /Minor spacing polish/);
+  await harness.lifecycle.dispose();
+});
+
+test("run-level verification cache reuses a green command result across independent cards on the same tree", async () => {
+  const env = await setup({ settings: { reviewMode: "digest" } });
+  const { harness, spawnCalls, commands, queueCommand, settle } = env;
+  const snapshot = ["@@ORCH_SNAPSHOT_BEGIN@@", "@@HEAD@@", "head-cache", "@@FILES@@", "", "@@DIFFSTAT@@", "", "@@DIFF@@", "", "@@UNTRACKED@@", "", "@@ORCH_SNAPSHOT_END@@"].join("\n");
+  queueCommand(worktreeSnapshotCommand(), ...Array.from({ length: 4 }, () => ({ exitCode: 0, output: snapshot })));
+  queueCommand("check-a", { exitCode: 0, output: "cache ok" });
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Cache verification" });
+  const goalId = created.goal.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [
+      { key: "c", title: "Card C", desc: "Do C", deps: [], doneWhen: "check-a" },
+      { key: "d", title: "Card D", desc: "Do D", deps: [], doneWhen: "check-a" },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "two worker spawns");
+  await settle("th_2", "completed", { lastAssistantText: "C done" });
+  await waitFor(() => spawnCalls.length === 2, "D spawned after C");
+  await settle("th_3", "completed", { lastAssistantText: "D done" });
+  const complete = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete with cached verification");
+  assert.equal(complete.progress.green, 2);
+  assert.equal(commands.filter((entry) => entry.command === "check-a").length, 1, "same tree + command signature should hit the run-level cache");
+  await harness.lifecycle.dispose();
 });

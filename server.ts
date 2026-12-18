@@ -127,6 +127,7 @@ import {
   goalView,
   runLabel,
   serializeBoard,
+  type CardVerification,
   type GoalCardSpec,
   type GoalCardState,
   type GoalLocation,
@@ -257,6 +258,13 @@ const runCardReviewLensSchema = z.object({
   blocking: z.number().int().min(0).max(1000).optional(),
   unverified: z.array(z.string().trim().min(1).max(2000)).max(20).default([]),
 });
+const reviewBacklogItemSchema = z.object({
+  lens: z.enum(["correctness", "standards", "ui"]),
+  severity: z.enum(["medium", "low"]),
+  file: z.string().trim().max(1000).optional(),
+  summary: z.string().trim().min(1).max(1200),
+  evidence: z.string().trim().max(2000).optional(),
+});
 const runCardReviewSchema = z.object({
   policy: z.literal("lenses"),
   at: z.number(),
@@ -267,6 +275,7 @@ const runCardReviewSchema = z.object({
   treeHash: z.string().max(128).nullable().optional(),
   round: z.number().int().min(1).max(10).optional(),
   acceptanceFailed: z.boolean().optional(),
+  backlog: z.array(reviewBacklogItemSchema).max(30).optional(),
   via: z.enum(["handoff", "direct"]).optional(),
 });
 const runReviewInputSchema = z.object({
@@ -280,6 +289,7 @@ const runReviewInputSchema = z.object({
   round: z.number().int().min(1).max(10).optional(),
   confirm: z.boolean().optional(),
   acceptanceFailed: z.boolean().optional(),
+  backlog: z.array(reviewBacklogItemSchema).max(30).optional(),
 });
 const pendingReviewSchema = z.object({
   treeHash: z.string().max(128),
@@ -487,6 +497,7 @@ const goalRecordSchema = z.object({
   cards: z.array(goalCardStateSchema),
   protectedFiles: z.array(goalProtectedFileSchema),
   finalChecks: z.array(z.string()),
+  verificationCache: z.array(cardVerificationSchema).max(24).default([]),
   currentWorkerThreadId: z.string().nullable(),
   origin: runOriginSchema.default({ kind: "board" }),
   reviewPolicy: reviewPolicySchema.default("commands-only"),
@@ -604,6 +615,7 @@ const configViewSchema = z.object({
   reviewMode: z.enum(["digest", "full"]),
   reviewRoundCap: z.number().int().min(1).max(4),
   adaptiveReasoning: z.boolean(),
+  freshWorkerContext: z.boolean(),
   maxReasoningSteps: z.number().int().min(0).max(4),
   workerTurnBudget: z.number().int().min(10).max(400),
   workerTimeBudgetMinutes: z.number().int().min(5).max(240),
@@ -3063,8 +3075,8 @@ export default async function plugin(bb: BbPluginApi) {
       "```bash",
       commandLine,
       "```",
-      `When BB wakes you with the workflow result: if findings are empty and allMet is true and acceptanceFailed is false, call \`orchestrate_run_review\` with runId \`${goal.id}\`, taskKey \`${card.key}\`, treeHash \`${snapshot.treeHash}\`, round ${roundPlan.round}, verdict \`passed\`, summary, non-empty citations (file:line or command evidence), lenses [${roundPlan.lenses.map((lens) => `{lens:"${lens}", findings:0, blocking:0, unverified:[]}`).join(", ")}].`,
-      `If findings exist: fix them in scope, then call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`fixed\`, findings counts and \`blocking\` counts (only findings verified as blocking/critical), citations, summary, and acceptanceFailed from the workflow; then end your turn. The runner will verify your fix and start the next delta review.`,
+      `When BB wakes you with the workflow result: if findings (blocking = critical/high only) are empty and allMet is true and acceptanceFailed is false, call \`orchestrate_run_review\` with runId \`${goal.id}\`, taskKey \`${card.key}\`, treeHash \`${snapshot.treeHash}\`, round ${roundPlan.round}, verdict \`passed\`, summary, non-empty citations (file:line or command evidence), lenses [${roundPlan.lenses.map((lens) => `{lens:"${lens}", findings:0, blocking:0, unverified:[]}`).join(", ")}], and copy the workflow's non-blocking \`backlog\` array (medium/low findings) into \`backlog\` for human follow-up; do NOT fix backlog items in this round.`,
+      `If blocking findings exist: fix ONLY those in scope, then call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`fixed\`, findings counts and \`blocking\` counts (verified critical/high findings), citations, summary, acceptanceFailed from the workflow, and copy non-blocking \`backlog\` items; then end your turn. The runner will verify your fix and start the next delta review.`,
       `If there are no findings but a runner command criterion failed (commandFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed false, summary/citations naming the failed command.`,
       `If there are no findings but a judged criterion / DoD failed (acceptanceFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed true, summary/citations explaining the failed acceptance item.`,
       "Never start another review round yourself; wait for the runner's next digest. If the review cannot run, report that and end.",
@@ -3122,55 +3134,104 @@ export default async function plugin(bb: BbPluginApi) {
       );
       return;
     }
-    const stored = await enqueue(async () => {
-      const current = activeGoal(args.projectId);
-      if (
-        current === undefined ||
-        current.id !== args.runId ||
-        current.status !== "running" ||
-        current.currentWorkerThreadId !== args.threadId
-      ) {
-        return null;
+    const storePending = async (fresh: boolean) =>
+      enqueue(async () => {
+        const current = activeGoal(args.projectId);
+        if (
+          current === undefined ||
+          current.id !== args.runId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== args.threadId
+        ) {
+          return null;
+        }
+        const currentCard = current.cards.find((item) => item.key === args.cardKey);
+        if (
+          currentCard === undefined ||
+          currentCard.status !== "running" ||
+          currentCard.threadId !== args.threadId
+        ) {
+          return null;
+        }
+        const previousPending = currentCard.pendingReview ?? null;
+        const restarts =
+          previousPending !== null && previousPending.treeHash !== args.snapshot.treeHash
+            ? previousPending.restarts + 1
+            : (previousPending?.restarts ?? 0);
+        if (restarts > 2) return { tooManyRestarts: true as const };
+        if ((currentCard.review ?? null) !== null && currentCard.review?.via === "handoff") {
+          currentCard.review = null;
+        }
+        const pendingAt = Date.now();
+        currentCard.pendingReview = {
+          treeHash: args.snapshot.treeHash,
+          round: args.roundPlan.round,
+          lenses: args.roundPlan.lenses,
+          confirm: args.roundPlan.confirm,
+          at: pendingAt,
+          awaitingSettles: 0,
+          restarts,
+        };
+        if (prepared.escalations.length > 0) {
+          currentCard.reasoningEscalations = [
+            ...(currentCard.reasoningEscalations ?? []),
+            ...prepared.escalations,
+          ].slice(-40);
+        }
+        if (fresh) {
+          current.currentWorkerThreadId = `starting-review:${args.cardKey}:${args.roundPlan.round}`;
+          currentCard.threadId = null;
+        }
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return { pendingAt };
+      });
+
+    if (cfg.freshWorkerContext === false) {
+      const stored = await storePending(false);
+      if (stored === null) return;
+      if ("tooManyRestarts" in stored) {
+        await blockCardWithReason(
+          args.runId,
+          args.projectId,
+          args.cardKey,
+          "Review handoff restarted too many times without a review result.",
+        );
+        return;
       }
-      const currentCard = current.cards.find((item) => item.key === args.cardKey);
-      if (
-        currentCard === undefined ||
-        currentCard.status !== "running" ||
-        currentCard.threadId !== args.threadId
-      ) {
-        return null;
+      try {
+        await sendText(args.threadId, prepared.prompt);
+      } catch (error) {
+        await blockCardWithReason(
+          args.runId,
+          args.projectId,
+          args.cardKey,
+          `Could not send the review handoff to the worker: ${errorText(error)}`,
+        );
+        return;
       }
-      const previousPending = currentCard.pendingReview ?? null;
-      const restarts =
-        previousPending !== null && previousPending.treeHash !== args.snapshot.treeHash
-          ? previousPending.restarts + 1
-          : (previousPending?.restarts ?? 0);
-      if (restarts > 2) {
-        return { tooManyRestarts: true as const };
+      const stillOwned = await enqueue(async () => {
+        const current = activeGoal(args.projectId);
+        const currentCard = current?.cards.find((item) => item.key === args.cardKey);
+        return (
+          current !== undefined &&
+          current.id === args.runId &&
+          current.status === "running" &&
+          current.currentWorkerThreadId === args.threadId &&
+          currentCard !== undefined &&
+          currentCard.status === "running" &&
+          currentCard.threadId === args.threadId &&
+          (currentCard.pendingReview ?? null) !== null &&
+          currentCard.pendingReview?.at === stored.pendingAt
+        );
+      });
+      if (stillOwned) {
+        scheduleReviewHandoffTimeout(args.runId, args.projectId, args.cardKey, stored.pendingAt);
       }
-      if ((currentCard.review ?? null) !== null && currentCard.review?.via === "handoff") {
-        currentCard.review = null;
-      }
-      const pendingAt = Date.now();
-      currentCard.pendingReview = {
-        treeHash: args.snapshot.treeHash,
-        round: args.roundPlan.round,
-        lenses: args.roundPlan.lenses,
-        confirm: args.roundPlan.confirm,
-        at: pendingAt,
-        awaitingSettles: 0,
-        restarts,
-      };
-      if (prepared.escalations.length > 0) {
-        currentCard.reasoningEscalations = [
-          ...(currentCard.reasoningEscalations ?? []),
-          ...prepared.escalations,
-        ].slice(-40);
-      }
-      current.updatedAt = Date.now();
-      await persistGoals();
-      return { pendingAt };
-    });
+      return;
+    }
+
+    const stored = await storePending(true);
     if (stored === null) return;
     if ("tooManyRestarts" in stored) {
       await blockCardWithReason(
@@ -3181,34 +3242,66 @@ export default async function plugin(bb: BbPluginApi) {
       );
       return;
     }
+    const sentinel = `starting-review:${args.cardKey}:${args.roundPlan.round}`;
+    const contextBrief = runTaskBrief(active, card);
+    const freshPrompt = [
+      `## Fresh worker context for review round ${args.roundPlan.round}`,
+      "You are a fresh worker thread; use only the structured task brief and bounded digest below plus the checkout state.",
+      contextBrief,
+      prepared.prompt,
+    ]
+      .filter((part) => part.trim() !== "")
+      .join("\n\n");
+    let threadId: string;
     try {
-      await sendText(args.threadId, prepared.prompt);
+      const thread = await spawnRole({
+        stage: "worker",
+        projectId: args.projectId,
+        parentThreadId: null,
+        prompt: freshPrompt,
+        title: `${args.cardKey} review r${args.roundPlan.round}`,
+        extraMetadata: { orchestrateGoalId: args.runId, orchestrateGoalCard: args.cardKey },
+        watchdog: false,
+        allowInheritFallback: true,
+      });
+      threadId = thread.threadId;
+      const accepted = await enqueue(async () => {
+        const current = activeGoal(args.projectId);
+        if (
+          current === undefined ||
+          current.id !== args.runId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== sentinel
+        ) {
+          return false;
+        }
+        const currentCard = current.cards.find((item) => item.key === args.cardKey);
+        if (currentCard === undefined || currentCard.status !== "running") return false;
+        current.currentWorkerThreadId = threadId;
+        currentCard.threadId = threadId;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return true;
+      });
+      if (!accepted) {
+        void bb.sdk.threads.stop({ threadId }).catch(() => {});
+        return;
+      }
     } catch (error) {
       await blockCardWithReason(
         args.runId,
         args.projectId,
         args.cardKey,
-        `Could not send the review handoff to the worker: ${errorText(error)}`,
+        `Could not spawn a fresh review worker: ${errorText(error)}`,
       );
       return;
     }
-    const stillOwned = await enqueue(async () => {
-      const current = activeGoal(args.projectId);
-      const currentCard = current?.cards.find((item) => item.key === args.cardKey);
-      return (
-        current !== undefined &&
-        current.id === args.runId &&
-        current.status === "running" &&
-        current.currentWorkerThreadId === args.threadId &&
-        currentCard !== undefined &&
-        currentCard.status === "running" &&
-        currentCard.threadId === args.threadId &&
-        (currentCard.pendingReview ?? null) !== null &&
-        currentCard.pendingReview?.at === stored.pendingAt
-      );
-    });
-    if (stillOwned) {
-      scheduleReviewHandoffTimeout(args.runId, args.projectId, args.cardKey, stored.pendingAt);
+    scheduleReviewHandoffTimeout(args.runId, args.projectId, args.cardKey, stored.pendingAt);
+    const earlySettle = takeEarlySettle(threadId);
+    if (earlySettle !== undefined) {
+      void handleGoalSettled(earlySettle).catch((error: unknown) => {
+        bb.log.warn(`early review worker settle replay failed: ${errorText(error)}`);
+      });
     }
   }
 
@@ -3365,8 +3458,8 @@ export default async function plugin(bb: BbPluginApi) {
       "1. Resolve the orchestrate plugin skill directory: `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name==\"orchestrate\" and .scope==\"plugin\") | .filePath) // empty)'); SKILL_DIR=$(dirname \"$f\")`. Copy `$SKILL_DIR/references/review-workflow.js` to a temp script, substituting `__PROVIDER__`, `__MODEL__`, `__REASONING__`, `__SKILL_DIR__`.",
       tupleLine,
       `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=\`bb orchestrate prompts --json\`. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
-      "3. End your turn after starting the workflow; when BB wakes you with the result, fix any verified findings and re-run only the affected lens(es) (at most 2 full rounds).",
-      `4. Before finishing, call \`orchestrate_run_review\` for runId \`${prepared.runId}\`, taskKey \`${prepared.card.key}\`, with verdict (\`passed\` only when findings are zero, else \`fixed\` after resolving them), summary, non-empty cites (file:line or observed command output), and one entry per tried lens with \`findings\` count and \`unverified\` items.`,
+      "3. End your turn after starting the workflow; when BB wakes you with the result, fix ONLY blocking findings (critical/high verified findings), copy medium/low verified findings as backlog follow-ups without fixing them, and re-run only the affected lens(es) (at most 2 full rounds).",
+      `4. Before finishing, call \`orchestrate_run_review\` for runId \`${prepared.runId}\`, taskKey \`${prepared.card.key}\`, with verdict (\`passed\` only when blocking findings are zero, else \`fixed\` after resolving them), summary, non-empty cites (file:line or observed command output), one entry per tried lens with \`findings\` (blocking count), \`blocking\`, and \`unverified\` items, plus \`backlog\` copied from the workflow for human follow-up.`,
       "If the review workflow cannot run in this environment, do not invent evidence: report that and end; the runner will block the card.",
     ].join("\n");
   }
@@ -3871,7 +3964,8 @@ export default async function plugin(bb: BbPluginApi) {
       (goal.reviewPolicy ?? (goal.origin.kind === "thread" ? "lenses" : "commands-only")) === "lenses" &&
       goal.origin.kind === "thread";
     const verificationCommands = regressionCommands(goal, cardKey);
-    let snapshot: WorktreeSnapshot | null = handoffEnabled ? await inspectWorktreeForGoal(goal) : null;
+    let snapshot: WorktreeSnapshot | null =
+      cfg.reviewMode !== "full" ? await inspectWorktreeForGoal(goal) : null;
 
     const verificationStillOwned = async (): Promise<boolean> =>
       enqueue(async () => {
@@ -3890,7 +3984,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (!(await verificationStillOwned())) return;
 
     let verification: VerificationOutcome | null = null;
-    if (handoffEnabled && snapshot !== null) {
+    if (snapshot !== null) {
       const snapshotHash = snapshot.treeHash;
       const cached = await enqueue(async (): Promise<VerificationOutcome | null> => {
         const current = activeGoal(projectId);
@@ -3904,14 +3998,17 @@ export default async function plugin(bb: BbPluginApi) {
         }
         const currentCard = current.cards.find((item) => item.key === cardKey);
         if (currentCard === undefined || currentCard.status !== "running") return null;
-        const cachedVerification = currentCard.verification ?? null;
-        if (
-          cachedVerification === null ||
-          cachedVerification.evidence === null ||
-          cachedVerification.treeHash !== snapshotHash ||
-          cachedVerification.commands.length !== verificationCommands.length ||
-          !cachedVerification.commands.every((command, index) => command === verificationCommands[index])
-        ) {
+        const matches = (candidate: CardVerification | null | undefined): candidate is CardVerification =>
+          candidate !== null &&
+          candidate !== undefined &&
+          candidate.evidence !== null &&
+          candidate.treeHash === snapshotHash &&
+          candidate.commands.length === verificationCommands.length &&
+          candidate.commands.every((command, index) => command === verificationCommands[index]);
+        const cachedVerification = matches(currentCard.verification)
+          ? currentCard.verification
+          : (current.verificationCache ?? []).find(matches);
+        if (!matches(cachedVerification)) {
           return null;
         }
         return {
@@ -3978,7 +4075,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (verificationCancelled || verificationController.signal.aborted || freshVerification === null) return;
       verification = freshVerification;
-      if (handoffEnabled) {
+      if (cfg.reviewMode !== "full") {
         snapshot = await inspectWorktreeForGoal(goal);
       }
     }
@@ -4006,8 +4103,8 @@ export default async function plugin(bb: BbPluginApi) {
         taskDef !== undefined && taskDef.files.length > 0
           ? taskDef.files
           : (current.plan?.tasks.find((item) => item.id === currentCard.key)?.files ?? []);
-      if (handoffEnabled && verification.ok && snapshot !== null) {
-        currentCard.verification = {
+      if (snapshot !== null && verification.ok) {
+        const cacheEntry: CardVerification = {
           treeHash: snapshot.treeHash,
           commands: verificationCommands,
           at: Date.now(),
@@ -4018,6 +4115,18 @@ export default async function plugin(bb: BbPluginApi) {
             outputTail: tailText(result.output, 600),
           })),
         };
+        currentCard.verification = cacheEntry;
+        current.verificationCache = [
+          ...(current.verificationCache ?? []).filter(
+            (entry) =>
+              !(
+                entry.treeHash === cacheEntry.treeHash &&
+                entry.commands.length === cacheEntry.commands.length &&
+                entry.commands.every((command, index) => command === cacheEntry.commands[index])
+              ),
+          ),
+          cacheEntry,
+        ].slice(-24);
       }
       const history = currentCard.reviewHistory ?? [];
       const latestHistoryReview = history.length > 0 ? history[history.length - 1] : null;
@@ -4137,10 +4246,20 @@ export default async function plugin(bb: BbPluginApi) {
       if (effectiveFailure === null) {
         const evidence = verification.evidence ?? "";
         const cardReview = currentCard.review ?? null;
+        const reviewBacklog = cardReview?.backlog ?? [];
+        const followUpNote =
+          reviewBacklog.length === 0
+            ? ""
+            : `\nNon-blocking follow-ups (${reviewBacklog.length}, pending your decision):\n${reviewBacklog
+                .map(
+                  (item) =>
+                    `- [${item.severity}] ${item.lens}${item.file ? ` ${item.file}` : ""}: ${item.summary.slice(0, 300)}`,
+                )
+                .join("\n")}`;
         const reviewNote =
           cardReview === null
             ? ""
-            : `\n\nReview evidence (${cardReview.verdict}): ${cardReview.summary.slice(0, 1000)}\nCitations: ${cardReview.citations.join(" | ")}`;
+            : `\n\nReview evidence (${cardReview.verdict}): ${cardReview.summary.slice(0, 1000)}\nCitations: ${cardReview.citations.join(" | ")}${followUpNote}`;
         const judged = judgedCriteria(current.plan, currentCard.key);
         if (current.autonomy === "auto" && (judged.length > 0 || currentCard.proof === "judged")) {
           currentCard.status = "blocked";
@@ -4193,10 +4312,20 @@ export default async function plugin(bb: BbPluginApi) {
         current.currentWorkerThreadId = null;
         current.updatedAt = Date.now();
         const greenCardReview = currentCard.review ?? null;
+        const greenBacklog = greenCardReview?.backlog ?? [];
+        const greenFollowUpNote =
+          greenBacklog.length === 0
+            ? ""
+            : `\nNon-blocking follow-ups (${greenBacklog.length}, pending your decision):\n${greenBacklog
+                .map(
+                  (item) =>
+                    `- [${item.severity}] ${item.lens}${item.file ? ` ${item.file}` : ""}: ${item.summary.slice(0, 300)}`,
+                )
+                .join("\n")}`;
         const greenReviewNote =
           greenCardReview === null
             ? ""
-            : `\n\nReview evidence (${greenCardReview.verdict}): ${greenCardReview.summary.slice(0, 1000)}\nCitations: ${greenCardReview.citations.join(" | ")}`;
+            : `\n\nReview evidence (${greenCardReview.verdict}): ${greenCardReview.summary.slice(0, 1000)}\nCitations: ${greenCardReview.citations.join(" | ")}${greenFollowUpNote}`;
         await updateGoalBoard(current, (board) => {
           const task = boardTaskObject(board, currentCard.id);
           if (task === undefined) return;
@@ -4258,6 +4387,31 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (applied.kind === "discard" || applied.kind === "awaiting_review" || applied.kind === "waiting") return;
 
+    if (cfg.freshWorkerContext !== false) {
+      const requeued = await enqueue(async () => {
+        const current = activeGoal(projectId);
+        if (
+          current === undefined ||
+          current.id !== goalId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== threadId
+        ) {
+          return false;
+        }
+        const currentCard = current.cards.find((item) => item.key === cardKey);
+        if (currentCard === undefined || currentCard.status !== "running" || currentCard.threadId !== threadId) {
+          return false;
+        }
+        currentCard.status = "pending";
+        currentCard.threadId = null;
+        current.currentWorkerThreadId = null;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return true;
+      });
+      if (requeued) requestKick(projectId);
+      return;
+    }
     const retryPrompt = await goalRetryPrompt({
       cardId: cardKey,
       cardTitle: applied.title,
@@ -5612,6 +5766,20 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       const findings = input.lenses.reduce((total, entry) => total + entry.findings, 0);
+      const backlog = (input.backlog ?? []).map((item) => ({
+        lens: item.lens,
+        severity: item.severity,
+        ...(item.file === undefined || item.file === "" ? {} : { file: item.file }),
+        summary: item.summary,
+        ...(item.evidence === undefined || item.evidence === "" ? {} : { evidence: item.evidence }),
+      }));
+      const strayBacklog = backlog.find((item) => !seen.has(item.lens));
+      if (strayBacklog !== undefined) {
+        throw new PluginCliError(
+          `Backlog finding reports lens ${strayBacklog.lens}, which was not reported in review lenses.`,
+          { code: "review_backlog_lens_unexpected" },
+        );
+      }
       if (input.verdict === "passed" && findings > 0) {
         throw new PluginCliError("A passed review verdict must report zero findings; use verdict fixed after resolving them.", {
           code: "review_findings_unresolved",
@@ -5637,6 +5805,7 @@ export default async function plugin(bb: BbPluginApi) {
         ...(treeHash === null ? {} : { treeHash }),
         round,
         ...(input.acceptanceFailed === undefined ? {} : { acceptanceFailed: input.acceptanceFailed }),
+        ...(backlog.length === 0 ? {} : { backlog }),
         via: pending === null ? ("direct" as const) : ("handoff" as const),
       };
       card.review = review;
@@ -5645,12 +5814,21 @@ export default async function plugin(bb: BbPluginApi) {
       card.pendingReview = null;
       clearReviewHandoffTimer(current.id, card.key);
       current.updatedAt = Date.now();
+      const backlogNote =
+        backlog.length === 0
+          ? ""
+          : `\nFollow-ups (non-blocking, pending human decision):\n${backlog
+              .map(
+                (item) =>
+                  `- [${item.severity}] ${item.lens}${item.file ? ` ${item.file}` : ""}: ${item.summary.slice(0, 300)}`,
+              )
+              .join("\n")}`;
       await updateGoalBoard(current, (board) => {
         const taskRecord = boardTaskObject(board, card.id);
         if (taskRecord === undefined) return;
         addBoardTaskNote(
           taskRecord,
-          `Review lenses round ${round} (${review.verdict}${treeHash === null ? "" : `, tree ${treeHash.slice(0, 16)}`}): ${review.summary.slice(0, 1000)}\nCitations: ${review.citations.join(" | ")}`,
+          `Review lenses round ${round} (${review.verdict}${treeHash === null ? "" : `, tree ${treeHash.slice(0, 16)}`}): ${review.summary.slice(0, 1000)}\nCitations: ${review.citations.join(" | ")}${backlogNote}`,
         );
       }, card.id);
       await persistGoals();

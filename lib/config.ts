@@ -174,6 +174,7 @@ export interface OrchestrateConfig {
   reviewMode: "digest" | "full";
   reviewRoundCap: number;
   adaptiveReasoning: boolean;
+  freshWorkerContext: boolean;
   maxReasoningSteps: number;
   workerTurnBudget: number;
   workerTimeBudgetMinutes: number;
@@ -216,6 +217,7 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   reviewMode: "digest",
   reviewRoundCap: 2,
   adaptiveReasoning: true,
+  freshWorkerContext: true,
   maxReasoningSteps: 2,
   workerTurnBudget: 60,
   workerTimeBudgetMinutes: 45,

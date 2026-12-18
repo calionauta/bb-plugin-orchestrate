@@ -93,13 +93,13 @@ The decision model is not required: with no API key, Orchestrate behaves exactly
 
 Open **Settings → Plugins → Orchestrate** for the grouped **Orchestrate settings** screen:
 
-- **General:** watchdog enable, max resume attempts, optional Kanvas board path. Review policy: `reviewMode` (`digest` default, `full` legacy rollback), `reviewRoundCap` (default 2; plus one confirmation round only for blocking findings), `adaptiveReasoning` (default on: start at the configured stage/role level and escalate by evidence), `maxReasoningSteps` (default 2), and the worker budget (`workerTurnBudget` default 60, `workerTimeBudgetMinutes` default 45).
+- **General:** watchdog enable, max resume attempts, optional Kanvas board path. Review policy: `reviewMode` (`digest` default, `full` legacy rollback), `reviewRoundCap` (default 2; plus one confirmation round only for blocking findings), `freshWorkerContext` (default on: retry attempts and review rounds get a new worker thread with a structured brief/digest instead of an ever-growing resumed conversation; `false` keeps legacy same-thread resume), `adaptiveReasoning` (default on: start at the configured stage/role level and escalate by evidence), `maxReasoningSteps` (default 2), and the worker budget (`workerTurnBudget` default 60, `workerTimeBudgetMinutes` default 45).
 - **Decision model:** System One endpoint/model/API key, threshold, detector toggle, the lane/autonomy inference toggle (visible with the detector and editable when the model is configured), debounce/throttle settings, extra instructions, connection status and **Test decision model**.
 - **Prompts:** subtabs **Goal & Kanban**, **Workflow** and **Review**, each prompt with a confirmed **Reset to default**; **Reset all** is confirmed too and restores every setting/prompt plus removes the stored API key.
 
 BB's provider/model picker configures agent execution models, not System One decision endpoints, so this configuration stays explicit instead of reusing the execution picker. Use **Test decision model** to verify the configured endpoint/model actually answers as a decision model; errors explain what to fix.
 
-Settings keys: `watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `definitionOfDone`, `reviewMode`, `reviewRoundCap`, `adaptiveReasoning`, `maxReasoningSteps`, `workerTurnBudget`, `workerTimeBudgetMinutes`, `decisionBaseUrl`, `decisionModel`, `decisionApiKey`, `decisionThreshold`, `decisionDetectorEnabled`, `decisionInferRunConfigEnabled`, `decisionDebounceMs`, `decisionSuggestionThrottleMs`, `decisionInstructions`, plus the prompt keys below.
+Settings keys: `watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `definitionOfDone`, `reviewMode`, `reviewRoundCap`, `freshWorkerContext`, `adaptiveReasoning`, `maxReasoningSteps`, `workerTurnBudget`, `workerTimeBudgetMinutes`, `decisionBaseUrl`, `decisionModel`, `decisionApiKey`, `decisionThreshold`, `decisionDetectorEnabled`, `decisionInferRunConfigEnabled`, `decisionDebounceMs`, `decisionSuggestionThrottleMs`, `decisionInstructions`, plus the prompt keys below.
 
 `definitionOfDone` is the shared Definition of Done baseline; an empty value falls back to the built-in default. It is appended automatically to board Goal planner prompts, shared Run/Goal worker prompts and Kanvas run-card prompts, and read by `/orchestrate` through `bb orchestrate dod`. Goals snapshot it at creation.
 
@@ -166,6 +166,17 @@ failing command or judged gap (capped by `maxReasoningSteps`) and resets on a
 clean round or task close. Setting `adaptiveReasoning: false` or
 `reviewMode: "full"` is a one-toggle rollback to static levels / legacy
 acceptance.
+
+Review findings follow a blocking rubric: a **verified** critical/high finding
+(concrete reachable bug, regression, security/data-loss issue, contract/DoD
+violation or failing test/build) blocks and starts a fix round. Verified
+medium/low findings (standards polish, maintainability, hypothetical edge cases,
+UI polish without a demonstrated failure) are recorded as non-blocking backlog
+without another cycle; they are listed in the Kanvas board review note and final
+Run summary (`non-blocking follow-up(s) pending your decision`) so the human can
+decide whether to address them. Pre-existing or unverified findings never block.
+The runner reuses verification results for an identical tree hash + command
+signature across cards in the same Digest Run (`verificationCache`).
 
 ## Stage -> role bindings
 
