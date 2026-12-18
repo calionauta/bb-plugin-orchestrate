@@ -66,17 +66,25 @@ function Toggle({
   onCheckedChange,
   label,
   description,
+  disabled = false,
 }: {
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   label: string;
   description: string;
+  disabled?: boolean;
 }) {
   return (
-    <label className="flex items-start gap-2.5 rounded-lg border border-border p-3">
+    <label
+      className={cn(
+        "flex items-start gap-2.5 rounded-lg border border-border p-3",
+        disabled ? "opacity-60" : "",
+      )}
+    >
       <Checkbox
         className="mt-0.5"
         checked={checked}
+        disabled={disabled}
         onCheckedChange={(value) => onCheckedChange(value === true)}
       />
       <span className="min-w-0 space-y-0.5">
@@ -93,6 +101,11 @@ export function OrchestrateConfig() {
   const [saved, setSaved] = useState<OrchestrateConfig | null>(null);
   const [apiKeySet, setApiKeySet] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState<string | null>(null);
+  const decisionConfigured =
+    draft !== null &&
+    draft.decisionBaseUrl.trim() !== "" &&
+    draft.decisionModel.trim() !== "" &&
+    (apiKeySet || (apiKeyDraft ?? "").trim() !== "");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -423,6 +436,26 @@ export function OrchestrateConfig() {
             checked={draft.decisionDetectorEnabled}
             onCheckedChange={(checked) => update("decisionDetectorEnabled", checked)}
           />
+          {draft.decisionDetectorEnabled ? (
+            <>
+              <Toggle
+                label="Also infer lane and autonomy when Orchestrate is accepted"
+                description={
+                  decisionConfigured
+                    ? "Uses the same decision model call as the composer gate to suggest lite/full and supervised/auto. The suggestion is editable in the gate card; if the model is unsure, lane is decided at preflight and autonomy stays supervised."
+                    : "Configure the decision model above (base URL, model and API key) to enable lane and autonomy inference."
+                }
+                checked={draft.decisionInferRunConfigEnabled}
+                disabled={!decisionConfigured}
+                onCheckedChange={(checked) => update("decisionInferRunConfigEnabled", checked)}
+              />
+            </>
+          ) : (
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              Lane and autonomy inference uses the composer detector; enable it above to edit this
+              option.
+            </p>
+          )}
           <Field
             label="Extra decision instructions"
             description="Appended to the model instructions for every Orchestrate decision. Leave empty for defaults."

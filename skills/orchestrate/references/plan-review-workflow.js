@@ -14,13 +14,13 @@ const result = await agent(
   (typeof args.prompts?.planReview === "string" && args.prompts.planReview.trim() !== ""
     ? args.prompts.planReview
     : `Review this plan BEFORE implementation. Do not edit files or spawn workers; read the repository read-only to check feasibility.
-Read the plan-review packet in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion, definitionOfDone).
+Read the plan-review packet in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, definitionOfDone); `planVersion`, when present, is assigned by the server on submission and is not a local hash to verify.
 Check that the plan respects the packet's shared Definition of Done baseline in addition to its task-specific criteria.
 Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, assumptions are explicit and safe, and every criterion has a runnable verify.
 A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, or leave a criterion unverifiable.
 Return JSON with verdict 'approved' or 'blocked'; blocking items each need id, summary, evidence (file/line or missing check) and suggestedFix; non-blocking notes go in notes. Empty blocking list when approved.`) + "\n\n" +
   "The plan-review packet is the JSON file at:\n" + args.planPath + "\n" +
-  "Read it in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion, definitionOfDone).",
+  "Read it in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, definitionOfDone); `planVersion`, when present, is assigned by the server on submission and is not a local hash to verify.",
   {
     label: "plan-review",
     phase: "Plan review",

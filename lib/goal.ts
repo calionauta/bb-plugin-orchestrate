@@ -1,16 +1,31 @@
 // Pure goal helpers shared by the Orchestrate goal runner, RPCs, CLI and tests.
 
+import { materializeCards } from "./kanvas.ts";
+import { canReplan, laneLockedReason, type RunApproval, type RunPlan, type RunProvenance } from "./run.ts";
+
+export type ReviewPolicy = "lenses" | "commands-only";
+export type RunCardReviewLens = "correctness" | "standards" | "ui";
+export type RunCardReview = {
+  policy: "lenses";
+  at: number;
+  verdict: "passed" | "fixed";
+  summary: string;
+  citations: string[];
+  lenses: Array<{ lens: RunCardReviewLens; findings: number; unverified: string[] }>;
+};
+
 export type GoalStatus =
   | "planning"
   | "awaiting_approval"
   | "running"
   | "paused"
+  | "awaiting_review"
   | "blocked"
   | "complete"
   | "failed"
   | "cancelled";
 
-export type GoalCardStatus = "pending" | "running" | "green" | "blocked";
+export type GoalCardStatus = "pending" | "running" | "green" | "blocked" | "awaiting_review";
 
 export type GoalCardSpec = {
   key: string;
@@ -34,6 +49,11 @@ export type GoalCardState = GoalCardSpec & {
   threadId: string | null;
   lastError: string | null;
   evidence: string | null;
+  everStarted?: boolean;
+  commands?: string[];
+  criteriaIds?: string[];
+  proof?: "observed" | "judged";
+  review?: RunCardReview | null;
 };
 
 export type GoalProtectedFile = {
@@ -66,10 +86,21 @@ export type GoalRecord = {
   plannerFeedback: string | null;
   packet: GoalPacket | null;
   planMarkdown: string | null;
+  previousPlanMarkdown?: string | null;
   cards: GoalCardState[];
   protectedFiles: GoalProtectedFile[];
   finalChecks: string[];
   currentWorkerThreadId: string | null;
+  origin: { kind: "board" } | { kind: "thread"; threadId: string };
+  reviewPolicy: ReviewPolicy;
+  lane: "lite" | "full";
+  autonomy: "supervised" | "auto";
+  planGeneration: number;
+  plan: RunPlan | null;
+  planVersion: string | null;
+  approval: RunApproval | null;
+  provenance: RunProvenance;
+  boardError: string | null;
 };
 
 export type GoalCardView = {
@@ -79,6 +110,11 @@ export type GoalCardView = {
   status: GoalCardStatus;
   attempts: number;
   lastError: string | null;
+  proof?: "observed" | "judged";
+  everStarted?: boolean;
+  review?: RunCardReview | null;
+  threadId?: string | null;
+  evidence?: string | null;
 };
 
 export type GoalView = {
@@ -91,11 +127,31 @@ export type GoalView = {
   status: GoalStatus;
   error: string | null;
   planMarkdown: string | null;
-  progress: { total: number; pending: number; running: number; green: number; blocked: number };
+  progress: {
+    total: number;
+    pending: number;
+    running: number;
+    green: number;
+    blocked: number;
+    awaiting_review?: number;
+  };
   cards: GoalCardView[];
   plannerThreadId: string | null;
   createdAt: number;
   updatedAt: number;
+  origin?: { kind: "board" } | { kind: "thread"; threadId: string };
+  reviewPolicy?: ReviewPolicy;
+  lane?: "lite" | "full";
+  autonomy?: "supervised" | "auto";
+  planGeneration?: number;
+  planVersion?: string | null;
+  approval?: RunApproval | null;
+  provenance?: RunProvenance;
+  boardError?: string | null;
+  plan?: RunPlan | null;
+  currentWorkerThreadId?: string | null;
+  canReplan: boolean;
+  replanLockedReason: string | null;
 };
 
 export const TRAILING_ISO = (date: Date): string => date.toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -244,83 +300,38 @@ export function finalChecksFor(doneWhen: string, packet: GoalPacket): string[] {
   return checks;
 }
 
-export function suggestGoalPrefix(groupName: string, taken: string[]): string {
-  const used = new Set(taken.map((id) => id.toUpperCase()));
-  const meaningful = groupName.replace(/^Goal:\s*/i, "");
-  const words = meaningful.toUpperCase().match(/[A-Z0-9]+/g) ?? [];
-  const candidates: string[] = [];
-  if (words.length > 1) candidates.push(words.slice(0, 3).map((word) => word[0]).join(""));
-  const first = words[0];
-  if (first !== undefined) candidates.push(first.slice(0, 2), first.slice(0, 3));
-  candidates.push("GO");
-  for (const candidate of candidates) {
-    if (!/^[A-Z][A-Z0-9]{0,5}$/.test(candidate)) continue;
-    if (!used.has(candidate)) return candidate;
-  }
-  for (let n = 2; n < 100; n++) {
-    const candidate = `G${n}`;
-    if (!used.has(candidate)) return candidate;
-  }
-  throw new Error("could not derive a free Kanvas group prefix");
-}
-
 /** Materialize packet cards into a Kanvas board object as approved todo cards. Mutates `board`. */
 export function materializeGoalCards(
   board: Record<string, unknown>,
-  args: { objective: string; packet: GoalPacket; now?: string },
+  args: { objective: string; packet: GoalPacket; now?: string; state?: "todo" | "proposed" },
 ): GoalCardState[] {
-  if (!Array.isArray(board.groups)) board.groups = [];
-  if (!Array.isArray(board.tasks)) board.tasks = [];
-  const groups = board.groups as Array<{ id: string; name?: string }>;
-  const tasks = board.tasks as Array<Record<string, unknown>>;
   const groupName = `Goal: ${cleanLine(args.objective).slice(0, 48)}`;
-  let group = groups.find((item) => String(item.name ?? item.id).toLowerCase() === groupName.toLowerCase());
-  if (group === undefined) {
-    const prefix = suggestGoalPrefix(groupName, groups.map((item) => item.id));
-    group = { id: prefix, name: groupName };
-    groups.push(group);
-  }
-  const prefix = String(group.id);
-  const highestExisting = tasks.reduce((highest, task) => {
-    const match = /^[A-Za-z][A-Za-z0-9]*-(\d+)$/.exec(String(task.id ?? ""));
-    if (match === null) return highest;
-    const head = String(task.id).slice(0, String(task.id).lastIndexOf("-"));
-    return head.toUpperCase() === prefix.toUpperCase() ? Math.max(highest, Number(match[1])) : highest;
-  }, 0);
-  const ids = new Map<string, string>();
-  args.packet.cards.forEach((card, index) => {
-    ids.set(card.key, `${prefix}-${String(highestExisting + index + 1).padStart(2, "0")}`);
-  });
-  const depended = new Set(args.packet.cards.flatMap((card) => card.deps));
-  const now = args.now ?? TRAILING_ISO(new Date());
-  const states: GoalCardState[] = [];
-  for (const card of args.packet.cards) {
-    const id = ids.get(card.key) as string;
-    const leaf = !depended.has(card.key);
-    const task: Record<string, unknown> = {
-      id,
+  const state = args.state ?? "todo";
+  const materialized = materializeCards(board, {
+    groupName,
+    yoloLeaves: true,
+    state,
+    ...(args.now === undefined ? {} : { now: args.now }),
+    cards: args.packet.cards.map((card) => ({
+      key: card.key,
       title: card.title,
-      state: "todo",
-      group: prefix,
-      deps: card.deps.map((dep) => ids.get(dep) as string),
-      ...(leaf ? { yolo: true } : {}),
-      at: now,
-      by: "human",
       desc: `${card.desc}\n\nDone when: \`${card.doneWhen}\``,
-      notes: [],
-    };
-    tasks.push(task);
-    states.push({
-      ...card,
-      id,
-      status: "pending",
-      attempts: 0,
-      threadId: null,
-      lastError: null,
-      evidence: null,
-    });
-  }
-  return states;
+      deps: card.deps,
+    })),
+  });
+  return args.packet.cards.map((card) => ({
+    ...card,
+    id: materialized.ids[card.key] as string,
+    status: "pending",
+    attempts: 0,
+    threadId: null,
+    lastError: null,
+    evidence: null,
+    everStarted: false,
+    commands: [card.doneWhen],
+    criteriaIds: [card.key],
+    proof: "observed",
+  }));
 }
 
 export function goalCardIsLeaf(goal: GoalRecord, key: string): boolean {
@@ -341,8 +352,20 @@ export function goalNeedsFinalChecks(goal: GoalRecord): boolean {
 }
 
 export function goalView(goal: GoalRecord): GoalView {
-  const progress = { total: goal.cards.length, pending: 0, running: 0, green: 0, blocked: 0 };
-  for (const card of goal.cards) progress[card.status] += 1;
+  const progress: GoalView["progress"] = {
+    total: goal.cards.length,
+    pending: 0,
+    running: 0,
+    green: 0,
+    blocked: 0,
+  };
+  let awaitingReview = 0;
+  for (const card of goal.cards) {
+    if (card.status === "awaiting_review") awaitingReview += 1;
+    else progress[card.status] += 1;
+  }
+  if (awaitingReview > 0) progress.awaiting_review = awaitingReview;
+  const canReplanGoal = goal.origin?.kind === "thread" && canReplan(goal);
   return {
     id: goal.id,
     projectId: goal.projectId,
@@ -361,83 +384,42 @@ export function goalView(goal: GoalRecord): GoalView {
       status: card.status,
       attempts: card.attempts,
       lastError: card.lastError,
+      ...(card.proof !== undefined ? { proof: card.proof } : {}),
+      ...(card.everStarted !== undefined ? { everStarted: card.everStarted } : {}),
+      ...(card.review !== undefined && card.review !== null ? { review: card.review } : {}),
+      threadId: card.threadId ?? null,
+      evidence: card.evidence ?? null,
     })),
     plannerThreadId: goal.plannerThreadId,
     createdAt: goal.createdAt,
     updatedAt: goal.updatedAt,
+    origin: goal.origin ?? { kind: "board" },
+    reviewPolicy: goal.reviewPolicy ?? (goal.origin?.kind === "thread" ? "lenses" : "commands-only"),
+    lane: goal.lane ?? "full",
+    autonomy: goal.autonomy ?? "auto",
+    planGeneration: goal.planGeneration ?? 1,
+    planVersion: goal.planVersion ?? null,
+    approval: goal.approval ?? null,
+    provenance: goal.provenance ?? { config: { source: "default" } },
+    boardError: goal.boardError ?? null,
+    plan: goal.plan ?? null,
+    currentWorkerThreadId: goal.currentWorkerThreadId ?? null,
+    canReplan: canReplanGoal,
+    replanLockedReason: canReplanGoal
+      ? null
+      : goal.origin?.kind !== "thread"
+        ? "goal_origin"
+        : laneLockedReason(goal.status) ??
+          (goal.currentWorkerThreadId !== null ? "lane_locked" : "replan_requires_new_run"),
   };
 }
 
 export function goalSummary(goal: GoalRecord): string {
   const view = goalView(goal);
   const blocked = view.progress.blocked > 0 ? `, ${view.progress.blocked} blocked` : "";
-  return `Goal "${cleanLine(goal.objective).slice(0, 80)}" — ${goal.status} (${view.progress.green}/${view.progress.total} verified${blocked})${goal.error ? `: ${goal.error}` : ""}`;
+  const label = goal.origin?.kind === "thread" ? "Run" : "Goal";
+  return `${label} "${cleanLine(goal.objective).slice(0, 80)}" — ${goal.status} (${view.progress.green}/${view.progress.total} verified${blocked})${goal.error ? `: ${goal.error}` : ""}`;
 }
 
-// Same canonical order and spacing as assets/kanvas.html `serialize` / kanvas.py `dumps`.
-const STRING_ARRAY = /\[\n\s*("(?:[^"\\\n]|\\.)*"(?:,\n\s*"(?:[^"\\\n]|\\.)*")*)\n\s*\]/g;
 
-function putKey(target: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
-}
-
-function orderedObject(
-  source: Record<string, unknown>,
-  keys: string[],
-  keep: string[],
-): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const key of keys) {
-    const value = source[key];
-    const empty =
-      value === null ||
-      value === undefined ||
-      value === "" ||
-      (Array.isArray(value) && value.length === 0);
-    if (keep.includes(key) || !empty) putKey(out, key, value === null || value === undefined ? "" : value);
-  }
-  for (const key of Object.keys(source)) {
-    if (!keys.includes(key)) putKey(out, key, source[key]);
-  }
-  return out;
-}
-
-function canonicalBoard(board: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {
-    kanvas: 1,
-    title: typeof board.title === "string" ? board.title : "",
-  };
-  const groups = Array.isArray(board.groups) ? (board.groups as Array<Record<string, unknown>>) : [];
-  out.groups = groups.map((group) => orderedObject(group, ["id", "name"], ["id", "name"]));
-  const tasks = Array.isArray(board.tasks) ? (board.tasks as Array<Record<string, unknown>>) : [];
-  out.tasks = tasks.map((task) => {
-    const ordered = orderedObject(
-      task,
-      ["id", "title", "state", "group", "deps", "yolo", "at", "by", "desc", "notes", "started", "yolo_before"],
-      ["id", "title", "state"],
-    );
-    if (Array.isArray(ordered.notes)) {
-      ordered.notes = (ordered.notes as Array<Record<string, unknown>>).map((note) =>
-        orderedObject(note, ["at", "by", "edited", "text"], ["at", "by", "text"]),
-      );
-    }
-    return ordered;
-  });
-  for (const key of Object.keys(board)) {
-    if (!Object.prototype.hasOwnProperty.call(out, key)) putKey(out, key, board[key]);
-  }
-  return out;
-}
-
-export function serializeBoard(board: Record<string, unknown>): string {
-  return (
-    JSON.stringify(canonicalBoard(board), null, 2).replace(STRING_ARRAY, (_, items: string) =>
-      `[${items.replace(/,\n\s*/g, ", ")}]`,
-    ) + "\n"
-  );
-}
-
-export function tailText(text: string, limit = 1200): string {
-  const trimmed = text.trim();
-  return trimmed.length <= limit ? trimmed : `…${trimmed.slice(trimmed.length - limit)}`;
-}
+export { serializeBoard } from "./kanvas.ts";

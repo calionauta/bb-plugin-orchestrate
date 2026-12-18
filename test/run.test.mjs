@@ -1,0 +1,295 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { ProtectedFileError, guardProtectedFiles, snapshotProtectedFiles } from "../lib/verify.ts";
+import {
+  buildRunPlanMarkdown,
+  canonicalTasksJson,
+  canReplan,
+  finalChecksFrom,
+  goalPacketToPlan,
+  laneLockedReason,
+  lintRunPlan,
+  normalizeRunPlan,
+  planToGoalPacket,
+  planVersionOf,
+  planningReset,
+  regressionCommands,
+  requestHashOf,
+  stalePlanMessage,
+  taskProof,
+} from "../lib/run.ts";
+
+const task = (overrides = {}) => ({
+  id: "T1",
+  title: "Change one file",
+  description: "Update the module",
+  files: ["src/a.ts"],
+  constraints: "No new deps",
+  criteriaIds: ["C1"],
+  ui: false,
+  deps: [],
+  protectedPaths: [],
+  ...overrides,
+});
+
+const criterion = (overrides = {}) => ({
+  id: "C1",
+  criterion: "the module returns ok",
+  verify: "test the module",
+  command: "check-a",
+  ...overrides,
+});
+
+test("Run plans normalize, lint auto only with commands, and version canonically", () => {
+  const raw = {
+    planGeneration: 2,
+    tasks: [task()],
+    criteria: [criterion()],
+    verifyDone: ["npm test"],
+    protectedPaths: ["./src/a.ts", "src/a.ts"],
+  };
+  const plan = normalizeRunPlan(raw, { planGeneration: 2 });
+  assert.deepEqual(plan.protectedPaths, ["src/a.ts"]);
+  assert.equal(lintRunPlan(plan, { autonomy: "auto" }).length, 0);
+  assert.equal(plan.planGeneration, 2);
+  assert.equal(planVersionOf(plan.tasks), planVersionOf([task()]));
+  assert.equal(canonicalTasksJson(plan.tasks), canonicalTasksJson([task()]));
+
+  const judged = normalizeRunPlan(
+    { tasks: [task()], criteria: [criterion({ command: "", verify: "human reads it" })] },
+    { planGeneration: 1 },
+  );
+  assert.equal(lintRunPlan(judged, { autonomy: "supervised" }).length, 0);
+  assert.ok(
+    lintRunPlan(judged, { autonomy: "auto" }).some((issue) => issue.code === "auto_without_command"),
+  );
+});
+
+test("verify-only plans allow files undefined and surface check parking without blocking tasks", () => {
+  const plan = normalizeRunPlan({
+    tasks: [{ id: "T1", title: "Check", description: "Inspect layout", criteriaIds: ["C1"] }],
+    criteria: [criterion({ command: "check-layout", verify: "layout verified" })],
+    verifyDone: ["check-all"],
+  });
+  assert.deepEqual(plan.tasks[0].files, []);
+  assert.deepEqual(plan.finalChecks, []);
+  assert.deepEqual(finalChecksFrom("", plan.verifyDone), ["check-all"]);
+  assert.equal(taskProof(plan, "T1"), "observed");
+  assert.equal(taskProof(plan, "missing"), "observed");
+  assert.equal(taskProof(judgedPlanFixture(), "T1"), "judged");
+});
+
+function judgedPlanFixture() {
+  return normalizeRunPlan(
+    { tasks: [task()], criteria: [criterion({ command: "", verify: "human reads it" })] },
+    { planGeneration: 1 },
+  );
+}
+
+test("Goal packets project into Run plans preserving per-card, verifyDone and final commands", () => {
+  const packet = {
+    notes: "keep scope",
+    cards: [
+      { key: "a", title: "A", desc: "first", deps: [], doneWhen: "check-a" },
+      { key: "b", title: "B", desc: "second", deps: ["a"], doneWhen: "check-b" },
+    ],
+    protectedPaths: ["src/shared.ts"],
+    verifyDone: ["npm run test"],
+  };
+  const plan = goalPacketToPlan({ packet, doneWhen: "npm run e2e", planGeneration: 1 });
+  assert.deepEqual(
+    plan.tasks.map((item) => [item.id, item.deps]),
+    [
+      ["a", []],
+      ["b", ["a"]],
+    ],
+  );
+  assert.deepEqual(
+    plan.criteria.map((item) => item.command),
+    ["check-a", "check-b"],
+  );
+  assert.deepEqual(plan.verifyDone, ["npm run test"]);
+  assert.deepEqual(plan.finalChecks, ["npm run e2e", "npm run test"]);
+  const back = planToGoalPacket(plan);
+  assert.deepEqual(
+    back.cards.map((item) => item.doneWhen),
+    ["check-a", "check-b"],
+  );
+  assert.ok(
+    buildRunPlanMarkdown({
+      objective: "Ship A and B",
+      doneWhen: "npm run e2e",
+      limits: "keep scope",
+      definitionOfDone: "tests pass",
+      plan,
+    }).includes("### 1. a"),
+  );
+});
+
+test("regression commands cover the card, already-green dependencies and final checks", () => {
+  const plan = normalizeRunPlan({
+    tasks: [
+      task(),
+      task({ id: "T2", deps: ["T1"], criteriaIds: ["C2"] }),
+    ],
+    criteria: [criterion(), criterion({ id: "C2", command: "check-b" })],
+    verifyDone: ["check-all"],
+  });
+  const run = {
+    id: "run-1",
+    status: "running",
+    lane: "full",
+    autonomy: "supervised",
+    planGeneration: 1,
+    planVersion: planVersionOf(plan.tasks),
+    plan,
+    approval: null,
+    originThreadId: "thr_1",
+    currentWorkerThreadId: "thr_worker",
+    cards: [
+      {
+        key: "T1",
+        id: "T1",
+        status: "green",
+        attempts: 1,
+        commands: ["check-a"],
+        deps: [],
+        criteriaIds: ["C1"],
+      },
+      {
+        key: "T2",
+        id: "T2",
+        status: "running",
+        attempts: 1,
+        commands: ["check-b"],
+        deps: ["T1"],
+        criteriaIds: ["C2"],
+      },
+    ],
+  };
+  assert.deepEqual(regressionCommands(run, "T2"), ["check-b", "check-a"]);
+  assert.equal(laneLockedReason("running"), "lane_locked");
+  assert.equal(laneLockedReason("complete"), "run_terminal");
+  assert.equal(laneLockedReason("planning"), null);
+  assert.equal(canReplan(run), false);
+  assert.equal(
+    canReplan({ status: "planning", currentWorkerThreadId: null, cards: [] }),
+    true,
+  );
+  assert.equal(
+    canReplan({
+      status: "paused",
+      currentWorkerThreadId: null,
+      cards: [{ status: "pending", everStarted: false }],
+    }),
+    true,
+  );
+  assert.equal(
+    canReplan({
+      status: "paused",
+      currentWorkerThreadId: null,
+      cards: [{ status: "pending", everStarted: true }],
+    }),
+    false,
+  );
+  assert.equal(
+    normalizeRunPlan({
+      planGeneration: 7,
+      tasks: [task()],
+      criteria: [criterion()],
+    }).planGeneration,
+    7,
+  );
+  const reset = planningReset(run, "lite");
+  assert.equal(reset.planGeneration, 2);
+  assert.equal(reset.lane, "lite");
+  assert.match(reset.message, /lane changed/);
+  assert.match(stalePlanMessage({ got: 1, current: 2, lane: "lite" }), /planGeneration 1 is stale.*current 2/);
+  assert.equal(requestHashOf(" a   b "), requestHashOf("a b"));
+});
+
+
+test("verify helpers snapshot, restore and remove protected baselines through injected IO", async () => {
+  const files = new Map([["tests/keep.py", "original"]]);
+  const io = {
+    read: async (path) => {
+      const content = files.get(path);
+      return content === undefined ? null : { content, contentEncoding: "utf8" };
+    },
+    write: async (path, content) => {
+      files.set(path, content);
+    },
+    remove: async (path) => {
+      files.delete(path);
+    },
+  };
+  const snapshots = await snapshotProtectedFiles(io, ["tests/keep.py", "tests/missing.py"], 1000);
+  assert.equal(snapshots[0].sha256?.length, 64);
+  assert.equal(snapshots[1].sha256, null);
+  assert.equal(await guardProtectedFiles(io, snapshots), null);
+  files.set("tests/keep.py", "tampered");
+  files.set("tests/missing.py", "created");
+  const failure = await guardProtectedFiles(io, snapshots);
+  assert.match(failure, /restored its approved baseline/);
+  assert.equal(files.get("tests/keep.py"), "original");
+  assert.equal(files.has("tests/missing.py"), false);
+  files.set("tests/big.txt", "too large");
+  await assert.rejects(
+    () => snapshotProtectedFiles(io, ["tests/big.txt"], 2),
+    (error) => error instanceof ProtectedFileError && error.code === "goal_protected_too_large",
+  );
+});
+
+test("plan-lint.sh accepts verify-only tasks and rejects unknown dependencies and cycles", () => {
+  const script = fileURLToPath(new URL("../skills/orchestrate/references/plan-lint.sh", import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), "plan-lint-"));
+  try {
+    const valid = join(dir, "valid.json");
+    writeFileSync(valid, JSON.stringify({
+      planVersion: "v1",
+      tasks: [
+        { id: "T1", title: "One", description: "Do one", files: [], constraints: "", criteriaIds: ["C1"], ui: false, deps: [], protectedPaths: ["tests/keep.py"] },
+        { id: "T2", title: "Two", description: "Do two", constraints: "", criteriaIds: ["C2"], ui: false, deps: ["T1"] },
+      ],
+      criteria: [
+        { id: "C1", criterion: "One works", verify: "check-one" },
+        { id: "C2", criterion: "Two works", verify: "check-two", command: "check-two" },
+      ],
+      protectedPaths: ["tests/keep.py"],
+    }));
+    const okRun = spawnSync("bash", [script, valid], { encoding: "utf8" });
+    assert.equal(okRun.status, 0, okRun.stderr);
+    assert.match(okRun.stdout, /plan-lint: ok/);
+    const unknown = join(dir, "unknown.json");
+    writeFileSync(unknown, JSON.stringify({
+      planVersion: "v1",
+      tasks: [{ id: "T1", title: "One", description: "Do one", files: [], criteriaIds: ["C1"], deps: ["T9"] }],
+      criteria: [{ id: "C1", criterion: "One", verify: "check-one" }],
+    }));
+    const badDep = spawnSync("bash", [script, unknown], { encoding: "utf8" });
+    assert.notEqual(badDep.status, 0);
+    assert.match(badDep.stderr, /unknown task id/);
+    const cycle = join(dir, "cycle.json");
+    writeFileSync(cycle, JSON.stringify({
+      planVersion: "v1",
+      tasks: [
+        { id: "T1", title: "One", description: "Do one", files: [], criteriaIds: ["C1"], deps: ["T2"] },
+        { id: "T2", title: "Two", description: "Do two", files: [], criteriaIds: ["C2"], deps: ["T1"] },
+      ],
+      criteria: [
+        { id: "C1", criterion: "One", verify: "check-one" },
+        { id: "C2", criterion: "Two", verify: "check-two" },
+      ],
+    }));
+    const cyclic = spawnSync("bash", [script, cycle], { encoding: "utf8" });
+    assert.notEqual(cyclic.status, 0);
+    assert.match(cyclic.stderr, /dependency cycle/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

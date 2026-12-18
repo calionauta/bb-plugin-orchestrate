@@ -37,6 +37,8 @@ export function useGoal(projectId: string) {
   const [createOpen, setCreateOpen] = useState(false);
   const projectRef = useRef("");
   projectRef.current = projectId;
+  const goalRef = useRef<GoalView | null>(null);
+  goalRef.current = goal;
 
   const refresh = useCallback(
     async (forProject?: string) => {
@@ -92,7 +94,13 @@ export function useGoal(projectId: string) {
   const approve = useCallback(async (): GoalActionResult => {
     setActing("approve");
     try {
-      const result = await rpc.call("goal_approve", { projectId: projectRef.current });
+      const planVersion = goalRef.current?.planVersion ?? undefined;
+      const planGeneration = goalRef.current?.planGeneration;
+      const result = await rpc.call("goal_approve", {
+        projectId: projectRef.current,
+        ...(planVersion === undefined ? {} : { planVersion }),
+        ...(planGeneration === undefined ? {} : { planGeneration }),
+      });
       setGoal(result.goal);
       return null;
     } catch (cause) {
@@ -140,6 +148,61 @@ export function useGoal(projectId: string) {
     [rpc],
   );
 
+  const accept = useCallback(async (comment?: string): GoalActionResult => {
+    const runId = goalRef.current?.id;
+    if (runId === undefined) return "No active run";
+    setActing("accept");
+    try {
+      const trimmed = (comment ?? "").trim();
+      const result = await rpc.call("run_accept", {
+        runId,
+        ...(trimmed === "" ? {} : { comment: trimmed }),
+      });
+      setGoal(result.run);
+      return null;
+    } catch (cause) {
+      return errorMessage(cause);
+    } finally {
+      setActing(null);
+    }
+  }, [rpc]);
+
+  const reject = useCallback(
+    async (comment: string): Promise<GoalActionResult> => {
+      const runId = goalRef.current?.id;
+      if (runId === undefined) return "No active run";
+      setActing("reject");
+      try {
+        const result = await rpc.call("run_reject", {
+          runId,
+          ...(comment.trim() === "" ? {} : { comment: comment.trim() }),
+        });
+        setGoal(result.run);
+        return null;
+      } catch (cause) {
+        return errorMessage(cause);
+      } finally {
+        setActing(null);
+      }
+    },
+    [rpc],
+  );
+
+  const replan = useCallback(async (): GoalActionResult => {
+    const runId = goalRef.current?.id;
+    if (runId === undefined) return "No active run";
+    setActing("replan");
+    try {
+      const result = await rpc.call("run_replan", { runId });
+      setGoal(result.run);
+      return null;
+    } catch (cause) {
+      return errorMessage(cause);
+    } finally {
+      setActing(null);
+    }
+  }, [rpc]);
+
   const clear = useCallback(async (): GoalActionResult => {
     setActing("clear");
     try {
@@ -163,15 +226,21 @@ export function useGoal(projectId: string) {
     create,
     approve,
     requestChanges,
+    accept,
+    reject,
     pause: () => action("pause", "goal_pause"),
     resume: () => action("resume", "goal_resume"),
     stop: () => action("stop", "goal_stop"),
     retryBlocked: () => action("retry", "goal_retry_blocked"),
+    replan,
     clear,
   };
 }
 
 export type GoalState = ReturnType<typeof useGoal>;
+
+const provenanceLabel = (config: { source: string; overriddenBy?: string | null }): string =>
+  config.overriddenBy ? `${config.source} · ${config.overriddenBy}` : config.source;
 
 const statusLabel = (status: string): string => {
   switch (status) {
@@ -183,6 +252,8 @@ const statusLabel = (status: string): string => {
       return "Running";
     case "paused":
       return "Paused";
+    case "awaiting_review":
+      return "Awaiting review";
     case "blocked":
       return "Blocked";
     case "complete":
@@ -197,11 +268,18 @@ const statusLabel = (status: string): string => {
 };
 
 function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => void }) {
+  const [rejectOpen, setRejectOpen] = useState(false);
+  const [rejectComment, setRejectComment] = useState("");
+  const [acceptOpen, setAcceptOpen] = useState(false);
+  const [acceptComment, setAcceptComment] = useState("");
   const g = goal.goal;
   if (g === null) return null;
   const busy = goal.acting !== null;
   const blocked = g.cards.filter((card) => card.status === "blocked").length;
-  const current = g.cards.find((card) => card.status === "running");
+  const current = g.cards.find(
+    (card) => card.status === "running" || card.status === "awaiting_review",
+  );
+  const threadRun = g.origin?.kind === "thread";
   const variant =
     g.status === "blocked" || g.status === "failed"
       ? "destructive"
@@ -215,6 +293,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
   };
 
   return (
+    <>
     <div
       role="status"
       aria-live="polite"
@@ -223,13 +302,34 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
       <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-muted text-muted-foreground">
         <Icon name="Target" aria-hidden className="size-3.5" />
       </span>
-      <span className="shrink-0 font-medium text-foreground">Goal</span>
+      <span className="shrink-0 font-medium text-foreground">{threadRun ? "Run" : "Goal"}</span>
       <span className="min-w-0 max-w-[300px] truncate text-foreground" title={g.objective}>
         {g.objective}
       </span>
       <Badge variant={variant} className="shrink-0 font-normal">
         {statusLabel(g.status)}
       </Badge>
+      {threadRun ? (
+        <>
+          <Badge variant="outline" className="shrink-0 font-normal">
+            {g.lane ?? "full"} · {g.autonomy ?? "auto"}
+          </Badge>
+          <span
+            className="hidden shrink-0 font-mono text-muted-foreground lg:inline"
+            title={`Canonical planVersion: ${g.planVersion ?? "not submitted"}`}
+          >
+            plan {g.planVersion ? g.planVersion.slice(0, 10) : "—"} · gen {g.planGeneration ?? 1}
+          </span>
+          {g.provenance?.config ? (
+            <span
+              className="hidden shrink-0 text-muted-foreground xl:inline"
+              title="Run configuration provenance"
+            >
+              {provenanceLabel(g.provenance.config)}
+            </span>
+          ) : null}
+        </>
+      ) : null}
       <span className="shrink-0 tabular-nums text-muted-foreground">
         {g.progress.green}/{g.progress.total} verified
       </span>
@@ -254,6 +354,15 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
           {g.error}
         </span>
       ) : null}
+      {g.boardError != null ? (
+        <span
+          role="alert"
+          className="min-w-0 max-w-[280px] truncate text-destructive"
+          title={g.boardError}
+        >
+          Kanvas sync failed: {g.boardError}
+        </span>
+      ) : null}
 
       <span className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
         {g.status === "awaiting_approval" ? (
@@ -268,6 +377,19 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             Review plan
           </Button>
         ) : null}
+        {g.canReplan ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+            disabled={busy}
+            onClick={() => void run(goal.replan(), "Could not replan the Run")}
+          >
+            <Icon name="RotateCcw" aria-hidden className="size-3.5" />
+            Re-plan
+          </Button>
+        ) : null}
         {g.status === "running" ? (
           <Button
             type="button"
@@ -280,6 +402,41 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             <Icon name="Pause" aria-hidden className="size-3.5" />
             Pause
           </Button>
+        ) : null}
+        {g.status === "awaiting_review" ? (
+          <>
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+              disabled={busy}
+              onClick={() => {
+                if (current?.proof === "judged") {
+                  setAcceptComment("");
+                  setAcceptOpen(true);
+                  return;
+                }
+                void run(goal.accept(), "Could not accept the card");
+              }}
+            >
+              <Icon name="Check" aria-hidden className="size-3.5" />
+              Accept
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+              disabled={busy}
+              onClick={() => {
+                setRejectComment("");
+                setRejectOpen(true);
+              }}
+            >
+              <Icon name="X" aria-hidden className="size-3.5" />
+              Reject
+            </Button>
+          </>
         ) : null}
         {g.status === "paused" ? (
           <Button
@@ -332,6 +489,115 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
         )}
       </span>
     </div>
+    <Dialog
+      open={rejectOpen}
+      onOpenChange={(open) => {
+        if (!busy) setRejectOpen(open);
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Reject this card?</DialogTitle>
+          <DialogDescription>
+            The card is blocked for another attempt. Add what should change; the retry brief carries
+            this feedback.
+          </DialogDescription>
+        </DialogHeader>
+        <Textarea
+          rows={3}
+          value={rejectComment}
+          onChange={(event) => setRejectComment(event.target.value)}
+          placeholder="Optional: what should change?"
+          className="text-xs"
+        />
+        <DialogFooter>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => setRejectOpen(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            disabled={busy}
+            onClick={() => {
+              void goal.reject(rejectComment).then((error) => {
+                if (error !== null) {
+                  toast.error("Could not reject the card", { description: error });
+                  return;
+                }
+                setRejectOpen(false);
+              });
+            }}
+          >
+            Reject card
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    <Dialog
+      open={acceptOpen}
+      onOpenChange={(open) => {
+        if (!busy) setAcceptOpen(open);
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Accept judged criteria?</DialogTitle>
+          <DialogDescription>
+            This card has judged criteria. Cite the evidence you checked (file:line, command
+            output or rationale); the citation is recorded with the acceptance.
+          </DialogDescription>
+        </DialogHeader>
+        {current?.review ? (
+          <p className="rounded-md border border-border bg-muted/30 p-2 text-xs text-muted-foreground">
+            Review lenses ({current.review.verdict}): {current.review.summary}
+            <br />
+            Citations: {current.review.citations.join(" | ")}
+          </p>
+        ) : null}
+        <Textarea
+          rows={3}
+          value={acceptComment}
+          onChange={(event) => setAcceptComment(event.target.value)}
+          placeholder="Required: cite the evidence you checked"
+          className="text-xs"
+        />
+        <DialogFooter>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => setAcceptOpen(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy || acceptComment.trim() === ""}
+            onClick={() => {
+              void goal.accept(acceptComment).then((error) => {
+                if (error !== null) {
+                  toast.error("Could not accept the card", { description: error });
+                  return;
+                }
+                setAcceptOpen(false);
+              });
+            }}
+          >
+            Accept card
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </>
   );
 }
 
@@ -701,8 +967,9 @@ function GoalPlanDialog({
         <DialogHeader>
           <DialogTitle>Review goal plan</DialogTitle>
           <DialogDescription>
-            Approving materializes the cards on the Kanvas board and starts the runner. Comment to
+            Approving promotes the proposed draft cards on the Kanvas board and starts the runner. Comment to
             send the plan back to a fresh planner.
+            {g?.planVersion ? ` Plan version ${g.planVersion} · generation ${g.planGeneration ?? 1}.` : ""}
           </DialogDescription>
         </DialogHeader>
         <DoneDefinitionCard dod={g?.definitionOfDone ?? ""} />

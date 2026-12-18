@@ -16,7 +16,7 @@ Inspect the repository read-only at the current checkout. Return:
 - scope: what is in scope and what is explicitly out;
 - questions: ONLY decisions that truly block the plan or change scope/outcome/data/identity/architecture. When in doubt, do NOT ask: record an explicit default assumption instead. AskUserQuestion rounds are expensive; the human gets one batched question round for the whole run;
 - assumptions: every non-blocking ambiguity as an explicit default assumption with the chosen default and why it is safe; the human reviews these in the plan instead of being asked;
-- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
+- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; return a shell \`command\` when it can exit 0 to prove the criterion (required when autonomy is auto), and omit \`command\` only for judged verification; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
 - interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy).
   * required=true when it does. surfaces: the concrete screens/components/flows touched. workPattern: one of Monitor / Operate / Compare / Configure / Learn / Decide / Explore. decisionQuestion: the one interface-direction decision the human owns, stated as a question. comparisonRequired=false when the work follows an existing accepted interface pattern and no new direction is at stake (name that pattern in existingPattern); otherwise true. constraints: everything fixed before alternatives are generated (platform, existing design system, non-negotiables). missingEvidence: what nobody has checked yet that could change the choice. reactionPrompt: a question asking the decision-maker for their FIRST REACTION to the current interface or the approach so far — it is asked BEFORE any proposal is shown, so it must not mention options that do not exist yet. When comparisonRequired=false the reactionPrompt and decisionQuestion may be empty strings.
   * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why and the other fields are empty strings / empty arrays.
@@ -24,7 +24,7 @@ Inspect the repository read-only at the current checkout. Return:
 
 export const DEFAULT_PLAN_PROMPT = `You are the technical planner for a shaped request. Do not edit files.
 Inspect the repository read-only at the current checkout. Return:
-- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, and ui=true only when the task changes what a user sees or interacts with. Every criterion id must be covered by at least one task;
+- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, ui=true only when the task changes what a user sees or interacts with, and optional deps (earlier task ids) and protectedPaths (existing checks/tests the worker must not edit). Every criterion id must be covered by at least one task;
 - assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
 - scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.`;
 
@@ -40,8 +40,8 @@ Return:
 - scope: what is in scope and explicitly out;
 - questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); the human gets at most one batched question round;
 - assumptions: explicit defaults for non-blocking ambiguities;
-- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
-- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with. Keep the task map as small as possible;
+- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; return a shell \`command\` when it can exit 0 to prove it, omit only for judged criteria; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
+- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with, optional deps (earlier task ids) and protectedPaths. Keep the task map as small as possible;
 - requiresInterfaceDecision: true ONLY when the work needs a new interface direction/comparison that is not an existing accepted pattern; do not pick a direction here;
 - existingPattern: the existing accepted pattern when UI follows one, else empty string;
 - interfaceReason: why requiresInterfaceDecision is true, else empty string;
@@ -165,6 +165,7 @@ export interface OrchestrateConfig {
   decisionModel: string;
   decisionThreshold: number;
   decisionDetectorEnabled: boolean;
+  decisionInferRunConfigEnabled: boolean;
   decisionDebounceMs: number;
   decisionSuggestionThrottleMs: number;
   decisionInstructions: string;
@@ -200,6 +201,7 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   decisionModel: "jev-latest",
   decisionThreshold: 0.7,
   decisionDetectorEnabled: true,
+  decisionInferRunConfigEnabled: true,
   decisionDebounceMs: 3000,
   decisionSuggestionThrottleMs: 15000,
   decisionInstructions: "",

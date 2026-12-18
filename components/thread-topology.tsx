@@ -4,6 +4,7 @@ import type { rpcContract } from "../server";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { GoalLayer, useGoal } from "@/components/goal-ui";
 import { cn } from "@/lib/utils";
 
 type TopologyLane = "direct" | "lite" | "full";
@@ -28,9 +29,19 @@ const LANES: Record<TopologyLane, { label: string; steps: string; hint: string }
 
 const ORDER: TopologyLane[] = ["direct", "lite", "full"];
 
-export function ThreadTopologyRow({ threadId }: { threadId: string; projectId: string }) {
+type TopologyInfo = {
+  lane: TopologyLane | null;
+  runId: string | null;
+  runStatus: string | null;
+  locked: boolean;
+  planGeneration: number | null;
+  autonomy: "supervised" | "auto" | null;
+};
+
+export function ThreadTopologyRow({ threadId, projectId }: { threadId: string; projectId: string }) {
   const rpc = useRpc<typeof rpcContract>();
-  const [lane, setLane] = useState<TopologyLane | null>(null);
+  const goal = useGoal(projectId);
+  const [info, setInfo] = useState<TopologyInfo | null>(null);
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState<TopologyLane | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -38,7 +49,22 @@ export function ThreadTopologyRow({ threadId }: { threadId: string; projectId: s
   const load = useCallback(() => {
     void rpc.call("thread_topology_get", { threadId }).then(
       (next) => {
-        setLane((next as { lane: TopologyLane | null }).lane);
+        const value = next as {
+          lane: TopologyLane | null;
+          runId?: string | null;
+          runStatus?: string | null;
+          locked?: boolean;
+          planGeneration?: number;
+          autonomy?: "supervised" | "auto";
+        };
+        setInfo({
+          lane: value.lane,
+          runId: value.runId ?? null,
+          runStatus: value.runStatus ?? null,
+          locked: value.locked === true,
+          planGeneration: value.planGeneration ?? null,
+          autonomy: value.autonomy ?? null,
+        });
       },
       () => {
         // The badge is optional; a failed read leaves the row hidden.
@@ -47,7 +73,7 @@ export function ThreadTopologyRow({ threadId }: { threadId: string; projectId: s
   }, [rpc, threadId]);
 
   useEffect(() => {
-    setLane(null);
+    setInfo(null);
     setEditing(false);
     setNotice(null);
     load();
@@ -61,7 +87,7 @@ export function ThreadTopologyRow({ threadId }: { threadId: string; projectId: s
     void rpc.call("thread_topology_set", { threadId, lane: next, notify: true }).then(
       (result) => {
         const value = result as { lane: TopologyLane; notified: boolean };
-        setLane(value.lane);
+        setInfo((previous) => (previous === null ? previous : { ...previous, lane: value.lane }));
         setSaving(null);
         setEditing(false);
         setNotice(
@@ -69,18 +95,25 @@ export function ThreadTopologyRow({ threadId }: { threadId: string; projectId: s
             ? `Changed to ${LANES[value.lane].label}; the orchestrator was notified.`
             : `Changed to ${LANES[value.lane].label}; tell the orchestrator to follow it.`,
         );
+        load();
       },
-      () => {
+      (cause: unknown) => {
         setSaving(null);
-        setNotice("Could not change the topology; try again.");
+        setNotice(
+          cause instanceof Error ? cause.message : "Could not change the topology; try again.",
+        );
       },
     );
   };
 
-  if (lane === null) return null;
+  if (info === null || info.lane === null) return null;
+  const lane = info.lane;
   const meta = LANES[lane];
+  const terminalStatus =
+    info.runStatus === "complete" || info.runStatus === "failed" || info.runStatus === "cancelled";
 
   return (
+    <>
     <div
       role="status"
       aria-label="Orchestrate topology"
@@ -90,15 +123,28 @@ export function ThreadTopologyRow({ threadId }: { threadId: string; projectId: s
       <span className="font-medium text-foreground">Orchestrate</span>
       <Badge variant="secondary" title={meta.hint}>
         {meta.label}
+        {info.runStatus === null ? "" : ` · ${info.runStatus.replace(/_/g, " ")}`}
       </Badge>
+      {info.autonomy === null ? null : (
+        <Badge variant="outline" title="Run autonomy">
+          {info.autonomy}
+        </Badge>
+      )}
       <span className="min-w-0 truncate text-muted-foreground" title={meta.steps}>
         {meta.steps}
       </span>
+      {info.locked ? (
+        <span className="text-[11px] text-muted-foreground">
+          {terminalStatus
+            ? `Run ${info.runStatus} — read-only`
+            : `Lane locked while ${info.runStatus?.replace(/_/g, " ")}`}
+        </span>
+      ) : null}
       {notice === null ? null : (
         <span className="basis-full text-[11px] text-muted-foreground md:basis-auto">{notice}</span>
       )}
       <div className="ml-auto flex shrink-0 items-center gap-1">
-        {editing ? (
+        {info.locked ? null : editing ? (
           <>
             {ORDER.map((option) => (
               <Button
@@ -141,5 +187,7 @@ export function ThreadTopologyRow({ threadId }: { threadId: string; projectId: s
         )}
       </div>
     </div>
+    {goal.loaded && goal.goal !== null && goal.goal.id === info.runId ? <GoalLayer goal={goal} /> : null}
+    </>
   );
 }

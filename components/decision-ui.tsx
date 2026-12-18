@@ -19,24 +19,47 @@ export type DecisionConfigView = {
   model: string;
   threshold: number;
   detectorEnabled: boolean;
+  inferRunConfigEnabled: boolean;
+  inferRunConfigEffective: boolean;
   debounceMs: number;
   throttleMs: number;
   health: DecisionHealthView;
 };
 
+export type ChoiceOutcomeView = {
+  question: "invocation" | "lane" | "autonomy";
+  choice: string;
+  confidence: number;
+  confident: boolean;
+  threshold: number;
+  probabilities: { label: string; probability: number }[];
+  model: string;
+  latencyMs: number;
+};
+
+export type DecisionOutcomeView = {
+  kind: string;
+  choice: string;
+  confidence: number;
+  confident: boolean;
+  threshold: number;
+  probabilities: { label: string; probability: number }[];
+  model: string;
+  latencyMs: number;
+};
+
 export type DecisionResult =
+  | { status: "ok"; decision: DecisionOutcomeView }
+  | { status: "error"; error: DecisionError };
+
+export type RunConfigResult =
   | {
       status: "ok";
-      decision: {
-        kind: string;
-        choice: string;
-        confidence: number;
-        confident: boolean;
-        threshold: number;
-        probabilities: { label: string; probability: number }[];
-        model: string;
-        latencyMs: number;
-      };
+      invocation?: DecisionOutcomeView;
+      lane: ChoiceOutcomeView | null;
+      autonomy: ChoiceOutcomeView | null;
+      model: string;
+      latencyMs: number;
     }
   | { status: "error"; error: DecisionError };
 

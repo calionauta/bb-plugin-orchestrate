@@ -25,17 +25,23 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate plan-review --plan <markdown> [--title <t>]` | Open the plan review form in this thread and print the submitted verdict. |
 | `bb orchestrate goal <objective> [--doneWhen <cmd>] [--limits <text>] [--project <id>] [--json]` | Start a Goal: a `plan`-stage thread decomposes it into Kanvas cards and waits for approval. |
 | `bb orchestrate goal-status [--project <id>] [--json]` | Show the project's goal (status, progress, cards, plan). |
-| `bb orchestrate goal-approve [--project <id>] [--json]` | Approve the pending goal plan: materialize Kanvas cards and start the verified runner. |
+| `bb orchestrate goal-approve [--project <id>] [--json]` | Approve the pending goal plan: promote the `proposed` draft Kanvas cards to `todo` and start the verified runner. |
 | `bb orchestrate goal-request-changes <comment> [--project <id>] [--json]` | Send the plan back to a fresh planner with feedback. |
 | `bb orchestrate goal-pause` / `goal-resume` / `goal-stop` / `goal-retry-blocked` / `goal-clear` | Control the project's goal (`goal-clear` only after it is complete, failed or cancelled). |
-| `bb orchestrate decide <invocation\|preflight\|plan-review\|goal\|goal-plan> <subject> [--context <text>] [--json]` | Ask the optional decision model for an advisory classification (prints confidence, probabilities and a hint on error). |
+| `bb orchestrate decide <invocation\|preflight\|plan-review\|goal\|goal-plan\|run-config> <subject> [--context <text>] [--with-invocation] [--json]` | Ask the optional decision model for an advisory classification (or lane + autonomy config; prints confidence, probabilities and a hint on error). |
+| `bb orchestrate run <list\|get\|submit\|approve\|request-changes\|pause\|resume\|cancel\|retry-blocked\|clear\|lane\|replan\|accept\|reject> ... [--json]` | Operate a thread-origin Run: list/get status, submit a plan file with `--plan-file --generation --lane`, approve with `--planVersion --generation`, change lane/replan, accept/reject a card awaiting review (`accept --comment <citation>` for judged criteria), pause/resume/cancel/retry/clear. `get` with `--thread` or `--project` resolves the active Run. |
+| `bb orchestrate preflight-advice [--thread <id>] [--request <text>\|--request-file <path>] [--json]` | Read and consume the pending composer preflight advice (lane + autonomy + provenance) for that thread and project/request hash; a second read returns null (absent, expired or text-mismatched). |
 | `bb orchestrate decide-check [--json]` | Test the configured decision endpoint, model and API key. |
 
 Agent tools (preferred inside a thread — they get the thread/project from context):
 `orchestrate_roles`, `orchestrate_spawn({role|stage, prompt, title?, projectId?})`,
 `orchestrate_stage({stage})`, `orchestrate_watch`, `orchestrate_dod`,
 `orchestrate_topology({lane})`, `orchestrate_plan_review({plan, title?})`,
-`orchestrate_decide({kind, subject, context?})` (optional advisory decision),
+`orchestrate_decide({kind, subject, context?, withInvocation?})` (optional advisory decision; kind `run-config` asks lane + autonomy),
+`orchestrate_preflight_advice({text})` (read pending composer advice),
+`orchestrate_run({objective, doneWhen?, limits?, lane?, autonomy?, provenance?, projectId?})` (thread-origin Run owner),
+`orchestrate_run_plan({runId, planGeneration, lane, tasks, criteria, protectedPaths?, interface?, assumptions?, risks?, answers?, notes?, verifyDone?, finalChecks?})`,
+`orchestrate_run_review({runId, taskKey, verdict, summary, citations, lenses})` (current worker thread only),
 `orchestrate_goal({objective, doneWhen?, limits?, projectId?})`,
 `orchestrate_goal_packet({goalId, cards, protectedPaths?, verifyDone?, notes?})` (planner only).
 
@@ -49,17 +55,17 @@ completions, failures, archives and deletions drop the record immediately. No
 timer or background service runs: with zero watched threads the handler is a
 single map lookup.
 
-## Goals (goal mode)
+## Runs (unified driver) and Goals (board mode)
 
-A goal is one objective run to completion without a human in the loop per card. Start it from
-the **New goal** button on the Kanvas toolbar or `bb orchestrate goal <objective>` (project needs or
-gets Kanvas initialized automatically). Goals reuse the same stage bindings, roles and shared
-Definition of Done as `/orchestrate` (`definitionOfDone` in settings, or `bb orchestrate dod`).
-The goal snapshots the shared DoD at creation and appends it to the planner and card-worker
-prompts; the planner adds goal/card-specific acceptance criteria (`doneWhen`) and `verifyDone`
-checks on top. `limits` is advisory guidance for the planner; protected files are proposed in the
-plan and enforced by the runner. The final checks run `--doneWhen` (the final verification command)
-plus `verifyDone`.
+Every active objective is a **Run** record in plugin kv (record key = run id; legacy project-keyed `goals` records migrate on load, preserving unparseable data in `runs_backup`/`goals_backup`; history is retained until `clear`/`dismiss`). A Run has three orthogonal axes: **origin** (`thread` from `/orchestrate` or `board` from the New goal button), **lane** (`lite` or `full`; `direct` creates no Run), **autonomy** (`supervised` or `auto`), plus `planGeneration` and `planVersion`. Proof and lifecycle are shared: criteria carry a shell `command?` (exit 0 = observed) or a judged `verify`; `auto` requires a command on every criterion; submitting a plan with judged criteria to an `auto` Run downgrades it to `supervised` with reason `plan-lint:auto_without_command` recorded in `provenance.overriddenBy` and `run.error` (approval still re-lints and rejects impossible `auto` state); `supervised` pauses each green supervised/judged card at `awaiting_review` for human Accept/Reject. Thread-origin Runs use `reviewPolicy: "lenses"`: the worker must call `orchestrate_run_review` with correctness+standards lenses (plus ui when the task is UI), unique lens entries, non-empty citations, findings=0 for `passed` and findings>0 for `fixed`; missing or invalid review evidence fails the attempt and blocks after one retry, and accepting judged criteria requires a human comment citing evidence. Board-origin Goals use explicit `reviewPolicy: "commands-only"` until review lenses are configured for board mode. One active Run per project is allowed for both origins (`run_active` / `goal_active`); terminal Runs are read-only.
+
+Thread-origin Runs (`/orchestrate`):
+1. The origin thread creates a Run with `orchestrate_run` after choosing lane/autonomy (it does not spawn a planner). The Run bar and the thread header show `Run: <objective>`, planVersion/planGeneration and board errors; planning does not mutate Kanvas until a plan is submitted.
+2. The origin thread shapes, plans and submits with `orchestrate_run_plan({runId, planGeneration, lane, tasks, criteria, ...})`. The server normalizes and lints the plan (verify-only tasks `files: []` or omitted, `deps`/cycles, task-level `protectedPaths`, optional `command`), computes the canonical `planVersion`, materializes draft Kanvas cards under `Run: <objective>` in `proposed` state (never runnable, no `yolo`), and stores the cards on the Run for the preview; a stale planGeneration, mismatched lane or draft board sync failure is rejected deterministically (`stale_plan_generation` / `lane_mismatch` / `board_sync_failed`) without starting execution.
+3. Human approval (`run_approve` with the current `planVersion` and `planGeneration`; the Run bar and CLI do this) snapshots protected files, re-verifies each draft card still exists in `kanvas.json`, promotes those same IDs from `proposed` to `todo` (`yolo:false`) and starts the runner, which notifies the origin thread. Request-changes/replan/cancel mark old `proposed` drafts `Superseded` with a note before clearing them; no other state or delete is required. Before every spawn the runner guards and restores all protected baselines (drift blocks the card without spawning); after each worker it guards again, requires valid review evidence when `reviewPolicy=lenses`, runs each card's commands plus regressions of green dependencies, retries the same worker once with failure/review feedback then blocks, and runs final checks.
+4. Lane changes: while `planning` or `awaiting_approval`, `run_lane_set`/`run_replan` (or the topology badge) invalidates the pending plan and increments `planGeneration` with a deterministic message. `run_replan` is also allowed while `running`/`paused` only if no card has ever started (old `proposed` drafts are marked `Superseded` with a note, then cleared; post-materialization replan errors as `replan_requires_new_run`); once a card started, lane is locked (`lane_locked`) and a scope change requires a new Run. Terminal Runs are read-only (`run_terminal`); thread topology metadata may still be changed afterwards for the next task, and `direct` cancels the Run and leaves no active Run. A card that is awaiting review is accepted with `run_accept` (judged criteria require a comment citation) or rejected with `run_reject` (blocked with feedback in the card note; Retry blocked re-queues it).
+5. Board drift or a failed CAS write sets `boardError` on the Run (shown in the Run bar) and stays until a later successful board write; the runner keeps Run state authoritative and never silently recomputes from the board. The old per-card **Run card** button (`kanvas_run_card`) remains a legacy manual single-card path outside Runs.
+6. Board-origin Goals start from the **New goal** button on the Kanvas toolbar or `bb orchestrate goal <objective>` and default to `autonomy: auto`, `lane: full`, `origin: board`, `reviewPolicy: commands-only`; their planner calls `orchestrate_goal_packet` with cards (`doneWhen` per card + `verifyDone`); saving the packet creates `proposed` draft cards under a `Goal: <objective>` group, and approval promotes the same IDs to `todo` (`yolo:true` leaves). Compatibility aliases `goal_*` operate on the project's active Run. Pause/resume/stop/retry-blocked, reload handling, protected snapshots/guards before spawn and after settle, retries with feedback and final checks are shared by both origins; Run provenance (`provenance.config.source: model-advised|human-chosen|default`, per-question choices, `overriddenBy`, `invocationOverridden`) is stored on the record; when composer advice had no lane, the skill merges the second `run-config` decision outcomes into `choices.lane` and `choices.autonomy` (plus its `model`/`latencyMs` when needed) instead of leaving them null.
 
 1. A `plan`-stage thread reads the repo and calls `orchestrate_goal_packet` with cards
    (`key`, `title`, `desc`, `deps`, `doneWhen`) plus `protectedPaths` and optional `verifyDone`.
@@ -69,9 +75,10 @@ plus `verifyDone`.
 2. The Goal bar opens the plan-review dialog (same Mermaid renderer as plan review). Approve or
    request changes; requesting changes respawns a fresh planner with the previous plan and your
    comment.
-3. Approval writes the cards into `kanvas.json` under a `Goal: <objective>` group (leaves get
-   `yolo: true`), snapshots protected files, and runs ready cards one at a time as `worker`
-   stage threads (not registered in the watchdog). The runner updates board states
+3. Saving the packet already materializes `proposed` draft cards under a `Goal: <objective>` group;
+   approval promotes those same IDs into `kanvas.json` (restoring title/desc/deps/group from the
+   approved plan, with leaves getting `yolo: true`), snapshots protected files, and runs ready cards
+   one at a time as `worker` stage threads (not registered in the watchdog). The runner updates board states
    (`todo -> doing -> done` for non-leaf, `review` for leaves; `todo` with notes when blocked).
 4. Verification after each worker settles: protected files unchanged (otherwise restored or,
    for a protected path absent at approval, removed, and the attempt fails), then the card's
@@ -86,40 +93,38 @@ plus `verifyDone`.
    stale worker) so it can be resumed; a planner that never started is respawned, and an idle,
    errored or archived planner fails fast instead of leaving the goal stuck in planning.
 
-Goal state is stored in plugin kv (`goals`); cards and notes live in `kanvas.json`. The runner
+Goal state is stored in plugin kv keyed by Run id under `runs` (legacy `goals` migrate on load); cards and notes live in `kanvas.json`, with pre-approval drafts in `proposed`. The runner
 never edits tests or checks. The board is written in Kanvas's canonical JSON layout.
 
 ## Thread topology badge
 
 The `/orchestrate` skill chooses a lane (`direct`, `lite` or `full`) and calls
 `bb orchestrate topology <lane>`; the thread header then shows a compact row with the lane label,
-the expected steps and a **Change** action. Changing the lane in the header updates the thread's
-plugin metadata and sends the orchestrator a message so it follows the new lane from the next
-step. Before each major step the skill reads `bb orchestrate topology` so a human change is not
-missed. The badge is omitted on threads that never set one.
+expected steps, Run status/autonomy and a **Change** action. Changing the lane in the header updates the thread's
+plugin metadata, applies `run_lane_set` when a thread-origin Run is active, and sends the orchestrator a deterministic message so it follows the new lane from the next step. While a Run is planning or awaiting approval the change invalidates the pending plan (`planGeneration`++). Once a worker starts it is locked; terminal runs show no Change action. The badge is omitted on threads that never set one. The thread header also renders the Run bar (planVersion/planGeneration, boardError, Review plan/Re-plan and control actions).
 
 ## Optional decision model
 
-The decision model is not required: with no API key, Orchestrate behaves exactly as before. When configured in **Settings → Plugins → Orchestrate → Decision model**, it speaks the same System One API as Project Router (`POST {decisionBaseUrl}/systemone`, `{model}`, `state`, one `choice` question with criteria) and returns `status:"ok"` with `choice`, `confidence`, `confident`, `threshold`, `probabilities`, `model`, `latencyMs`, or `status:"error"` with `kind`/`message`.
+The decision model is not required: with no API key, Orchestrate behaves exactly as before. When configured in **Settings → Plugins → Orchestrate → Decision model**, it speaks the same System One API as Project Router (`POST {decisionBaseUrl}/systemone`, `{model}`, `state`, one or more named `choice` questions with criteria) and returns per-question `status:"ok"` outcomes with `choice`, `confidence`, `confident`, `threshold`, `probabilities`, `model`, `latencyMs`, or `status:"error"` with `kind`/`message`. `run-config` asks `lane` + `autonomy` in one call (and `invocation` with the gate when the composer toggle `decisionInferRunConfigEnabled` is effective); each invalid/missing answer degrades that question alone (inconclusive), never the whole call.
 
-- **Composer detector:** with `decisionDetectorEnabled` (default on), checks run after you stop typing (default `3000` ms debounce): the composer toggle ring fills during the wait, then spins while the request is in flight, and the banner states whether it is waiting for a typing pause or awaiting the decision model. Explicit `/orchestrate` or clear orchestrate intent in a new-thread/thread composer is checked once; if the model confidently says a direct change is enough, sending is disabled and a card offers **Use Orchestrate anyway** (honored) or **Send directly** (strips the invocation), with the reason shown on the send button and banner. A **Send without checking** button bypasses the wait; errors never block sending, and unconfigured detectors stay silent. Drafts that do not mention Orchestrate and do not start with another slash command are checked too; if the model is confident Orchestrate fits, a card offers **Use Orchestrate** (adds the invocation and sends) or **Send as is**. Suggestion sending is never blocked and errors stay silent. At most one request is in flight per composer; the latest text trails it.
+- **Composer detector:** with `decisionDetectorEnabled` (default on), checks run after you stop typing (default `3000` ms debounce): the composer toggle ring fills during the wait, then spins while the request is in flight, and the banner states whether it is waiting for a typing pause or awaiting the decision model. Explicit `/orchestrate` or clear orchestrate intent in a new-thread/thread composer is checked once; when `decisionInferRunConfigEnabled` is effective the same System One call also asks `lane` and `autonomy` (criteria: lane lite/full, autonomy supervised/auto). If the model confidently says a direct change is enough, sending is disabled and a card offers **Use Orchestrate anyway** (honored) or **Send directly** (strips the invocation), with the reason shown on the send button and banner. On **Orchestrate looks appropriate** / **Use Orchestrate anyway** the card shows `Run: <lane> · <autonomy> [Change]` with visible lane/autonomy overrides (`decided at preflight` when lane is inconclusive; autonomy defaults `supervised`). Accepting writes pending preflight advice for the thread (`preflight_advice_set` keyed by request hash, short TTL) carrying provenance choices; **Use Orchestrate** on a suggestion also adds the invocation and sends. A **Send without checking** button bypasses the wait; errors never block sending, and unconfigured detectors stay silent. Drafts that do not mention Orchestrate and do not start with another slash command are checked too; if the model is confident Orchestrate fits, a card offers **Use Orchestrate** (adds the invocation and sends) or **Send as is**. Suggestion sending is never blocked and errors stay silent. At most one request is in flight per composer; the latest text trails it.
 - **Composer toggle:** the Workflow icon in the composer action row shows whether the detector is on. Its ring fills over the waiting delay (debounce or suggestion throttle) and spins while the request is in flight; the tooltip separates toggle state/action from a **Now** block for the active wait, throttle cooldown or request. Clicking mutes or unmutes it for that composer only, in memory; it is disabled when the model is not set up or the detector is off in settings.
 - **Debounce and throttle:** composer checks debounce by `decisionDebounceMs` (default `3000`, system minimum `150` ms, maximum `5000`); suggestion request starts throttle by `decisionSuggestionThrottleMs` (default `15000`, system minimum `3000` ms, maximum `120000`). Settings values below the minimum are clamped by the server and the settings schema rejects them.
 - **Goal dialogs:** the Goal create dialog shows a debounced advisory hint (`goal` / `orchestrate` / `direct`); the plan-review dialog shows `looks_ready` / `needs_attention`. Both are hints only and never block Create or Approve and run.
-- **Skill/agent/CLI:** `orchestrate_decide` / `bb orchestrate decide` exposes `invocation`, `preflight`, `plan-review`, `goal` and `goal-plan`. In `/orchestrate`, `preflight` is a separate advisory step before topology choice (skipped when the human names a lane or a hard trigger forces full); plan-review is only an extra trigger beyond deterministic lint. Hard triggers and explicit human choices always win. Errors are reported with plain-language title, hint and Retry/Open settings; `status:"error"` (including `setup`) means continue without the model.
-- **Settings:** `decisionBaseUrl` (default `https://api.typesafe.ai/v1`), `decisionModel` (`jev-latest`), `decisionApiKey` (secret; empty disables), `decisionThreshold` (default `0.7`), `decisionDetectorEnabled` (default `true`), `decisionDebounceMs` (default `3000`), `decisionSuggestionThrottleMs` (default `15000`), `decisionInstructions` (extra prompt text). `decide-check` tests connectivity; the Decision model tab shows Connection status and friendly verification notes. The API key is per plugin and never returned to the UI.
+- **Skill/agent/CLI:** `orchestrate_decide` / `bb orchestrate decide` exposes `invocation`, `preflight`, `plan-review`, `goal`, `goal-plan` and `run-config` (lane + autonomy; `--with-invocation`). In `/orchestrate`, step 0 first reads `preflight-advice` for the thread and request hash; advice skips the lane question, otherwise `decide run-config` is one advisory call and only an inconclusive lane falls back to the single human question. Plan-review is only an extra trigger beyond deterministic lint. Hard triggers and explicit human choices always win. Errors are reported with plain-language title, hint and Retry/Open settings; `status:"error"` (including `setup`) means continue without the model.
+- **Settings:** `decisionBaseUrl` (default `https://api.typesafe.ai/v1`), `decisionModel` (`jev-latest`), `decisionApiKey` (secret; empty disables), `decisionThreshold` (default `0.7`), `decisionDetectorEnabled` (default `true`), `decisionInferRunConfigEnabled` (default `true`; the checkbox is editable only while the detector is on and the decision model is configured), `decisionDebounceMs` (default `3000`), `decisionSuggestionThrottleMs` (default `15000`), `decisionInstructions` (extra prompt text). `decide-check` tests connectivity; the Decision model tab shows Connection status and friendly verification notes. The API key is per plugin and never returned to the UI.
 
 ## Settings
 
 Open **Settings → Plugins → Orchestrate** for the grouped **Orchestrate settings** screen:
 
 - **General:** watchdog enable, max resume attempts, optional Kanvas board path.
-- **Decision model:** System One endpoint/model/API key, threshold, detector toggle, debounce/throttle settings, extra instructions, connection status and **Test decision model**.
+- **Decision model:** System One endpoint/model/API key, threshold, detector toggle, the lane/autonomy inference toggle (visible with the detector and editable when the model is configured), debounce/throttle settings, extra instructions, connection status and **Test decision model**.
 - **Prompts:** subtabs **Goal & Kanban**, **Workflow** and **Review**, each prompt with a confirmed **Reset to default**; **Reset all** is confirmed too and restores every setting/prompt plus removes the stored API key.
 
 BB's provider/model picker configures agent execution models, not System One decision endpoints, so this configuration stays explicit instead of reusing the execution picker. Use **Test decision model** to verify the configured endpoint/model actually answers as a decision model; errors explain what to fix.
 
-Settings keys: `watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `definitionOfDone`, `decisionBaseUrl`, `decisionModel`, `decisionApiKey`, `decisionThreshold`, `decisionDetectorEnabled`, `decisionDebounceMs`, `decisionSuggestionThrottleMs`, `decisionInstructions`, plus the prompt keys below.
+Settings keys: `watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `definitionOfDone`, `decisionBaseUrl`, `decisionModel`, `decisionApiKey`, `decisionThreshold`, `decisionDetectorEnabled`, `decisionInferRunConfigEnabled`, `decisionDebounceMs`, `decisionSuggestionThrottleMs`, `decisionInstructions`, plus the prompt keys below.
 
 `definitionOfDone` is the shared Definition of Done baseline; an empty value falls back to the built-in default. It is appended automatically to goal planner, goal worker and Kanvas run-card prompts, and read by `/orchestrate` through `bb orchestrate dod`. Goals snapshot it at creation.
 
