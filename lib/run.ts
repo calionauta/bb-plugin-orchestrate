@@ -111,21 +111,6 @@ export type RunRecordLike = {
 
 export type PlanIssue = { code: string; message: string };
 
-export type GoalCardLike = {
-  key: string;
-  title: string;
-  desc: string;
-  deps: string[];
-  doneWhen: string;
-};
-
-export type GoalPacketLike = {
-  notes: string;
-  cards: GoalCardLike[];
-  protectedPaths: string[];
-  verifyDone: string[];
-};
-
 const cleanLine = (value: string): string => value.replace(/\s+/g, " ").trim();
 
 function trimString(value: unknown, fallback = ""): string {
@@ -395,67 +380,58 @@ export function finalChecksFrom(doneWhen: string, verifyDone: string[]): string[
   return checks;
 }
 
-/** Project an existing Goal packet into the unified plan contract, preserving all three command kinds. */
+/** Adapter: Goal packet (compact input format) -> one normalized RunPlan. */
 export function goalPacketToPlan(args: {
-  packet: GoalPacketLike;
+  packet: {
+    notes?: string;
+    cards: Array<{ key: string; title: string; desc: string; deps: string[]; doneWhen: string }>;
+    protectedPaths?: string[];
+    verifyDone?: string[];
+  };
   doneWhen: string;
   planGeneration: number;
 }): RunPlan {
   const { packet } = args;
-  const criteria: RunCriterion[] = [];
-  const tasks: RunTask[] = packet.cards.map((card) => {
-    const criterionId = `c-${card.key}`;
-    criteria.push({
-      id: criterionId,
-      criterion: card.desc,
-      verify: `\`${card.doneWhen}\` exits 0`,
-      command: card.doneWhen,
-    });
-    return {
-      id: card.key,
+  const cards = Array.isArray(packet.cards) ? packet.cards : [];
+  if (cards.length === 0) throw new Error("the packet needs at least one card");
+  const tasks: Record<string, unknown>[] = [];
+  const criteria: Record<string, unknown>[] = [];
+  for (const card of cards) {
+    const key = trimString(card.key);
+    const doneWhen = trimString(card.doneWhen);
+    if (doneWhen === "") throw new Error(`card ${key} has no Done when command`);
+    const criterionId = `c-${key}`;
+    tasks.push({
+      id: key,
       title: card.title,
       description: card.desc,
       files: [],
       constraints: "",
       criteriaIds: [criterionId],
       ui: false,
-      deps: [...card.deps],
+      deps: card.deps,
       protectedPaths: [],
-    };
-  });
-  return {
-    planGeneration: args.planGeneration,
-    tasks,
-    criteria,
-    protectedPaths: [...packet.protectedPaths],
-    interface: null,
-    assumptions: [],
-    risks: [],
-    answers: [],
-    notes: packet.notes,
-    verifyDone: [...packet.verifyDone],
-    finalChecks: finalChecksFrom(args.doneWhen, packet.verifyDone),
-  };
-}
-
-export function planToGoalPacket(plan: RunPlan): GoalPacketLike {
-  const criterionById = new Map(plan.criteria.map((criterion) => [criterion.id, criterion]));
-  return {
-    notes: plan.notes,
-    protectedPaths: [...plan.protectedPaths],
-    verifyDone: plan.verifyDone.filter((cmd) => !plan.finalChecks.slice(0, 1).includes(cmd)),
-    cards: plan.tasks.map((task) => {
-      const criteria = task.criteriaIds.map((id) => criterionById.get(id)).filter((c): c is RunCriterion => c !== undefined);
-      const command = criteria.find((criterion) => criterion.command !== undefined)?.command ?? "";
-      return {
-        key: task.id,
-        title: task.title,
-        desc: task.description,
-        deps: [...task.deps],
-        doneWhen: command === "" ? criteria[0]?.verify ?? "human acceptance" : command,
-      };
-    }),
-  };
+    });
+    criteria.push({
+      id: criterionId,
+      criterion: card.desc,
+      verify: `\`${doneWhen}\` exits 0`,
+      command: doneWhen,
+    });
+  }
+  const verifyDone = stringArray(packet.verifyDone).filter((cmd) => cmd !== "");
+  return normalizeRunPlan(
+    {
+      planGeneration: args.planGeneration,
+      tasks,
+      criteria,
+      protectedPaths: stringArray(packet.protectedPaths),
+      notes: packet.notes,
+      verifyDone,
+      finalChecks: finalChecksFrom(args.doneWhen, verifyDone),
+    },
+    { planGeneration: args.planGeneration },
+  );
 }
 
 export function criteriaForTask(plan: RunPlan, taskIdOrKey: string): RunCriterion[] {
@@ -530,9 +506,11 @@ export function buildRunPlanMarkdown(args: {
   definitionOfDone: string;
   plan: RunPlan;
   reviewPolicy?: "lenses" | "commands-only";
+  label?: "Run" | "Goal";
 }): string {
   const { plan } = args;
-  const lines: string[] = [`# Run: ${cleanLine(args.objective)}`, ""];
+  const label = args.label ?? "Run";
+  const lines: string[] = [`# ${label}: ${cleanLine(args.objective)}`, ""];
   if (args.reviewPolicy !== undefined) {
     lines.push(
       args.reviewPolicy === "lenses"
@@ -580,7 +558,7 @@ export function buildRunPlanMarkdown(args: {
   lines.push(
     "## How it runs",
     "",
-    "Approving starts the Run runner: each ready task runs in a fresh worker thread, then the runner guards protected paths, runs the task's commands and re-runs the commands of already green tasks. The runner records evidence and moves the Kanvas cards; workers never edit kanvas.json.",
+    `Approving starts the ${label === "Goal" ? "goal" : "Run"} runner: each ready task runs in a fresh worker thread, then the runner guards protected paths, runs the task's commands and re-runs the commands of already green tasks. The runner records evidence and moves the Kanvas cards; workers never edit kanvas.json.`,
     "",
   );
   return lines.join("\n");
