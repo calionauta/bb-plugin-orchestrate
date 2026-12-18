@@ -59,8 +59,8 @@ Decompose the goal into 1..40 small sequential cards and then call the tool orch
 - notes: assumptions and anything the human should know
 One behavior per card. Prefer existing test/check commands and honest deterministic checks. Dependencies must be acyclic. Do not ask the human questions: record assumptions in notes. After the tool returns, end your turn with a short confirmation.`;
 
-export const DEFAULT_GOAL_WORKER_PROMPT = `You are executing goal card {{cardId}} — {{cardTitle}}.
-Goal: {{objective}}
+export const DEFAULT_GOAL_WORKER_PROMPT = `You are executing card {{cardId}} — {{cardTitle}}.
+Objective: {{objective}}
 Project root: {{projectRoot}}
 
 Card description:
@@ -75,7 +75,7 @@ Rules:
 - Protected paths (never edit these): {{protectedPaths}}
 - When finished, end with a concise summary of what changed and the result of the check.`;
 
-export const DEFAULT_GOAL_RETRY_PROMPT = `Verification failed for goal card {{cardId}} — {{cardTitle}} (attempt {{attempt}}/{{maxAttempts}}).
+export const DEFAULT_GOAL_RETRY_PROMPT = `Verification failed for card {{cardId}} — {{cardTitle}} (attempt {{attempt}}/{{maxAttempts}}).
 
 {{failure}}
 

@@ -107,14 +107,11 @@ import {
 } from "./lib/prompts.ts";
 import {
   TRAILING_ISO,
-  buildPlanMarkdown,
-  finalChecksFor,
   goalCardIsLeaf,
   goalReadyCard,
   goalSummary,
   goalView,
-  materializeGoalCards,
-  normalizeGoalPacket,
+  runLabel,
   serializeBoard,
   type GoalCardSpec,
   type GoalCardState,
@@ -411,7 +408,7 @@ const goalRecordSchema = z.object({
   originThreadId: z.string().nullable(),
   plannerThreadId: z.string().nullable(),
   plannerFeedback: z.string().nullable(),
-  packet: goalPacketSchema.nullable(),
+  packet: goalPacketSchema.nullable().default(null),
   planMarkdown: z.string().nullable(),
   previousPlanMarkdown: z.string().nullable().optional(),
   cards: z.array(goalCardStateSchema),
@@ -2529,7 +2526,7 @@ export default async function plugin(bb: BbPluginApi) {
   function requireGoal(projectId: string): GoalRecord {
     const goal = latestGoal(projectId);
     if (goal === undefined) {
-      throw new PluginCliError(`No goal for project ${projectId}.`, { code: "goal_not_found" });
+      throw new PluginCliError(`No active Run or Goal for project ${projectId}.`, { code: "goal_not_found" });
     }
     return goal;
   }
@@ -2544,7 +2541,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (current.projectId !== projectId) {
       throw new PluginCliError(
         expectedRunId === undefined
-          ? `Goal does not belong to project ${projectId}.`
+          ? `${runLabel(current)} does not belong to project ${projectId}.`
           : `Run ${expectedRunId} does not belong to project ${projectId}.`,
         { code: expectedRunId === undefined ? "goal_not_found" : "run_not_found" },
       );
@@ -2709,15 +2706,16 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function reviewObligationBrief(prepared: {
     runId: string;
+    label?: "Run" | "Goal";
     originThreadId: string | null;
     card: GoalCardState;
     plan: RunPlan | null;
     definitionOfDone: string;
   }): Promise<string> {
     const task = prepared.plan?.tasks.find((item) => item.id === prepared.card.key);
-    if (task === undefined) return "";
+    const description = task?.description ?? prepared.card.desc;
     const criteria =
-      prepared.plan === null
+      prepared.plan === null || task === undefined
         ? []
         : criteriaForTask(prepared.plan, task.id).map(({ id, criterion, verify }) => ({ id, criterion, verify }));
     let tupleLine = "Resolve the review stage tuple with `bb orchestrate stage review --json`.";
@@ -2730,14 +2728,15 @@ export default async function plugin(bb: BbPluginApi) {
         tupleLine = `Could not resolve the review stage tuple (${errorText(error)}); run \`bb orchestrate stage review --json\` and use its provider/model/reasoning, or report the review unavailable.`;
       }
     }
-    const ui = task.ui === true;
+    const ui = task?.ui === true;
     const lenses = ui ? ["correctness", "standards", "ui"] : ["correctness", "standards"];
+    const label = prepared.label ?? "Run";
     return [
       "## Review lens obligation (required before you finish)",
-      "This Run has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through `orchestrate_run_review`.",
+      `This ${label} has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through \`orchestrate_run_review\`.`,
       "1. Resolve the orchestrate plugin skill directory: `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name==\"orchestrate\" and .scope==\"plugin\") | .filePath) // empty)'); SKILL_DIR=$(dirname \"$f\")`. Copy `$SKILL_DIR/references/review-workflow.js` to a temp script, substituting `__PROVIDER__`, `__MODEL__`, `__REASONING__`, `__SKILL_DIR__`.",
       tupleLine,
-      `2. Build args JSON with: task=${JSON.stringify(task.description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=\`bb orchestrate prompts --json\`. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
+      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=\`bb orchestrate prompts --json\`. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
       "3. End your turn after starting the workflow; when BB wakes you with the result, fix any verified findings and re-run only the affected lens(es) (at most 2 full rounds).",
       `4. Before finishing, call \`orchestrate_run_review\` for runId \`${prepared.runId}\`, taskKey \`${prepared.card.key}\`, with verdict (\`passed\` only when findings are zero, else \`fixed\` after resolving them), summary, non-empty cites (file:line or observed command output), and one entry per tried lens with \`findings\` count and \`unverified\` items.`,
       "If the review workflow cannot run in this environment, do not invent evidence: report that and end; the runner will block the card.",
@@ -2746,6 +2745,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function goalWorkerPrompt(prepared: {
     runId: string;
+    label?: "Run" | "Goal";
     originThreadId: string | null;
     reviewPolicy: ReviewPolicy;
     objective: string;
@@ -3000,7 +3000,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function runTaskBrief(run: GoalRecord, card: GoalCardState): string {
-    if (run.origin.kind !== "thread" || run.plan === null) return "";
+    if (run.plan === null) return "";
     const plan = run.plan;
     const task = plan.tasks.find((item) => item.id === card.key);
     if (task === undefined) return "";
@@ -3048,7 +3048,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (!card.deps.every((dep) => statusByKey.get(dep) === "green")) return null;
       const guardFailure = await guardProtectedFiles(boardLocationOfGoal(goal), goal.protectedFiles);
       if (guardFailure !== null) {
-        const label = goal.origin.kind === "thread" ? "Run" : "Goal";
+        const label = runLabel(goal);
         card.status = "blocked";
         card.lastError = guardFailure;
         goal.updatedAt = Date.now();
@@ -3079,13 +3079,14 @@ export default async function plugin(bb: BbPluginApi) {
       return {
         goalId: goal.id,
         runId: goal.id,
+        label: runLabel(goal),
         originThreadId: goal.origin.kind === "thread" ? goal.origin.threadId : null,
-        reviewPolicy: goal.reviewPolicy ?? (goal.origin.kind === "thread" ? "lenses" : "commands-only"),
+        reviewPolicy: goal.reviewPolicy ?? "commands-only",
         objective: goal.objective,
         location: boardLocationOfGoal(goal),
         card: { ...card },
         plan: goal.plan ?? null,
-        protectedPaths: goal.plan?.protectedPaths ?? goal.packet?.protectedPaths ?? [],
+        protectedPaths: goal.plan?.protectedPaths ?? [],
         definitionOfDone: definitionOfDoneOf(goal.definitionOfDone),
         brief: runTaskBrief(goal, card),
       };
@@ -3154,7 +3155,8 @@ export default async function plugin(bb: BbPluginApi) {
             if (task === undefined) return;
             task.state = "todo";
             delete task.started;
-            addBoardTaskNote(task, `Goal blocked: ${reason}\n\nQuestion: Fix the role/environment, then click Retry blocked in the Goal bar.`);
+            const label = runLabel(goal);
+            addBoardTaskNote(task, `${label} blocked: ${reason}\n\nQuestion: Fix the role/environment, then click Retry blocked in the ${label} bar.`);
           }, card.id);
           await persistGoals();
           return goal;
@@ -3162,7 +3164,7 @@ export default async function plugin(bb: BbPluginApi) {
         await persistGoals();
         return null;
       });
-      if (blocked !== null) notifyGoalOrigin(blocked, `${blocked.origin.kind === "thread" ? "Run" : "Goal"} ${blocked.id}: card ${prepared.card.key} blocked: ${reason}`);
+      if (blocked !== null) notifyGoalOrigin(blocked, `${runLabel(blocked)} ${blocked.id}: card ${prepared.card.key} blocked: ${reason}`);
       requestKick(projectId);
     }
   }
@@ -3206,14 +3208,14 @@ export default async function plugin(bb: BbPluginApi) {
           if (task === undefined) return;
           task.state = "todo";
           delete task.started;
-          const label = current.origin.kind === "thread" ? "Run" : "Goal";
+          const label = runLabel(current);
           addBoardTaskNote(
             task,
             `${label} blocked: ${reason}\n\nQuestion: Retry this card from the ${label} bar after checking the worker role/environment.`,
           );
         }, currentCard.id);
         await persistGoals();
-        notifyGoalOrigin(current, `${current.origin.kind === "thread" ? "Run" : "Goal"} ${current.id}: card ${currentCard.key} blocked: ${reason}`);
+        notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: card ${currentCard.key} blocked: ${reason}`);
       });
       requestKick(projectId);
       return;
@@ -3276,7 +3278,7 @@ export default async function plugin(bb: BbPluginApi) {
           }
           return runHostCommand(location, command, GOAL_COMMAND_TIMEOUT_MS, verificationController.signal);
         },
-        header: goal.origin.kind === "thread" ? "Verification passed" : "Goal verification passed",
+        header: `${runLabel(goal)} verification passed`,
       });
     } finally {
       if (activeVerifications.get(goalId) === verificationEntry) activeVerifications.delete(goalId);
@@ -3300,12 +3302,7 @@ export default async function plugin(bb: BbPluginApi) {
         return { kind: "discard" as const };
       }
       let effectiveFailure = failure;
-      if (
-        effectiveFailure === null &&
-        current.reviewPolicy === "lenses" &&
-        current.origin.kind === "thread" &&
-        currentCard.review === null
-      ) {
+      if (effectiveFailure === null && current.reviewPolicy === "lenses" && currentCard.review === null) {
         effectiveFailure = `Review evidence missing for task ${currentCard.key}: run the review workflow and call orchestrate_run_review before finishing.`;
       }
       if (effectiveFailure === null) {
@@ -3327,10 +3324,10 @@ export default async function plugin(bb: BbPluginApi) {
             if (task === undefined) return;
             task.state = "todo";
             delete task.started;
-            addBoardTaskNote(task, `Goal blocked: ${currentCard.lastError}`);
+            addBoardTaskNote(task, `${runLabel(current)} blocked: ${currentCard.lastError}`);
           }, currentCard.id);
           await persistGoals();
-          notifyGoalOrigin(current, `${current.origin.kind === "thread" ? "Run" : "Goal"} ${current.id}: card ${currentCard.key} blocked: ${currentCard.lastError}`);
+          notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: card ${currentCard.key} blocked: ${currentCard.lastError}`);
           return { kind: "blocked" as const };
         }
         if (current.autonomy === "supervised" || judged.length > 0) {
@@ -3356,7 +3353,7 @@ export default async function plugin(bb: BbPluginApi) {
           await persistGoals();
           notifyGoalOrigin(
             current,
-            `Run ${current.id}: task ${currentCard.key} passed its checks and awaits human acceptance. Accept or reject it in the Run bar; execution stays paused until then.`,
+            `${runLabel(current)} ${current.id}: task ${currentCard.key} passed its checks and awaits human acceptance. Accept or reject it in the ${runLabel(current)} bar; execution stays paused until then.`,
           );
           return { kind: "awaiting_review" as const };
         }
@@ -3388,7 +3385,7 @@ export default async function plugin(bb: BbPluginApi) {
         currentCard.status = "blocked";
         currentCard.threadId = null;
         current.currentWorkerThreadId = null;
-        const label = current.origin.kind === "thread" ? "Run" : "Goal";
+        const label = runLabel(current);
         const blockedText = `${label} blocked after ${currentCard.attempts} failed verification attempt(s):\n${effectiveFailure}\n\nQuestion: Fix this card (or the plan), then click Retry blocked in the ${label} bar.`;
         await updateGoalBoard(current, (board) => {
           const task = boardTaskObject(board, currentCard.id);
@@ -3466,11 +3463,11 @@ export default async function plugin(bb: BbPluginApi) {
           if (task === undefined) return;
           task.state = "todo";
           delete task.started;
-          const label = current.origin.kind === "thread" ? "Run" : "Goal";
+          const label = runLabel(current);
           addBoardTaskNote(task, `${label} blocked: ${reason}\n\nThe previous verification failed:\n${applied.failure}`);
         }, currentCard.id);
         await persistGoals();
-        notifyGoalOrigin(current, `${current.origin.kind === "thread" ? "Run" : "Goal"} ${current.id}: card ${currentCard.key} blocked: ${reason}`);
+        notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: card ${currentCard.key} blocked: ${reason}`);
       });
       requestKick(projectId);
     }
@@ -3840,8 +3837,9 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  function threadRunGroupName(objective: string): string {
-    return `Run: ${objective.replace(/\s+/g, " ").trim().slice(0, 48)}`;
+  function runGroupName(objective: string, origin: GoalRecord["origin"]): string {
+    const prefix = origin.kind === "thread" ? "Run" : "Goal";
+    return `${prefix}: ${objective.replace(/\s+/g, " ").trim().slice(0, 48)}`;
   }
 
   function runPlanCards(plan: RunPlan): {
@@ -3863,10 +3861,11 @@ export default async function plugin(bb: BbPluginApi) {
             : `- \`${criterion.command}\` (${criterion.id})`,
         )
         .join("\n");
+      const desc = `${task.description}${criteriaLines === "" ? "" : `\n\nAcceptance criteria:\n${criteriaLines}`}${doneLines === "" ? "" : `\n\nDone when:\n${doneLines}`}`;
       return {
         key: task.id,
         title: task.title,
-        desc: `${task.description}${criteriaLines === "" ? "" : `\n\nAcceptance criteria:\n${criteriaLines}`}${doneLines === "" ? "" : `\n\nDone when:\n${doneLines}`}`,
+        desc,
         deps: task.deps,
       };
     });
@@ -3894,45 +3893,145 @@ export default async function plugin(bb: BbPluginApi) {
     return { boardCards, baseCards };
   }
 
+  /** One plan submission path for thread-origin Runs and board Goals. Call inside enqueue. */
+  async function storePlanDraft(current: GoalRecord, plan: RunPlan): Promise<void> {
+    if (plan.finalChecks.length === 0) {
+      plan.finalChecks = finalChecksFrom(current.doneWhen, plan.verifyDone);
+    }
+    let issues = lintRunPlan(plan, { autonomy: current.autonomy });
+    let downgradeReason: string | null = null;
+    let downgradeOverride: string | null = null;
+    if (current.autonomy === "auto") {
+      const nonAutoIssues = issues.filter((issue) => issue.code !== "auto_without_command");
+      if (nonAutoIssues.length === 0 && issues.some((issue) => issue.code === "auto_without_command")) {
+        const judgedIds = plan.criteria
+          .filter((criterion) => criterion.command === undefined || criterion.command.trim() === "")
+          .map((criterion) => criterion.id);
+        const existingOverride = current.provenance.config.overriddenBy;
+        downgradeOverride = (
+          existingOverride === undefined || existingOverride === null || existingOverride === ""
+            ? "plan-lint:auto_without_command"
+            : `${existingOverride}; plan-lint:auto_without_command`
+        ).slice(0, 200);
+        downgradeReason = `Autonomy lowered to supervised: criteria ${judgedIds.join(", ")} are judged; auto requires a shell command for every criterion.`;
+        issues = lintRunPlan(plan, { autonomy: "supervised" });
+      }
+    }
+    if (issues.length > 0) {
+      throw new PluginCliError(
+        `Plan rejected: ${issues.map((issue) => issue.message).join("; ")}`,
+        { code: "plan_lint_failed" },
+      );
+    }
+    const location = boardLocationOfGoal(current);
+    assertProtectedPathsAllowed(location, plan.protectedPaths);
+    const planMarkdown = buildRunPlanMarkdown({
+      objective: current.objective,
+      doneWhen: current.doneWhen,
+      limits: current.limits,
+      definitionOfDone: current.definitionOfDone,
+      plan,
+      reviewPolicy: current.reviewPolicy,
+      label: runLabel(current),
+    });
+    const inputs = runPlanCards(plan);
+    let draftCards: GoalCardState[] = [];
+    try {
+      await mutateGoalBoard(location, (board) => {
+        const materialized = materializeCards(board, {
+          groupName: runGroupName(current.objective, current.origin),
+          yoloLeaves: false,
+          state: "proposed",
+          cards: inputs.boardCards,
+        });
+        draftCards = inputs.baseCards.map((card) => ({
+          ...card,
+          id: materialized.ids[card.key] as string,
+        }));
+      });
+    } catch (error) {
+      throw new PluginCliError(`Kanvas draft sync failed: ${errorText(error)}`, {
+        code: "board_sync_failed",
+      });
+    }
+    if (downgradeOverride !== null) {
+      current.autonomy = "supervised";
+      current.provenance = {
+        config: {
+          ...current.provenance.config,
+          overriddenBy: downgradeOverride,
+        },
+      };
+    }
+    current.packet = null;
+    current.plan = plan;
+    current.planVersion = planVersionOf(plan.tasks);
+    current.planGeneration = plan.planGeneration;
+    current.planMarkdown = planMarkdown;
+    current.cards = draftCards;
+    current.protectedFiles = [];
+    current.finalChecks = [];
+    current.boardError = null;
+    current.status = "awaiting_approval";
+    current.error = downgradeReason;
+    current.approval = null;
+    current.plannerFeedback = null;
+    current.previousPlanMarkdown = null;
+    current.updatedAt = Date.now();
+  }
+
   async function approveRunInternal(
     runId: string,
     opts: { source: string; planVersion?: string; planGeneration?: number },
   ): Promise<GoalRecord> {
     const approved = await enqueue(async () => {
       const current = requireRunById(runId);
-      const awaiting = current.status === "awaiting_approval" && current.plan !== null;
-      if (!awaiting) {
-        throw new PluginCliError(`Goal is ${current.status}, not awaiting plan approval.`, {
+      const label = runLabel(current);
+      if (current.status !== "awaiting_approval") {
+        throw new PluginCliError(`${label} is ${current.status}, not awaiting plan approval.`, {
           code: "goal_not_awaiting_approval",
         });
       }
-      const requiresCas =
-        current.origin.kind === "thread" || opts.planVersion !== undefined || opts.planGeneration !== undefined;
-      if (requiresCas) {
-        if (opts.planVersion === undefined || opts.planVersion.trim() === "") {
-          throw new PluginCliError("Approval requires the current planVersion.", {
-            code: "plan_version_required",
+      let plan: RunPlan | null = current.plan;
+      if (plan === null && current.packet !== null) {
+        try {
+          plan = goalPacketToPlan({
+            packet: current.packet,
+            doneWhen: current.doneWhen,
+            planGeneration: current.planGeneration,
           });
-        }
-        if (opts.planGeneration === undefined) {
-          throw new PluginCliError("Approval requires the current planGeneration.", {
-            code: "plan_generation_required",
-          });
-        }
-        if (opts.planGeneration !== current.planGeneration) {
-          throw new PluginCliError(
-            `Plan rejected: planGeneration ${opts.planGeneration} does not match the current plan generation ${current.planGeneration}.`,
-            { code: "stale_plan_generation" },
-          );
-        }
-        if (opts.planVersion !== current.planVersion) {
-          throw new PluginCliError(
-            `Plan rejected: planVersion ${opts.planVersion} does not match the current plan ${current.planVersion ?? "(none)"}.`,
-            { code: "stale_plan_version" },
-          );
+        } catch (error) {
+          throw new PluginCliError(`Plan rejected: ${errorText(error)}`, { code: "plan_invalid" });
         }
       }
-      const plan = current.plan as RunPlan;
+      if (plan === null) {
+        throw new PluginCliError(`No plan is awaiting approval for this ${label}.`, {
+          code: "goal_not_awaiting_approval",
+        });
+      }
+      if (opts.planVersion === undefined || opts.planVersion.trim() === "") {
+        throw new PluginCliError("Approval requires the current planVersion.", {
+          code: "plan_version_required",
+        });
+      }
+      if (opts.planGeneration === undefined) {
+        throw new PluginCliError("Approval requires the current planGeneration.", {
+          code: "plan_generation_required",
+        });
+      }
+      if (opts.planGeneration !== current.planGeneration) {
+        throw new PluginCliError(
+          `Plan rejected: planGeneration ${opts.planGeneration} does not match the current plan generation ${current.planGeneration}.`,
+          { code: "stale_plan_generation" },
+        );
+      }
+      const expectedPlanVersion = current.planVersion ?? planVersionOf(plan.tasks);
+      if (opts.planVersion !== expectedPlanVersion) {
+        throw new PluginCliError(
+          `Plan rejected: planVersion ${opts.planVersion} does not match the current plan ${current.planVersion ?? "(none)"}.`,
+          { code: "stale_plan_version" },
+        );
+      }
       const issues = lintRunPlan(plan, { autonomy: current.autonomy });
       if (issues.length > 0) {
         const autoIssue = issues.find((issue) => issue.code === "auto_without_command");
@@ -3944,27 +4043,41 @@ export default async function plugin(bb: BbPluginApi) {
       const location = boardLocationOfGoal(current);
       assertProtectedPathsAllowed(location, plan.protectedPaths);
       const protectedFiles = await snapshotProtectedFiles(location, plan.protectedPaths);
+      const planVersion = expectedPlanVersion;
+      const inputs = runPlanCards(plan);
+      const groupName = runGroupName(current.objective, current.origin);
       let cards: GoalCardState[] = [];
-      const planVersion = current.planVersion ?? planVersionOf(plan.tasks);
       if (current.cards.length > 0) {
         // Promote the draft cards materialized at plan submission; never duplicate them.
         // The approved Run plan is authoritative: restore any manual edits made to the draft board cards.
         const drafts = current.cards;
-        const expectedCards =
-          current.origin.kind === "board" && current.packet !== null
-            ? current.packet.cards.map((card) => ({
-                key: card.key,
-                title: card.title,
-                desc: `${card.desc}\n\nDone when: \`${card.doneWhen}\``,
-                deps: card.deps,
-              }))
-            : runPlanCards(plan).boardCards;
-        const expectedByKey = new Map(expectedCards.map((card) => [card.key, card]));
+        const expectedByKey = new Map(inputs.boardCards.map((card) => [card.key, card]));
         const idByKey = new Map(drafts.map((card) => [card.key, card.id]));
-        const groupName =
-          current.origin.kind === "board" && current.packet !== null
-            ? `Goal: ${current.objective.replace(/\s+/g, " ").trim().slice(0, 48)}`
-            : threadRunGroupName(current.objective);
+        const missingDraft = inputs.baseCards.find((card) => !idByKey.has(card.key));
+        if (missingDraft !== undefined) {
+          throw new PluginCliError(
+            `Kanvas draft cards are missing task ${missingDraft.key} from this ${label}; re-plan before approving.`,
+            { code: "board_draft_incomplete" },
+          );
+        }
+        const planned = drafts.map((card) => {
+          const expected = expectedByKey.get(card.key);
+          if (expected === undefined) {
+            throw new Error(
+              `Kanvas draft card ${card.id} for task ${card.key} does not match the approved plan; re-plan before approving.`,
+            );
+          }
+          const depIds = expected.deps.map((dep) => {
+            const depId = idByKey.get(dep);
+            if (depId === undefined) {
+              throw new Error(
+                `Kanvas draft card for dependency ${dep} of task ${card.key} is missing from ${location.path}; re-plan before approving.`,
+              );
+            }
+            return depId;
+          });
+          return { card, expected, depIds };
+        });
         await mutateGoalBoard(location, (board) => {
           const groups = Array.isArray(board.groups)
             ? (board.groups as Array<Record<string, unknown>>)
@@ -3978,13 +4091,7 @@ export default async function plugin(bb: BbPluginApi) {
             );
           }
           const groupId = String(group.id);
-          for (const card of drafts) {
-            const expected = expectedByKey.get(card.key);
-            if (expected === undefined) {
-              throw new Error(
-                `Kanvas draft card ${card.id} for task ${card.key} does not match the approved plan; re-plan before approving.`,
-              );
-            }
+          for (const { card, expected, depIds } of planned) {
             const task = boardTaskObject(board, card.id);
             if (task === undefined) {
               throw new Error(
@@ -3994,56 +4101,64 @@ export default async function plugin(bb: BbPluginApi) {
             task.title = expected.title;
             task.desc = expected.desc;
             task.group = groupId;
-            task.deps = expected.deps.map((dep) => {
-              const depId = idByKey.get(dep);
-              if (depId === undefined) {
-                throw new Error(
-                  `Kanvas draft card for dependency ${dep} of task ${card.key} is missing from ${location.path}; re-plan before approving.`,
-                );
-              }
-              return depId;
-            });
+            task.deps = depIds;
             task.state = "todo";
             delete task.started;
-            if (current.origin.kind === "board" && !drafts.some((other) => other.deps.includes(card.key))) {
+            if (current.origin.kind === "board" && !inputs.baseCards.some((other) => other.deps.includes(card.key))) {
               task.yolo = true;
             } else {
               delete task.yolo;
             }
           }
         });
-        cards = drafts;
-      } else if (current.packet !== null && current.origin.kind === "board") {
-        // Legacy / migrated record without a draft preview.
-        await mutateGoalBoard(location, (board) => {
-          cards = materializeGoalCards(board, {
-            objective: current.objective,
-            packet: current.packet as GoalPacket,
-          });
-        });
+        cards = inputs.baseCards.map((card) => ({
+          ...card,
+          id: idByKey.get(card.key) as string,
+        }));
       } else {
-        const inputs = runPlanCards(plan);
+        const { board: existingBoard } = await readBoardAt(location);
+        const existingGroups = Array.isArray(existingBoard.groups)
+          ? (existingBoard.groups as Array<Record<string, unknown>>)
+          : [];
+        const existingGroup = existingGroups.find(
+          (item) => String(item.name ?? item.id).toLowerCase() === groupName.toLowerCase(),
+        );
+        const existingTasks = Array.isArray(existingBoard.tasks)
+          ? (existingBoard.tasks as Array<Record<string, unknown>>)
+          : [];
+        const hasOrphanProposed =
+          existingGroup !== undefined &&
+          existingTasks.some(
+            (task) =>
+              String(task.group ?? "") === String(existingGroup.id) && String(task.state ?? "") === "proposed",
+          );
+        if (hasOrphanProposed) {
+          throw new PluginCliError(
+            `Kanvas already has proposed draft cards under "${groupName}" that are not recorded on this ${label}; re-plan before approving.`,
+            { code: "board_draft_orphan" },
+          );
+        }
+        let materializedIds: Record<string, string> = {};
         await mutateGoalBoard(location, (board) => {
-          const materialized = materializeCards(board, {
-            groupName: threadRunGroupName(current.objective),
-            yoloLeaves: false,
+          materializedIds = materializeCards(board, {
+            groupName,
+            yoloLeaves: current.origin.kind === "board",
             cards: inputs.boardCards,
-          });
-          cards = inputs.baseCards.map((card) => ({
-            ...card,
-            id: materialized.ids[card.key] as string,
-          }));
+          }).ids;
         });
+        cards = inputs.baseCards.map((card) => ({
+          ...card,
+          id: materializedIds[card.key] as string,
+        }));
       }
+      current.packet = null;
       current.plan = plan;
       current.cards = cards;
       current.protectedFiles = protectedFiles;
-      current.finalChecks =
-        current.packet !== null && current.origin.kind === "board"
-          ? finalChecksFor(current.doneWhen, current.packet)
-          : plan.finalChecks.length > 0
-            ? plan.finalChecks
-            : finalChecksFrom(current.doneWhen, plan.verifyDone);
+      const finalChecks =
+        plan.finalChecks.length > 0 ? plan.finalChecks : finalChecksFrom(current.doneWhen, plan.verifyDone);
+      plan.finalChecks = finalChecks;
+      current.finalChecks = finalChecks;
       current.planVersion = planVersion;
       current.approval = {
         planVersion,
@@ -4064,7 +4179,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (approved.origin.kind === "thread") {
       notifyGoalOrigin(approved, planApprovedMessage(approved, approved.cards.length));
     }
-    return requireGoal(approved.projectId);
+    return requireRunById(approved.id);
   }
 
   async function approveGoal(projectId: string, planVersion?: string, planGeneration?: number): Promise<GoalRecord> {
@@ -4086,7 +4201,7 @@ export default async function plugin(bb: BbPluginApi) {
     const result = await enqueue(async () => {
       const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status !== "awaiting_approval") {
-        throw new PluginCliError(`Goal is ${current.status}, not awaiting plan approval.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not awaiting plan approval.`, {
           code: "goal_not_awaiting_approval",
         });
       }
@@ -4146,7 +4261,7 @@ export default async function plugin(bb: BbPluginApi) {
       const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status === "paused") return current;
       if (current.status !== "running") {
-        throw new PluginCliError(`Goal is ${current.status}, not running.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not running.`, {
           code: "goal_not_running",
         });
       }
@@ -4162,7 +4277,7 @@ export default async function plugin(bb: BbPluginApi) {
       current.error = null;
       current.updatedAt = Date.now();
       await persistGoals();
-      notifyGoalOrigin(current, `Run ${current.id}: paused. Resume in the Run bar when ready.`);
+      notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: paused. Resume in the ${runLabel(current)} bar when ready.`);
       return current;
     });
     if (threadToStop.threadId !== null) {
@@ -4180,7 +4295,7 @@ export default async function plugin(bb: BbPluginApi) {
       const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status === "running") return current;
       if (current.status !== "paused") {
-        throw new PluginCliError(`Goal is ${current.status}, not paused.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not paused.`, {
           code: "goal_not_paused",
         });
       }
@@ -4202,7 +4317,7 @@ export default async function plugin(bb: BbPluginApi) {
       const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status === "cancelled") return current;
       if (goalIsTerminal(current.status)) {
-        throw new PluginCliError(`Goal is already ${current.status}.`, {
+        throw new PluginCliError(`${runLabel(current)} is already ${current.status}.`, {
           code: "goal_terminal",
         });
       }
@@ -4242,7 +4357,7 @@ export default async function plugin(bb: BbPluginApi) {
     const retried = await enqueue(async () => {
       const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status !== "blocked") {
-        throw new PluginCliError(`Goal is ${current.status}, not blocked.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not blocked.`, {
           code: "goal_not_blocked",
         });
       }
@@ -4281,13 +4396,13 @@ export default async function plugin(bb: BbPluginApi) {
       if (!goalIsTerminal(current.status)) {
         const isRun = expectedRunId !== undefined;
         throw new PluginCliError(
-          `${isRun ? "Run" : "Goal"} is ${current.status}; stop it before clearing.`,
+          `${runLabel(current)} is ${current.status}; stop it before clearing.`,
           { code: isRun ? "run_active" : "goal_active" },
         );
       }
       const supersededError = await markRunCardsSuperseded(
         current,
-        `this ${current.origin.kind === "thread" ? "Run" : "Goal"} was cleared; kept for history only.`,
+        `this ${runLabel(current)} was cleared; kept for history only.`,
       );
       if (supersededError !== null) {
         throw new PluginCliError(supersededError, { code: "board_sync_failed" });
@@ -4347,86 +4462,7 @@ export default async function plugin(bb: BbPluginApi) {
       } catch (error) {
         throw new PluginCliError(`Plan rejected: ${errorText(error)}`, { code: "plan_invalid" });
       }
-      if (plan.finalChecks.length === 0) {
-        plan.finalChecks = finalChecksFrom(current.doneWhen, plan.verifyDone);
-      }
-      let issues = lintRunPlan(plan, { autonomy: current.autonomy });
-      let downgradeReason: string | null = null;
-      let downgradeOverride: string | null = null;
-      if (current.autonomy === "auto") {
-        const nonAutoIssues = issues.filter((issue) => issue.code !== "auto_without_command");
-        if (nonAutoIssues.length === 0 && issues.some((issue) => issue.code === "auto_without_command")) {
-          const judgedIds = plan.criteria
-            .filter((criterion) => criterion.command === undefined || criterion.command.trim() === "")
-            .map((criterion) => criterion.id);
-          const existingOverride = current.provenance.config.overriddenBy;
-          downgradeOverride = (
-            existingOverride === undefined || existingOverride === null || existingOverride === ""
-              ? "plan-lint:auto_without_command"
-              : `${existingOverride}; plan-lint:auto_without_command`
-          ).slice(0, 200);
-          downgradeReason = `Autonomy lowered to supervised: criteria ${judgedIds.join(", ")} are judged; auto requires a shell command for every criterion.`;
-          issues = lintRunPlan(plan, { autonomy: "supervised" });
-        }
-      }
-      if (issues.length > 0) {
-        throw new PluginCliError(
-          `Plan rejected: ${issues.map((issue) => issue.message).join("; ")}`,
-          { code: "plan_lint_failed" },
-        );
-      }
-      const location = boardLocationOfGoal(current);
-      assertProtectedPathsAllowed(location, plan.protectedPaths);
-      const planMarkdown = buildRunPlanMarkdown({
-        objective: current.objective,
-        doneWhen: current.doneWhen,
-        limits: current.limits,
-        definitionOfDone: current.definitionOfDone,
-        plan,
-        reviewPolicy: current.reviewPolicy,
-      });
-      const inputs = runPlanCards(plan);
-      let draftCards: GoalCardState[] = [];
-      try {
-        await mutateGoalBoard(location, (board) => {
-          const materialized = materializeCards(board, {
-            groupName: threadRunGroupName(current.objective),
-            yoloLeaves: false,
-            state: "proposed",
-            cards: inputs.boardCards,
-          });
-          draftCards = inputs.baseCards.map((card) => ({
-            ...card,
-            id: materialized.ids[card.key] as string,
-          }));
-        });
-      } catch (error) {
-        throw new PluginCliError(`Kanvas draft sync failed: ${errorText(error)}`, {
-          code: "board_sync_failed",
-        });
-      }
-      if (downgradeOverride !== null) {
-        current.autonomy = "supervised";
-        current.provenance = {
-          config: {
-            ...current.provenance.config,
-            overriddenBy: downgradeOverride,
-          },
-        };
-      }
-      current.plan = plan;
-      current.planVersion = planVersionOf(plan.tasks);
-      current.planGeneration = plan.planGeneration;
-      current.planMarkdown = planMarkdown;
-      current.cards = draftCards;
-      current.protectedFiles = [];
-      current.finalChecks = [];
-      current.boardError = null;
-      current.status = "awaiting_approval";
-      current.error = downgradeReason;
-      current.approval = null;
-      current.plannerFeedback = null;
-      current.updatedAt = Date.now();
+      await storePlanDraft(current, plan);
       await persistGoals();
       return current;
     });
@@ -4594,19 +4630,19 @@ export default async function plugin(bb: BbPluginApi) {
     }
     return enqueue(async () => {
       const current = requireRunById(input.runId);
-      if (current.origin.kind !== "thread" || current.reviewPolicy !== "lenses") {
-        throw new PluginCliError("This Run does not use the review-lenses policy.", {
+      if (current.reviewPolicy !== "lenses") {
+        throw new PluginCliError("This Run/Goal does not use the review-lenses policy.", {
           code: "review_policy_unavailable",
         });
       }
       if (current.status !== "running" || current.currentWorkerThreadId !== threadId) {
-        throw new PluginCliError("Only the Run's current worker thread may record review evidence.", {
+        throw new PluginCliError("Only the active Run/Goal task's current worker thread may record review evidence.", {
           code: "review_not_owner",
         });
       }
       const card = current.cards.find((item) => item.key === input.taskKey);
       if (card === undefined) {
-        throw new PluginCliError(`Task ${input.taskKey} does not belong to this Run.`, {
+        throw new PluginCliError(`Task ${input.taskKey} does not belong to this ${runLabel(current)}.`, {
           code: "review_task_not_found",
         });
       }
@@ -4679,7 +4715,7 @@ export default async function plugin(bb: BbPluginApi) {
     const accepted = await enqueue(async () => {
       const current = requireRunById(runId);
       if (current.status !== "awaiting_review") {
-        throw new PluginCliError(`Run is ${current.status}, not awaiting review.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not awaiting review.`, {
           code: "run_not_awaiting_review",
         });
       }
@@ -4697,8 +4733,8 @@ export default async function plugin(bb: BbPluginApi) {
           );
         }
       }
-      if (current.reviewPolicy === "lenses" && current.origin.kind === "thread" && card.review === null) {
-        throw new PluginCliError("This Run uses reviewPolicy=lenses; the card cannot be accepted without review evidence.", {
+      if (current.reviewPolicy === "lenses" && card.review === null) {
+        throw new PluginCliError("This task uses reviewPolicy=lenses; the card cannot be accepted without review evidence.", {
           code: "review_evidence_required",
         });
       }
@@ -4732,7 +4768,7 @@ export default async function plugin(bb: BbPluginApi) {
     const rejected = await enqueue(async () => {
       const current = requireRunById(runId);
       if (current.status !== "awaiting_review") {
-        throw new PluginCliError(`Run is ${current.status}, not awaiting review.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not awaiting review.`, {
           code: "run_not_awaiting_review",
         });
       }
@@ -4754,14 +4790,14 @@ export default async function plugin(bb: BbPluginApi) {
         if (task === undefined) return;
         task.state = "todo";
         delete task.started;
-        addBoardTaskNote(task, `Run blocked: rejected at review.\n\nQuestion:${commentText === "" ? " Re-brief the task and click Retry blocked in the Run bar." : ` ${commentText}`}`);
+        addBoardTaskNote(task, `${runLabel(current)} blocked: rejected at review.\n\nQuestion:${commentText === "" ? ` Re-brief the task and click Retry blocked in the ${runLabel(current)} bar.` : ` ${commentText}`}`);
       }, card.id);
       await persistGoals();
       return current;
     });
     notifyGoalOrigin(
       rejected,
-      `${rejected.origin.kind === "thread" ? "Run" : "Goal"} ${rejected.id}: card ${rejectedCardKey} blocked: rejected at review. Retry blocked in the ${rejected.origin.kind === "thread" ? "Run" : "Goal"} bar.`,
+      `${runLabel(rejected)} ${rejected.id}: card ${rejectedCardKey} blocked: rejected at review. Retry blocked in the ${runLabel(rejected)} bar.`,
     );
     return rejected;
   }
@@ -4773,71 +4809,45 @@ export default async function plugin(bb: BbPluginApi) {
     protectedPaths?: string[];
     verifyDone?: string[];
   }, threadId: string | null): Promise<GoalRecord> {
-    if (threadId === null) throw new Error("A goal plan packet must be submitted from a thread.");
-    let packet: GoalPacket;
-    try {
-      packet = normalizeGoalPacket({
-        notes: raw.notes ?? "",
-        cards: raw.cards,
-        protectedPaths: raw.protectedPaths ?? [],
-        verifyDone: raw.verifyDone ?? [],
+    if (threadId === null) {
+      throw new PluginCliError("A goal plan packet must be submitted from a thread.", {
+        code: "thread_required",
       });
-    } catch (error) {
-      throw new Error(`Goal packet rejected: ${errorText(error)}`);
     }
     return enqueue(async () => {
       const current = goalById(raw.goalId);
       if (current === undefined) {
-        throw new Error(`Goal ${raw.goalId} was not found.`);
+        throw new PluginCliError(`Goal ${raw.goalId} was not found.`, { code: "goal_not_found" });
       }
-      if (current.status !== "planning") {
-        throw new Error(`Goal is ${current.status}; only a goal in planning accepts a plan packet.`);
+      if (current.origin.kind !== "board" || current.status !== "planning") {
+        throw new PluginCliError(
+          `${runLabel(current)} is ${current.status}; only a board Goal in planning accepts a plan packet.`,
+          { code: "goal_not_planning" },
+        );
       }
       if (current.plannerThreadId !== threadId) {
-        throw new Error("Only this goal's current planner thread can submit its plan packet.");
+        throw new PluginCliError("Only this goal's current planner thread can submit its plan packet.", {
+          code: "goal_wrong_planner",
+        });
       }
-      const plan = goalPacketToPlan({
-        packet,
-        doneWhen: current.doneWhen,
-        planGeneration: current.planGeneration,
-      });
-      const issues = lintRunPlan(plan, { autonomy: current.autonomy });
-      if (issues.length > 0) {
-        throw new Error(`Goal packet rejected: ${issues.map((issue) => issue.message).join("; ")}`);
-      }
-      const location = boardLocationOfGoal(current);
-      let draftCards: GoalCardState[] = [];
+      let plan: RunPlan;
       try {
-        await mutateGoalBoard(location, (board) => {
-          draftCards = materializeGoalCards(board, {
-            objective: current.objective,
-            packet,
-            state: "proposed",
-          });
+        plan = goalPacketToPlan({
+          packet: {
+            notes: raw.notes ?? "",
+            cards: raw.cards,
+            protectedPaths: raw.protectedPaths ?? [],
+            verifyDone: raw.verifyDone ?? [],
+          },
+          doneWhen: current.doneWhen,
+          planGeneration: current.planGeneration,
         });
       } catch (error) {
-        throw new Error(`Kanvas draft sync failed: ${errorText(error)}`);
+        throw new PluginCliError(`Goal packet rejected: ${errorText(error)}`, {
+          code: "plan_invalid",
+        });
       }
-      current.packet = packet;
-      current.plan = plan;
-      current.planGeneration = plan.planGeneration;
-      current.planVersion = planVersionOf(plan.tasks);
-      current.previousPlanMarkdown = null;
-      current.planMarkdown = buildPlanMarkdown({
-        objective: current.objective,
-        doneWhen: current.doneWhen,
-        limits: current.limits,
-        definitionOfDone: current.definitionOfDone,
-        packet,
-      });
-      current.cards = draftCards;
-      current.protectedFiles = [];
-      current.finalChecks = [];
-      current.boardError = null;
-      current.status = "awaiting_approval";
-      current.error = null;
-      current.approval = null;
-      current.updatedAt = Date.now();
+      await storePlanDraft(current, plan);
       await persistGoals();
       return current;
     });
@@ -4856,8 +4866,14 @@ export default async function plugin(bb: BbPluginApi) {
       const failed = await enqueue(async () => {
         const current = goalById(goal.id);
         if (current === undefined || current.id !== goal.id || current.plannerThreadId !== threadId) return null;
-        if (current.status !== "planning") return null;
-        if (event.outcome === "completed" && current.packet !== null) return null;
+        if (current.status !== "planning") {
+          if (current.plannerThreadId === threadId) {
+            current.plannerThreadId = null;
+            current.updatedAt = Date.now();
+            await persistGoals();
+          }
+          return null;
+        }
         current.status = "failed";
         current.error =
           event.outcome === "completed"
@@ -5366,7 +5382,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: "orchestrate_run_review",
     description:
-      "Record the thread-origin Run task's final fresh-review evidence (reviewPolicy=lenses). Only the task's current worker thread may call it while the task is running. It requires correctness+standards lenses (plus ui when the task changes UI), unique lens entries, non-empty citations, findings=0 for verdict passed or findings>0 for verdict fixed. The runner will not accept the task without this evidence.",
+      "Record the active Run or Goal task's final fresh-review evidence (reviewPolicy=lenses). Only the task's current worker thread may call it while the task is running. It requires correctness+standards lenses (plus ui when the task changes UI), unique lens entries, non-empty citations, findings=0 for verdict passed or findings>0 for verdict fixed. The runner will not accept the task without this evidence.",
     presentation: {
       label: { pending: "Recording review evidence", completed: "Recorded review evidence" },
     },
@@ -5886,7 +5902,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-status": cliCommand({
-          summary: "Show the current goal, its progress and plan for the project",
+          summary: "Show the active Run/Goal, its progress and plan for the project",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -5903,10 +5919,10 @@ export default async function plugin(bb: BbPluginApi) {
               stdout: input.options.json
                 ? JSON.stringify(view)
                 : goal === undefined || view === null
-                  ? "No goal for this project."
+                  ? "No active Run or Goal for this project."
                   : [
                       goalSummary(goal),
-                      `Plan: ${view.planMarkdown === null ? "(none yet)" : "ready (see goal-status --json or the Orchestrate Goal bar)"}`,
+                      `Plan: ${view.planMarkdown === null ? "(none yet)" : `ready (see goal-status --json or the Orchestrate ${view.origin?.kind === "thread" ? "Run" : "Goal"} bar)`}`,
                       `Cards: ${view.cards.map((card) => `${card.id}=${card.status}`).join(" ") || "(none)"}`,
                       goal.error === null ? "" : `Error: ${goal.error}`,
                     ]
@@ -5916,9 +5932,11 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-approve": cliCommand({
-          summary: "Approve the goal plan, promote its proposed draft cards on the board and start the runner",
+          summary: "Approve the active Run/Goal plan, promote its proposed draft cards on the board and start the runner",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            planVersion: { type: "string", description: "Expected planVersion for approve" },
+            generation: { type: "integer", min: 1, max: 1000000, description: "planGeneration for approve" },
             ...jsonOption,
           },
           async run(input, context) {
@@ -5926,12 +5944,15 @@ export default async function plugin(bb: BbPluginApi) {
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", { code: "project_required" });
             }
-            const current = goalView(requireGoal(projectId));
-            const goal = await approveGoal(
-              projectId,
-              current.planVersion ?? undefined,
-              current.planVersion === null ? undefined : current.planGeneration,
-            );
+            const planVersion = String(input.options.planVersion ?? "").trim();
+            const planGeneration =
+              typeof input.options.generation === "number" ? input.options.generation : undefined;
+            if (planVersion === "" || planGeneration === undefined) {
+              throw new PluginCliError("Pass --planVersion and --generation for approve", {
+                code: "plan_version_required",
+              });
+            }
+            const goal = await approveGoal(projectId, planVersion, planGeneration);
             return {
               exitCode: 0,
               stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
@@ -5939,7 +5960,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-request-changes": cliCommand({
-          summary: "Send the goal plan back to a fresh planner with a comment",
+          summary: "Send the active Run/Goal plan back for changes with a comment",
           positionals: [{ name: "comment", description: "What the planner should change", required: true }],
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
@@ -5958,7 +5979,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-pause": cliCommand({
-          summary: "Pause a running goal (keeps the current card pending)",
+          summary: "Pause the active Run/Goal (keeps the current card pending)",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -5974,7 +5995,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-resume": cliCommand({
-          summary: "Resume a paused goal",
+          summary: "Resume a paused Run/Goal",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -5990,7 +6011,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-stop": cliCommand({
-          summary: "Stop and cancel the current goal",
+          summary: "Stop and cancel the current Run/Goal",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -6006,7 +6027,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-retry-blocked": cliCommand({
-          summary: "Retry blocked cards and resume the goal runner",
+          summary: "Retry blocked cards and resume the Run/Goal runner",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -6022,7 +6043,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-clear": cliCommand({
-          summary: "Dismiss a finished/failed/cancelled goal",
+          summary: "Dismiss a finished/failed/cancelled Run/Goal",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -6033,7 +6054,7 @@ export default async function plugin(bb: BbPluginApi) {
             const cleared = await clearGoal(projectId);
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify({ cleared }) : cleared ? "Goal cleared." : "No goal to clear.",
+              stdout: input.options.json ? JSON.stringify({ cleared }) : cleared ? "Run/Goal cleared." : "No Run/Goal to clear.",
             };
           },
         }),
@@ -6174,7 +6195,16 @@ export default async function plugin(bb: BbPluginApi) {
               }
               case "cancel": {
                 const current = requireRunById(runId);
-                run = await stopGoal(current.projectId, runId);
+                try {
+                  run = await stopGoal(current.projectId, runId);
+                } catch (error) {
+                  if (error instanceof PluginCliError && error.code === "goal_terminal") {
+                    throw new PluginCliError(`Run ${current.id} is ${current.status}; terminal runs are read-only.`, {
+                      code: "run_terminal",
+                    });
+                  }
+                  throw error;
+                }
                 break;
               }
               case "retry-blocked": {
@@ -6485,9 +6515,13 @@ export default async function plugin(bb: BbPluginApi) {
       return { loaded, entries, bad, rekeyed };
     };
 
+    let loadedSource: string | null = null;
+    let loadedRaw: unknown = null;
     const loadLegacyGoals = async (): Promise<void> => {
       const rawGoals = await bb.storage.kv.get<unknown>(GOALS_KEY);
       if (rawGoals === null || rawGoals === undefined) return;
+      loadedSource = "goals";
+      loadedRaw = rawGoals;
       const result = loadRunMap(rawGoals, "goals");
       if (result.bad || result.rekeyed) await backupStored("goals", rawGoals);
       if (Object.keys(result.loaded).length > 0) {
@@ -6499,6 +6533,8 @@ export default async function plugin(bb: BbPluginApi) {
       }
     };
     if (rawRuns !== null && rawRuns !== undefined) {
+      loadedSource = "runs";
+      loadedRaw = rawRuns;
       const result = loadRunMap(rawRuns, "runs");
       goals = result.loaded;
       if (result.bad || result.rekeyed) {
@@ -6509,16 +6545,78 @@ export default async function plugin(bb: BbPluginApi) {
     } else {
       await loadLegacyGoals();
     }
+    let migrationChanged = false;
+    const sameStringList = (left: string[], right: string[]): boolean =>
+      left.length === right.length && left.every((value, index) => value === right[index]);
     for (const goal of Object.values(goals)) {
-      if (goal.packet !== null && goal.plan === null) {
-        goal.plan = goalPacketToPlan({
-          packet: goal.packet,
-          doneWhen: goal.doneWhen,
-          planGeneration: goal.planGeneration,
-        });
-        goal.planVersion = planVersionOf(goal.plan.tasks);
+      let changed = false;
+      if (goal.packet !== null) {
+        if (goal.plan === null) {
+          try {
+            goal.plan = goalPacketToPlan({
+              packet: goal.packet,
+              doneWhen: goal.doneWhen,
+              planGeneration: goal.planGeneration,
+            });
+            changed = true;
+          } catch (error) {
+            bb.log.warn(
+              `could not migrate stored goal packet ${goal.id}: ${errorText(error)}; keeping the record untouched`,
+            );
+            continue;
+          }
+        }
+        goal.packet = null;
+        changed = true;
+      }
+      const plan = goal.plan;
+      if (plan === null) continue;
+      if (plan.finalChecks.length === 0) {
+        const derived = finalChecksFrom(goal.doneWhen, plan.verifyDone);
+        if (derived.length > 0) {
+          plan.finalChecks = derived;
+          changed = true;
+        }
+      }
+      if (goal.planVersion === null) {
+        goal.planVersion = planVersionOf(plan.tasks);
+        changed = true;
+      }
+      const normalizedCards = goal.cards.map((card) => {
+        const task = plan.tasks.find((item) => item.id === card.key);
+        if (task === undefined) return card;
+        const commands = taskCommands(plan, task.id);
+        const criteriaIds = [...task.criteriaIds];
+        const proof = taskProof(plan, task.id);
+        const doneWhen = commands.join(" && ");
+        if (
+          card.doneWhen === doneWhen &&
+          card.proof === proof &&
+          sameStringList(card.commands ?? [], commands) &&
+          sameStringList(card.criteriaIds ?? [], criteriaIds)
+        ) {
+          return card;
+        }
+        changed = true;
+        return { ...card, doneWhen, commands, criteriaIds, proof };
+      });
+      if (changed) goal.cards = normalizedCards;
+      if (
+        goal.finalChecks.length === 0 &&
+        plan.finalChecks.length > 0 &&
+        goal.status !== "planning" &&
+        goal.status !== "awaiting_approval"
+      ) {
+        goal.finalChecks = [...plan.finalChecks];
+        changed = true;
+      }
+      if (changed) {
+        migrationChanged = true;
         goalsChanged = true;
       }
+    }
+    if (migrationChanged && loadedSource !== null) {
+      await backupStored(loadedSource, loadedRaw);
     }
     const resumeGoalProjects: string[] = [];
     const resumePlannerGoals: Array<{ goalId: string; projectId: string }> = [];
@@ -6533,7 +6631,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         goal.currentWorkerThreadId = null;
         goal.status = "paused";
-        goal.error = "Goal interrupted by a plugin restart; resume to continue.";
+        goal.error = `${runLabel(goal)} interrupted by a plugin restart; resume to continue.`;
         goal.updatedAt = Date.now();
         goalsChanged = true;
         if (!staleThread.startsWith("starting:")) {
