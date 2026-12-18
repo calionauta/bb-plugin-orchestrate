@@ -173,6 +173,8 @@ export function PlanBody({ plan }: { plan: string }) {
 /** Pending interaction renderer: plan in the thread composer with contextual annotations. */
 export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInteractionProps) {
   const parsed = parsePayload(interaction.payload);
+  const planSource = typeof parsed === "string" ? "" : parsed.plan;
+  const planTitle = typeof parsed === "string" ? "" : (parsed.title ?? "");
   const isCompactViewport = useIsCompactViewport();
   const portalScopeProps = usePortalScopeProps();
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
@@ -644,15 +646,15 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     observer.observe(container);
     observer.observe(content);
     return () => observer.disconnect();
-  });
+  }, [annotations, maximized, isCompactViewport, planSource]);
 
   useLayoutEffect(() => {
-    if (editor === null) {
+    if (editorKey === null) {
       setEditorPosition((previous) => (previous === null ? previous : null));
       return;
     }
     repositionRef.current();
-  });
+  }, [annotations, busy, editorKey, editorMessage, error, isCompactViewport, maximized, planSource, planTitle]);
 
   useEffect(() => {
     if (!editorOpen) return;

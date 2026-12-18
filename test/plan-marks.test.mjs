@@ -10,6 +10,7 @@ import {
   measurePlanMarks,
   planDomModel,
   PlanMarks,
+  samePlanMarks,
 } from "../components/plan-review-marks.ts";
 
 globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
@@ -311,4 +312,31 @@ test("PlanMarks gives inactive highlights a >=3:1 theme-token boundary distinct 
   assert.match(activeBox.props.className, /border-primary/);
   assert.match(activeBox.props.className, /ring-primary\/50/);
   assert.notEqual(inactiveBox.props.className, activeBox.props.className);
+});
+
+test("samePlanMarks keeps the previous mark array when geometry and identity are unchanged", () => {
+  const mark = (overrides = {}) => ({
+    id: "alpha",
+    index: 1,
+    span: 5,
+    quote: "Alpha",
+    rects: [
+      { left: 10, top: 20, width: 30, height: 16 },
+      { left: 0, top: 40, width: 12, height: 16 },
+    ],
+    marker: { left: MARKER_GUTTER_LEFT, top: 50 },
+    connector: null,
+    ...overrides,
+  });
+  const base = [mark()];
+  assert.equal(samePlanMarks(base, [mark()]), true);
+  assert.equal(samePlanMarks(base, []), false);
+  assert.equal(samePlanMarks(base, [mark({ id: "beta" })]), false);
+  assert.equal(samePlanMarks(base, [mark({ quote: "Alpho" })]), false);
+  assert.equal(samePlanMarks(base, [mark({ marker: { left: MARKER_GUTTER_LEFT, top: 51 } })]), false);
+  assert.equal(samePlanMarks(base, [mark({ rects: [mark().rects[0]] })]), false);
+  assert.equal(
+    samePlanMarks(base, [mark({ rects: [mark().rects[0], { left: 0, top: 40, width: 13, height: 16 }] })]),
+    false,
+  );
 });
