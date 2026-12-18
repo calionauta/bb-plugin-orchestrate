@@ -243,13 +243,16 @@ The submitted payload keeps the unchanged top-level shape
 `{verdict, annotations, comment}`: **Approve plan** submits
 `{verdict: "approved"}` and **Request changes** submits
 `{verdict: "changes_requested", annotations, comment?}`. Each annotation keeps
-`quote` and `note` (quote 3..1000 characters, note at most 1000) and may carry an
+`quote` and `note` (note at most 1000; the composer requires a 3..1000 character
+selection, while the wire accepts any non-empty quote up to 1000) and may carry an
 additive, optional, bounded locator — `occurrence` (non-negative integer index
 among identical occurrences of the quote in the flattened plan text) plus
 `prefix`/`suffix` context of at most 60 characters — so the planner can tell
 repeated quotes apart. The locator is advisory and never changes the verdict
 contract; legacy `{quote, note}` annotations remain valid and the server
-accepts at most 30 annotations. Client-only ids and ranges are never serialized.
+accepts at most 30 annotations. An empty general comment normalizes to absent,
+and changes requested needs at least one annotation or a non-blank comment.
+Client-only ids and ranges are never serialized.
 
 The Goal plan dialog uses the same Markdown/Mermaid renderer but stays
 display-only: it has no inline annotation controls, and its Request changes

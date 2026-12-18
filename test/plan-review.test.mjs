@@ -158,7 +158,7 @@ test("orchestrate_plan_review rejects a whitespace-only general comment", async 
   await harness.lifecycle.dispose();
 });
 
-test("orchestrate_plan_review rejects a quote shorter than the anchor minimum", async () => {
+test("orchestrate_plan_review accepts a legacy non-empty short quote on the wire", async () => {
   const harness = await boot();
   const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan" });
   const pending = await pendingForm(harness);
@@ -166,6 +166,40 @@ test("orchestrate_plan_review rejects a quote shorter than the anchor minimum", 
     verdict: "changes_requested",
     annotations: [{ quote: "Do", note: "Fix it" }],
   });
+  const text = resultText(await call);
+  assert.match(text, /1\. "Do" -> Fix it/);
+  await harness.lifecycle.dispose();
+});
+
+test("orchestrate_plan_review accepts an empty general comment on approval", async () => {
+  const harness = await boot();
+  const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan" });
+  const pending = await pendingForm(harness);
+  harness.behavior.submitInteraction(pending.id, { verdict: "approved", comment: "" });
+  assert.match(resultText(await call), /Plan approved/);
+  await harness.lifecycle.dispose();
+});
+
+test("orchestrate_plan_review accepts an annotated changes_requested with an empty general comment", async () => {
+  const harness = await boot();
+  const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan" });
+  const pending = await pendingForm(harness);
+  harness.behavior.submitInteraction(pending.id, {
+    verdict: "changes_requested",
+    annotations: [{ quote: "Do X", note: "Fix it" }],
+    comment: "",
+  });
+  const text = resultText(await call);
+  assert.match(text, /1\. "Do X" -> Fix it/);
+  assert.doesNotMatch(text, /General comment:/);
+  await harness.lifecycle.dispose();
+});
+
+test("orchestrate_plan_review still rejects changes_requested with no annotations and no comment", async () => {
+  const harness = await boot();
+  const call = harness.behavior.callAgentTool("orchestrate_plan_review", { plan: "# Plan" });
+  const pending = await pendingForm(harness);
+  harness.behavior.submitInteraction(pending.id, { verdict: "changes_requested" });
   await assert.rejects(call, /outside the contract/i);
   await harness.lifecycle.dispose();
 });
