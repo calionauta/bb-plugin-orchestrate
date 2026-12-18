@@ -158,20 +158,8 @@ export function resolve(segments: readonly PlanSegment[], anchor: AnchorCandidat
   return start === undefined ? null : [start, start + anchor.quote.length];
 }
 
-// Client-only key for one-annotation-per-exact-range deduplication; never serialized.
-export function rangeKey(range: TextRange): string {
-  return `${range[0]}:${range[1]}`;
-}
-
+// Finds the single annotation occupying this exact range; partial overlaps are distinct.
 export function findExactRange<T extends RangeSpan>(items: readonly T[], range: TextRange): T | undefined {
   const [start, end] = range;
   return items.find((item) => item.start === start && item.end === end);
-}
-
-export function upsertExactRange<T extends RangeSpan>(items: readonly T[], item: T): T[] {
-  const index = items.findIndex((existing) => existing.start === item.start && existing.end === item.end);
-  if (index === -1) return [...items, item];
-  const next = items.slice();
-  next[index] = item;
-  return next;
 }

@@ -11,9 +11,7 @@ import {
   anchorFor,
   findExactRange,
   flatten,
-  rangeKey,
   resolve,
-  upsertExactRange,
 } from "../lib/plan-anchor.ts";
 
 const textSegment = (text) => ({ kind: "text", text });
@@ -233,25 +231,15 @@ test("locator context clips to 60 chars and is omitted at plan edges", () => {
   assert.equal("suffix" in atEnd, false);
 });
 
-test("exact-range helper enforces one annotation per range without merging overlaps", () => {
+test("exact-range lookup matches only the exact range, not partial overlaps", () => {
   const items = [
     { start: 0, end: 5, note: "first" },
     { start: 5, end: 9, note: "second" },
   ];
-  assert.equal(rangeKey([0, 5]), "0:5");
-  assert.notEqual(rangeKey([0, 5]), rangeKey([0, 6]));
   assert.equal(findExactRange(items, [0, 5]), items[0]);
   assert.equal(findExactRange(items, [5, 9]), items[1]);
   assert.equal(findExactRange(items, [2, 7]), undefined, "partial overlap is a different range");
-
-  const replaced = upsertExactRange(items, { start: 0, end: 5, note: "edited" });
-  assert.equal(replaced.length, 2);
-  assert.equal(replaced[0].note, "edited");
-  assert.equal(items[0].note, "first", "input is not mutated");
-
-  const appended = upsertExactRange(items, { start: 2, end: 7, note: "overlap" });
-  assert.equal(appended.length, 3);
-  assert.equal(new Set(appended.map((item) => rangeKey([item.start, item.end]))).size, 3);
+  assert.equal(findExactRange(items, [0, 6]), undefined);
 });
 
 test("anchors carry no serialized range key", () => {
