@@ -315,6 +315,14 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
       if (dep === task.id) add("self_dependency", `task ${task.id} depends on itself`);
       else if (!taskIds.has(dep)) add("unknown_dependency", `task ${task.id} depends on unknown task "${dep}"`);
     }
+    const protectedPaths = new Set(plan.protectedPaths);
+    for (const rawFile of task.files) {
+      let file = rawFile.trim().replace(/\\/g, "/");
+      while (file.startsWith("./")) file = file.slice(2);
+      if (protectedPaths.has(file)) {
+        add("task_protected_overlap", `task ${task.id} lists protected path "${file}" in files; workers must not edit protected paths`);
+      }
+    }
   }
   const covered = new Set(plan.tasks.flatMap((task) => task.criteriaIds));
   for (const criterion of plan.criteria) {

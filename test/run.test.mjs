@@ -50,10 +50,10 @@ test("Run plans normalize, lint auto only with commands, and version canonically
     tasks: [task()],
     criteria: [criterion()],
     verifyDone: ["npm test"],
-    protectedPaths: ["./src/a.ts", "src/a.ts"],
+    protectedPaths: ["./checks/a.test.ts", "checks/a.test.ts"],
   };
   const plan = normalizeRunPlan(raw, { planGeneration: 2 });
-  assert.deepEqual(plan.protectedPaths, ["src/a.ts"]);
+  assert.deepEqual(plan.protectedPaths, ["checks/a.test.ts"]);
   assert.equal(lintRunPlan(plan, { autonomy: "auto" }).length, 0);
   assert.equal(plan.planGeneration, 2);
   assert.equal(planVersionOf(plan.tasks), planVersionOf([task()]));
@@ -66,6 +66,20 @@ test("Run plans normalize, lint auto only with commands, and version canonically
   assert.equal(lintRunPlan(judged, { autonomy: "supervised" }).length, 0);
   assert.ok(
     lintRunPlan(judged, { autonomy: "auto" }).some((issue) => issue.code === "auto_without_command"),
+  );
+});
+
+test("Run plan lint rejects a task that lists its own protected path in files", () => {
+  const plan = normalizeRunPlan(
+    {
+      tasks: [task({ files: ["src/a.ts", "././checks/a.test.ts"], protectedPaths: ["checks/a.test.ts"] })],
+      criteria: [criterion()],
+    },
+    { planGeneration: 1 },
+  );
+  assert.deepEqual(
+    lintRunPlan(plan, { autonomy: "supervised" }).map((issue) => issue.code),
+    ["task_protected_overlap"],
   );
 });
 

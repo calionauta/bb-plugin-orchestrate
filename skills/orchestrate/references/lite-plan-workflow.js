@@ -64,7 +64,13 @@ Return:
 - existingPattern: the existing accepted pattern when UI follows one, else empty string;
 - interfaceReason: why requiresInterfaceDecision is true, else empty string;
 - risks: what is most likely to break or be missed.
-If a criterion cannot be met inside the request, say what is missing in scopeChallenge.`) + "\n\n" +
+If a criterion cannot be met inside the request, say what is missing in scopeChallenge.
+
+Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and the criteria they prove in its criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, work too large for one worker budget, or an ordered update when tasks would collide on a shared test file. Never list a protected path in the same task's files; when an existing check is protected, add new tests in another file. A small single-module feature belongs in one task.
+
+Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example node --test test/area.test.js or npm test); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
+
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`) + "\n\n" +
   "Request:\n" + args.request + "\n\n" +
   dodBlock +
   (typeof args.challenge === "string" && args.challenge.trim()

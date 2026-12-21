@@ -69,7 +69,11 @@ Inspect the repository read-only at the current checkout. Return:
 - interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy).
   * required=true when it does. surfaces: the concrete screens/components/flows touched. workPattern: one of Monitor / Operate / Compare / Configure / Learn / Decide / Explore. decisionQuestion: the one interface-direction decision the human owns, stated as a question. comparisonRequired=false when the work follows an existing accepted interface pattern and no new direction is at stake (name that pattern in existingPattern); otherwise true. constraints: everything fixed before alternatives are generated (platform, existing design system, non-negotiables). missingEvidence: what nobody has checked yet that could change the choice. reactionPrompt: a question asking the decision-maker for their FIRST REACTION to the current interface or the approach so far — it is asked BEFORE any proposal is shown, so it must not mention options that do not exist yet. When comparisonRequired=false the reactionPrompt and decisionQuestion may be empty strings.
   * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why and the other fields are empty strings / empty arrays.
-- risks: what is most likely to break or be missed.`) + "\n\n" + "Request:\n" + args.request + "\n\n" + dodBlock +
+- risks: what is most likely to break or be missed.
+
+Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example node --test test/area.test.js or npm test); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
+
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`) + "\n\n" + "Request:\n" + args.request + "\n\n" + dodBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Prior challenge this pass must resolve (from plan/interface/contrast):\n" + args.challenge + "\n\n"
     : "")

@@ -27,6 +27,7 @@ import {
   CONFIG_DEFAULTS,
   CONFIG_KEYS,
   configWithDefaults,
+  migrateLegacyPromptDefaults,
   WORKFLOW_PROMPT_KEYS,
   type ConfigKey,
   type OrchestrateConfig,
@@ -1389,7 +1390,14 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function reloadConfig(): Promise<OrchestrateConfig> {
-    const stored = await bb.storage.kv.get<Partial<OrchestrateConfig>>(CONFIG_KV_KEY);
+    let stored = await bb.storage.kv.get<Partial<OrchestrateConfig>>(CONFIG_KV_KEY);
+    if (stored !== undefined) {
+      const migrated = migrateLegacyPromptDefaults(stored, (value) => createHash("sha256").update(value).digest("hex"));
+      if (migrated.migrated.length > 0) {
+        stored = migrated.config;
+        await bb.storage.kv.set(CONFIG_KV_KEY, migrated.config);
+      }
+    }
     configCache = configWithDefaults(stored);
     decisionApiKeyCache = await readStoredSecret();
     return configCache;
@@ -1514,7 +1522,12 @@ export default async function plugin(bb: BbPluginApi) {
       const normalized = configWithDefaults(values);
       const problem = validateConfigValues(normalized);
       if (problem !== null) throw new Error(problem);
-      await bb.storage.kv.set(CONFIG_KV_KEY, normalized);
+      const overrides = Object.fromEntries(
+        Object.entries(normalized).filter(
+          ([key, value]) => JSON.stringify(value) !== JSON.stringify(CONFIG_DEFAULTS[key as ConfigKey]),
+        ),
+      );
+      await bb.storage.kv.set(CONFIG_KV_KEY, overrides);
       configCache = normalized;
       if (apiKey !== undefined) {
         decisionApiKeyCache = apiKey === null ? "" : apiKey.trim();
