@@ -1,6 +1,6 @@
 # POC 2 — task bundling and shared verification command
 
-**Status:** aprovado e implementado (prompt-only).
+**Status:** aprovado e implementado (prompt-only), com refinamentos posteriores de review.
 **Data:** 2026-12-21
 **Pergunta:** os dois recortes sugeridos pelo POC de cenários — consolidar implementação+testes numa task e compartilhar um comando de verificação por suíte — melhoram o fluxo sem perder confiabilidade?
 
@@ -32,7 +32,7 @@
 
 **Vs. baseline:** consolidate −30,4% tasks, −23,4% tokens, −24,2% tempo; sharedcmd −69,6% comandos, −25,4% prompt do worker, −11,2% tokens, −13,5% tempo; both −30,4% tasks, −70,7% comandos, −46,2% prompt do worker, −32,5% tokens, −25,6% tempo. As 4 réplicas foram na mesma direção para tokens/tempo em consolidate/sharedcmd; both venceu baseline nas 4 réplicas.
 
-**Confiabilidade:** ambos os recortes mantêm hidden/red-proof; a única falha oculta foi `sharedcmd`/discount r2 (`below threshold VIP still gets 5%`), por interpretação semântica da regra de VIP no plano (o critério dizia que pedido ≤100 não recebe desconto VIP), não pelo mecanismo de comando. `both` passou 148/148 nos 16 runs. Os testes do worker aumentaram +38% em `both`; todos passam e são red-proof, mas o custo de revisão/teste em produção deve ser monitorado.
+**Confiabilidade:** ambos os recortes mantêm hidden/red-proof no agregado; a única falha oculta foi `sharedcmd`/discount r2 (`below threshold VIP still gets 5%`), por interpretação semântica da regra de VIP no plano (o critério dizia que pedido ≤100 não recebe desconto VIP), não pelo mecanismo de comando. `both` passou 148/148 nos 16 runs. Os testes do worker aumentaram +38% em `both`; todos passam e são red-proof, mas o custo de revisão/teste em produção deve ser monitorado. O red-proof do POC é externo (suíte global contra o tree base), não uma garantia determinística por critério no runner.
 
 ## Decisão
 
@@ -42,4 +42,4 @@ Implementadas as duas regras nos prompts default e nos fallbacks dos workflows:
 - `skills/orchestrate/references/{shape,plan,lite-plan,plan-review}-workflow.js`.
 - `test/prompt-rules.test.mjs` guarda o contrato textual.
 
-**Riscos/limites:** POC prompt-level em 4 tarefas Node; não exercita o pipeline completo de critique/plan-review/review nem repositórios grandes/UI. O ganho medido depende de prompts default (configurações customizadas não herdam as regras) e a regra de comando compartilhado depende de testes que cubram todos os critérios (garantido pelo red-proof/test-value existente). Regra de task bundling mantém exceções para domínios de arquivo disjuntos, fases independentes e trabalho grande demais para um worker.
+**Riscos/limites:** POC prompt-level em 4 tarefas Node; não exercita o pipeline completo de critique/plan-review/review nem repositórios grandes/UI. O ganho medido é de prompts default; prompts customizados não herdam as regras, e defaults antigos salvos iguais aos do release anterior são migrados por hash (personalizações ficam). A regra de comando compartilhado continua dependendo de o teste compartilhado ter assertion nomeada por critério; isso é exigido em prompts e plan-review, mas não há verificação determinística de red-proof por critério no runner. Task bundling mantém exceções para domínios disjuntos, fases independentes, trabalho grande demais para um worker e atualizações ordenadas de arquivo de teste compartilhado; `protectedPaths` não pode estar em `files` da própria task (lint).

@@ -22,7 +22,9 @@ Inspect the repository read-only at the current checkout. Return:
   * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why and the other fields are empty strings / empty arrays.
 - risks: what is most likely to break or be missed.
 
-Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example \`node --test test/area.test.js\` or \`npm test\`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must exercise every criterion it covers; use distinct commands only for genuinely independent suites.`;
+Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example \`node --test test/area.test.js\` or \`npm test\`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
+
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`;
 
 export const DEFAULT_PLAN_PROMPT = `You are the technical planner for a shaped request. Do not edit files.
 Inspect the repository read-only at the current checkout. Return:
@@ -30,14 +32,12 @@ Inspect the repository read-only at the current checkout. Return:
 - assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
 - scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.
 
-Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, or work too large for one worker budget. A small single-module feature belongs in one task.
-
-Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example \`node --test test/area.test.js\` or \`npm test\`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must exercise every criterion it covers; use distinct commands only for genuinely independent suites.`;
+Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and the criteria they prove in its criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, work too large for one worker budget, or an ordered update when tasks would collide on a shared test file. Never list a protected path in the same task's files; when an existing check is protected, add new tests in another file. A small single-module feature belongs in one task.`;
 
 export const DEFAULT_PLAN_CRITIQUE_PROMPT = `One independent critic reviews BOTH the shaping draft and the delivery plan adversarially; do not edit files.
-Shaping checks: look for ambiguity, criteria that cannot be verified or miss behaviour in the request, scope creep, wrong assumptions about the code, and non-blocking ambiguities left as questions instead of explicit assumptions (a blocking decision hidden in assumptions without a safe default is also an issue; move it to questions).
+Shaping checks: look for ambiguity, criteria that cannot be verified or miss behaviour in the request, scope creep, wrong assumptions about the code, and non-blocking ambiguities left as questions instead of explicit assumptions (a blocking decision hidden in assumptions without a safe default is also an issue; move it to questions). Criteria that add an unstated exclusion or override instead of using the literal reading or recording an assumption are also an issue; make them cover both branches.
 Interface brief checks: required=false while the request changes anything a user sees or interacts with is an issue; required=true with no concrete surfaces is an issue; comparisonRequired=true with no decisionQuestion or no reactionPrompt is an issue; comparisonRequired=false without a named existingPattern is an issue; a user-facing criterion without an observable verify is an issue; interface work missing an observable accessibility criterion where it reaches it is an issue; a reactionPrompt that names or implies generated options is an issue (reaction comes first).
-Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, wrong assumptions, missing doc/test/fixture updates, missing coverage of the shared Definition of Done baseline, unique task ids, ui=true exactly when the task changes what a user sees or interacts with. A separate task whose main purpose is adding tests for another task is an issue — combine it with the implementation task (split only disjoint/independent work or work too large for one worker). Criteria proven by the same test file/suite with separate inline or --test-name-pattern commands are an issue — assign them one shared table-driven test command whose test exercises every criterion it covers.
+Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, wrong assumptions, missing doc/test/fixture updates, missing coverage of the shared Definition of Done baseline, unique task ids, ui=true exactly when the task changes what a user sees or interacts with. A separate task whose main purpose is adding tests for another task is an issue — combine it with the implementation task (split only disjoint/independent work, work too large for one worker, or an ordered update for a shared test file). A task listing its own protectedPaths in files is an issue — keep the protected check untouched and add new tests in another file. Criteria proven by the same test file/suite with separate inline or --test-name-pattern commands are an issue — assign them one shared table-driven test command with a distinct named assertion or table row for every criterion it covers, and require each criterion's verify to name its case. Criteria that share a command without a distinct named assertion for each criterion are also an issue.
 Do not add tasks or widen scope silently. Return the corrected shaping (scope, questions, assumptions, criteria, interface, risks) and the corrected plan; every criterion stays verifiable by a stranger and covered by at least one task. If a criterion cannot be met inside the approved scope, say what is missing in scopeChallenge.
 Return the issues, the corrected shaping and the corrected plan (keep scopeChallenge honest; never widen the scope silently).`;
 
@@ -54,15 +54,17 @@ Return:
 - risks: what is most likely to break or be missed.
 If a criterion cannot be met inside the request, say what is missing in scopeChallenge.
 
-Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, or work too large for one worker budget. A small single-module feature belongs in one task.
+Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and the criteria they prove in its criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, work too large for one worker budget, or an ordered update when tasks would collide on a shared test file. Never list a protected path in the same task's files; when an existing check is protected, add new tests in another file. A small single-module feature belongs in one task.
 
-Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example \`node --test test/area.test.js\` or \`npm test\`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must exercise every criterion it covers; use distinct commands only for genuinely independent suites.`;
+Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example \`node --test test/area.test.js\` or \`npm test\`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
+
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`;
 
 export const DEFAULT_PLAN_REVIEW_PROMPT = `Review this plan BEFORE implementation. Do not edit files or spawn workers; read the repository read-only to check feasibility.
 Read the plan-review packet in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion, definitionOfDone).
 Check that the plan respects the packet's shared Definition of Done baseline in addition to its task-specific criteria.
-Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, assumptions are explicit and safe, and every criterion has a runnable verify. Tasks keep implementation and its tests together (separate tasks only for disjoint/independent work or work too large for one worker), and criteria proven by one test file/suite use one shared table-driven test command whose test exercises every criterion it covers.
-A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, leave a criterion unverifiable, or create a test-only task / duplicate verification command for one suite.
+Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, assumptions are explicit and safe, and every criterion has a runnable verify. Tasks keep implementation and its tests together (separate tasks only for disjoint/independent work, work too large for one worker, or an ordered update for a shared test file), no task file overlaps a protected path, and criteria proven by one test file/suite use one shared table-driven test command with a distinct named assertion or table row for every criterion it covers (each verify names its case). Criteria do not add an unstated exclusion or override; ambiguous branches are explicit assumptions covering both branches.
+A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, leave a criterion unverifiable, create a test-only task, split one test file/suite across multiple verification commands, or treat a shared command's exit code as proof for criteria without a distinct named assertion.
 Return JSON with verdict 'approved' or 'blocked'; blocking items each need id, summary, evidence (file/line or missing check) and suggestedFix; non-blocking notes go in notes. Empty blocking list when approved.`;
 
 const INTERFACE_RULES = `You are generating an interface proposal, not code. Do not edit files.
@@ -234,6 +236,32 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
 };
 
 export const CONFIG_KEYS = Object.keys(CONFIG_DEFAULTS) as ConfigKey[];
+
+// Exact hashes of defaults shipped before prompt changes; only untouched saved defaults are migrated.
+export const LEGACY_DEFAULT_PROMPT_HASHES: Partial<Record<ConfigKey, readonly string[]>> = {
+  shapePrompt: ["b940004bbdc21f698ff064d4ef2e5ac39b41ceeb02c19cbc6e0ea7524b911655"],
+  planPrompt: ["84f02470451d07c69ff29cdd9de48eaa9e75b8d673dcf68750dddc8c86608f6a"],
+  planCritiquePrompt: ["4d0fba7d7e504587c0e31e2c4cc6582194c99bfba3400bec12f7673b2c394cbe"],
+  litePlanPrompt: ["6d1957cda25a0f4bce0634b072fc1bf9ea61233ea24c791b825c88f5e83351b1"],
+  planReviewPrompt: ["66ed02d97e29967b9ec16c2477f603d79afc7972ef24fcb511a8c1733bbd85b4"],
+};
+
+export function migrateLegacyPromptDefaults(
+  raw: Partial<OrchestrateConfig> | null | undefined,
+  digest: (value: string) => string,
+  hashes: Partial<Record<ConfigKey, readonly string[]>> = LEGACY_DEFAULT_PROMPT_HASHES,
+): { config: Partial<OrchestrateConfig>; migrated: ConfigKey[] } {
+  const config: Record<string, unknown> = raw && typeof raw === "object" ? { ...raw } : {};
+  const migrated: ConfigKey[] = [];
+  for (const [key, accepted] of Object.entries(hashes) as Array<[ConfigKey, readonly string[]]>) {
+    const value = config[key];
+    if (typeof value === "string" && accepted.includes(digest(value))) {
+      delete config[key];
+      migrated.push(key);
+    }
+  }
+  return { config: config as Partial<OrchestrateConfig>, migrated };
+}
 
 // Mapping from config keys to workflow-local prompt keys consumed by the skill.
 export const WORKFLOW_PROMPT_KEYS: Record<string, ConfigKey> = {
