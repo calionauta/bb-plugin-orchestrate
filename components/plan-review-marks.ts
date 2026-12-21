@@ -147,8 +147,7 @@ export function measurePlanMarks(
   const view = container.getBoundingClientRect();
   const originX = view.left + container.clientLeft - container.scrollLeft;
   const originY = view.top + container.clientTop - container.scrollTop;
-  const marks: ResolvedPlanMark[] = [];
-  const placedMarkerTops: number[] = [];
+  const pending: Array<{ mark: ResolvedPlanMark; idealTop: number; order: number }> = [];
   annotations.forEach((annotation, order) => {
     const range = resolve(model.segments, annotation.anchor);
     if (range === null) return;
@@ -165,27 +164,43 @@ export function measurePlanMarks(
       });
     }
     if (rects.length === 0) return;
-    // Markers sit in the left gutter, stacked vertically on a connector when their lines collide.
     const idealTop = rects[0].top + rects[0].height / 2;
-    let markerTop = idealTop;
+    pending.push({
+      idealTop,
+      order,
+      mark: {
+        id: annotation.id,
+        index: order + 1,
+        span: range[1] - range[0],
+        quote: annotation.anchor.quote,
+        rects,
+        marker: { left: MARKER_GUTTER_LEFT, top: idealTop },
+        connector: null,
+      },
+    });
+  });
+  // Markers sit in the left gutter in vertical/line order, stacking downward on a connector on collision.
+  const placedMarkerTops: number[] = [];
+  const placementOrder = [...pending].sort(
+    (left, right) => left.idealTop - right.idealTop || left.order - right.order,
+  );
+  for (const entry of placementOrder) {
+    let markerTop = entry.idealTop;
     while (placedMarkerTops.some((top) => Math.abs(top - markerTop) < MARKER_MIN_SPACING)) {
       markerTop += MARKER_MIN_SPACING;
     }
     placedMarkerTops.push(markerTop);
-    marks.push({
-      id: annotation.id,
-      index: order + 1,
-      span: range[1] - range[0],
-      quote: annotation.anchor.quote,
-      rects,
-      marker: { left: MARKER_GUTTER_LEFT, top: markerTop },
-      connector:
-        markerTop === idealTop
-          ? null
-          : { left: MARKER_GUTTER_LEFT + 11, top: idealTop, height: markerTop - idealTop },
-    });
-  });
-  return marks;
+    entry.mark.marker.top = markerTop;
+    entry.mark.connector =
+      markerTop === entry.idealTop
+        ? null
+        : {
+            left: MARKER_GUTTER_LEFT + 11,
+            top: entry.idealTop,
+            height: markerTop - entry.idealTop,
+          };
+  }
+  return pending.map((entry) => entry.mark);
 }
 
 export function samePlanMarks(a: readonly ResolvedPlanMark[], b: readonly ResolvedPlanMark[]): boolean {

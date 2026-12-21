@@ -263,6 +263,39 @@ test("identical ranges get distinct stacked gutter markers and hit-testing picks
   assert.equal(hitTestPlanMarks(marks, container, 50, 50), null);
 });
 
+test("inverted annotation order stacks markers by vertical line order while preserving numbering and connectors", () => {
+  const container = {
+    clientLeft: 0,
+    clientTop: 0,
+    scrollLeft: 0,
+    scrollTop: 0,
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+  };
+  const { doc, root } = makeDom((element, text) => {
+    const upper = element("p", {}, [text("Upper", { left: 0, top: 100, width: 50, height: 20 })]);
+    const lower = element("p", {}, [text("Lower", { left: 0, top: 120, width: 50, height: 20 })]);
+    return [element("div", {}, [upper, lower]), element("div", { "data-plan-marks": "" }, [])];
+  });
+  const planContent = root.childNodes[0];
+  const model = planDomModel(planContent);
+  const annotations = [
+    { id: "lower", anchor: anchorFor(model.segments, [5, 10]) },
+    { id: "upper", anchor: anchorFor(model.segments, [0, 5]) },
+  ];
+  const marks = measurePlanMarks(container, planContent, annotations);
+  assert.deepEqual(marks.map((mark) => [mark.id, mark.index]), [
+    ["lower", 1],
+    ["upper", 2],
+  ]);
+  assert.equal(marks[0].marker.top, 160);
+  assert.deepEqual(marks[0].connector, { left: MARKER_GUTTER_LEFT + 11, top: 130, height: 30 });
+  assert.equal(marks[1].marker.top, 110);
+  assert.equal(marks[1].connector, null);
+  assert.ok(marks[1].marker.top < marks[0].marker.top, "upper-line marker must stay above lower-line marker");
+  assert.equal(hitTestPlanMarks(marks, container, 10, 130), "lower");
+  assert.equal(hitTestPlanMarks(marks, container, 10, 110), "upper");
+});
+
 test("PlanMarks disables marker buttons while busy and keeps numbered labels and visible focus styling", () => {
   const marks = [
     {

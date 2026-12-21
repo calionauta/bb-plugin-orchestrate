@@ -1,5 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { register as registerMermaid, render as renderMermaid } from "pele/core";
 import flowchart from "pele/diagrams/flowchart";
 import sequence from "pele/diagrams/sequence";
@@ -18,6 +17,7 @@ import kanban from "pele/diagrams/kanban";
 import { Markdown } from "@get-bb/plugin-sdk/app";
 import type { JsonValue, PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Icon } from "@/components/ui/icon";
 import { Textarea } from "@/components/ui/textarea";
 import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
@@ -37,7 +37,6 @@ import {
   type PlanReviewAnnotation,
 } from "@/lib/plan-editor";
 import { isNonImeKey } from "../lib/ime-keyboard";
-import { usePortalScopeProps } from "@/lib/portal-scope";
 import {
   PlanMarks,
   domRangeFromFlat,
@@ -176,7 +175,6 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const planSource = typeof parsed === "string" ? "" : parsed.plan;
   const planTitle = typeof parsed === "string" ? "" : (parsed.title ?? "");
   const isCompactViewport = useIsCompactViewport();
-  const portalScopeProps = usePortalScopeProps();
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [editor, setEditor] = useState<EditorDraft | null>(null);
   const [editorMessage, setEditorMessage] = useState<string | null>(null);
@@ -187,10 +185,12 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const [maximized, setMaximized] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [marks, setMarks] = useState<ResolvedPlanMark[]>([]);
+  const [layoutVersion, setLayoutVersion] = useState(0);
   const [activeAnnotationId, setActiveAnnotationId] = useState<string | null>(null);
   const nextAnnotationId = useRef(0);
   const nextEditorToken = useRef(0);
   const submittingRef = useRef(false);
+  const focusAfterErrorRef = useRef<HTMLElement | null>(null);
   const capturedSelectionRef = useRef(false);
   const touchPointerActiveRef = useRef(false);
   const touchSelectionChangedRef = useRef(false);
@@ -202,6 +202,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const focusMarkRef = useRef<string | null>(null);
   const maximizeButtonRef = useRef<HTMLButtonElement>(null);
   const restoreMaximizeFocusRef = useRef(false);
+  const restoreFocusFrameRef = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const draftsRef = useRef(new Map<string, string>());
   const lastCapturedRangeRef = useRef<Range | null>(null);
@@ -218,6 +219,21 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const summaryId = useId();
   const planRef = useRef<HTMLDivElement>(null);
   const planContentRef = useRef<HTMLDivElement>(null);
+  const setPlanNode = useCallback((node: HTMLDivElement | null) => {
+    if (planRef.current === node) return;
+    planRef.current = node;
+    setLayoutVersion((value) => value + 1);
+  }, []);
+  const setPlanContentNode = useCallback((node: HTMLDivElement | null) => {
+    if (planContentRef.current === node) return;
+    planContentRef.current = node;
+    setLayoutVersion((value) => value + 1);
+  }, []);
+  const setEditorBoxNode = useCallback((node: HTMLFormElement | null) => {
+    if (editorBoxRef.current === node) return;
+    editorBoxRef.current = node;
+    setLayoutVersion((value) => value + 1);
+  }, []);
   const editorKey =
     editor === null
       ? null
@@ -259,6 +275,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     }
     setEditor(null);
     setEditorMessage(null);
+    setActiveAnnotationId(null);
     if (focus === "marker" && editId !== null) focusMarker(editId);
     else if (focus === "toggle") (summaryToggleRef.current ?? planRef.current)?.focus();
     else if (focus === "plan") planRef.current?.focus();
@@ -375,7 +392,6 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     draftsRef.current.delete(draftKeyFor(editor.anchor, editor.editId));
     setAnnotations(result.annotations);
     focusMarkRef.current = result.id;
-    setActiveAnnotationId(result.id);
     closeEditor(null, "discard");
   };
 
@@ -478,67 +494,24 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   }, [editor, summaryOpen, maximized, busy]);
 
   // The portal remounts the header on maximize/restore, so move focus back to the toggle.
-  useEffect(() => {
-    if (!restoreMaximizeFocusRef.current) return;
-    restoreMaximizeFocusRef.current = false;
-    maximizeButtonRef.current?.focus();
-  }, [maximized]);
-
-  // Keep Tab inside the full-screen dialog while it is open.
-  useEffect(() => {
-    if (!maximized) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
-      const root = rootRef.current;
-      if (root === null) return;
-      const focusable = Array.from(
-        root.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter(
-        (element) =>
-          element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden",
-      );
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (first === undefined || last === undefined) return;
-      const active = document.activeElement;
-      if (event.shiftKey) {
-        if (active === first || !root.contains(active)) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (active === last || !root.contains(active)) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    addEventListener("keydown", onKey, true);
-    return () => removeEventListener("keydown", onKey, true);
-  }, [maximized]);
-
-  // Mirror Radix's modal background hiding for the portaled full-screen dialog.
-  useEffect(() => {
-    if (!maximized) return;
-    const root = rootRef.current;
-    if (root === null) return;
-    const hidden: Array<{ element: HTMLElement; ariaHidden: string | null; inert: boolean }> = [];
-    for (const child of Array.from(document.body.children)) {
-      if (child === root || !(child instanceof HTMLElement)) continue;
-      if (["SCRIPT", "STYLE", "LINK", "META", "TEMPLATE", "NOSCRIPT"].includes(child.tagName)) continue;
-      hidden.push({ element: child, ariaHidden: child.getAttribute("aria-hidden"), inert: child.hasAttribute("inert") });
-      child.setAttribute("aria-hidden", "true");
-      child.setAttribute("inert", "");
+  const setMaximizeButtonNode = useCallback((node: HTMLButtonElement | null) => {
+    maximizeButtonRef.current = node;
+    if (restoreFocusFrameRef.current !== null) {
+      cancelAnimationFrame(restoreFocusFrameRef.current);
+      restoreFocusFrameRef.current = null;
     }
-    return () => {
-      for (const entry of hidden) {
-        if (entry.ariaHidden === null) entry.element.removeAttribute("aria-hidden");
-        else entry.element.setAttribute("aria-hidden", entry.ariaHidden);
-        if (entry.inert) entry.element.setAttribute("inert", "");
-        else entry.element.removeAttribute("inert");
-      }
+    if (node === null || !restoreMaximizeFocusRef.current) return;
+    restoreMaximizeFocusRef.current = false;
+    const focusTarget = () => {
+      const target = maximizeButtonRef.current;
+      if (target !== null && target.isConnected) target.focus({ preventScroll: true });
     };
-  }, [maximized]);
+    focusTarget();
+    restoreFocusFrameRef.current = requestAnimationFrame(() => {
+      restoreFocusFrameRef.current = null;
+      focusTarget();
+    });
+  }, []);
 
   useEffect(() => {
     if (annotations.length === 0) setSummaryOpen(false);
@@ -646,7 +619,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     observer.observe(container);
     observer.observe(content);
     return () => observer.disconnect();
-  }, [annotations, maximized, isCompactViewport, planSource]);
+  }, [annotations, maximized, isCompactViewport, layoutVersion, planSource]);
 
   useLayoutEffect(() => {
     if (editorKey === null) {
@@ -654,7 +627,12 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
       return;
     }
     repositionRef.current();
-  }, [annotations, busy, editorKey, editorMessage, error, isCompactViewport, maximized, planSource, planTitle]);
+    const observer = new ResizeObserver(() => repositionRef.current());
+    if (planRef.current !== null) observer.observe(planRef.current);
+    if (planContentRef.current !== null) observer.observe(planContentRef.current);
+    if (editorBoxRef.current !== null) observer.observe(editorBoxRef.current);
+    return () => observer.disconnect();
+  }, [annotations, busy, editorKey, editorMessage, error, isCompactViewport, layoutVersion, maximized, planSource, planTitle]);
 
   useEffect(() => {
     if (!editorOpen) return;
@@ -700,15 +678,30 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     if (id !== null) openAnnotation(id);
   };
 
-  // Any verdict resolves the interaction, so the maximized overlay closes right away.
+  const captureFocusAfterError = () => {
+    const active = document.activeElement;
+    focusAfterErrorRef.current =
+      active instanceof HTMLElement && rootRef.current?.contains(active) ? active : null;
+  };
+
+  // Restore focus to the triggering control after submitting disables and then re-enables it.
+  useEffect(() => {
+    if (busy || error === null) return;
+    const target = focusAfterErrorRef.current;
+    focusAfterErrorRef.current = null;
+    if (target !== null && target.isConnected) target.focus();
+    else planRef.current?.focus();
+  }, [busy, error]);
+
   const answer = async (value: JsonValue) => {
     if (submittingRef.current) return;
     submittingRef.current = true;
-    setMaximized(false);
+    captureFocusAfterError();
     setBusy(true);
     setError(null);
     try {
       await submit(value);
+      setMaximized(false);
     } catch (cause) {
       setError(errorMessage(cause));
       setBusy(false);
@@ -719,11 +712,12 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const closeAndCancel = async () => {
     if (submittingRef.current) return;
     submittingRef.current = true;
-    setMaximized(false);
+    captureFocusAfterError();
     setBusy(true);
     setError(null);
     try {
       await cancel();
+      setMaximized(false);
     } catch (cause) {
       setError(errorMessage(cause));
       setBusy(false);
@@ -760,19 +754,24 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const body = (
     <div
       ref={rootRef}
-      {...(maximized ? portalScopeProps : {})}
-      role={maximized ? "dialog" : undefined}
-      aria-label={maximized ? "Plan review (maximized)" : undefined}
-      aria-modal={maximized ? "true" : undefined}
       aria-busy={busy || undefined}
       className={
         maximized
-          ? "fixed inset-0 z-50 flex flex-col gap-3 bg-background p-4 text-sm"
+          ? "flex min-h-0 flex-1 flex-col gap-3 text-sm"
           : "flex max-h-[70vh] min-h-0 flex-col gap-3 text-sm"
       }
     >
+      {maximized ? (
+        <DialogDescription className="sr-only">
+          Review the plan, add annotations, and choose a verdict.
+        </DialogDescription>
+      ) : null}
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium">{parsed.title ?? "Plan review"}</span>
+        {maximized ? (
+          <DialogTitle className="text-sm font-medium">{parsed.title ?? "Plan review"}</DialogTitle>
+        ) : (
+          <span className="font-medium">{parsed.title ?? "Plan review"}</span>
+        )}
         <span className="order-last w-full text-xs text-muted-foreground sm:order-none sm:w-auto">
           Select text in the plan to comment on it.
         </span>
@@ -793,7 +792,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
             </Button>
           ) : null}
           <Button
-            ref={maximizeButtonRef}
+            ref={setMaximizeButtonNode}
             type="button"
             size="sm"
             variant="ghost"
@@ -818,7 +817,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
         }
       >
         <div
-          ref={planRef}
+          ref={setPlanNode}
           role="region"
           aria-label="Plan"
           data-testid="plan-view"
@@ -849,7 +848,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
           }}
           className="relative min-h-8 min-w-0 flex-1 overflow-y-auto rounded-md border border-muted-foreground bg-background py-2 pl-8 pr-3 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
         >
-          <div ref={planContentRef} className="min-w-0">
+          <div ref={setPlanContentNode} className="min-w-0">
             <PlanBody plan={parsed.plan} />
           </div>
           <PlanMarks
@@ -929,7 +928,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
 
       {editor !== null ? (
         <form
-          ref={editorBoxRef}
+          ref={setEditorBoxNode}
           aria-label={editor.editId === null ? "Add annotation" : "Edit annotation"}
           onSubmit={(event) => {
             event.preventDefault();
@@ -1077,5 +1076,44 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     </div>
   );
 
-  return maximized ? createPortal(body, document.body) : body;
+  return (
+    <Dialog
+      open={maximized}
+      onOpenChange={(open) => {
+        if (open) {
+          setMaximized(true);
+          return;
+        }
+        if (busy) return;
+        restoreMaximizeFocusRef.current = true;
+        setMaximized(false);
+      }}
+    >
+      {maximized ? (
+        <DialogContent
+          hideCloseButton
+          style={{ animation: "none" }}
+          aria-modal={isCompactViewport ? undefined : "true"}
+          className={
+            isCompactViewport
+              ? "flex h-full min-h-0 flex-col gap-3 overflow-hidden px-4 py-4 text-sm"
+              : "left-0 top-0 flex h-dvh max-h-dvh w-screen max-w-none translate-x-0 translate-y-0 grid-cols-1 gap-0 overflow-hidden rounded-none border-0 p-4 text-sm shadow-none sm:rounded-none data-[state=closed]:animate-none data-[state=open]:animate-none"
+          }
+          compactContentClassName="inset-0 mt-0 h-dvh max-h-dvh rounded-none rounded-t-none border-0 shadow-none [&>[data-persistent-drawer-handle]]:hidden"
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            maximizeButtonRef.current?.focus();
+          }}
+          onCloseAutoFocus={(event) => event.preventDefault()}
+          onEscapeKeyDown={(event) => event.preventDefault()}
+          onPointerDownOutside={(event) => event.preventDefault()}
+          onInteractOutside={(event) => event.preventDefault()}
+        >
+          {body}
+        </DialogContent>
+      ) : (
+        body
+      )}
+    </Dialog>
+  );
 }
