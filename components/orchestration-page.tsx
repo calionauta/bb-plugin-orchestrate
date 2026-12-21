@@ -931,6 +931,8 @@ type AutoFollowMetricsView = {
     skipped: number;
     awaitingHuman: number;
     timedOut: number;
+    timedOutBeforeRun: number;
+    timedOutRunning: number;
     skippedByReason: Record<string, number>;
   };
   goals: {
@@ -941,7 +943,7 @@ type AutoFollowMetricsView = {
     attempts: number;
     escalations: number;
     terminal: number;
-    avgTerminalMs: number | null;
+    avgElapsedMs: number | null;
   };
   shadow: {
     total: number;
@@ -1025,8 +1027,8 @@ function AutoFollowSection() {
       setError("Max attempts must be 1 or 2.");
       return;
     }
-    if (!Number.isFinite(minutes) || minutes <= 0) {
-      setError("Max minutes must be a positive number.");
+    if (!Number.isFinite(minutes) || minutes < 0.01 || minutes > 1440) {
+      setError("Max minutes must be between 0.01 and 1440.");
       return;
     }
     setBusy(true);
@@ -1192,7 +1194,7 @@ function AutoFollowSection() {
               <dd className="text-muted-foreground">
                 {metrics.shadow.total} total · {metrics.shadow.proposed} proposed ·{" "}
                 {metrics.shadow.active} active · {metrics.shadow.done} done ·{" "}
-                {metrics.shadow.discarded} discarded · acceptance{" "}
+                {metrics.shadow.discarded} discarded · acceptance (done/decided){" "}
                 {metrics.shadow.acceptanceRate === null ? "—" : `${metrics.shadow.acceptanceRate}%`}
               </dd>
             </div>
@@ -1201,17 +1203,18 @@ function AutoFollowSection() {
               <dd className="text-muted-foreground">
                 {metrics.goals.total} total · {metrics.goals.autoApproved} auto-approved ·{" "}
                 {metrics.log.approved} approvals · {metrics.log.awaitingHuman} awaiting human (
-                {metrics.log.timedOut} time cap) · {metrics.log.skipped} skipped
+                {metrics.log.timedOutBeforeRun} before run, {metrics.log.timedOutRunning} running) ·{" "}
+                {metrics.log.skipped} skipped
               </dd>
             </div>
             <div className="grid gap-0.5">
               <dt className="font-medium text-foreground">Workload</dt>
               <dd className="text-muted-foreground">
                 {metrics.goals.cards} cards · {metrics.goals.attempts} attempts ·{" "}
-                {metrics.goals.escalations} escalations · avg terminal{" "}
-                {metrics.goals.avgTerminalMs === null
+                {metrics.goals.escalations} escalations · avg elapsed{" "}
+                {metrics.goals.avgElapsedMs === null
                   ? "—"
-                  : `${Math.round(metrics.goals.avgTerminalMs / 1000)}s`}
+                  : `${Math.round(metrics.goals.avgElapsedMs / 1000)}s`}
               </dd>
             </div>
           </dl>

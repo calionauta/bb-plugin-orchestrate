@@ -50,10 +50,12 @@ function Field({
   label,
   description,
   children,
+  error,
 }: {
   label: string;
   description?: string;
   children: React.ReactNode;
+  error?: string;
 }) {
   return (
     <label className="flex h-full min-w-0 flex-col gap-1.5">
@@ -64,6 +66,11 @@ function Field({
         )}
       </span>
       <span className="mt-auto block">{children}</span>
+      {error === undefined ? null : (
+        <span role="alert" className="block text-xs leading-relaxed text-destructive">
+          {error}
+        </span>
+      )}
     </label>
   );
 }
@@ -124,6 +131,14 @@ export function OrchestrateConfig() {
   const [busy, setBusy] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
+  const [touched, setTouched] = useState<{ lens: number[]; route: number[] }>({ lens: [], route: [] });
+  const [showValidation, setShowValidation] = useState(false);
+
+  const touch = (area: "lens" | "route", index: number) => {
+    setTouched((previous) =>
+      previous[area].includes(index) ? previous : { ...previous, [area]: [...previous[area], index] },
+    );
+  };
 
   const load = useCallback(() => {
     setLoadError(null);
@@ -134,6 +149,8 @@ export function OrchestrateConfig() {
         setSaved(values);
         setApiKeySet(next.apiKeySet);
         setApiKeyDraft(null);
+        setTouched({ lens: [], route: [] });
+        setShowValidation(false);
       },
       (cause: unknown) => setLoadError(errorMessage(cause)),
     );
@@ -177,44 +194,108 @@ export function OrchestrateConfig() {
     saved !== null &&
     (JSON.stringify(draft) !== JSON.stringify(saved) || apiKeyDraft !== null);
 
-  const routeIssue = (() => {
-    if (draft === null) return null;
+  type ConfigIssue = {
+    area: "lens" | "route";
+    index: number;
+    field: "name" | "prompt" | "kind" | "stage" | "lenses";
+    message: string;
+  };
+
+  const configIssues: ConfigIssue[] = (() => {
+    if (draft === null) return [];
+    const issues: ConfigIssue[] = [];
     const seenLenses = new Set<string>();
     for (const [index, lens] of draft.reviewLenses.entries()) {
       const name = lens.name.trim();
+      const prompt = lens.prompt.trim();
       if (!REVIEW_LENS_NAME.test(name)) {
-        return `Custom lens ${index + 1}: name must be a lowercase slug starting with a letter (max 32 characters).`;
+        issues.push({
+          area: "lens",
+          index,
+          field: "name",
+          message: "Use a lowercase slug starting with a letter (max 32 chars).",
+        });
+      } else if ((BUILTIN_REVIEW_LENSES as readonly string[]).includes(name)) {
+        issues.push({ area: "lens", index, field: "name", message: `"${name}" is built in; choose another name.` });
+      } else if (seenLenses.has(name)) {
+        issues.push({ area: "lens", index, field: "name", message: `Lens "${name}" is already defined.` });
+      } else {
+        seenLenses.add(name);
       }
-      if ((BUILTIN_REVIEW_LENSES as readonly string[]).includes(name)) {
-        return `Custom lens "${name}" is already built in; choose another name.`;
+      if (prompt.length > 6000) {
+        issues.push({ area: "lens", index, field: "prompt", message: "Prompt must be at most 6000 characters." });
+      } else if (prompt.length === 0) {
+        issues.push({ area: "lens", index, field: "prompt", message: "Add a prompt (at least 10 characters)." });
+      } else if (prompt.length < 10) {
+        issues.push({ area: "lens", index, field: "prompt", message: "Prompt must be at least 10 characters." });
       }
-      if (seenLenses.has(name)) return `Custom lens "${name}" is used more than once.`;
-      seenLenses.add(name);
-      if (lens.prompt.trim().length < 10) return `Custom lens "${name}": prompt must be at least 10 characters.`;
-      if (lens.prompt.trim().length > 6000) return `Custom lens "${name}": prompt must be at most 6000 characters.`;
     }
-    const allowed = new Set<string>(["ui", ...seenLenses]);
-    const seen = new Set<string>();
+    const allowed = new Set<string>([
+      "ui",
+      ...draft.reviewLenses.map((lens) => lens.name.trim()).filter((name) => REVIEW_LENS_NAME.test(name)),
+    ]);
+    const seenKinds = new Set<string>();
     for (const [index, route] of draft.taskRoutes.entries()) {
       const kind = route.kind.trim();
       if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(kind)) {
-        return `Route ${index + 1}: kind must be a lowercase slug (letters, digits, dashes; max 32 characters).`;
+        issues.push({
+          area: "route",
+          index,
+          field: "kind",
+          message: "Use a lowercase slug: letters, digits and dashes, max 32 chars.",
+        });
+      } else if (seenKinds.has(kind)) {
+        issues.push({ area: "route", index, field: "kind", message: `Kind "${kind}" is already used by another route.` });
+      } else {
+        seenKinds.add(kind);
       }
-      if (seen.has(kind)) return `Route ${index + 1}: kind "${kind}" is used more than once.`;
-      seen.add(kind);
-      if (route.stage.trim() === "") return `Route "${kind}": pick a bound stage.`;
-      if (route.lenses.length > MAX_ROUTE_LENSES) return `Route "${kind}": max ${MAX_ROUTE_LENSES} extra review lenses.`;
-      for (const lens of route.lenses) {
-        if (!allowed.has(lens)) {
-          return `Route "${kind}": lens "${lens}" is unknown or its custom definition is incomplete.`;
+      if (route.stage.trim() === "") {
+        issues.push({ area: "route", index, field: "stage", message: "Pick a bound stage." });
+      }
+      if (route.lenses.length > MAX_ROUTE_LENSES) {
+        issues.push({ area: "route", index, field: "lenses", message: `Max ${MAX_ROUTE_LENSES} extra review lenses.` });
+      }
+      for (const lensName of route.lenses) {
+        if (!allowed.has(lensName)) {
+          issues.push({
+            area: "route",
+            index,
+            field: "lenses",
+            message: `Lens "${lensName}" is unknown or its custom definition is incomplete.`,
+          });
+          break;
         }
       }
     }
-    return null;
+    return issues;
   })();
 
+  const visibleIssue = (
+    area: "lens" | "route",
+    index: number,
+    field: ConfigIssue["field"],
+  ): string | undefined => {
+    const issue = configIssues.find((item) => item.area === area && item.index === index && item.field === field);
+    if (issue === undefined) return undefined;
+    if (!showValidation && !touched[area].includes(index)) return undefined;
+    if (
+      !showValidation &&
+      area === "lens" &&
+      field === "prompt" &&
+      (draft?.reviewLenses[index]?.prompt.trim() ?? "") === ""
+    ) {
+      return undefined;
+    }
+    return issue.message;
+  };
+
   const save = () => {
-    if (draft === null) return;
+    if (draft === null || busy !== null) return;
+    if (configIssues.length > 0) {
+      setShowValidation(true);
+      setActionError(null);
+      return;
+    }
     setBusy("save");
     setActionError(null);
     const input = apiKeyDraft === null ? { values: draft } : { values: draft, apiKey: apiKeyDraft };
@@ -225,6 +306,8 @@ export function OrchestrateConfig() {
         setSaved(values);
         setApiKeySet(next.apiKeySet);
         setApiKeyDraft(null);
+        setTouched({ lens: [], route: [] });
+        setShowValidation(false);
         setBusy(null);
         setSavedNotice(true);
       },
@@ -251,6 +334,8 @@ export function OrchestrateConfig() {
           return copy;
         });
         setApiKeySet(next.apiKeySet);
+        setTouched({ lens: [], route: [] });
+        setShowValidation(false);
         setBusy(null);
         setConfirm(null);
       },
@@ -272,6 +357,8 @@ export function OrchestrateConfig() {
         setSaved(values);
         setApiKeySet(next.apiKeySet);
         setApiKeyDraft(null);
+        setTouched({ lens: [], route: [] });
+        setShowValidation(false);
         setBusy(null);
         setConfirm(null);
         setSavedNotice(true);
@@ -345,7 +432,7 @@ export function OrchestrateConfig() {
             <Icon name="ArrowReloadHorizontal" className="size-3.5" />
             Reset all
           </Button>
-          <Button type="button" size="sm" onClick={save} disabled={!dirty || busy !== null || routeIssue !== null}>
+          <Button type="button" size="sm" onClick={save} disabled={!dirty || busy !== null}>
             {busy === "save" ? "Saving…" : "Save changes"}
           </Button>
         </div>
@@ -482,15 +569,15 @@ export function OrchestrateConfig() {
         </TabsContent>
 
         <TabsContent value="team" className="space-y-4">
-          {routeIssue === null ? null : (
+          {showValidation && configIssues.length > 0 ? (
             <div
               role="alert"
               className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-destructive"
             >
               <Icon name="AlertTriangle" aria-hidden className="mt-0.5 size-3.5 shrink-0" />
-              <span>{routeIssue} Fix it before saving.</span>
+              <span>Fix the highlighted fields before saving.</span>
             </div>
-          )}
+          ) : null}
           <Toggle
             label="Propose follow-up cards when a Run blocks or completes"
             description="After a Run finishes (or blocks), turn non-blocking review backlog items and blocked cards into proposed cards on the Kanvas board. Nothing is scheduled — the cards wait for your approval, and discovery is idempotent per Run."
@@ -543,33 +630,44 @@ export function OrchestrateConfig() {
                 {draft.taskRoutes.map((route, index) => (
                   <div key={index} className="grid gap-2 rounded-md border border-border p-2">
                     <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
-                      <Field label="Kind" description="Lowercase slug the planner sets on tasks (e.g. ui, migration).">
+                      <Field
+                        label="Kind"
+                        description="Lowercase slug the planner sets on tasks (e.g. ui, migration)."
+                        error={visibleIssue("route", index, "kind")}
+                      >
                         <Input
                           aria-label={`Route ${index + 1} kind`}
                           value={route.kind}
                           placeholder="ui"
                           maxLength={32}
-                          onChange={(event) =>
+                          autoFocus={index === draft.taskRoutes.length - 1 && route.kind === ""}
+                          onChange={(event) => {
+                            touch("route", index);
                             update(
                               "taskRoutes",
                               draft.taskRoutes.map((item, itemIndex) =>
                                 itemIndex === index ? { ...item, kind: event.target.value } : item,
                               ),
-                            )
-                          }
+                            );
+                          }}
                         />
                       </Field>
-                      <Field label="Worker stage" description="Bound stage that spawns the card.">
+                      <Field
+                        label="Worker stage"
+                        description="Bound stage that spawns the card."
+                        error={visibleIssue("route", index, "stage")}
+                      >
                         <Select
                           value={route.stage}
-                          onValueChange={(value) =>
+                          onValueChange={(value) => {
+                            touch("route", index);
                             update(
                               "taskRoutes",
                               draft.taskRoutes.map((item, itemIndex) =>
                                 itemIndex === index ? { ...item, stage: value } : item,
                               ),
-                            )
-                          }
+                            );
+                          }}
                         >
                           <SelectTrigger aria-label={`Route ${index + 1} worker stage`} className="h-9 text-xs">
                             <SelectValue />
@@ -590,12 +688,13 @@ export function OrchestrateConfig() {
                         aria-label={`Remove route ${index + 1}`}
                         className="size-9 text-muted-foreground"
                         disabled={busy !== null}
-                        onClick={() =>
+                        onClick={() => {
                           update(
                             "taskRoutes",
                             draft.taskRoutes.filter((_, itemIndex) => itemIndex !== index),
-                          )
-                        }
+                          );
+                          setTouched((previous) => ({ ...previous, route: [] }));
+                        }}
                       >
                         <Icon name="Trash" className="size-3.5" />
                       </Button>
@@ -632,6 +731,11 @@ export function OrchestrateConfig() {
                         baseline correctness + standards always run
                       </span>
                     </div>
+                    {visibleIssue("route", index, "lenses") === undefined ? null : (
+                      <p role="alert" className="text-xs text-destructive">
+                        {visibleIssue("route", index, "lenses")}
+                      </p>
+                    )}
                     <Field label="Escalation stage" description="Used for the retry after the first failed verification. None keeps the worker stage.">
                       <Select
                         value={route.escalateStage === "" ? "__none__" : route.escalateStage}
@@ -814,36 +918,47 @@ export function OrchestrateConfig() {
               <div className="space-y-2">
                 {draft.reviewLenses.map((lens, index) => (
                   <div key={index} className="grid gap-2 rounded-md border border-border p-2 md:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_auto] md:items-start">
-                    <Field label="Name" description="Used in routes and report findings.">
+                    <Field
+                      label="Name"
+                      description="Used in routes and report findings."
+                      error={visibleIssue("lens", index, "name")}
+                    >
                       <Input
                         aria-label={`Custom lens ${index + 1} name`}
                         value={lens.name}
                         placeholder="security"
                         maxLength={32}
-                        onChange={(event) =>
+                        autoFocus={index === draft.reviewLenses.length - 1 && lens.name === "" && lens.prompt === ""}
+                        onChange={(event) => {
+                          touch("lens", index);
                           update(
                             "reviewLenses",
                             draft.reviewLenses.map((item, itemIndex) =>
                               itemIndex === index ? { ...item, name: event.target.value } : item,
                             ),
-                          )
-                        }
+                          );
+                        }}
                       />
                     </Field>
-                    <Field label="Prompt" description="What this lens checks; do not include file-editing instructions.">
+                    <Field
+                      label="Prompt"
+                      description="What this lens checks; do not include file-editing instructions."
+                      error={visibleIssue("lens", index, "prompt")}
+                    >
                       <Textarea
                         aria-label={`Custom lens ${index + 1} prompt`}
                         value={lens.prompt}
                         rows={3}
                         placeholder="Review the change for injection, authz/authn gaps, unsafe input handling and secret exposure. Report only defects in the changed code with file and evidence."
-                        onChange={(event) =>
+                        onChange={(event) => {
+                          touch("lens", index);
                           update(
                             "reviewLenses",
                             draft.reviewLenses.map((item, itemIndex) =>
                               itemIndex === index ? { ...item, prompt: event.target.value } : item,
                             ),
-                          )
-                        }
+                          );
+                        }}
                       />
                     </Field>
                     <Button
@@ -867,6 +982,7 @@ export function OrchestrateConfig() {
                                 })),
                               },
                         );
+                        setTouched((previous) => ({ ...previous, lens: [] }));
                         setSavedNotice(false);
                       }}
                     >

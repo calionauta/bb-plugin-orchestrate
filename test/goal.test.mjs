@@ -4006,13 +4006,17 @@ test("follow-up discovery proposes blocked cards on Kanvas once and stays human-
   await harness.lifecycle.dispose();
 });
 
-async function createBlockedParent(env, objective = "Discover blockers") {
+async function createBlockedParent(env, objective = "Discover blockers", packetExtra = {}) {
   const { harness, spawnCalls, sendCalls, queueCommand, settle } = env;
   const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective });
   const goalId = created.goal.id;
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
-    packet(goalId, [{ key: "a", title: "Fragile card", desc: "Do A", deps: [], doneWhen: "check-a" }]),
+    packet(
+      goalId,
+      [{ key: "a", title: "Fragile card", desc: "Do A", deps: [], doneWhen: "check-a" }],
+      packetExtra,
+    ),
     { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
   );
   await approveGoalRpc(harness, "p1");
@@ -4297,6 +4301,153 @@ test("auto-follow POC: time budget stops an auto-approved run and logs time-budg
   );
   assert.equal(state.metrics.log.timedOut, 1);
   assert.equal(state.metrics.goals.byStatus.blocked, 1);
+  await harness.lifecycle.dispose();
+});
+
+test("auto-follow POC: time cap is armed during planning and lowered policy tightens it", async () => {
+  const env = await setup();
+  const { harness, stopCalls } = env;
+  await harness.behavior.callRpc("auto_follow_set", {
+    enabled: true,
+    projects: ["p1"],
+    maxCards: 2,
+    maxPerRun: 1,
+    maxMinutes: 30,
+  });
+  const { goalId } = await createBlockedParent(env, "Planning cap parent");
+  const followUp = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    const goal = res.goal;
+    return goal !== null &&
+      goal.id !== goalId &&
+      goal.objective.startsWith(`Follow-up for ${goalId}`) &&
+      goal.status === "planning"
+      ? goal
+      : null;
+  }, "follow-up planning");
+  const goalsBefore = await env.api.storage.kv.get("runs");
+  const parentStored = Object.values(goalsBefore).find((goal) => goal?.id === goalId);
+  assert.ok(parentStored.autoFollowChildren.includes(followUp.id));
+  // Lowering the live policy must tighten the already-running planning deadline.
+  await harness.behavior.callRpc("auto_follow_set", { maxMinutes: 0.01 });
+  const blocked = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.id === followUp.id &&
+      res.goal.status === "blocked" &&
+      /Auto-follow time cap reached/.test(res.goal.error ?? "")
+      ? res.goal
+      : null;
+  }, "planning deadline enforced after policy lowering");
+  assert.equal(typeof blocked.autoFollow.timedOutAt, "number");
+  assert.ok(
+    stopCalls.some((call) => call.threadId === followUp.plannerThreadId),
+    "planner thread stopped on timeout",
+  );
+  const state = await harness.behavior.callRpc("auto_follow_get", null);
+  assert.ok(state.metrics.log.timedOutRunning >= 1);
+  assert.equal(state.metrics.log.timedOut, state.metrics.log.timedOutBeforeRun + state.metrics.log.timedOutRunning);
+  await harness.lifecycle.dispose();
+});
+
+test("auto-follow POC: timeout is enforced on human gates and logs before-run caps separately", async () => {
+  const env = await setup();
+  const { harness } = env;
+  await harness.behavior.callRpc("auto_follow_set", {
+    enabled: true,
+    projects: ["p1"],
+    maxCards: 1,
+    maxPerRun: 1,
+    maxMinutes: 0.02,
+  });
+  const { goalId } = await createBlockedParent(env, "Gate cap parent");
+  const followUp = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    const goal = res.goal;
+    return goal !== null &&
+      goal.id !== goalId &&
+      goal.objective.startsWith(`Follow-up for ${goalId}`) &&
+      goal.plannerThreadId !== null
+      ? goal
+      : null;
+  }, "gate follow-up planning");
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(followUp.id, [
+      { key: "a", title: "Card A", desc: "A", deps: [], doneWhen: "check-a" },
+      { key: "b", title: "Card B", desc: "B", deps: [], doneWhen: "check-b" },
+    ]),
+    { threadId: followUp.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.id === followUp.id && res.goal.status === "awaiting_approval" ? res.goal : null;
+  }, "over-cap plan awaits human");
+  const blocked = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.id === followUp.id &&
+      res.goal.status === "blocked" &&
+      /Auto-follow time cap reached/.test(res.goal.error ?? "")
+      ? res.goal
+      : null;
+  }, "gate deadline blocks goal");
+  assert.equal(typeof blocked.autoFollow.timedOutAt, "number");
+  const state = await harness.behavior.callRpc("auto_follow_get", null);
+  assert.equal(state.metrics.goals.byStatus.blocked, 1);
+  assert.ok(
+    state.log.some(
+      (entry) =>
+        entry.followUpRunId === followUp.id &&
+        entry.outcome === "awaiting-human" &&
+        entry.reason === "time-budget" &&
+        entry.timeoutKind === "running",
+    ),
+  );
+  await harness.lifecycle.dispose();
+});
+
+test("auto-follow POC: protected paths fail closed when the follow-up plan omits them", async () => {
+  const env = await setup();
+  const { harness } = env;
+  await harness.behavior.callRpc("auto_follow_set", {
+    enabled: true,
+    projects: ["p1"],
+    maxCards: 2,
+    maxPerRun: 1,
+    maxMinutes: 30,
+  });
+  const { goalId } = await createBlockedParent(env, "Protected parent", {
+    protectedPaths: ["src/locked.ts"],
+  });
+  const followUp = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    const goal = res.goal;
+    return goal !== null &&
+      goal.id !== goalId &&
+      goal.objective.startsWith(`Follow-up for ${goalId}`) &&
+      goal.plannerThreadId !== null
+      ? goal
+      : null;
+  }, "protected follow-up planning");
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(followUp.id, [
+      { key: "fix", title: "Fix fragile check", desc: "Fix A", deps: [], doneWhen: "check-fix" },
+    ]),
+    { threadId: followUp.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.id === followUp.id && res.goal.status === "awaiting_approval" ? res.goal : null;
+  }, "follow-up stays awaiting approval");
+  const state = await harness.behavior.callRpc("auto_follow_get", null);
+  assert.ok(
+    state.log.some(
+      (entry) =>
+        entry.followUpRunId === followUp.id &&
+        entry.outcome === "awaiting-human" &&
+        entry.reason === "protected-path",
+    ),
+  );
   await harness.lifecycle.dispose();
 });
 

@@ -174,6 +174,11 @@ import {
 } from "./lib/digest.ts";
 import { INTAKE_GROUP, INTAKE_MAX_TEXT, intakeSpec } from "./lib/intake.ts";
 import {
+  AUTO_FOLLOW_MAX_ATTEMPTS,
+  AUTO_FOLLOW_MAX_CARDS,
+  AUTO_FOLLOW_MAX_MINUTES,
+  AUTO_FOLLOW_MAX_PER_RUN,
+  AUTO_FOLLOW_MIN_MINUTES,
   autoFollowDeadlineExceeded,
   autoFollowEnabledFor,
   autoFollowPlanCheck,
@@ -182,6 +187,7 @@ import {
   buildAutoFollowLimits,
   buildAutoFollowObjective,
   defaultAutoFollowPolicy,
+  effectiveAutoFollowBudget,
   effectiveAutoFollowKinds,
   normalizeAutoFollowPolicy,
   normalizeAutoFollowSnapshot,
@@ -644,6 +650,7 @@ const goalRecordSchema = z.object({
       items: z.array(z.string()).max(12),
       policy: autoFollowPolicySnapshotSchema.optional(),
       deadlineAt: z.number().nullable().optional(),
+      timedOutAt: z.number().nullable().optional(),
       approved: z
         .object({
           at: z.number(),
@@ -656,6 +663,7 @@ const goalRecordSchema = z.object({
     })
     .nullable()
     .optional(),
+  autoFollowChildren: z.array(z.string()).max(12).optional(),
 });
 const goalsSchema = z.record(z.string(), goalRecordSchema);
 const goalViewSchema = z.object({
@@ -731,6 +739,7 @@ const goalViewSchema = z.object({
       items: z.array(z.string()).max(12),
       policy: autoFollowPolicySnapshotSchema.optional(),
       deadlineAt: z.number().nullable().optional(),
+      timedOutAt: z.number().nullable().optional(),
       approved: z
         .object({
           at: z.number(),
@@ -1183,6 +1192,7 @@ export const rpcContract = defineRpcContract({
           projectId: z.string(),
           outcome: z.string(),
           reason: z.string().optional(),
+          timeoutKind: z.enum(["before-run", "running"]).optional(),
           detail: z.string(),
           followUpRunId: z.string().optional(),
         }),
@@ -1194,6 +1204,8 @@ export const rpcContract = defineRpcContract({
           skipped: z.number(),
           awaitingHuman: z.number(),
           timedOut: z.number(),
+          timedOutBeforeRun: z.number(),
+          timedOutRunning: z.number(),
           skippedByReason: z.record(z.string(), z.number()),
         }),
         goals: z.object({
@@ -1204,7 +1216,7 @@ export const rpcContract = defineRpcContract({
           attempts: z.number(),
           escalations: z.number(),
           terminal: z.number(),
-          avgTerminalMs: z.number().nullable(),
+          avgElapsedMs: z.number().nullable(),
         }),
         shadow: z.object({
           total: z.number(),
@@ -1594,6 +1606,7 @@ export default async function plugin(bb: BbPluginApi) {
     projectId: string;
     outcome: "created" | "skipped" | "approved" | "awaiting-human";
     reason?: string;
+    timeoutKind?: "before-run" | "running";
     detail: string;
     followUpRunId?: string;
   };
@@ -1604,6 +1617,8 @@ export default async function plugin(bb: BbPluginApi) {
       skipped: number;
       awaitingHuman: number;
       timedOut: number;
+      timedOutBeforeRun: number;
+      timedOutRunning: number;
       skippedByReason: Record<string, number>;
     };
     goals: {
@@ -1614,7 +1629,7 @@ export default async function plugin(bb: BbPluginApi) {
       attempts: number;
       escalations: number;
       terminal: number;
-      avgTerminalMs: number | null;
+      avgElapsedMs: number | null;
     };
     shadow: {
       total: number;
@@ -1648,6 +1663,10 @@ export default async function plugin(bb: BbPluginApi) {
         ...item,
         ...(typeof (item as Record<string, unknown>).reason === "string"
           ? { reason: String((item as Record<string, unknown>).reason) }
+          : {}),
+        ...((item as Record<string, unknown>).timeoutKind === "before-run" ||
+        (item as Record<string, unknown>).timeoutKind === "running"
+          ? { timeoutKind: (item as Record<string, unknown>).timeoutKind as "before-run" | "running" }
           : {}),
       }))
       .slice(-50);
@@ -5265,8 +5284,9 @@ export default async function plugin(bb: BbPluginApi) {
       });
       current.updatedAt = Date.now();
       const goalAttemptCap =
-        current.autoFollow?.policy?.maxAttempts ??
-        (current.autoFollow !== undefined && current.autoFollow !== null ? 1 : GOAL_MAX_FAILS);
+        current.autoFollow !== undefined && current.autoFollow !== null
+          ? Math.min(current.autoFollow.policy?.maxAttempts ?? 1, autoFollowPolicy.maxAttempts)
+          : GOAL_MAX_FAILS;
       if (currentCard.attempts >= goalAttemptCap) {
         currentCard.status = "blocked";
         currentCard.threadId = null;
@@ -5668,6 +5688,15 @@ export default async function plugin(bb: BbPluginApi) {
     originThreadId?: string | null;
     /** POC auto-follow only: replace a blocked parent goal with this follow-up. */
     supersedeBlockedParent?: string;
+    /** POC auto-follow only: atomically link this child to its parent and verify maxPerRun. */
+    autoFollow?: {
+      parentRunId: string;
+      maxCards: number;
+      items: string[];
+      policy: AutoFollowPolicySnapshot;
+      deadlineAt: number;
+      maxPerRun: number;
+    };
   }): Promise<GoalRecord> {
     const objective = args.objective.trim();
     const doneWhen = (args.doneWhen ?? "").trim();
@@ -5685,6 +5714,20 @@ export default async function plugin(bb: BbPluginApi) {
     const activeCode = args.origin.kind === "thread" ? "run_active" : "goal_active";
     const label = args.origin.kind === "thread" ? "Run" : "goal";
     return enqueue(async () => {
+      const followMeta = args.autoFollow;
+      if (followMeta !== undefined) {
+        const parent = goals[followMeta.parentRunId];
+        if (parent === undefined) {
+          throw new PluginCliError("Auto-follow parent is no longer present.", {
+            code: "auto_follow_parent_missing",
+          });
+        }
+        if ((parent.autoFollowChildren?.length ?? 0) >= followMeta.maxPerRun) {
+          throw new PluginCliError("Auto-follow maxPerRun reached for this parent.", {
+            code: "auto_follow_max_per_run",
+          });
+        }
+      }
       const existing = activeGoal(args.projectId);
       if (existing !== undefined) {
         const blockedParent = args.supersedeBlockedParent === existing.id && existing.status === "blocked";
@@ -5741,6 +5784,21 @@ export default async function plugin(bb: BbPluginApi) {
         provenance: args.provenance,
         boardError: null,
       };
+      if (followMeta !== undefined) {
+        created.autoFollow = {
+          parentRunId: followMeta.parentRunId,
+          maxCards: followMeta.maxCards,
+          items: followMeta.items,
+          policy: followMeta.policy,
+          deadlineAt: followMeta.deadlineAt,
+          approved: null,
+        };
+        const parent = goals[followMeta.parentRunId];
+        if (parent !== undefined) {
+          parent.autoFollowChildren = [...(parent.autoFollowChildren ?? []), created.id].slice(-12);
+          parent.updatedAt = Date.now();
+        }
+      }
       goals[created.id] = created;
       await persistGoals();
       return created;
@@ -5958,7 +6016,17 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function approveRunInternal(
     runId: string,
-    opts: { source: string; planVersion?: string; planGeneration?: number },
+    opts: {
+      source: string;
+      planVersion?: string;
+      planGeneration?: number;
+      autoFollowApproved?: {
+        at: number;
+        cards: number;
+        source: string;
+        policy?: AutoFollowPolicySnapshot;
+      };
+    },
   ): Promise<GoalRecord> {
     const approved = await enqueue(async () => {
       const current = requireRunById(runId);
@@ -6145,6 +6213,9 @@ export default async function plugin(bb: BbPluginApi) {
         at: Date.now(),
         source: opts.source,
       };
+      if (opts.autoFollowApproved !== undefined && (current.autoFollow ?? null) !== null) {
+        (current.autoFollow as NonNullable<GoalRecord["autoFollow"]>).approved = opts.autoFollowApproved;
+      }
       current.status = "running";
       current.error = null;
       current.plannerFeedback = null;
@@ -9141,8 +9212,41 @@ export default async function plugin(bb: BbPluginApi) {
   // ---- auto-follow POC (bounded, opt-in, evidence-logged) --------------
   async function saveAutoFollowPolicy(patch: Record<string, unknown>): Promise<AutoFollowPolicy> {
     const cleaned = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+    const intFields = [
+      ["maxCards", AUTO_FOLLOW_MAX_CARDS, "maxCards"],
+      ["maxPerRun", AUTO_FOLLOW_MAX_PER_RUN, "maxPerRun"],
+      ["maxAttempts", AUTO_FOLLOW_MAX_ATTEMPTS, "maxAttempts"],
+    ] as const;
+    for (const [key, max, label] of intFields) {
+      if (cleaned[key] === undefined) continue;
+      const value = cleaned[key];
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > max) {
+        throw new PluginCliError(`auto-follow ${label} must be an integer between 1 and ${max}.`, {
+          code: "auto_follow_invalid",
+        });
+      }
+    }
+    if (cleaned.maxMinutes !== undefined) {
+      const value = cleaned.maxMinutes;
+      if (
+        typeof value !== "number" ||
+        !Number.isFinite(value) ||
+        value < AUTO_FOLLOW_MIN_MINUTES ||
+        value > AUTO_FOLLOW_MAX_MINUTES
+      ) {
+        throw new PluginCliError(
+          `auto-follow maxMinutes must be a number between ${AUTO_FOLLOW_MIN_MINUTES} and ${AUTO_FOLLOW_MAX_MINUTES}.`,
+          { code: "auto_follow_invalid" },
+        );
+      }
+    }
     autoFollowPolicy = normalizeAutoFollowPolicy({ ...autoFollowPolicy, ...cleaned });
     await bb.storage.kv.set(AUTO_FOLLOW_POLICY_KEY, autoFollowPolicy);
+    for (const goal of Object.values(goals)) {
+      if ((goal.autoFollow ?? null) === null) continue;
+      if (goalIsTerminal(goal.status) || goal.status === "cancelled") continue;
+      scheduleAutoFollowDeadline(goal.id);
+    }
     return autoFollowPolicy;
   }
 
@@ -9163,9 +9267,24 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  function scheduleAutoFollowDeadline(goalId: string, deadlineAt: number | null | undefined): void {
+  function autoFollowEffectiveDeadline(goal: GoalRecord): number | null {
+    const meta = goal.autoFollow ?? null;
+    if (meta === null) return null;
+    const base =
+      typeof meta.deadlineAt === "number" && Number.isFinite(meta.deadlineAt) ? meta.deadlineAt : null;
+    const snapshot = normalizeAutoFollowSnapshot(meta.policy);
+    if (snapshot === null) return base;
+    const minutes = Math.min(snapshot.maxMinutes, autoFollowPolicy.maxMinutes);
+    const capped = goal.createdAt + Math.max(0, minutes) * 60_000;
+    return base === null ? capped : Math.min(base, capped);
+  }
+
+  function scheduleAutoFollowDeadline(goalId: string): void {
     clearAutoFollowTimer(goalId);
-    if (typeof deadlineAt !== "number" || !Number.isFinite(deadlineAt)) return;
+    const goal = goalById(goalId);
+    if (goal === undefined) return;
+    const deadlineAt = autoFollowEffectiveDeadline(goal);
+    if (deadlineAt === null) return;
     const delay = Math.max(0, deadlineAt - Date.now());
     const timer = setTimeout(() => {
       void handleAutoFollowDeadline(goalId).catch((error: unknown) => {
@@ -9178,34 +9297,53 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function handleAutoFollowDeadline(goalId: string): Promise<void> {
     autoFollowTimers.delete(goalId);
-    const threadsToStop: string[] = [];
+    const threadsToStop = new Set<string>();
+    let nextDeadline: number | null = null;
     const stopped = await enqueue(async () => {
       const current = goalById(goalId);
       if (current === undefined) return undefined;
       const meta = current.autoFollow ?? null;
-      if (meta === null || (meta.approved?.source ?? "") !== "auto-follow-poc") return undefined;
+      if (meta === null) return undefined;
       if (goalIsTerminal(current.status) || current.status === "cancelled") return undefined;
-      // Human gates (awaiting approval/review) and pauses do not burn the execution budget.
-      if (current.status !== "running" && current.status !== "planning") return undefined;
+      const deadline = autoFollowEffectiveDeadline(current);
+      if (deadline === null) return undefined;
+      if (!autoFollowDeadlineExceeded(deadline)) {
+        nextDeadline = deadline;
+        return undefined;
+      }
+      const pushThread = (threadId: string | null): void => {
+        if (typeof threadId === "string" && threadId !== "" && !threadId.startsWith("starting:")) {
+          threadsToStop.add(threadId);
+        }
+      };
       const card = current.cards.find(
         (item) => item.status === "running" || item.status === "awaiting_review",
       );
+      for (const item of current.cards) {
+        clearReviewHandoffTimer(current.id, item.key);
+        item.pendingReview = null;
+        pushThread(item.threadId);
+      }
       if (card !== undefined) {
-        if (card.threadId !== null) threadsToStop.push(card.threadId);
         card.status = "pending";
         card.threadId = null;
         await resetGoalCardBoard(current, card.id);
       }
-      if (current.plannerThreadId !== null) threadsToStop.push(current.plannerThreadId);
+      pushThread(current.currentWorkerThreadId);
+      pushThread(current.plannerThreadId);
       current.currentWorkerThreadId = null;
       current.plannerThreadId = null;
+      meta.timedOutAt = Date.now();
       current.status = "blocked";
       current.error = `Auto-follow time cap reached (${meta.policy?.maxMinutes ?? 0} min); stopped for human review.`;
       current.updatedAt = Date.now();
       await persistGoals();
       return current;
     });
-    if (stopped === undefined) return;
+    if (stopped === undefined) {
+      if (nextDeadline !== null) scheduleAutoFollowDeadline(goalId);
+      return;
+    }
     cancelVerification(stopped.id);
     for (const threadId of threadsToStop) {
       try {
@@ -9220,6 +9358,7 @@ export default async function plugin(bb: BbPluginApi) {
       projectId: stopped.projectId,
       outcome: "awaiting-human",
       reason: "time-budget",
+      timeoutKind: "running",
       detail: `time cap ${meta?.policy?.maxMinutes ?? 0} min reached; goal ${stopped.id} blocked for human review`,
       followUpRunId: stopped.id,
     });
@@ -9232,6 +9371,8 @@ export default async function plugin(bb: BbPluginApi) {
       skipped: 0,
       awaitingHuman: 0,
       timedOut: 0,
+      timedOutBeforeRun: 0,
+      timedOutRunning: 0,
       skippedByReason: {},
     };
     for (const entry of autoFollowLog) {
@@ -9243,7 +9384,13 @@ export default async function plugin(bb: BbPluginApi) {
         logMetrics.skippedByReason[reason] = (logMetrics.skippedByReason[reason] ?? 0) + 1;
       } else if (entry.outcome === "awaiting-human") {
         logMetrics.awaitingHuman += 1;
-        if (entry.reason === "time-budget") logMetrics.timedOut += 1;
+        if (entry.reason === "time-budget") {
+          const kind =
+            entry.timeoutKind ??
+            (/auto-approve declined/.test(entry.detail) ? "before-run" : "running");
+          if (kind === "before-run") logMetrics.timedOutBeforeRun += 1;
+          else logMetrics.timedOutRunning += 1;
+        }
       }
     }
     const followGoals = Object.values(goals).filter((goal) => (goal.autoFollow ?? null) !== null);
@@ -9254,9 +9401,18 @@ export default async function plugin(bb: BbPluginApi) {
     let escalations = 0;
     let terminal = 0;
     let terminalMs = 0;
+    let timedOutRunningGoals = 0;
     for (const goal of followGoals) {
       byStatus[goal.status] = (byStatus[goal.status] ?? 0) + 1;
-      if (goal.autoFollow?.approved?.source === "auto-follow-poc") autoApproved += 1;
+      if (
+        goal.autoFollow?.approved?.source === "auto-follow-poc" ||
+        goal.approval?.source === "auto-follow-poc"
+      ) {
+        autoApproved += 1;
+      }
+      if (typeof goal.autoFollow?.timedOutAt === "number" && Number.isFinite(goal.autoFollow.timedOutAt)) {
+        timedOutRunningGoals += 1;
+      }
       cardCount += goal.cards.length;
       for (const card of goal.cards) {
         attempts += card.attempts;
@@ -9267,6 +9423,10 @@ export default async function plugin(bb: BbPluginApi) {
         terminalMs += Math.max(0, goal.updatedAt - goal.createdAt);
       }
     }
+    logMetrics.created = followGoals.length;
+    logMetrics.approved = autoApproved;
+    logMetrics.timedOutRunning = Math.max(logMetrics.timedOutRunning, timedOutRunningGoals);
+    logMetrics.timedOut = logMetrics.timedOutBeforeRun + logMetrics.timedOutRunning;
     const shadow = { total: 0, proposed: 0, active: 0, done: 0, discarded: 0, other: 0 };
     try {
       const projects = await bb.sdk.projects.list({ includePersonal: false });
@@ -9301,7 +9461,6 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (error) {
       bb.log.warn(`auto-follow shadow metrics failed: ${errorText(error)}`);
     }
-    const decided = shadow.active + shadow.done + shadow.discarded;
     return {
       log: logMetrics,
       goals: {
@@ -9312,11 +9471,14 @@ export default async function plugin(bb: BbPluginApi) {
         attempts,
         escalations,
         terminal,
-        avgTerminalMs: terminal === 0 ? null : Math.round(terminalMs / terminal),
+        avgElapsedMs: terminal === 0 ? null : Math.round(terminalMs / terminal),
       },
       shadow: {
         ...shadow,
-        acceptanceRate: decided === 0 ? null : Number((((shadow.active + shadow.done) / decided) * 100).toFixed(1)),
+        acceptanceRate:
+          shadow.done + shadow.discarded === 0
+            ? null
+            : Number(((shadow.done / (shadow.done + shadow.discarded)) * 100).toFixed(1)),
       },
     };
   }
@@ -9324,9 +9486,12 @@ export default async function plugin(bb: BbPluginApi) {
   async function maybeStartAutoFollow(parent: GoalRecord): Promise<void> {
     const policy = autoFollowPolicy;
     const specs = followUpSpecs(parent);
-    const priorCreated = autoFollowLog.filter(
+    const parentLive = goalById(parent.id);
+    const priorFromGoal = parentLive?.autoFollowChildren?.length ?? 0;
+    const priorFromLog = autoFollowLog.filter(
       (entry) => entry.parentRunId === parent.id && entry.outcome === "created",
     ).length;
+    const priorCreated = Math.max(priorFromGoal, priorFromLog);
     const decision = autoFollowStartDecision({
       policy,
       projectId: parent.projectId,
@@ -9365,21 +9530,16 @@ export default async function plugin(bb: BbPluginApi) {
         autonomy: "supervised",
         provenance: { config: { source: "default" } },
         supersedeBlockedParent: parent.id,
-      });
-      await enqueue(async () => {
-        const live = goalById(created.id);
-        if (live === undefined) return;
-        live.autoFollow = {
+        autoFollow: {
           parentRunId: parent.id,
           maxCards: snapshot.maxCards,
           items,
           policy: snapshot,
           deadlineAt,
-          approved: null,
-        };
-        live.updatedAt = Date.now();
-        await persistGoals();
+          maxPerRun: policy.maxPerRun,
+        },
       });
+      scheduleAutoFollowDeadline(created.id);
       await recordAutoFollow({
         parentRunId: parent.id,
         projectId: parent.projectId,
@@ -9389,12 +9549,16 @@ export default async function plugin(bb: BbPluginApi) {
       });
       await spawnGoalPlanner(created.id, parent.projectId);
     } catch (error) {
+      const maxPerRunHit =
+        typeof error === "object" &&
+        error !== null &&
+        (error as { code?: unknown }).code === "auto_follow_max_per_run";
       await recordAutoFollow({
         parentRunId: parent.id,
         projectId: parent.projectId,
         outcome: "skipped",
-        reason: "create-failed",
-        detail: `create failed: ${errorText(error)}`,
+        reason: maxPerRunHit ? "max-per-run" : "create-failed",
+        detail: maxPerRunHit ? "max-per-run" : `create failed: ${errorText(error)}`,
       });
     }
   }
@@ -9403,13 +9567,29 @@ export default async function plugin(bb: BbPluginApi) {
     const meta = goal.autoFollow ?? null;
     if (meta === null || (meta.approved ?? null) !== null) return;
     if (goal.status !== "awaiting_approval" || goal.plan === null) return;
-    const snapshot: AutoFollowPolicySnapshot = normalizeAutoFollowSnapshot(meta.policy) ?? {
-      kinds: [],
-      maxCards: meta.maxCards,
-      maxPerRun: 1,
-      maxAttempts: 1,
-      maxMinutes: 30,
-    };
+    const rawSnapshot = normalizeAutoFollowSnapshot(meta.policy);
+    if (rawSnapshot === null) {
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "awaiting-human",
+        reason: "policy-missing",
+        detail: "auto-approve declined: creation policy snapshot is missing or invalid",
+        followUpRunId: goal.id,
+      });
+      return;
+    }
+    if (typeof meta.deadlineAt !== "number" || !Number.isFinite(meta.deadlineAt)) {
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "awaiting-human",
+        reason: "deadline-missing",
+        detail: "auto-approve declined: creation deadline is missing or invalid",
+        followUpRunId: goal.id,
+      });
+      return;
+    }
     if (!autoFollowEnabledFor(autoFollowPolicy, goal.projectId)) {
       await recordAutoFollow({
         parentRunId: meta.parentRunId,
@@ -9421,17 +9601,25 @@ export default async function plugin(bb: BbPluginApi) {
       });
       return;
     }
-    if (autoFollowDeadlineExceeded(meta.deadlineAt)) {
+    const effectiveDeadline = autoFollowEffectiveDeadline(goal);
+    if (effectiveDeadline === null || autoFollowDeadlineExceeded(effectiveDeadline)) {
       await recordAutoFollow({
         parentRunId: meta.parentRunId,
         projectId: goal.projectId,
         outcome: "awaiting-human",
         reason: "time-budget",
+        timeoutKind: "before-run",
         detail: "auto-approve declined: time budget exhausted before plan submission",
         followUpRunId: goal.id,
       });
       return;
     }
+    const budget = effectiveAutoFollowBudget(rawSnapshot, autoFollowPolicy);
+    const snapshot: AutoFollowPolicySnapshot = {
+      ...rawSnapshot,
+      maxAttempts: budget.maxAttempts,
+      maxMinutes: budget.maxMinutes,
+    };
     const effectiveKinds = effectiveAutoFollowKinds(snapshot.kinds, autoFollowPolicy.kinds);
     if (effectiveKinds === null) {
       await recordAutoFollow({
@@ -9445,6 +9633,28 @@ export default async function plugin(bb: BbPluginApi) {
       return;
     }
     const parent = goalById(meta.parentRunId);
+    if (parent === undefined) {
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "awaiting-human",
+        reason: "parent-missing",
+        detail: "auto-approve declined: parent run is no longer present; protected paths cannot be verified",
+        followUpRunId: goal.id,
+      });
+      return;
+    }
+    if (parent.plan === null) {
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "awaiting-human",
+        reason: "parent-plan-missing",
+        detail: "auto-approve declined: parent plan is unavailable; protected paths cannot be verified",
+        followUpRunId: goal.id,
+      });
+      return;
+    }
     const plan = goal.plan;
     const check = autoFollowPlanCheck({
       policy: {
@@ -9452,7 +9662,7 @@ export default async function plugin(bb: BbPluginApi) {
         kinds: effectiveKinds,
       },
       tasks: plan.tasks.map((task) => ({ kind: task.kind })),
-      parentProtected: parent?.plan?.protectedPaths ?? [],
+      parentProtected: parent.plan.protectedPaths,
       planProtected: plan.protectedPaths,
     });
     if (!check.ok) {
@@ -9467,25 +9677,19 @@ export default async function plugin(bb: BbPluginApi) {
       return;
     }
     try {
+      const approvedAt = Date.now();
       const approved = await approveRunInternal(goal.id, {
         source: "auto-follow-poc",
         planVersion: goal.planVersion ?? planVersionOf(plan.tasks),
         planGeneration: goal.planGeneration,
-      });
-      await enqueue(async () => {
-        const live = goalById(goal.id);
-        if (live === undefined || (live.autoFollow ?? null) === null) return;
-        const liveMeta = live.autoFollow as NonNullable<GoalRecord["autoFollow"]>;
-        liveMeta.approved = {
-          at: Date.now(),
+        autoFollowApproved: {
+          at: approvedAt,
           cards: plan.tasks.length,
           source: "auto-follow-poc",
           policy: snapshot,
-        };
-        live.updatedAt = Date.now();
-        await persistGoals();
+        },
       });
-      scheduleAutoFollowDeadline(goal.id, meta.deadlineAt);
+      scheduleAutoFollowDeadline(goal.id);
       await recordAutoFollow({
         parentRunId: meta.parentRunId,
         projectId: goal.projectId,
@@ -9774,9 +9978,8 @@ export default async function plugin(bb: BbPluginApi) {
     for (const goal of Object.values(goals)) {
       const meta = goal.autoFollow ?? null;
       if (meta === null) continue;
-      if ((meta.approved?.source ?? "") !== "auto-follow-poc") continue;
       if (goalIsTerminal(goal.status) || goal.status === "cancelled") continue;
-      scheduleAutoFollowDeadline(goal.id, meta.deadlineAt);
+      scheduleAutoFollowDeadline(goal.id);
     }
 
     let changed = false;

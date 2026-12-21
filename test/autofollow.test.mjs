@@ -6,6 +6,7 @@ import {
   autoFollowPlanCheck,
   autoFollowPolicySnapshot,
   autoFollowStartDecision,
+  effectiveAutoFollowBudget,
   buildAutoFollowLimits,
   buildAutoFollowObjective,
   defaultAutoFollowPolicy,
@@ -29,7 +30,7 @@ test("normalizeAutoFollowPolicy clamps caps/kinds/budgets and fails closed", () 
   assert.deepEqual(policy, {
     enabled: true,
     projects: ["p1", "p2"],
-    kinds: ["bug", "BUG", "docs"],
+    kinds: ["bug", "docs"],
     maxCards: 5,
     maxPerRun: 1,
     maxAttempts: 2,
@@ -158,6 +159,20 @@ test("policy snapshot, effective kinds and deadline helpers are deterministic", 
   assert.equal(autoFollowDeadlineExceeded(1000, 999), false);
   assert.equal(autoFollowDeadlineExceeded(1000, 1000), true);
   assert.equal(autoFollowDeadlineExceeded(Number.NaN, 1000), false);
+  assert.deepEqual(
+    effectiveAutoFollowBudget(
+      { kinds: [], maxCards: 2, maxPerRun: 1, maxAttempts: 2, maxMinutes: 30 },
+      { maxAttempts: 1, maxMinutes: 10 },
+    ),
+    { maxAttempts: 1, maxMinutes: 10 },
+  );
+  assert.deepEqual(
+    effectiveAutoFollowBudget(
+      { kinds: [], maxCards: 2, maxPerRun: 1, maxAttempts: 1, maxMinutes: 5 },
+      { maxAttempts: 2, maxMinutes: 30 },
+    ),
+    { maxAttempts: 1, maxMinutes: 5 },
+  );
 });
 
 test("auto-follow objective and limits stay compact and deterministic", () => {

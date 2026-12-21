@@ -93,6 +93,30 @@ export function decisionErrorCopy(error: DecisionError): {
   }
 }
 
+/** Compact copy for tight composer tooltips (no raw upstream payloads). */
+export function decisionTooltipCopy(error: DecisionError): { title: string; hint: string } {
+  switch (error.kind) {
+    case "auth":
+      return { title: "API key was rejected", hint: "Update it in Settings → Orchestrate → Decision model." };
+    case "quota":
+      return { title: "Decision model has no quota left", hint: "Add credits or switch keys in Settings." };
+    case "timeout":
+      return { title: "Decision model timed out", hint: "Retry in a moment." };
+    case "network":
+      return { title: "Decision endpoint is unreachable", hint: "Check the base URL and gateway in Settings." };
+    case "setup":
+      return { title: "Decision model not configured", hint: "Add the API key in Settings → Orchestrate." };
+    case "endpoint":
+      return { title: "Decision endpoint refused the request", hint: "Check the base URL and model in Settings." };
+    case "server":
+      return { title: "Decision endpoint failed", hint: "Retry in a moment." };
+    case "response":
+      return { title: "Endpoint is not a System One model", hint: "Check endpoint and model in Settings." };
+    default:
+      return { title: "Decision model failed", hint: "Retry or check Settings → Orchestrate." };
+  }
+}
+
 export function percent(value: number): string {
   return `${Math.round(value * 100)}%`;
 }

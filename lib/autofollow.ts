@@ -60,7 +60,7 @@ const normalizeKinds = (value: unknown): string[] => {
   const kinds: string[] = [];
   for (const item of value) {
     if (typeof item !== "string") continue;
-    const kind = item.trim().slice(0, 64);
+    const kind = item.trim().toLowerCase().slice(0, 64);
     if (kind !== "" && !kinds.includes(kind)) kinds.push(kind);
     if (kinds.length >= 50) break;
   }
@@ -127,6 +127,16 @@ export function effectiveAutoFollowKinds(
   if (currentKinds.length === 0) return [...snapshotKinds];
   const out = snapshotKinds.filter((kind) => currentKinds.includes(kind));
   return out.length === 0 ? null : out;
+}
+
+export function effectiveAutoFollowBudget(
+  snapshot: AutoFollowPolicySnapshot,
+  current: Pick<AutoFollowPolicy, "maxAttempts" | "maxMinutes">,
+): { maxAttempts: number; maxMinutes: number } {
+  return {
+    maxAttempts: Math.min(snapshot.maxAttempts, current.maxAttempts),
+    maxMinutes: Math.min(snapshot.maxMinutes, current.maxMinutes),
+  };
 }
 
 export function autoFollowDeadlineExceeded(
@@ -199,7 +209,7 @@ export function autoFollowPlanCheck(args: {
   if (args.policy.kinds.length > 0) {
     const allowed = new Set(args.policy.kinds);
     const everyAllowed = args.tasks.every((task) => {
-      const kind = typeof task.kind === "string" ? task.kind.trim() : "";
+      const kind = typeof task.kind === "string" ? task.kind.trim().toLowerCase() : "";
       return kind !== "" && allowed.has(kind);
     });
     if (!everyAllowed) return { ok: false, reason: "kinds" };

@@ -175,6 +175,8 @@ export type GoalAutoFollow = {
   };
   /** Creation-time wall-clock deadline derived from policy.maxMinutes. */
   deadlineAt?: number | null;
+  /** When the auto-follow time cap blocked this goal. */
+  timedOutAt?: number | null;
   approved?: {
     at: number;
     cards: number;
@@ -224,6 +226,8 @@ export type GoalRecord = {
   boardError: string | null;
   /** Present only on auto-follow POC Goals: parent run, cap and whether the plan was auto-approved. */
   autoFollow?: GoalAutoFollow | null;
+  /** Auto-follow POC: ids of follow-up Goals created from this parent. */
+  autoFollowChildren?: string[];
 };
 
 export type GoalCardView = {

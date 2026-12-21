@@ -505,7 +505,7 @@ test("auto-follow metrics summarize shadow proposals and surface policy", async 
     done: 1,
     discarded: 1,
     other: 0,
-    acceptanceRate: 66.7,
+    acceptanceRate: 50.0,
   });
   assert.deepEqual(state.policy, {
     enabled: false,

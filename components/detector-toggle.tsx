@@ -1,5 +1,5 @@
 import { useComposer } from "@get-bb/plugin-sdk/app";
-import { decisionErrorCopy, detectorActive } from "@/lib/decision-copy";
+import { decisionTooltipCopy, detectorActive } from "@/lib/decision-copy";
 import { useDecisionConfig } from "@/components/decision-ui";
 import {
   setComposerDetectorMuted,
@@ -22,50 +22,51 @@ export function OrchestrateDetectorToggle() {
   const muted = useComposerDetectorMuted(composer.key);
   const phase = useComposerDetectorPhase(composer.key);
   const healthError = config?.health.state === "error" ? config.health.error : null;
-  const problem = healthError === null ? null : decisionErrorCopy(healthError);
+  const problem = healthError === null ? null : decisionTooltipCopy(healthError);
   const available = detectorActive(config) && healthError === null;
   const enabled = available && !muted;
   const debounceMs = config?.debounceMs ?? 3000;
 
-  const title = `Orchestrate detector — ${
+  const state =
     config === null
-      ? "loading"
+      ? "Loading"
       : !config.configured
-        ? "not set up"
+        ? "Not set up"
         : !config.detectorEnabled
-          ? "off in settings"
+          ? "Off in settings"
           : healthError !== null
-            ? "decision model unavailable"
+            ? "Unavailable"
             : muted
-              ? "muted for this composer"
-              : "on"
-  }`;
-  const description =
+              ? "Muted"
+              : "On";
+  const summary =
     config === null
-      ? "Loading its settings…"
+      ? "Reading settings…"
       : !config.configured
-        ? "Add the Decision API key in Settings → Orchestrate → Decision model."
+        ? "Add a Decision API key to enable automatic detection."
         : !config.detectorEnabled
           ? "Turn it on in Settings → Orchestrate → Decision model."
           : healthError !== null
-            ? "Unavailable until the decision model answers again. Open the tooltip details or Settings → Orchestrate."
+            ? "Detection is paused until the decision model works again."
             : muted
-              ? "Click to turn the detector back on for this composer."
-              : "Checks /orchestrate prompts and suggests Orchestrate on other drafts. Click to mute for this composer.";
+              ? "Muted for this composer. Click to turn back on."
+              : "Checks prompts for /orchestrate and suggests it on other drafts. Click to mute.";
+  const title = `Orchestrate detector — ${state.toLowerCase()}`;
+  const description = summary;
 
   let status: string | null = null;
   if (enabled && phase !== null) {
     if (phase.kind === "requesting") {
       status =
         phase.mode === "gate"
-          ? "Asking the Orchestrate decision model… The ring spins while the answer is pending; sending stays disabled unless you use Send without checking."
-          : "Asking the Orchestrate decision model about this draft… The ring spins while the answer is pending; sending is not blocked.";
+          ? "Checking this draft with the decision model…"
+          : "Checking this draft for an Orchestrate suggestion…";
     } else if (phase.mode === "gate") {
-      status = `Waiting for a typing pause — the ring fills over ${seconds(phase.durationMs)} until the check starts. Sending stays disabled until it finishes.`;
+      status = `Waiting for a pause — checking in ${seconds(phase.durationMs)}.`;
     } else if (phase.durationMs > debounceMs) {
-      status = `Suggestion throttle cooldown — the ring fills over ${seconds(phase.durationMs)} until the next advisory check can start.`;
+      status = `Cooldown — next check in ${seconds(phase.durationMs)}.`;
     } else {
-      status = `Waiting for a typing pause — the ring fills over ${seconds(phase.durationMs)} until the advisory check starts.`;
+      status = `Waiting for a pause — suggestion check in ${seconds(phase.durationMs)}.`;
     }
   }
   const label = status === null ? `${title}. ${description}` : `${title}. ${description} Now: ${status}`;
@@ -84,8 +85,10 @@ export function OrchestrateDetectorToggle() {
               aria-busy={enabled && phase !== null}
               disabled={!available}
               className={cn(
-                "relative size-8 text-muted-foreground disabled:pointer-events-auto disabled:cursor-not-allowed disabled:opacity-40",
+                "relative size-8 text-muted-foreground transition-colors",
                 enabled && "text-foreground",
+                !available &&
+                  "border border-dashed border-border bg-muted/40 text-muted-foreground/70 disabled:pointer-events-auto disabled:cursor-not-allowed disabled:opacity-100",
               )}
               onClick={() => setComposerDetectorMuted(composer.key, !muted)}
             >
@@ -98,27 +101,41 @@ export function OrchestrateDetectorToggle() {
                 />
               ) : null}
               <Icon name="Workflow" className="size-4" />
+              {!available && healthError !== null ? (
+                <span
+                  aria-hidden
+                  className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-destructive"
+                />
+              ) : null}
             </Button>
           </span>
         </TooltipTrigger>
-        <TooltipContent side="top" className="max-w-[19rem] p-2.5">
-          <div className="space-y-1.5">
-            <div>
-              <div className="font-medium text-foreground">{title}</div>
-              <div className="mt-0.5 text-muted-foreground">{description}</div>
+        <TooltipContent
+          side="top"
+          className="p-2.5"
+          style={{ maxWidth: "min(17rem, calc(100vw - 2rem))", whiteSpace: "normal", overflowWrap: "anywhere" }}
+        >
+          <div className="space-y-1.5 text-xs leading-relaxed">
+            <div className="flex items-center gap-2">
+              <span
+                aria-hidden
+                className="size-1.5 shrink-0 rounded-full"
+                style={{ background: enabled ? "#10b981" : healthError !== null ? "#ef4444" : "#a1a1aa" }}
+              />
+              <span className="font-medium text-foreground">Orchestrate detector</span>
+              <span className="ml-auto rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                {state}
+              </span>
             </div>
-            {healthError === null ? null : (
-              <div className="space-y-0.5 border-t border-border pt-1.5">
-                <div className="font-medium text-destructive">{problem?.title ?? "Decision model failed"}</div>
-                <div className="break-words text-muted-foreground">{healthError.message}</div>
-                {problem === null ? null : <div className="text-muted-foreground">{problem.hint}</div>}
+            <p className="text-muted-foreground">{summary}</p>
+            {healthError === null || problem === null ? null : (
+              <div className="rounded-md border border-destructive/25 bg-destructive/5 px-2 py-1.5">
+                <p className="font-medium text-destructive">{problem.title}</p>
+                <p className="mt-0.5 text-muted-foreground">{problem.hint}</p>
               </div>
             )}
             {status === null ? null : (
-              <div className="space-y-0.5 border-t border-border pt-1.5">
-                <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Now</div>
-                <div className="text-foreground/90">{status}</div>
-              </div>
+              <p className="border-t border-border pt-1.5 text-muted-foreground">{status}</p>
             )}
           </div>
         </TooltipContent>

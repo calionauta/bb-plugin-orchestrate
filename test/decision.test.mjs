@@ -6,6 +6,7 @@ import {
   addOrchestrateInvocation,
   DECISION_ERROR_KINDS,
   decisionErrorCopy,
+  decisionTooltipCopy,
   detectorActive,
   isOrchestrateInvocation,
   percent,
@@ -156,6 +157,12 @@ test("decision error copy covers every kind with a clear hint", () => {
   assert.equal(decisionErrorCopy({ kind: "auth", message: "x" }).settings, true);
   assert.equal(decisionErrorCopy({ kind: "timeout", message: "x" }).settings, false);
   assert.match(decisionErrorCopy({ kind: "setup", message: "x" }).hint, /Orchestrate works without it/);
+  for (const kind of DECISION_ERROR_KINDS) {
+    const copy = decisionTooltipCopy({ kind, message: "raw upstream payload" });
+    assert.ok(copy.title.length > 0 && copy.title.length <= 48);
+    assert.ok(copy.hint.length > 0 && copy.hint.length <= 72);
+    assert.ok(!`${copy.title} ${copy.hint}`.includes("raw upstream payload"));
+  }
 });
 
 test("without a key Orchestrate works normally and the decision tools explain setup", async () => {
