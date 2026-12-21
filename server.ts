@@ -1191,7 +1191,10 @@ export default async function plugin(bb: BbPluginApi) {
     const normalized = configWithDefaults(values);
     const problem = validateConfigValues(normalized);
     if (problem !== null) throw new Error(problem);
-    await bb.storage.kv.set(CONFIG_KV_KEY, normalized);
+    const overrides = Object.fromEntries(
+      Object.entries(normalized).filter(([key, value]) => value !== CONFIG_DEFAULTS[key as ConfigKey]),
+    );
+    await bb.storage.kv.set(CONFIG_KV_KEY, overrides);
     configCache = normalized;
     if (apiKey !== undefined) {
       decisionApiKeyCache = apiKey === null ? "" : apiKey.trim();

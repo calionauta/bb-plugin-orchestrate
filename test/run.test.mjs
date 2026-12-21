@@ -72,7 +72,7 @@ test("Run plans normalize, lint auto only with commands, and version canonically
 test("Run plan lint rejects a task that lists its own protected path in files", () => {
   const plan = normalizeRunPlan(
     {
-      tasks: [task({ files: ["src/a.ts", "checks/a.test.ts"], protectedPaths: ["checks/a.test.ts"] })],
+      tasks: [task({ files: ["src/a.ts", "././checks/a.test.ts"], protectedPaths: ["checks/a.test.ts"] })],
       criteria: [criterion()],
     },
     { planGeneration: 1 },

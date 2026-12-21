@@ -239,10 +239,19 @@ export const CONFIG_KEYS = Object.keys(CONFIG_DEFAULTS) as ConfigKey[];
 
 // Exact hashes of defaults shipped before prompt changes; only untouched saved defaults are migrated.
 export const LEGACY_DEFAULT_PROMPT_HASHES: Partial<Record<ConfigKey, readonly string[]>> = {
-  shapePrompt: ["b940004bbdc21f698ff064d4ef2e5ac39b41ceeb02c19cbc6e0ea7524b911655"],
-  planPrompt: ["84f02470451d07c69ff29cdd9de48eaa9e75b8d673dcf68750dddc8c86608f6a"],
+  shapePrompt: [
+    "1574c7d938194c1dd73d06b5e5f728e921b2981f490ea2f17af204dd06d5050e", // v0.11.0–v0.13.2
+    "b940004bbdc21f698ff064d4ef2e5ac39b41ceeb02c19cbc6e0ea7524b911655", // f8a5357
+  ],
+  planPrompt: [
+    "d91b2c103f1b25e05123beb6de94157662435061008d13c3e150a12217c80862",
+    "84f02470451d07c69ff29cdd9de48eaa9e75b8d673dcf68750dddc8c86608f6a",
+  ],
   planCritiquePrompt: ["4d0fba7d7e504587c0e31e2c4cc6582194c99bfba3400bec12f7673b2c394cbe"],
-  litePlanPrompt: ["6d1957cda25a0f4bce0634b072fc1bf9ea61233ea24c791b825c88f5e83351b1"],
+  litePlanPrompt: [
+    "229267c39b367232c007964f5721cddeaa8400c570c1c49eaffd6a507ca71cba",
+    "6d1957cda25a0f4bce0634b072fc1bf9ea61233ea24c791b825c88f5e83351b1",
+  ],
   planReviewPrompt: ["66ed02d97e29967b9ec16c2477f603d79afc7972ef24fcb511a8c1733bbd85b4"],
 };
 

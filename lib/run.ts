@@ -314,7 +314,8 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
     }
     const protectedPaths = new Set(plan.protectedPaths);
     for (const rawFile of task.files) {
-      const file = rawFile.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+      let file = rawFile.trim().replace(/\\/g, "/");
+      while (file.startsWith("./")) file = file.slice(2);
       if (protectedPaths.has(file)) {
         add("task_protected_overlap", `task ${task.id} lists protected path "${file}" in files; workers must not edit protected paths`);
       }
