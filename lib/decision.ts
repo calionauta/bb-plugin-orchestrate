@@ -9,6 +9,7 @@ export const DECISION_KINDS = [
   "plan-review",
   "goal",
   "goal-plan",
+  "run-config",
 ] as const;
 
 export type DecisionKind = (typeof DECISION_KINDS)[number];
@@ -91,6 +92,28 @@ export const DECISION_OPTIONS: Record<DecisionKind, readonly DecisionOption[]> =
         "At least one card lacks a verifiable check, has unclear scope or dependencies, leaves protected files unguarded, or omits final verification for the objective.",
     },
   ],
+  "run-config": [],
+};
+
+export const AUTONOMY_OPTIONS: readonly DecisionOption[] = [
+  {
+    label: "supervised",
+    description:
+      "The runner pauses after each task's verification command passes so a human can accept or reject the result before the next task starts. Right when the request is risky, touches a shared surface, or acceptance is a judgement call.",
+  },
+  {
+    label: "auto",
+    description:
+      "The runner continues through every ready task automatically after its command checks pass, without asking the human. Only valid when every acceptance criterion has a runnable command.",
+  },
+];
+
+export type ChoiceQuestion = "invocation" | "lane" | "autonomy";
+
+export const CHOICE_OPTIONS: Record<ChoiceQuestion, readonly DecisionOption[]> = {
+  invocation: DECISION_OPTIONS.invocation,
+  lane: DECISION_OPTIONS.preflight,
+  autonomy: AUTONOMY_OPTIONS,
 };
 
 const KIND_INSTRUCTIONS: Record<DecisionKind, string> = {
@@ -104,7 +127,17 @@ const KIND_INSTRUCTIONS: Record<DecisionKind, string> = {
     "Decide whether this objective should run as an Orchestrate Goal (approved decomposition into verified Kanvas cards with a runner), as one thread-owned orchestrated delivery, or as a direct change. Choose goal when several interdependent deliverables or checks are worth decomposing and verifying card by card. When uncertain between goal and orchestrate, choose orchestrate unless the objective clearly needs multiple verified cards.",
   "goal-plan":
     "Review this goal plan before human approval. Choose needs_attention if any card lacks a verifiable check, scope is unclear, dependencies look wrong, protected files are unguarded, or final verification misses the objective; otherwise choose looks_ready. When uncertain, choose needs_attention.",
+  "run-config":
+    "Choose the implementation lane (lite or full) and the run autonomy (supervised or auto) for this Orchestrate request. Use the observed signals in the state; do not invent repository facts. Auto requires every acceptance criterion to have a runnable command; when uncertain choose supervised.",
 };
+
+export function questionInstructions(question: ChoiceQuestion, extra: string): string {
+  if (question === "invocation") return decisionInstructions("invocation", extra);
+  if (question === "lane") return decisionInstructions("preflight", extra);
+  return (
+    "Choose the run autonomy for this task. supervised pauses after each task verifies so a human accepts or rejects; auto runs every ready task without asking and is only valid when every criterion has a runnable command. When uncertain, choose supervised. Answer only from the provided state; do not invent facts outside it."
+  );
+}
 
 export function decisionInstructions(kind: DecisionKind, extra: string): string {
   const base = `${KIND_INSTRUCTIONS[kind]} Answer only from the provided state; do not invent facts outside it.`;
@@ -112,17 +145,75 @@ export function decisionInstructions(kind: DecisionKind, extra: string): string 
   return trimmed === "" ? base : `${base} ${trimmed}`;
 }
 
-/** The System One response for our one choice question, by label. */
-export const systemOneResponseSchema = z.object({
-  answers: z.object({
-    decision: z.object({
-      type: z.literal("choice"),
-      choice: z.string(),
-      confidence: z.number().min(0).max(1),
-      probabilities: z.record(z.string(), z.number()).optional(),
-    }),
-  }),
+export const choiceAnswerSchema = z.object({
+  type: z.literal("choice"),
+  choice: z.string(),
+  confidence: z.number().min(0).max(1),
+  probabilities: z.record(z.string(), z.number()).optional(),
 });
+
+/** The System One response: one answer per question name; each is validated on its own. */
+export const systemOneResponseSchema = z.object({
+  answers: z.record(z.string(), z.unknown()),
+});
+
+export type ChoiceAnswer = z.infer<typeof choiceAnswerSchema>;
+
+export type ChoiceOutcome = {
+  question: ChoiceQuestion;
+  choice: string;
+  confidence: number;
+  confident: boolean;
+  threshold: number;
+  probabilities: { label: string; probability: number }[];
+  model: string;
+  latencyMs: number;
+};
+
+export function outcomeFromChoiceAnswer(
+  question: ChoiceQuestion,
+  answer: ChoiceAnswer,
+  threshold: number,
+  model: string,
+  latencyMs: number,
+): ChoiceOutcome {
+  const options = CHOICE_OPTIONS[question];
+  if (!options.some((option) => option.label === answer.choice)) {
+    throw new Error(`Decision model picked unknown option "${answer.choice}" for ${question}`);
+  }
+  const probabilities = options
+    .map((option) => ({
+      label: option.label,
+      probability: answer.probabilities?.[option.label] ?? 0,
+    }))
+    .sort((a, b) => b.probability - a.probability);
+  return {
+    question,
+    choice: answer.choice,
+    confidence: answer.confidence,
+    confident: answer.confidence >= threshold,
+    threshold,
+    probabilities,
+    model,
+    latencyMs,
+  };
+}
+
+/** Missing or invalid per-question answers degrade to null, not a failed call. */
+export function optionalOutcomeFromChoiceAnswer(
+  question: ChoiceQuestion,
+  answer: ChoiceAnswer | undefined,
+  threshold: number,
+  model: string,
+  latencyMs: number,
+): ChoiceOutcome | null {
+  if (answer === undefined) return null;
+  try {
+    return outcomeFromChoiceAnswer(question, answer, threshold, model, latencyMs);
+  } catch {
+    return null;
+  }
+}
 
 export type DecisionOutcome = {
   kind: DecisionKind;
@@ -137,7 +228,7 @@ export type DecisionOutcome = {
 
 export function decisionFromAnswer(
   kind: DecisionKind,
-  answer: z.infer<typeof systemOneResponseSchema>["answers"]["decision"],
+  answer: ChoiceAnswer,
   threshold: number,
   model: string,
   latencyMs: number,
@@ -189,6 +280,29 @@ export const decisionOutcomeSchema = z.object({
   model: z.string(),
   latencyMs: z.number(),
 });
+
+export const choiceOutcomeSchema = z.object({
+  question: z.enum(["invocation", "lane", "autonomy"]),
+  choice: z.string(),
+  confidence: z.number().min(0).max(1),
+  confident: z.boolean(),
+  threshold: z.number().min(0).max(1),
+  probabilities: z.array(z.object({ label: z.string(), probability: z.number() })),
+  model: z.string(),
+  latencyMs: z.number(),
+});
+
+export const runConfigResultSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("ok"),
+    invocation: decisionOutcomeSchema.optional(),
+    lane: choiceOutcomeSchema.nullable(),
+    autonomy: choiceOutcomeSchema.nullable(),
+    model: z.string(),
+    latencyMs: z.number(),
+  }),
+  z.object({ status: z.literal("error"), error: decisionErrorSchema }),
+]);
 
 export const decisionResultSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("ok"), decision: decisionOutcomeSchema }),

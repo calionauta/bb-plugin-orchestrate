@@ -425,3 +425,156 @@ test("detector active needs a configured model and the detector enabled", () => 
   assert.equal(detectorActive({ configured: true, detectorEnabled: false }), false);
   assert.equal(detectorActive({ configured: true, detectorEnabled: true }), true);
 });
+
+const multiAnswer = (answers) =>
+  new Response(JSON.stringify({ answers }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+
+test("decision_run_config asks invocation, lane and autonomy in one system_one round trip and degrades per question", async () => {
+  const harness = await boot({
+    decisionApiKey: "secret-key",
+    decisionInstructions: "Prefer lite.",
+  });
+  await withFetch(
+    () =>
+      multiAnswer({
+        invocation: { type: "choice", choice: "orchestrate", confidence: 0.88, probabilities: { orchestrate: 0.88, direct: 0.12 } },
+        lane: { type: "choice", choice: "lite", confidence: 0.81, probabilities: { lite: 0.81, direct: 0.05, full: 0.14 } },
+        autonomy: { type: "choice", choice: "supervised", confidence: 0.76, probabilities: { supervised: 0.76, auto: 0.24 } },
+      }),
+    async (calls) => {
+      const result = await harness.behavior.callRpc("decision_run_config", {
+        text: "/orchestrate add export",
+      });
+      assert.equal(result.status, "ok");
+      assert.equal(calls.length, 1, "one request carries every question");
+      const questions = calls[0].body.questions;
+      assert.deepEqual(Object.keys(questions).sort(), ["autonomy", "invocation", "lane"]);
+      assert.equal(calls[0].body.state.prompt, "/orchestrate add export");
+      assert.match(questions.invocation.instructions, /Prefer lite\./);
+      assert.match(questions.lane.instructions, /Prefer lite\./);
+      assert.doesNotMatch(questions.autonomy.instructions, /Prefer lite\./);
+      assert.ok(questions.lane.criteria.lite && questions.lane.criteria.full && questions.lane.criteria.direct);
+      assert.ok(questions.autonomy.criteria.supervised && questions.autonomy.criteria.auto);
+      assert.equal(result.invocation.kind, "invocation");
+      assert.equal(result.invocation.choice, "orchestrate");
+      assert.equal(result.lane.question, "lane");
+      assert.equal(result.lane.choice, "lite");
+      assert.equal(result.lane.confident, true);
+      assert.equal(result.autonomy.question, "autonomy");
+      assert.equal(result.autonomy.choice, "supervised");
+      assert.equal(result.autonomy.confident, true);
+    },
+  );
+  await withFetch(
+    () =>
+      multiAnswer({
+        invocation: { type: "choice", choice: "direct", confidence: 0.8 },
+        lane: { type: "choice", choice: "full", confidence: 0.75 },
+        autonomy: { type: "choice", choice: "banana", confidence: 0.9 },
+      }),
+    async () => {
+      const result = await harness.behavior.callRpc("decision_run_config", {
+        text: "/orchestrate rename helper",
+      });
+      assert.equal(result.status, "ok");
+      assert.equal(result.lane.choice, "full");
+      assert.equal(result.autonomy, null, "invalid per-question answer degrades to null");
+    },
+  );
+  await withFetch(
+    () =>
+      multiAnswer({
+        invocation: { type: "choice", choice: "banana", confidence: 0.9 },
+        lane: { type: "choice", choice: "full", confidence: 0.75 },
+        autonomy: { type: "choice", choice: "auto", confidence: 0.72 },
+      }),
+    async () => {
+      const result = await harness.behavior.callRpc("decision_run_config", { text: "/orchestrate x" });
+      assert.equal(result.status, "ok");
+      assert.equal(result.invocation, undefined, "invalid invocation degrades alone");
+      assert.equal(result.lane.choice, "full");
+      assert.equal(result.autonomy.choice, "auto");
+    },
+  );
+  await withFetch(
+    () => multiAnswer({}),
+    async () => {
+      const result = await harness.behavior.callRpc("decision_run_config", { text: "/orchestrate x" });
+      assert.equal(result.status, "error");
+      assert.equal(result.error.kind, "response");
+    },
+  );
+  await withFetch(
+    (body) =>
+      multiAnswer({
+        lane: { type: "choice", choice: "lite", confidence: 0.8 },
+        autonomy: { type: "choice", choice: "supervised", confidence: 0.7 },
+      }),
+    async (calls) => {
+      const result = await harness.behavior.runCli([
+        "decide",
+        "run-config",
+        "Add small export",
+        "--context",
+        "one module; tests exist",
+        "--json",
+      ]);
+      assert.equal(result.exitCode, 0, result.stderr);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.status, "ok");
+      assert.equal(parsed.lane.choice, "lite");
+      assert.equal(parsed.autonomy.choice, "supervised");
+      assert.equal(calls[0].body.questions.invocation, undefined);
+      assert.equal(calls[0].body.questions.lane.type, "choice");
+      assert.equal(calls[0].body.state.request, "Add small export");
+      assert.equal(calls[0].body.state.observed_signals, "one module; tests exist");
+    },
+  );
+  await harness.lifecycle.dispose();
+});
+
+test("run-config inference toggle is separate from detector and effective only when configured", async () => {
+  const off = await boot({
+    decisionApiKey: "secret-key",
+    decisionDetectorEnabled: true,
+    decisionInferRunConfigEnabled: false,
+  });
+  const offConfig = await off.behavior.callRpc("decision_config", null);
+  assert.equal(offConfig.detectorEnabled, true);
+  assert.equal(offConfig.inferRunConfigEnabled, false);
+  assert.equal(offConfig.inferRunConfigEffective, false);
+  await off.lifecycle.dispose();
+
+  const detectorOff = await boot({
+    decisionApiKey: "secret-key",
+    decisionDetectorEnabled: false,
+    decisionInferRunConfigEnabled: true,
+  });
+  const detectorOffConfig = await detectorOff.behavior.callRpc("decision_config", null);
+  assert.equal(detectorOffConfig.inferRunConfigEnabled, true);
+  assert.equal(detectorOffConfig.inferRunConfigEffective, false);
+  await detectorOff.lifecycle.dispose();
+
+  const unconfigured = await boot({
+    decisionApiKey: "",
+    decisionDetectorEnabled: true,
+    decisionInferRunConfigEnabled: true,
+  });
+  const unconfiguredConfig = await unconfigured.behavior.callRpc("decision_config", null);
+  assert.equal(unconfiguredConfig.inferRunConfigEnabled, true);
+  assert.equal(unconfiguredConfig.inferRunConfigEffective, false);
+  await unconfigured.lifecycle.dispose();
+
+  const on = await boot({
+    decisionApiKey: "secret-key",
+    decisionDetectorEnabled: true,
+    decisionInferRunConfigEnabled: true,
+  });
+  const onConfig = await on.behavior.callRpc("decision_config", null);
+  assert.equal(onConfig.configured, true);
+  assert.equal(onConfig.inferRunConfigEffective, true);
+  await on.lifecycle.dispose();
+});

@@ -1,0 +1,611 @@
+// Pure Run contract: the unified plan/model shared by thread-origin and board-origin
+// execution, plus deterministic lint and lane/state transition helpers.
+import { createHash } from "node:crypto";
+
+export type RunLane = "lite" | "full";
+export type RunAutonomy = "supervised" | "auto";
+export type RunOrigin = { kind: "board" } | { kind: "thread"; threadId: string };
+export type RunCardStatus = "pending" | "running" | "green" | "awaiting_review" | "blocked";
+export type ProofKind = "observed" | "judged";
+
+export type RunCriterion = {
+  id: string;
+  criterion: string;
+  verify: string;
+  command?: string;
+};
+
+export type RunTask = {
+  id: string;
+  title: string;
+  description: string;
+  files: string[];
+  constraints: string;
+  criteriaIds: string[];
+  ui: boolean;
+  deps: string[];
+  protectedPaths: string[];
+};
+
+export type RunPlan = {
+  planGeneration: number;
+  tasks: RunTask[];
+  criteria: RunCriterion[];
+  protectedPaths: string[];
+  interface: unknown | null;
+  assumptions: string[];
+  risks: string[];
+  answers: unknown[];
+  notes: string;
+  verifyDone: string[];
+  finalChecks: string[];
+};
+
+export type RunApproval = {
+  planVersion: string;
+  planGeneration?: number;
+  verdict: "approved";
+  at: number;
+  source: string;
+  feedback?: string;
+};
+
+export type AdviceOutcome = {
+  question?: string;
+  choice: string;
+  confidence: number;
+  confident: boolean;
+  threshold: number;
+  probabilities: { label: string; probability: number }[];
+  model: string;
+  latencyMs: number;
+};
+
+export type RunConfigChoices = {
+  invocation?: AdviceOutcome | null;
+  lane?: AdviceOutcome | null;
+  autonomy?: AdviceOutcome | null;
+};
+
+export type RunProvenanceConfig = {
+  source: "model-advised" | "human-chosen" | "default";
+  invocationOverridden?: boolean;
+  overriddenBy?: string | null;
+  lane?: AdviceOutcome | null;
+  autonomy?: AdviceOutcome | null;
+  choices?: RunConfigChoices;
+  model?: string;
+  latencyMs?: number;
+  at?: number;
+};
+
+export type RunProvenance = { config: RunProvenanceConfig };
+
+export type RunRecordLike = {
+  id: string;
+  status: string;
+  lane: RunLane;
+  autonomy: RunAutonomy;
+  planGeneration: number;
+  planVersion: string | null;
+  plan: RunPlan | null;
+  approval: RunApproval | null;
+  originThreadId: string | null;
+  currentWorkerThreadId: string | null;
+  error?: string | null;
+  cards: Array<{
+    key: string;
+    id: string;
+    status: string;
+    attempts: number;
+    everStarted?: boolean;
+    doneWhen?: string;
+    commands?: string[];
+    deps?: string[];
+    criteriaIds?: string[];
+  }>;
+  planMarkdown?: string | null;
+  plannerFeedback?: string | null;
+  planGenerationHistory?: number[];
+};
+
+export type PlanIssue = { code: string; message: string };
+
+const cleanLine = (value: string): string => value.replace(/\s+/g, " ").trim();
+
+function trimString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value.trim() : fallback;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string").map((item) => item.trim())
+    : [];
+}
+
+export function normalizeProtectedPath(raw: string): string {
+  let path = raw.trim().replace(/\\/g, "/");
+  while (path.startsWith("./")) path = path.slice(2);
+  if (path === "") throw new Error("a protected path is empty");
+  if (path.startsWith("/") || /^[A-Za-z]:\//.test(path)) {
+    throw new Error(`protected path "${raw}" must be relative to the project root`);
+  }
+  const segments = path.split("/");
+  if (segments.includes("..")) {
+    throw new Error(`protected path "${raw}" must not leave the project root`);
+  }
+  if (segments.some((segment) => segment === "" || segment === ".")) {
+    throw new Error(`protected path "${raw}" must be a normalized file path`);
+  }
+  if (/[*?[\]{}]/.test(path)) {
+    throw new Error(`protected path "${raw}" must be an explicit file, not a glob`);
+  }
+  return path;
+}
+
+function normalizeTask(raw: Record<string, unknown>): RunTask {
+  const id = trimString(raw.id);
+  if (id === "") throw new Error("every task needs a non-empty id");
+  const criteriaIds = stringArray(raw.criteriaIds).filter((value) => value !== "");
+  return {
+    id,
+    title: cleanLine(trimString(raw.title)),
+    description: trimString(raw.description ?? raw.desc),
+    files: stringArray(raw.files),
+    constraints: trimString(raw.constraints),
+    criteriaIds,
+    ui: raw.ui === true,
+    deps: stringArray(raw.deps).filter((value) => value !== ""),
+    protectedPaths: stringArray(raw.protectedPaths)
+      .filter((value) => value !== "")
+      .map((path) => {
+        try {
+          return normalizeProtectedPath(path);
+        } catch (error) {
+          throw new Error(`task ${id}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }),
+  };
+}
+
+function normalizeCriterion(raw: Record<string, unknown>): RunCriterion {
+  const id = trimString(raw.id);
+  if (id === "") throw new Error("every criterion needs a non-empty id");
+  const criterion = trimString(raw.criterion ?? raw.text ?? raw.description);
+  const verify = trimString(raw.verify);
+  if (criterion === "") throw new Error(`criterion ${id} has no criterion text`);
+  if (verify === "") throw new Error(`criterion ${id} has no verify`);
+  const command = trimString(raw.command);
+  return command === "" ? { id, criterion, verify } : { id, criterion, verify, command };
+}
+
+export function normalizeRunPlan(
+  raw: Record<string, unknown>,
+  args: { planGeneration?: number } = {},
+): RunPlan {
+  const tasksRaw = Array.isArray(raw.tasks) ? raw.tasks : [];
+  if (tasksRaw.length === 0) throw new Error("a plan needs at least one task");
+  if (tasksRaw.length > 40) throw new Error("a plan has more than 40 tasks");
+  const criteriaRaw = Array.isArray(raw.criteria) ? raw.criteria : [];
+  if (criteriaRaw.length === 0) throw new Error("a plan needs at least one criterion");
+  const tasks = tasksRaw.map((item) =>
+    normalizeTask(typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {}),
+  );
+  const criteria = criteriaRaw.map((item) =>
+    normalizeCriterion(typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {}),
+  );
+
+  const taskIds = new Set<string>();
+  for (const task of tasks) {
+    if (taskIds.has(task.id)) throw new Error(`duplicate task id "${task.id}"`);
+    taskIds.add(task.id);
+    if (task.title === "") throw new Error(`task ${task.id} has no title`);
+    if (task.description === "") throw new Error(`task ${task.id} has no description`);
+    if (task.criteriaIds.length === 0) throw new Error(`task ${task.id} has no criteriaIds`);
+  }
+  const criterionIds = new Set<string>();
+  for (const criterion of criteria) {
+    if (criterionIds.has(criterion.id)) throw new Error(`duplicate criterion id "${criterion.id}"`);
+    criterionIds.add(criterion.id);
+  }
+  for (const task of tasks) {
+    for (const id of task.criteriaIds) {
+      if (!criterionIds.has(id)) throw new Error(`task ${task.id} references unknown criterion "${id}"`);
+    }
+    for (const dep of task.deps) {
+      if (dep === task.id) throw new Error(`task ${task.id} depends on itself`);
+      if (!taskIds.has(dep)) throw new Error(`task ${task.id} depends on unknown task "${dep}"`);
+    }
+  }
+  const covered = new Set(tasks.flatMap((task) => task.criteriaIds));
+  for (const criterion of criteria) {
+    if (!covered.has(criterion.id)) throw new Error(`criterion "${criterion.id}" is not covered by any task`);
+  }
+  // Cycle detection (DFS colors).
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const color = new Map<string, 1 | 2>();
+  const visit = (id: string, trail: string[]): void => {
+    const current = color.get(id);
+    if (current === 2) return;
+    if (current === 1) throw new Error(`dependency cycle: ${[...trail, id].join(" -> ")}`);
+    color.set(id, 1);
+    for (const dep of byId.get(id)?.deps ?? []) visit(dep, [...trail, id]);
+    color.set(id, 2);
+  };
+  for (const task of tasks) visit(task.id, []);
+
+  const protectedPaths: string[] = [];
+  for (const rawPath of stringArray(raw.protectedPaths)) {
+    if (rawPath === "") continue;
+    const normalized = normalizeProtectedPath(rawPath);
+    if (!protectedPaths.includes(normalized)) protectedPaths.push(normalized);
+  }
+  for (const task of tasks) {
+    for (const path of task.protectedPaths) {
+      if (!protectedPaths.includes(path)) protectedPaths.push(path);
+    }
+  }
+  const verifyDone = stringArray(raw.verifyDone).filter((cmd) => cmd !== "");
+  const notes = trimString(raw.notes);
+  const assumptions = stringArray(raw.assumptions).filter((item) => item !== "");
+  const risks = stringArray(raw.risks).filter((item) => item !== "");
+  const answers = Array.isArray(raw.answers) ? raw.answers : [];
+  const interfaceValue =
+    raw.interface === undefined || raw.interface === null
+      ? null
+      : typeof raw.interface === "object"
+        ? raw.interface
+        : { summary: String(raw.interface) };
+  const plan: RunPlan = {
+    planGeneration:
+      typeof args.planGeneration === "number"
+        ? args.planGeneration
+        : typeof raw.planGeneration === "number" && Number.isFinite(raw.planGeneration)
+          ? raw.planGeneration
+          : 0,
+    tasks,
+    criteria,
+    protectedPaths,
+    interface: interfaceValue,
+    assumptions,
+    risks,
+    answers,
+    notes,
+    verifyDone,
+    finalChecks: stringArray(raw.finalChecks).filter((cmd) => cmd !== ""),
+  };
+  return plan;
+}
+
+/** Deterministic lint shared by the server RPC/tool and tests. */
+export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): PlanIssue[] {
+  const issues: PlanIssue[] = [];
+  const add = (code: string, message: string): void => {
+    issues.push({ code, message });
+  };
+  if (plan.tasks.length === 0) add("tasks_empty", "the plan needs at least one task");
+  if (plan.criteria.length === 0) add("criteria_empty", "the plan needs at least one criterion");
+
+  const taskIds = new Set<string>();
+  for (const task of plan.tasks) {
+    if (taskIds.has(task.id)) add("duplicate_task", `duplicate task id "${task.id}"`);
+    taskIds.add(task.id);
+    if (task.title === "") add("task_title", `task ${task.id} has no title`);
+    if (task.description === "") add("task_description", `task ${task.id} has no description`);
+    if (!Array.isArray(task.files)) add("task_files", `task ${task.id} files must be an array`);
+    if (task.criteriaIds.length === 0) add("task_criteria", `task ${task.id} has no criteriaIds`);
+  }
+  const criterionById = new Map<string, RunCriterion>();
+  for (const criterion of plan.criteria) {
+    if (criterionById.has(criterion.id)) add("duplicate_criterion", `duplicate criterion id "${criterion.id}"`);
+    criterionById.set(criterion.id, criterion);
+    if (criterion.criterion === "") add("criterion_text", `criterion ${criterion.id} has no criterion text`);
+    if (criterion.verify === "") add("criterion_verify", `criterion ${criterion.id} has no verify`);
+  }
+  for (const task of plan.tasks) {
+    for (const id of task.criteriaIds) {
+      if (!criterionById.has(id)) {
+        add("unknown_criterion", `task ${task.id} references unknown criterion "${id}"`);
+      }
+    }
+    for (const dep of task.deps) {
+      if (dep === task.id) add("self_dependency", `task ${task.id} depends on itself`);
+      else if (!taskIds.has(dep)) add("unknown_dependency", `task ${task.id} depends on unknown task "${dep}"`);
+    }
+  }
+  const covered = new Set(plan.tasks.flatMap((task) => task.criteriaIds));
+  for (const criterion of plan.criteria) {
+    if (!covered.has(criterion.id)) add("uncovered_criterion", `criterion "${criterion.id}" is not covered by any task`);
+  }
+  // Cycle detection.
+  const byId = new Map(plan.tasks.map((task) => [task.id, task]));
+  const color = new Map<string, 1 | 2>();
+  const visit = (id: string, trail: string[]): void => {
+    const current = color.get(id);
+    if (current === 2) return;
+    if (current === 1) {
+      add("dependency_cycle", `dependency cycle: ${[...trail, id].join(" -> ")}`);
+      return;
+    }
+    color.set(id, 1);
+    for (const dep of byId.get(id)?.deps ?? []) {
+      if (byId.has(dep)) visit(dep, [...trail, id]);
+    }
+    color.set(id, 2);
+  };
+  for (const task of plan.tasks) visit(task.id, []);
+
+  // auto is only honest when every criterion is provable by a shell command.
+  if (args.autonomy === "auto") {
+    for (const criterion of plan.criteria) {
+      if (criterion.command === undefined || criterion.command.trim() === "") {
+        add(
+          "auto_without_command",
+          `autonomy auto requires a command for every criterion; "${criterion.id}" is judged (verify only)`,
+        );
+      }
+    }
+  }
+  return issues;
+}
+
+export function canonicalTasksJson(tasks: RunTask[]): string {
+  const canonical = tasks.map((task) => ({
+    id: task.id,
+    title: task.title,
+    description: task.description,
+    files: task.files,
+    constraints: task.constraints,
+    criteriaIds: task.criteriaIds,
+    ui: task.ui,
+    deps: task.deps,
+    protectedPaths: task.protectedPaths,
+  }));
+  return JSON.stringify(canonical);
+}
+
+export function planVersionOf(tasks: RunTask[]): string {
+  return createHash("sha256").update(canonicalTasksJson(tasks)).digest("hex");
+}
+
+export function finalChecksFrom(doneWhen: string, verifyDone: string[]): string[] {
+  const seen = new Set<string>();
+  const checks: string[] = [];
+  for (const raw of [doneWhen.trim(), ...verifyDone]) {
+    const cmd = raw.trim();
+    if (cmd === "" || seen.has(cmd)) continue;
+    seen.add(cmd);
+    checks.push(cmd);
+  }
+  return checks;
+}
+
+/** Adapter: Goal packet (compact input format) -> one normalized RunPlan. */
+export function goalPacketToPlan(args: {
+  packet: {
+    notes?: string;
+    cards: Array<{ key: string; title: string; desc: string; deps: string[]; doneWhen: string }>;
+    protectedPaths?: string[];
+    verifyDone?: string[];
+  };
+  doneWhen: string;
+  planGeneration: number;
+}): RunPlan {
+  const { packet } = args;
+  const cards = Array.isArray(packet.cards) ? packet.cards : [];
+  if (cards.length === 0) throw new Error("the packet needs at least one card");
+  const tasks: Record<string, unknown>[] = [];
+  const criteria: Record<string, unknown>[] = [];
+  for (const card of cards) {
+    const key = trimString(card.key);
+    const doneWhen = trimString(card.doneWhen);
+    if (doneWhen === "") throw new Error(`card ${key} has no Done when command`);
+    const criterionId = `c-${key}`;
+    tasks.push({
+      id: key,
+      title: card.title,
+      description: card.desc,
+      files: [],
+      constraints: "",
+      criteriaIds: [criterionId],
+      ui: false,
+      deps: card.deps,
+      protectedPaths: [],
+    });
+    criteria.push({
+      id: criterionId,
+      criterion: card.desc,
+      verify: `\`${doneWhen}\` exits 0`,
+      command: doneWhen,
+    });
+  }
+  const verifyDone = stringArray(packet.verifyDone).filter((cmd) => cmd !== "");
+  return normalizeRunPlan(
+    {
+      planGeneration: args.planGeneration,
+      tasks,
+      criteria,
+      protectedPaths: stringArray(packet.protectedPaths),
+      notes: packet.notes,
+      verifyDone,
+      finalChecks: finalChecksFrom(args.doneWhen, verifyDone),
+    },
+    { planGeneration: args.planGeneration },
+  );
+}
+
+export function criteriaForTask(plan: RunPlan, taskIdOrKey: string): RunCriterion[] {
+  const task = plan.tasks.find((item) => item.id === taskIdOrKey);
+  if (task === undefined) return [];
+  const byId = new Map(plan.criteria.map((criterion) => [criterion.id, criterion]));
+  return task.criteriaIds.map((id) => byId.get(id)).filter((item): item is RunCriterion => item !== undefined);
+}
+
+export function taskCommands(plan: RunPlan, taskIdOrKey: string): string[] {
+  const seen = new Set<string>();
+  const commands: string[] = [];
+  for (const criterion of criteriaForTask(plan, taskIdOrKey)) {
+    const command = criterion.command?.trim() ?? "";
+    if (command === "" || seen.has(command)) continue;
+    seen.add(command);
+    commands.push(command);
+  }
+  return commands;
+}
+
+export function cardCommands(
+  run: Pick<RunRecordLike, "plan">,
+  card: { key: string; doneWhen?: string; commands?: string[] },
+): string[] {
+  const fromCriteria = run.plan === null ? [] : taskCommands(run.plan, card.key);
+  if (fromCriteria.length > 0) return fromCriteria;
+  if (Array.isArray(card.commands) && card.commands.length > 0) return card.commands.filter((cmd) => cmd.trim() !== "");
+  if (typeof card.doneWhen === "string" && card.doneWhen.trim() !== "") return [card.doneWhen.trim()];
+  return [];
+}
+
+export function regressionCommands(
+  run: Pick<RunRecordLike, "plan" | "cards">,
+  currentKey: string,
+): string[] {
+  const seen = new Set<string>();
+  const commands: string[] = [];
+  const current = run.cards.find((card) => card.key === currentKey);
+  const currentCommands = current === undefined ? [] : cardCommands(run, current);
+  const greenCommands = run.cards
+    .filter((card) => card.status === "green" && card.key !== currentKey)
+    .flatMap((card) => cardCommands(run, card));
+  for (const command of [...currentCommands, ...greenCommands]) {
+    if (command === "" || seen.has(command)) continue;
+    seen.add(command);
+    commands.push(command);
+  }
+  return commands;
+}
+
+export function taskProof(plan: RunPlan | null, taskIdOrKey: string): ProofKind {
+  if (plan === null) return "observed";
+  const criteria = criteriaForTask(plan, taskIdOrKey);
+  if (criteria.length === 0) return "observed";
+  return criteria.every((criterion) => criterion.command !== undefined && criterion.command.trim() !== "")
+    ? "observed"
+    : "judged";
+}
+
+export function judgedCriteria(plan: RunPlan | null, taskIdOrKey: string): RunCriterion[] {
+  if (plan === null) return [];
+  return criteriaForTask(plan, taskIdOrKey).filter(
+    (criterion) => criterion.command === undefined || criterion.command.trim() === "",
+  );
+}
+
+export function buildRunPlanMarkdown(args: {
+  objective: string;
+  doneWhen: string;
+  limits: string;
+  definitionOfDone: string;
+  plan: RunPlan;
+  reviewPolicy?: "lenses" | "commands-only";
+  label?: "Run" | "Goal";
+}): string {
+  const { plan } = args;
+  const label = args.label ?? "Run";
+  const lines: string[] = [`# ${label}: ${cleanLine(args.objective)}`, ""];
+  if (args.reviewPolicy !== undefined) {
+    lines.push(
+      args.reviewPolicy === "lenses"
+        ? "**Review policy:** lenses (fresh review workflow required per task; worker records verdict, citations and lens results via `orchestrate_run_review`)"
+        : "**Review policy:** commands-only (no review workflow; observed acceptance commands only)",
+      "",
+    );
+  }
+  if (args.doneWhen !== "") lines.push(`**Final verification command:** \`${cleanLine(args.doneWhen)}\``, "");
+  if (args.limits !== "") lines.push(`**Constraints / non-goals:** ${args.limits.trim()}`, "");
+  if (plan.notes !== "") lines.push("**Planner notes:**", "", plan.notes, "");
+  if (args.definitionOfDone.trim() !== "") {
+    lines.push("## Definition of Done (shared baseline)", "", args.definitionOfDone.trim(), "");
+  }
+  const byId = new Map(plan.criteria.map((criterion) => [criterion.id, criterion]));
+  lines.push(`## Tasks & acceptance criteria (${plan.tasks.length})`, "");
+  plan.tasks.forEach((task, index) => {
+    lines.push(`### ${index + 1}. ${task.id}: ${task.title}`, "", task.description, "");
+    lines.push(`- Depends on: ${task.deps.length === 0 ? "none" : task.deps.join(", ")}`);
+    lines.push(`- Files: ${task.files.length === 0 ? "(verify-only / none declared)" : task.files.join(", ")}`);
+    lines.push(`- UI: ${task.ui ? "yes" : "no"}`);
+    if (task.constraints !== "") lines.push(`- Constraints: ${task.constraints}`);
+    for (const id of task.criteriaIds) {
+      const criterion = byId.get(id);
+      if (criterion === undefined) continue;
+      const command = criterion.command === undefined ? "" : ` — command \`${criterion.command.replace(/`/g, "\\`")}\``;
+      lines.push(`- [${criterion.id}] ${criterion.criterion} — verify: ${criterion.verify}${command}`);
+    }
+    lines.push("");
+  });
+  lines.push("## Dependency graph", "", "```mermaid", "flowchart TD");
+  const safeLabel = (task: RunTask): string => `${task.id}: ${task.title}`.replace(/["\n]/g, " ").slice(0, 48);
+  for (const task of plan.tasks) lines.push(`  ${task.id}["${safeLabel(task)}"]`);
+  for (const task of plan.tasks) for (const dep of task.deps) lines.push(`  ${dep} --> ${task.id}`);
+  lines.push("```", "");
+  if (plan.assumptions.length > 0) {
+    lines.push("## Assumptions", "", ...plan.assumptions.map((item) => `- ${item}`), "");
+  }
+  if (plan.protectedPaths.length > 0) {
+    lines.push("## Protected paths (workers must not edit)", "", ...plan.protectedPaths.map((path) => `- \`${path}\``), "");
+  }
+  if (plan.finalChecks.length > 0) {
+    lines.push("## Final checks", "", ...plan.finalChecks.map((cmd) => `- \`${cmd.replace(/`/g, "\\`")}\``), "");
+  }
+  lines.push(
+    "## How it runs",
+    "",
+    `Approving starts the ${label === "Goal" ? "goal" : "Run"} runner: each ready task runs in a fresh worker thread, then the runner guards protected paths, runs the task's commands and re-runs the commands of already green tasks. The runner records evidence and moves the Kanvas cards; workers never edit kanvas.json.`,
+    "",
+  );
+  return lines.join("\n");
+}
+
+export function laneLockedReason(status: string): "lane_locked" | "run_terminal" | null {
+  if (status === "complete" || status === "failed" || status === "cancelled") return "run_terminal";
+  if (status === "planning" || status === "awaiting_approval") return null;
+  return "lane_locked";
+}
+
+export function canReplan(run: Pick<RunRecordLike, "status" | "currentWorkerThreadId" | "cards">): boolean {
+  if (run.currentWorkerThreadId !== null) return false;
+  if (
+    run.status !== "planning" &&
+    run.status !== "awaiting_approval" &&
+    run.status !== "running" &&
+    run.status !== "paused"
+  ) {
+    return false;
+  }
+  return run.cards.every((card) => card.status === "pending" && card.everStarted !== true);
+}
+
+export function planningReset(run: {
+  id: string;
+  lane: RunLane;
+  status: string;
+  planGeneration: number;
+}, lane: RunLane): { lane: RunLane; planGeneration: number; message: string; wasAwaiting: boolean } {
+  const wasAwaiting = run.status === "awaiting_approval";
+  const nextGeneration = run.planGeneration + 1;
+  const message = wasAwaiting
+    ? `Run ${run.id}: lane changed to ${lane}. The unapproved plan at planGeneration ${run.planGeneration} is void. Start ${lane} planning again and submit with planGeneration ${nextGeneration}; the old packet will be rejected.`
+    : `Run ${run.id}: lane changed from ${run.lane} to ${lane} (planGeneration ${nextGeneration}). Discard any planning output from planGeneration ${run.planGeneration}; do not reuse it. Start ${lane} planning for run ${run.id} and submit with planGeneration ${nextGeneration}.`;
+  return { lane, planGeneration: nextGeneration, message, wasAwaiting };
+}
+
+export function stalePlanMessage(args: { got: number; current: number; lane: RunLane | string }): string {
+  return `Plan rejected: planGeneration ${args.got} is stale (current ${args.current}, lane ${args.lane}). Restart planning and resubmit.`;
+}
+
+export function planApprovedMessage(run: Pick<RunRecordLike, "id" | "planVersion">, cards: number): string {
+  return `Run ${run.id}: plan approved (planVersion ${run.planVersion ?? "unknown"}). Execution is owned by the runner; do not spawn workers or update kanvas.json. Cards: ${cards}.`;
+}
+
+export function requestHashOf(text: string): string {
+  const normalized = text.trim().replace(/\r\n/g, "\n").replace(/[ \t]+/g, " ");
+  return createHash("sha256").update(normalized).digest("hex");
+}

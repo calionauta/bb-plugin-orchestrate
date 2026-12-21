@@ -29,6 +29,8 @@ const tasksSchema = {
       constraints: { type: "string" },
       criteriaIds: { type: "array", items: { type: "string" } },
       ui: { type: "boolean" },
+      deps: { type: "array", items: { type: "string" } },
+      protectedPaths: { type: "array", items: { type: "string" } },
     },
   },
 };
@@ -42,6 +44,7 @@ const criteriaSchema = {
       id: { type: "string" },
       criterion: { type: "string" },
       verify: { type: "string" },
+      command: { type: "string" },
     },
   },
 };
@@ -54,8 +57,8 @@ Return:
 - scope: what is in scope and explicitly out;
 - questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); the human gets at most one batched question round;
 - assumptions: explicit defaults for non-blocking ambiguities;
-- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
-- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with. Keep the task map as small as possible;
+- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; return a shell `command` when it can exit 0 to prove it, omit only for judged criteria; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
+- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with, optional deps (earlier task ids) and protectedPaths. Keep the task map as small as possible;
 - requiresInterfaceDecision: true ONLY when the work needs a new interface direction/comparison that is not an existing accepted pattern; do not pick a direction here;
 - existingPattern: the existing accepted pattern when UI follows one, else empty string;
 - interfaceReason: why requiresInterfaceDecision is true, else empty string;

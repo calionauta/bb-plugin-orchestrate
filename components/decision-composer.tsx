@@ -10,7 +10,12 @@ import {
   stripOrchestrateInvocation,
   suggestionDelayMs,
 } from "@/lib/decision-copy";
-import { useDecisionConfig, type DecisionResult } from "@/components/decision-ui";
+import {
+  useDecisionConfig,
+  type ChoiceOutcomeView,
+  type DecisionResult,
+  type RunConfigResult,
+} from "@/components/decision-ui";
 import {
   clearComposerDetectorPhase,
   setComposerDetectorPhase,
@@ -82,7 +87,112 @@ type ResultRecord = {
   text: string;
   mode: "gate" | "suggest";
   outcome: DecisionResult;
+  runConfig: RunConfigResult | null;
+  lane: "full" | "lite" | null;
+  autonomy: "supervised" | "auto";
+  advisedLane: "full" | "lite" | null;
+  advisedAutonomy: "supervised" | "auto";
 };
+
+type RunConfigPatch = {
+  lane?: "full" | "lite" | null;
+  autonomy?: "supervised" | "auto";
+};
+
+function RunConfigControls({
+  lane,
+  autonomy,
+  advisedLane,
+  advisedAutonomy,
+  onChange,
+  disabled = false,
+}: {
+  lane: "full" | "lite" | null;
+  autonomy: "supervised" | "auto";
+  advisedLane: "full" | "lite" | null;
+  advisedAutonomy: "supervised" | "auto";
+  onChange: (patch: RunConfigPatch) => void;
+  disabled?: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const laneLabel = lane === null ? "decided at preflight" : lane === "full" ? "Full" : "Lite";
+  const changed = lane !== advisedLane || autonomy !== advisedAutonomy;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+      <span className="font-medium text-foreground">
+        Run: {laneLabel} · {autonomy}
+      </span>
+      {changed ? <span className="text-[11px]">(your override)</span> : null}
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="h-6 px-2 text-[11px]"
+        disabled={disabled}
+        onClick={() => setEditing((value) => !value)}
+      >
+        {editing ? "Done" : "Change"}
+      </Button>
+      {editing ? (
+        <div className="basis-full flex flex-wrap items-center gap-1 pt-1">
+          <span className="mr-1 text-[11px]">Lane</span>
+          {(
+            [
+              [null, "decided at preflight"],
+              ["full", "Full"],
+              ["lite", "Lite"],
+            ] as const
+          ).map(([value, label]) => (
+            <Button
+              key={label}
+              type="button"
+              size="sm"
+              variant={lane === value ? "secondary" : "ghost"}
+              className="h-6 px-2 text-[11px]"
+              disabled={disabled}
+              onClick={() => onChange({ lane: value })}
+            >
+              {label}
+            </Button>
+          ))}
+          <span className="ml-2 mr-1 text-[11px]">Autonomy</span>
+          {(
+            [
+              ["supervised", "supervised"],
+              ["auto", "auto"],
+            ] as const
+          ).map(([value, label]) => (
+            <Button
+              key={label}
+              type="button"
+              size="sm"
+              variant={autonomy === value ? "secondary" : "ghost"}
+              className="h-6 px-2 text-[11px]"
+              disabled={disabled}
+              onClick={() => onChange({ autonomy: value })}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function choiceSnapshot(outcome: ChoiceOutcomeView | null | undefined) {
+  if (outcome === null || outcome === undefined) return null;
+  return {
+    question: outcome.question,
+    choice: outcome.choice,
+    confidence: outcome.confidence,
+    confident: outcome.confident,
+    threshold: outcome.threshold,
+    probabilities: outcome.probabilities,
+    model: outcome.model,
+    latencyMs: outcome.latencyMs,
+  };
+}
 
 export function OrchestrateDecisionBanner() {
   const composer = useComposer();
@@ -110,6 +220,15 @@ export function OrchestrateDecisionBanner() {
   const muted = useComposerDetectorMuted(composer.key);
   const phase = useComposerDetectorPhase(composer.key);
   const detectorOn = supported && detectorActive(config) && !muted;
+  const inferRunConfig = config?.inferRunConfigEffective === true;
+  const adviceThreadId =
+    composer.scope.kind === "thread"
+      ? composer.scope.threadId
+      : composer.scope.kind === "queued-message"
+        ? composer.scope.threadId
+        : null;
+  const pendingAdvice = composer.scope.kind === "new-thread";
+  const adviceProjectId = composer.scope.kind === "new-thread" ? composer.scope.projectId : null;
   const debounceMs = config?.debounceMs ?? 3000;
   const throttleMs = config?.throttleMs ?? 15000;
   const invocation = isOrchestrateInvocation(rawText);
@@ -139,12 +258,79 @@ export function OrchestrateDecisionBanner() {
         suggestInFlightRef.current = true;
         lastSuggestAtRef.current = Date.now();
       }
-      void rpc
-        .call("decision_invocation", { text: text.slice(0, 4000) })
+      const call = inferRunConfig
+        ? rpc.call("decision_run_config", { text: text.slice(0, 4000) })
+        : rpc.call("decision_invocation", { text: text.slice(0, 4000) });
+      void call
         .then(
-          (outcome) => {
+          (raw) => {
             if (seqRef.current !== seq || latestText.current !== text) return;
-            setResult({ text, mode, outcome: outcome as DecisionResult });
+            if (!inferRunConfig) {
+              setResult({
+                text,
+                mode,
+                outcome: raw as DecisionResult,
+                runConfig: null,
+                lane: null,
+                autonomy: "supervised",
+                advisedLane: null,
+                advisedAutonomy: "supervised",
+              });
+              return;
+            }
+            const runConfig = raw as RunConfigResult;
+            if (runConfig.status === "error") {
+              setResult({
+                text,
+                mode,
+                outcome: { status: "error", error: runConfig.error },
+                runConfig,
+                lane: null,
+                autonomy: "supervised",
+                advisedLane: null,
+                advisedAutonomy: "supervised",
+              });
+              return;
+            }
+            const invocation: DecisionResult = runConfig.invocation
+              ? { status: "ok", decision: runConfig.invocation }
+              : {
+                  status: "ok",
+                  decision: {
+                    kind: "invocation",
+                    choice: "inconclusive",
+                    confidence: 0,
+                    confident: false,
+                    threshold: config?.threshold ?? 0.7,
+                    probabilities: [],
+                    model: runConfig.model,
+                    latencyMs: runConfig.latencyMs,
+                  },
+                };
+            const orchestrate =
+              invocation.status === "ok" && invocation.decision.choice === "orchestrate";
+            const advisedLane: "full" | "lite" | null =
+              orchestrate &&
+              runConfig.lane?.confident === true &&
+              (runConfig.lane.choice === "full" || runConfig.lane.choice === "lite")
+                ? runConfig.lane.choice
+                : null;
+            const advisedAutonomy: "supervised" | "auto" =
+              orchestrate &&
+              runConfig.autonomy?.confident === true &&
+              (runConfig.autonomy.choice === "auto" || runConfig.autonomy.choice === "supervised")
+                ? runConfig.autonomy.choice
+                : "supervised";
+            setResult({
+              text,
+              mode,
+              outcome: invocation,
+              runConfig,
+              lane: advisedLane,
+              autonomy: advisedAutonomy,
+              advisedLane,
+              advisedAutonomy,
+            });
           },
           (cause: unknown) => {
             if (seqRef.current !== seq || latestText.current !== text) return;
@@ -156,6 +342,11 @@ export function OrchestrateDecisionBanner() {
                 status: "error",
                 error: { kind: "unknown", message: messageOf(cause) },
               },
+              runConfig: null,
+              lane: null,
+              autonomy: "supervised",
+              advisedLane: null,
+              advisedAutonomy: "supervised",
             });
           },
         )
@@ -167,7 +358,7 @@ export function OrchestrateDecisionBanner() {
           }
         });
     },
-    [composer.key, rpc],
+    [composer.key, rpc, inferRunConfig, config?.threshold],
   );
 
   // A cleared draft starts fresh; editing clears a stale send error too.
@@ -273,6 +464,60 @@ export function OrchestrateDecisionBanner() {
       ? visibleSuggestion.outcome.decision
       : null;
 
+  const saveAdvice = useCallback(
+    (text: string, snapshot: ResultRecord, invocationOverridden = false) => {
+      if (!inferRunConfig || (adviceThreadId === null && !pendingAdvice)) return;
+      const runConfig = snapshot.runConfig;
+      if (runConfig === null || runConfig.status !== "ok") return;
+      const invocation = runConfig.invocation
+        ? {
+            question: "invocation",
+            choice: runConfig.invocation.choice,
+            confidence: runConfig.invocation.confidence,
+            confident: runConfig.invocation.confident,
+            threshold: runConfig.invocation.threshold,
+            probabilities: runConfig.invocation.probabilities,
+            model: runConfig.invocation.model,
+            latencyMs: runConfig.invocation.latencyMs,
+          }
+        : null;
+      const humanChosen =
+        invocationOverridden ||
+        snapshot.lane !== snapshot.advisedLane ||
+        snapshot.autonomy !== snapshot.advisedAutonomy;
+      void rpc
+        .call("preflight_advice_set", {
+          ...(adviceThreadId === null ? {} : { threadId: adviceThreadId }),
+          ...(pendingAdvice ? { projectId: adviceProjectId } : {}),
+          text: text.slice(0, 1000000),
+          lane: snapshot.lane,
+          autonomy: snapshot.autonomy,
+          source: humanChosen ? "human-chosen" : "model-advised",
+          ...(invocationOverridden ? { invocationOverridden: true } : {}),
+          choices: {
+            invocation,
+            lane: choiceSnapshot(runConfig.lane),
+            autonomy: choiceSnapshot(runConfig.autonomy),
+          },
+          model: runConfig.model,
+          latencyMs: runConfig.latencyMs,
+        })
+        .catch(() => {
+          // Advice is best-effort; the skill falls back to its own preflight.
+        });
+    },
+    [adviceProjectId, adviceThreadId, inferRunConfig, pendingAdvice, rpc],
+  );
+
+  // A positive gate result sends /orchestrate as-is; persist its config for the skill.
+  useEffect(() => {
+    if (!inferRunConfig || visibleGate === null || visibleGate.runConfig?.status !== "ok") return;
+    if (visibleGate.outcome.status !== "ok") return;
+    const decision = visibleGate.outcome.decision;
+    if (decision.choice === "direct" && decision.confident) return;
+    saveAdvice(trimmed, visibleGate);
+  }, [inferRunConfig, visibleGate, trimmed, saveAdvice]);
+
   // The SDK cannot hold a composer's send; block Enter/clicks while our check or ask is unresolved.
   // shortcut: bb's composer DOM selectors, time to upgrade when the SDK grows a send guard
   holdRef.current = holding;
@@ -362,6 +607,7 @@ export function OrchestrateDecisionBanner() {
   };
 
   const useOrchestrateAnyway = () => {
+    if (visibleGate !== null) saveAdvice(trimmed, visibleGate, true);
     submitWith(() => setOverrideText(trimmed));
   };
 
@@ -374,6 +620,7 @@ export function OrchestrateDecisionBanner() {
 
   const useOrchestrateFromSuggestion = () => {
     const next = addOrchestrateInvocation(composer.draft.text, composer.draft.mentions);
+    if (visibleSuggestion !== null) saveAdvice(next.text.trim(), visibleSuggestion);
     submitWith(() => {
       setApprovedText(next.text.trim());
       setOverrideText(next.text.trim());
@@ -391,6 +638,10 @@ export function OrchestrateDecisionBanner() {
     setResult(null);
     setSubmitError(null);
     request(trimmed, gateMode ? "gate" : "suggest");
+  };
+
+  const updateResult = (patch: RunConfigPatch) => {
+    setResult((previous) => (previous === null ? null : { ...previous, ...patch }));
   };
 
   if (!supported) return <div ref={rootRef} />;
@@ -514,6 +765,16 @@ export function OrchestrateDecisionBanner() {
               Sending is disabled until you choose. The decision model is advisory: run Orchestrate,
               or strip the invocation and send this as a normal message.
             </p>
+            {inferRunConfig && visibleGate.runConfig?.status === "ok" ? (
+              <RunConfigControls
+                lane={visibleGate.lane}
+                autonomy={visibleGate.autonomy}
+                advisedLane={visibleGate.advisedLane}
+                advisedAutonomy={visibleGate.advisedAutonomy}
+                onChange={updateResult}
+                disabled={submitting}
+              />
+            ) : null}
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <Button
                 type="button"
@@ -553,13 +814,33 @@ export function OrchestrateDecisionBanner() {
             subtitle={`${percent(decision.confidence)} likely direct — below the ask threshold; your prompt is sent as-is`}
           />
         );
-      } else {
+      } else if (decision.choice === "orchestrate" && decision.confident) {
         content = (
           <BannerCard
             tone="success"
             icon={<Icon name="CircleCheck" className="size-4" />}
             title="Orchestrate looks appropriate"
             subtitle={`${percent(decision.confidence)} confidence · ${decision.latencyMs} ms`}
+          >
+            {inferRunConfig && visibleGate.runConfig?.status === "ok" ? (
+              <RunConfigControls
+                lane={visibleGate.lane}
+                autonomy={visibleGate.autonomy}
+                advisedLane={visibleGate.advisedLane}
+                advisedAutonomy={visibleGate.advisedAutonomy}
+                onChange={updateResult}
+                disabled={submitting}
+              />
+            ) : null}
+          </BannerCard>
+        );
+      } else {
+        content = (
+          <BannerCard
+            tone="neutral"
+            icon={<Icon name="CircleQuestion" className="size-4" />}
+            title="Not sure this needs Orchestrate"
+            subtitle={`${percent(decision.confidence)} confidence · ${decision.latencyMs} ms — below the ask threshold; your prompt is sent as-is`}
           />
         );
       }
@@ -586,6 +867,16 @@ export function OrchestrateDecisionBanner() {
           The decision model suggests the orchestrated workflow for this request. You can add the
           invocation and send, or send your prompt unchanged.
         </p>
+        {inferRunConfig && visibleSuggestion !== null && visibleSuggestion.runConfig?.status === "ok" ? (
+          <RunConfigControls
+            lane={visibleSuggestion.lane}
+            autonomy={visibleSuggestion.autonomy}
+            advisedLane={visibleSuggestion.advisedLane}
+            advisedAutonomy={visibleSuggestion.advisedAutonomy}
+            onChange={updateResult}
+            disabled={submitting}
+          />
+        ) : null}
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <Button
             type="button"

@@ -9,12 +9,12 @@ It integrates [Kanvas](https://github.com/XMihura/Kanvas) for the board and card
 - **Roles and stage bindings** — reusable role profiles (provider, model, reasoning, instructions) bound to `shape`, `plan`, `interface`, `plan-review`, `worker`, `review` and `verify` (or custom stages); an `inherit` role follows the orchestrating thread's model tuple.
 - **End-to-end delivery workflow** — one plugin skill, `/orchestrate`, covers direct plugin work and the full delivery loop: topology choice (direct / lite / full), shape, plan, one human question round, interface direction, plan review, delegated workers, fresh review and evidence-based verification. The chosen topology shows as a badge in the thread header with its expected steps; the human can change it there and the orchestrator is notified. A configured decision model is consulted in a separate advisory preflight step.
 - **Plan review with comments and approval** — an in-thread form with Markdown and Mermaid rendered locally by [pele.run](https://pele.run); Mermaid diagrams are display-only. Select text in the rendered plan, write a note in the composer beside the selection and save to get a highlighted range with a numbered marker (20-per-review cap; selections outside the plan, inside a Mermaid diagram or shorter than 3 characters create nothing). Click a highlight, a numbered marker or a summary entry (or Enter/Space on a marker/entry) to edit or remove that annotation. The annotation count toggle and collapsible summary appear only once annotations exist and open on demand as an overlay that never reserves plan width. Leave a general comment beside the verdict actions, then **Approve plan**, **Request changes** or **Cancel**. The form works at phone widths with the composer clamped to the visual viewport and every annotation control keyboard reachable with accessible names and focus rings. Maximize opens a full-screen dialog; Esc closes the open editor first, then the summary, then restores maximize; any verdict closes it and returns the result to the agent. No marketplace plugin or extra dependency is required (the inline-comments plugin is neither installed nor required), and the Goal plan dialog remains display-only.
-- **Goal mode with verified runner** — one objective becomes a planner-produced, human-approved plan and Kanvas cards that run in dependency order; each card is verified by shell checks on the project host, regressions are rechecked, protected files are guarded, failures retry once and block honestly, and independent cards continue. Pause, resume, retry blocked, stop and dismiss from the Goal bar. Goals reuse the bound `plan`/`worker` stages and the same shared Definition of Done as `/orchestrate`; the planner adds goal-specific acceptance criteria on top.
+- **Unified Run driver — thread Runs and board Goals** — `/orchestrate` in a thread creates a thread-origin **Run**: the thread shapes and submits a linted plan, the human approves it in the Run bar, and the plugin materializes `proposed` draft Kanvas cards under `Run: <objective>` when the plan is submitted and the runner promotes those same cards on approval, spawns workers, verifies each card by shell commands, rechecks regressions, guards protected files, retries once then blocks, and pauses for human Accept/Reject on judged/supervised cards. Board-origin **Goals** use the same record, runner, proof model, lifecycle, protected files and shared Definition of Done; their planner produces the plan and cards. One active Run per project, pause/resume/retry blocked/stop/dismiss, honest board sync errors, Run history keyed by run id (preserving records and backing up invalid legacy data) keep both origins compatible.
 - **Kanvas board** — view the project's `kanvas.json`, create a board when missing, see ready cards and **Run card** with one click; Goal cards and notes are written back in Kanvas's canonical format.
 - **Watchdog** — passively resumes watched threads that stop silently, stops tracking at the cap and notifies the parent.
-- **Shared Definition of Done and configurable prompts** — one project baseline (editable in settings, with a built-in default) applies to goal planning, goal workers, Kanvas run-card workers and `/orchestrate`; task-specific acceptance criteria add to it. Goal/Kanban prompts (validated placeholders), workflow and review-lens prompts, and the watchdog `resumePrompt` are grouped under **Settings → Plugins → Orchestrate → Orchestrate settings**, each resettable to its default with confirmation plus a confirmed **Reset all**. Role instructions stay per role.
+- **Shared Definition of Done and configurable prompts** — one project baseline (editable in settings, with a built-in default) applies to Goal planning, Run/Goal workers, Kanvas run-card workers and `/orchestrate`; task-specific acceptance criteria add to it. Goal/Kanban prompts (validated placeholders), workflow and review-lens prompts, and the watchdog `resumePrompt` are grouped under **Settings → Plugins → Orchestrate → Orchestrate settings**, each resettable to its default with confirmation plus a confirmed **Reset all**. Role instructions stay per role.
 - **CLI and agent tools** — the full flow is scriptable and available to other agents through `bb orchestrate ...` and the `orchestrate_*` tools.
-- **Optional decision model** — connect the same System One decision endpoint Project Router uses to add advisory checks: the composer asks before sending a `/orchestrate` prompt that looks like a direct change, Goal dialogs show fit/plan hints, and `bb orchestrate decide` / `orchestrate_decide` expose preflight and plan-review signals. Composer checks use a configurable debounce (system minimum 150 ms); proactive suggestions add a configurable throttle (system minimum 3000 ms) and at most one request in flight. Without an API key Orchestrate behaves exactly as before; errors show Retry/Open settings and never block work.
+- **Optional decision model** — connect the same System One decision endpoint Project Router uses to add advisory checks: the composer asks before sending a `/orchestrate` prompt that looks like a direct change, and in one System One call can also infer lane (`lite`/`full`) and autonomy (`supervised`/`auto`) for the Run, shown in the gate card with visible overrides and passed to the skill as hash/TTL-scoped preflight advice; Goal dialogs show fit/plan hints, and `bb orchestrate decide` / `orchestrate_decide` expose preflight, `run-config` (lane+autonomy) and plan-review signals. Composer checks use a configurable debounce (system minimum 150 ms); proactive suggestions add a configurable throttle (system minimum 3000 ms) and at most one request in flight. Without an API key Orchestrate behaves exactly as before; errors show Retry/Open settings and never block work.
 
 ## Integrations
 
@@ -52,51 +52,50 @@ The same flow is available from the CLI:
 ```sh
 bb orchestrate goal "Add CSV export to reports" --doneWhen "npm test"
 bb orchestrate goal-status
-bb orchestrate goal-approve
+bb orchestrate goal-approve --planVersion <planVersion> --generation <planGeneration>
 ```
 
 ## How a workflow runs
 
 Work enters the plugin two ways, sharing the same roles, stage bindings and Kanvas board:
 
-- **Thread-owned delivery (`/orchestrate`)** — the thread running the bundled skill owns the task. Preflight picks a topology: **direct** (implement and check in the thread), **lite** (one read-only shape + plan workflow, deterministic plan lint, one worker, batched review) or **full** (shape → plan with an independent critic → one human question round → optional interface proposals and pick → plan-review gate → one worker per task → fresh review → verify and close). When a decision model is configured, preflight calls it once as a separate advisory step; hard triggers and explicit human choices still win. The chosen lane is published to the thread header badge, which shows the expected steps and lets the human switch lanes mid-run (the orchestrator receives a message). The shared Definition of Done is passed to planning, every worker brief and acceptance review, and task-specific criteria add to it. Read-only planning, interface, plan-review and review agents run as BB Workflows at the resolved stage tuple; workers are spawned BB threads at the `worker` stage. The orchestrator thread owns the human decisions and final evidence verification, and does not edit project files.
-- **Goal mode (verified runner)** — one objective is decomposed by a `plan`-stage planner into Kanvas cards and checks. The goal snapshots the shared Definition of Done at creation and appends it to the planner and worker prompts; the planner adds task-specific acceptance checks. You comment on or approve the plan in the plan dialog; approval materializes the cards, snapshots protected files and starts the verified runner. Ready cards run one at a time in worker threads. After each worker, the runner checks protected files, the card's `doneWhen` and every already-green card's `doneWhen`, retries the same worker once on failure, blocks after a second failure while independent cards continue, and runs final checks when all cards are green. Pause, resume, retry blocked, stop and dismiss are available from the Goal bar and CLI.
+- **Thread-origin delivery (`/orchestrate`)** — the thread running the bundled skill chooses a topology (preflight advice or one `run-config` decision-model call, with hard triggers and explicit human choices winning): **direct** (implement and check in the thread, no Run), **lite** (one read-only shape + plan workflow, deterministic plan lint) or **full** (shape → plan with an independent critic → one human question round → optional interface proposals and pick → plan-review gate). For lite/full the thread creates a planning Run, submits its plan with the current `planGeneration`/lane via `orchestrate_run_plan` (server lint rejects stale generations, lane mismatch and `auto` plans without commands), then waits for human approval in the Run bar. The plugin runner then owns workers, verification commands, board sync, retries, acceptance pauses and final checks; the orchestrator no longer spawns workers or edits `kanvas.json`. Lane changes while planning replan and bump `planGeneration`; once running the lane is locked. Read-only planning, interface, plan-review and review agents still run as BB Workflows; worker prompts carry the shared Definition of Done. Thread-origin Runs use `reviewPolicy: "lenses"` (worker records review evidence with `orchestrate_run_review`; missing/invalid evidence blocks after one retry; guarded protected files are restored before every spawn and after every settle) while board-origin Goals stay `commands-only`; approval checks the current `planVersion` + `planGeneration`, replacing a terminal Run marks old non-done cards `Superseded`, and terminal Runs are read-only. The Run bar shows lane, autonomy, planVersion, awaiting-review Accept/Reject (judged acceptance needs a citation comment) and `boardError`; provenance records whether config came from model advice, human override or defaults.
+- **Board-origin Goal mode (same verified runner)** — one objective is decomposed by a `plan`-stage planner into Kanvas cards and checks (defaults: `lane: full`, `autonomy: auto`, `origin: board`; thread Runs and board Goals share one active-Run limit and record shape). The goal snapshots the shared Definition of Done at creation and appends it to the planner and worker prompts; the planner adds task-specific acceptance checks. `orchestrate_goal_packet` is a compact input adapter: it is converted through `normalizeRunPlan` into the same canonical `RunPlan` at submission and stored only as `plan` (`packet` stays nullable for legacy migration and is always written `null`). Submission (lint, `auto`→`supervised` downgrade, protected-path validation, `proposed` draft cards, markdown) and approval (strict CAS on the current `planVersion` + `planGeneration` for both origins, draft promotion or single materialization, snapshot, final checks from `plan`) run one shared pipeline; board Goals and thread Runs also share the worker brief (task contract, criteria, protected paths, previous-attempt feedback) and review enforcement is driven only by `reviewPolicy` (`lenses` enforced regardless of origin; board Goals default to `commands-only`). You comment on or approve the plan in the plan dialog (request changes respawns the board planner or notifies the origin thread for a Run); saving the plan shows `proposed` draft cards on Kanvas, and approval promotes those cards, snapshots protected files and starts the verified runner. Ready cards run one at a time in worker threads. After each worker, the runner checks protected files, the card's `doneWhen` and every already-green card's `doneWhen`, retries the same worker once on failure, blocks after a second failure while independent cards continue, and runs final checks when all cards are green. Pause, resume, retry blocked, stop and dismiss are available from the Goal bar and CLI.
 
 ```mermaid
 flowchart TB
-  subgraph delivery ["Thread-owned delivery (/orchestrate)"]
+  subgraph delivery ["Thread-origin Run (/orchestrate)"]
     Task([Task request]) --> Topology{"Preflight topology"}
     Topology -->|direct| Direct(["Implement and check in this thread"])
-    Topology -->|lite| LitePlan["Read-only shape + plan workflow"] --> Lint["Deterministic plan lint"] --> Worker
+    Topology -->|lite| LitePlan["Read-only shape + plan workflow"] --> Submit
     Topology -->|full| Shape["Shape workflow"] --> Plan["Plan + independent critic workflow"] --> Ask["One human question round"]
     Ask --> Iface{"New interface direction?"}
     Iface -->|no| Gate
     Iface -->|yes| Pick["Interface options / human pick"] --> Gate
-    Gate["Plan review gate<br/>lint always; fresh reviewer when risky"] -->|approved| Worker["Worker thread per task"]
+    Gate["Plan review gate<br/>lint always; fresh reviewer when risky"] -->|approved| Submit["orchestrate_run_plan<br/>normalize + lint -> RunPlan<br/>proposed drafts"]
     Gate -->|blocked| Fix["Fix or re-plan once"] --> Gate
-    Worker --> Review["Fresh review workflows in worker<br/>correctness / standards / UI"]
-    Review -->|findings| Worker
-    Review -->|clean| Close(["Orchestrator verifies evidence<br/>and closes"])
   end
 
-  subgraph goal ["Goal mode (verified runner)"]
+  subgraph goal ["Board Goal mode"]
     Objective([Goal objective]) --> Planner["Plan-stage planner"]
-    Planner --> GoalPlan["Goal plan dialog<br/>Mermaid rendered by pele.run<br/>comments / request changes / approve"]
-    GoalPlan -->|request changes| Planner
-    GoalPlan -->|approve and run| Cards["Materialize Kanvas cards<br/>snapshot protected files"]
-    Cards --> Scheduler{"Runner picks next card"}
-    Scheduler -->|ready card| CardWorker["Worker thread for one card"]
-    Scheduler -->|no ready card, blocked card remains| GoalBlocked([Goal blocked])
-    Scheduler -->|no ready card, all cards green| Final{"Final checks<br/>goal doneWhen + verifyDone pass?"}
-    CardWorker --> Checks{"Protected files intact?<br/>doneWhen + regression checks pass?"}
-    Checks -->|fail once: retry same worker| CardWorker
-    Checks -->|fail twice: block card| Blocked["Block card<br/>independent cards continue"]
-    Blocked --> Scheduler
-    Checks -->|pass| Green["Card green"] --> Scheduler
-    Final -->|yes| Complete([Goal complete])
-    Final -->|no| GoalBlocked
-    GoalBlocked -->|retry blocked| Scheduler
+    Planner --> Packet["orchestrate_goal_packet<br/>adapter -> RunPlan"] --> SubmitGoal["Shared submit pipeline<br/>normalize + lint -> RunPlan<br/>proposed drafts"]
+    Packet -->|request changes| Planner
   end
+
+  Submit --> Approve
+  SubmitGoal --> Approve
+  Approve["Human approves current planVersion<br/>+ planGeneration (strict CAS)"] --> Runner["Unified runner<br/>protected snapshot; promote or materialize cards"]
+  Runner --> Worker["Worker per ready task<br/>plan contract brief + retry feedback"]
+  Worker --> Checks{"Protected files intact?<br/>task + regression commands pass?<br/>review evidence when reviewPolicy=lenses?"}
+  Checks -->|fail once: retry same worker| Worker
+  Checks -->|fail twice: block card| Blocked["Card blocked<br/>independent cards continue"]
+  Blocked --> Runner
+  Checks -->|pass: card green| Accept{"supervised or judged?"}
+  Accept -->|no| Runner
+  Accept -->|yes| Review["Awaiting review in bar<br/>Accept needs citation when judged"] --> Runner
+  Runner -->|all cards green| Final{"Final checks pass?"}
+  Final -->|yes| Complete(["Run/Goal complete"])
+  Final -->|no| Blocked
 ```
 
 The interactive **plan review form** (`orchestrate_plan_review`, `bb orchestrate plan-review`) renders Markdown with Mermaid through [pele.run](https://pele.run) and returns a human verdict of approved, changes requested with comments/annotations, or cancelled; the Goal plan dialog uses the same renderer for display only (no inline annotations). The delivery workflow's own plan gate is separate: deterministic `plan-lint.sh` always runs, and a fresh read-only plan-review workflow runs when the change is risky, large or interface-changing.
@@ -122,8 +121,8 @@ A role marked **inherit** uses the orchestrating thread's provider, model and re
 Goal mode is the fastest path from a one-line objective to verified work:
 
 - A `plan`-stage thread reads the project and calls `orchestrate_goal_packet` with cards (`key`, `title`, `desc`, `deps`, `doneWhen`), `protectedPaths`, optional `verifyDone` checks and notes. The shared Definition of Done is appended automatically; its snapshot lives on the goal so later settings edits do not change a running goal.
-- The plan opens in the review dialog (the same Markdown/Mermaid renderer as plan review), showing the shared Definition of Done baseline and the acceptance criteria/cards generated for this goal. Request changes spawns a fresh planner with your comment and the previous plan; approve starts the runner.
-- Approval materializes cards into `kanvas.json` under a `Goal: <objective>` group, with dependencies mapped and leaf cards marked `yolo: true`. Goal state lives in plugin storage under `goals`.
+- When the packet is saved, draft cards appear immediately in `kanvas.json` under a `Goal: <objective>` group in `proposed` state (never runnable, never `yolo`) so the human can inspect the plan on the board before execution; requesting changes marks old drafts `Superseded` (with a note) and spawns a fresh planner with your comment and the previous plan.
+- Approval promotes the same draft card IDs to `todo`, maps dependencies, marks leaf cards `yolo: true` (board origin) and starts the runner; it re-verifies each draft card still exists instead of materializing duplicates. Goal state lives in plugin storage keyed by Run id under `runs` (legacy `goals` records migrate on load with malformed data preserved in `runs_backup` (and `goals_backup` when both keys are corrupt)).
 - Ready cards run sequentially as `worker`-stage threads. After each worker finishes, the runner checks protected files, runs the card's `doneWhen` command and reruns the `doneWhen` of every already-green card (regression), all from the project root via BB's host terminal API.
 - A failed attempt retries the same worker once. A second failure marks the card blocked with the failure note and a question; independent cards continue. **Retry blocked** resets blocked cards and resumes.
 - Once every card is green, final checks (`doneWhen` plus `verifyDone`) run. **Pause** stops the current worker and returns the card to pending; **Resume** starts a fresh attempt; **Stop** cancels the goal; **Dismiss** clears a finished/failed/cancelled goal.
@@ -141,7 +140,7 @@ Once at least one annotation exists, a compact `Annotations (N)` count toggle ap
 
 The submitted payload keeps the unchanged top-level shape `{verdict, annotations, comment}`: **Approve plan** submits `{verdict: "approved"}` and **Request changes** submits `{verdict: "changes_requested", annotations, comment?}`. Each annotation keeps `quote` and `note` and may carry an additive, optional, bounded locator — `occurrence` (non-negative index among identical occurrences of the quote in the flattened plan text) plus `prefix`/`suffix` context of at most 60 characters — so the planner can tell repeated quotes apart. The locator is advisory and never changes acceptance; legacy `{quote, note}` annotations remain valid, and client-only ids and ranges are never serialized. The 3-character minimum applies to composer selections; the wire accepts any non-empty `quote` up to 1000 characters, and an empty general comment is treated as absent.
 
-The Goal plan dialog uses the same Markdown/Mermaid renderer but stays display-only: its Request changes field sends the plan back to a fresh planner, while approving materializes the cards and starts the runner. `bb orchestrate plan-review --plan <markdown>` exercises the same form from the CLI. The inline-comments marketplace plugin is neither required nor installed; the flow is in-house with no added dependency.
+The Goal plan dialog uses the same Markdown/Mermaid renderer but stays display-only: its Request changes field sends the plan back to a fresh planner, while approving promotes the already-visible `proposed` draft cards and starts the runner. `bb orchestrate plan-review --plan <markdown>` exercises the same form from the CLI. The inline-comments marketplace plugin is neither required nor installed; the flow is in-house with no added dependency.
 
 ## Kanvas board
 
@@ -158,7 +157,7 @@ The watchdog is passive and event-driven. When a watched thread settles with no 
 Open **Settings → Plugins → Orchestrate**. The configuration screen is grouped into tabs instead of one long form:
 
 - **General** — watchdog enable, max resume attempts and optional `kanvasBoardPath`.
-- **Decision model** — endpoint, model, API key, confidence threshold, composer gate, suggestion throttle and extra decision instructions, plus connection status and **Test decision model**.
+- **Decision model** — endpoint, model, API key, confidence threshold, composer gate, lane/autonomy inference toggle (visible with the gate; editable when the model is configured), suggestion throttle and extra decision instructions, plus connection status and **Test decision model**.
 - **Prompts** — subtabs for **Goal & Kanban**, **Workflow** and **Review**, with one editable textarea per prompt and a **Reset to default** button on each.
 
 Every reset button asks for confirmation first. **Reset all** (confirmed) restores every setting and prompt to the built-in defaults and removes the stored Decision API key.
@@ -169,7 +168,7 @@ Every reset button asks for confirmation first. **Reset all** (confirmed) restor
 | `maxResumeAttempts` | Max times the watchdog nudges one thread (default `2`). |
 | `resumePrompt` | Message sent to a thread whose turn ended with no output. |
 | `kanvasBoardPath` | Optional folder holding `kanvas.json`; leave empty to use the selected project's source folder. |
-| `definitionOfDone` | Shared Definition of Done baseline appended to goal planner/worker prompts, Kanvas run-card prompts and read by `/orchestrate`. Leave empty to use the built-in default. |
+| `definitionOfDone` | Shared Definition of Done baseline appended to Goal planner and Run/Goal worker prompts, Kanvas run-card prompts and read by `/orchestrate`. Leave empty to use the built-in default. |
 | `decisionBaseUrl` | Optional System One endpoint base URL (default `https://api.typesafe.ai/v1`). |
 | `decisionModel` | Decision model id (default `jev-latest`). |
 | `decisionApiKey` | Secret bearer token; leave empty to disable all decision checks. |
@@ -181,9 +180,9 @@ Every reset button asks for confirmation first. **Reset all** (confirmed) restor
 
 Prompt placeholders are validated on save for the goal/Kanban templates; templates missing a required placeholder (or using an unknown one) are rejected:
 
-- `goalPlannerPrompt` — `{{objective}}`, `{{doneWhen}}`, `{{limits}}`, `{{projectRoot}}`, `{{goalId}}`, `{{feedback}}`
-- `goalWorkerPrompt` — `{{cardId}}`, `{{cardTitle}}`, `{{cardDesc}}`, `{{doneWhen}}`, `{{objective}}`, `{{projectRoot}}`, `{{protectedPaths}}`
-- `goalRetryPrompt` — `{{cardId}}`, `{{cardTitle}}`, `{{attempt}}`, `{{maxAttempts}}`, `{{failure}}`
+- `goalPlannerPrompt` — board Goal planner: `{{objective}}`, `{{doneWhen}}`, `{{limits}}`, `{{projectRoot}}`, `{{goalId}}`, `{{feedback}}`
+- `goalWorkerPrompt` — shared Run/Goal worker: `{{cardId}}`, `{{cardTitle}}`, `{{cardDesc}}`, `{{doneWhen}}`, `{{objective}}`, `{{projectRoot}}`, `{{protectedPaths}}`
+- `goalRetryPrompt` — shared Run/Goal retry: `{{cardId}}`, `{{cardTitle}}`, `{{attempt}}`, `{{maxAttempts}}`, `{{failure}}`
 - `kanvasCardPrompt` — `{{cardId}}`, `{{cardTitle}}`, `{{boardPath}}`, `{{kanvas}}`, `{{script}}`, `{{fallbackScript}}`
 
 Workflow prompt settings are passed to the workflow scripts through `bb orchestrate prompts --json` on every invocation (the scripts fall back to their built-in defaults if the CLI is unavailable):
@@ -213,12 +212,12 @@ CLI (`bb orchestrate <command>`):
 roles, stages, stage-set, role-set, role-remove, spawn, watch, watch-clear,
 dod, prompts, topology, plan-review, goal, goal-status, goal-approve, goal-request-changes,
 goal-pause, goal-resume, goal-stop, goal-retry-blocked, goal-clear,
-decide, decide-check
+run, preflight-advice, decide, decide-check
 ```
 
 Goal commands accept `--project <id>` (overrides the invoking project) and most support `--json`; `goal` also accepts `--doneWhen <final verification command>` and `--limits <constraints / non-goals>`; `decide` accepts `--context <text>` and `--json`. `dod` prints the shared Definition of Done; `topology [direct|lite|full]` reads or sets the current thread's header badge.
 
-Agent tools: `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`, `orchestrate_dod`, `orchestrate_topology`, `orchestrate_plan_review`, `orchestrate_decide`, `orchestrate_goal`, `orchestrate_goal_packet`.
+Agent tools: `orchestrate_roles`, `orchestrate_stage`, `orchestrate_spawn`, `orchestrate_watch`, `orchestrate_dod`, `orchestrate_topology`, `orchestrate_plan_review`, `orchestrate_decide`, `orchestrate_preflight_advice`, `orchestrate_run`, `orchestrate_run_plan`, `orchestrate_run_review`, `orchestrate_goal`, `orchestrate_goal_packet`.
 
 ## Development
 

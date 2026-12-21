@@ -68,3 +68,176 @@ export function kanvasReadyTasks(board: Record<string, unknown>): KanvasTask[] {
     (task) => task.state === "todo" && kanvasUnmetDeps(board, task).length === 0,
   );
 }
+
+// ---- board writer helpers (pure serialization/materialization) -----------
+
+export type MaterializeCard = {
+  key: string;
+  title: string;
+  desc: string;
+  deps: string[];
+};
+
+export type MaterializedCards = { prefix: string; ids: Record<string, string> };
+
+export function suggestGroupPrefix(groupName: string, taken: string[]): string {
+  const used = new Set(taken.map((id) => id.toUpperCase()));
+  const meaningful = groupName.replace(/^(Goal|Run):\s*/i, "");
+  const words = meaningful.toUpperCase().match(/[A-Z0-9]+/g) ?? [];
+  const candidates: string[] = [];
+  if (words.length > 1) candidates.push(words.slice(0, 3).map((word) => word[0]).join(""));
+  const first = words[0];
+  if (first !== undefined) candidates.push(first.slice(0, 2), first.slice(0, 3));
+  candidates.push("GO");
+  for (const candidate of candidates) {
+    if (!/^[A-Z][A-Z0-9]{0,5}$/.test(candidate)) continue;
+    if (!used.has(candidate)) return candidate;
+  }
+  for (let n = 2; n < 100; n++) {
+    const candidate = `G${n}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  throw new Error("could not derive a free Kanvas group prefix");
+}
+
+/** Materialize approved cards into a board as todo cards; mutates `board`. */
+export function materializeCards(
+  board: Record<string, unknown>,
+  args: {
+    groupName: string;
+    cards: MaterializeCard[];
+    now?: string;
+    yoloLeaves?: boolean;
+    state?: "todo" | "proposed";
+  },
+): MaterializedCards {
+  if (!Array.isArray(board.groups)) board.groups = [];
+  if (!Array.isArray(board.tasks)) board.tasks = [];
+  const groups = board.groups as Array<{ id: string; name?: string }>;
+  const tasks = board.tasks as Array<Record<string, unknown>>;
+  const groupName = args.groupName;
+  let group = groups.find((item) => String(item.name ?? item.id).toLowerCase() === groupName.toLowerCase());
+  if (group === undefined) {
+    const prefix = suggestGroupPrefix(groupName, groups.map((item) => item.id));
+    group = { id: prefix, name: groupName };
+    groups.push(group);
+  }
+  const prefix = String(group.id);
+  const highestExisting = tasks.reduce((highest, task) => {
+    const match = /^[A-Za-z][A-Za-z0-9]*-(\d+)$/.exec(String(task.id ?? ""));
+    if (match === null) return highest;
+    const head = String(task.id).slice(0, String(task.id).lastIndexOf("-"));
+    return head.toUpperCase() === prefix.toUpperCase() ? Math.max(highest, Number(match[1])) : highest;
+  }, 0);
+  const ids: Record<string, string> = {};
+  args.cards.forEach((card, index) => {
+    ids[card.key] = `${prefix}-${String(highestExisting + index + 1).padStart(2, "0")}`;
+  });
+  const depended = new Set(args.cards.flatMap((card) => card.deps));
+  const now = args.now ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const state = args.state ?? "todo";
+  for (const card of args.cards) {
+    const id = ids[card.key] as string;
+    const leaf = !depended.has(card.key);
+    const task: Record<string, unknown> = {
+      id,
+      title: card.title,
+      state,
+      group: prefix,
+      deps: card.deps.map((dep) => ids[dep] as string),
+      ...(args.yoloLeaves === true && leaf && state === "todo" ? { yolo: true } : {}),
+      at: now,
+      by: "human",
+      desc: card.desc,
+      notes: [],
+    };
+    tasks.push(task);
+  }
+  return { prefix, ids };
+}
+
+/** Run card status → Kanvas state projection (Kanvas has no blocked state). */
+export function kanvasStateForCard(status: string, leaf: boolean): "todo" | "doing" | "review" | "done" {
+  switch (status) {
+    case "running":
+    case "awaiting_review":
+      return status === "awaiting_review" ? "review" : "doing";
+    case "green":
+      return leaf ? "review" : "done";
+    default:
+      return "todo";
+  }
+}
+
+export function addBoardTaskNote(
+  task: Record<string, unknown>,
+  text: string,
+  by: "agent" | "human" = "agent",
+): void {
+  const notes = Array.isArray(task.notes) ? (task.notes as Array<Record<string, unknown>>) : [];
+  notes.push({ at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"), by, text });
+  task.notes = notes;
+}
+
+// Same canonical order and spacing as assets/kanvas.html `serialize` / kanvas.py `dumps`.
+const STRING_ARRAY = /\[\n\s*("(?:[^"\\\n]|\\.)*"(?:,\n\s*"(?:[^"\\\n]|\\.)*")*)\n\s*\]/g;
+
+function putKey(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+function orderedObject(
+  source: Record<string, unknown>,
+  keys: string[],
+  keep: string[],
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    const value = source[key];
+    const empty =
+      value === null ||
+      value === undefined ||
+      value === "" ||
+      (Array.isArray(value) && value.length === 0);
+    if (keep.includes(key) || !empty) putKey(out, key, value === null || value === undefined ? "" : value);
+  }
+  for (const key of Object.keys(source)) {
+    if (!keys.includes(key)) putKey(out, key, source[key]);
+  }
+  return out;
+}
+
+function canonicalBoard(board: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    kanvas: 1,
+    title: typeof board.title === "string" ? board.title : "",
+  };
+  const groups = Array.isArray(board.groups) ? (board.groups as Array<Record<string, unknown>>) : [];
+  out.groups = groups.map((group) => orderedObject(group, ["id", "name"], ["id", "name"]));
+  const tasks = Array.isArray(board.tasks) ? (board.tasks as Array<Record<string, unknown>>) : [];
+  out.tasks = tasks.map((task) => {
+    const ordered = orderedObject(
+      task,
+      ["id", "title", "state", "group", "deps", "yolo", "at", "by", "desc", "notes", "started", "yolo_before"],
+      ["id", "title", "state"],
+    );
+    if (Array.isArray(ordered.notes)) {
+      ordered.notes = (ordered.notes as Array<Record<string, unknown>>).map((note) =>
+        orderedObject(note, ["at", "by", "edited", "text"], ["at", "by", "text"]),
+      );
+    }
+    return ordered;
+  });
+  for (const key of Object.keys(board)) {
+    if (!Object.prototype.hasOwnProperty.call(out, key)) putKey(out, key, board[key]);
+  }
+  return out;
+}
+
+export function serializeBoard(board: Record<string, unknown>): string {
+  return (
+    JSON.stringify(canonicalBoard(board), null, 2).replace(STRING_ARRAY, (_, items: string) =>
+      `[${items.replace(/,\n\s*/g, ", ")}]`,
+    ) + "\n"
+  );
+}

@@ -32,6 +32,19 @@ import {
   type OrchestrateConfig,
 } from "./lib/config.ts";
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
+import {
+  affectedLenses,
+  buildReviewDigest,
+  escalateReasoning,
+  parseWorktreeSnapshot,
+  planReviewRound,
+  resolveReasoningPlan,
+  worktreeSnapshotCommand,
+  type DigestCommandEvidence,
+  type EscalationRecord,
+  type ReviewLens,
+  type WorktreeSnapshot,
+} from "./lib/review.ts";
 import { decisionErrorCopy, type DecisionError, type DecisionErrorKind } from "./lib/decision-copy.ts";
 import {
   ANCHOR_CONTEXT_MAX,
@@ -40,17 +53,63 @@ import {
   ANNOTATION_SERVER_LIMIT,
 } from "./lib/plan-anchor.ts";
 import {
+  AUTONOMY_OPTIONS,
+  CHOICE_OPTIONS,
   DECISION_KINDS,
   DECISION_OPTIONS,
+  choiceAnswerSchema,
+  choiceOutcomeSchema,
   decisionErrorSchema,
   decisionFromAnswer,
   decisionInstructions,
   decisionKindSchema,
   decisionResultSchema,
+  optionalOutcomeFromChoiceAnswer,
+  outcomeFromChoiceAnswer,
+  questionInstructions,
+  runConfigResultSchema,
   systemOneResponseSchema,
+  type ChoiceAnswer,
+  type ChoiceOutcome,
   type DecisionKind,
   type DecisionOutcome,
 } from "./lib/decision.ts";
+import { stripOrchestrateInvocation } from "./lib/decision-copy.ts";
+import { materializeCards } from "./lib/kanvas.ts";
+import {
+  ProtectedFileError,
+  guardProtectedFiles as guardProtectedFilesHelper,
+  runVerification,
+  snapshotProtectedFiles as snapshotProtectedFilesHelper,
+  tailText,
+  type ProtectedFileIo,
+  type VerificationOutcome,
+} from "./lib/verify.ts";
+import {
+  buildRunPlanMarkdown,
+  canReplan,
+  cardCommands,
+  criteriaForTask,
+  finalChecksFrom,
+  regressionCommands,
+  goalPacketToPlan,
+  judgedCriteria,
+  laneLockedReason,
+  lintRunPlan,
+  normalizeRunPlan,
+  planApprovedMessage,
+  planVersionOf,
+  planningReset,
+  requestHashOf,
+  stalePlanMessage,
+  taskCommands,
+  taskProof,
+  type RunAutonomy,
+  type RunLane,
+  type RunPlan,
+  type RunProvenance,
+  type RunTask,
+} from "./lib/run.ts";
 import {
   DEFAULT_DEFINITION_OF_DONE,
   DEFAULT_GOAL_PLANNER_PROMPT,
@@ -68,16 +127,14 @@ import {
 } from "./lib/prompts.ts";
 import {
   TRAILING_ISO,
-  buildPlanMarkdown,
-  finalChecksFor,
   goalCardIsLeaf,
   goalReadyCard,
   goalSummary,
   goalView,
-  materializeGoalCards,
-  normalizeGoalPacket,
+  mergeReviewBacklog,
+  runLabel,
   serializeBoard,
-  tailText,
+  type CardVerification,
   type GoalCardSpec,
   type GoalCardState,
   type GoalLocation,
@@ -85,6 +142,7 @@ import {
   type GoalProtectedFile,
   type GoalRecord,
   type GoalStatus,
+  type ReviewPolicy,
 } from "./lib/goal.ts";
 
 const ROLE_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
@@ -106,15 +164,26 @@ export const DEFAULT_STAGES = [
   "interface",
   "worker",
   "review",
+  "review-delta",
   "verify",
+  "acceptance",
 ] as const;
 
 const stageBindingSchema = z.object({
   stage: z.string().trim().min(1).max(48),
   role: z.string().trim().max(48),
+  reasoningLevel: z.string().trim().max(32).optional(),
 });
 export type StageBinding = z.infer<typeof stageBindingSchema>;
-const stageMapSchema = z.record(z.string(), z.string());
+const stageMapValueSchema = z.union([
+  z.string(),
+  z.object({
+    role: z.string().trim().max(48),
+    reasoningLevel: z.string().trim().max(32).optional(),
+  }),
+]);
+const stageMapSchema = z.record(z.string(), stageMapValueSchema);
+type StageMapValue = { role: string; reasoningLevel?: string };
 
 export type WatchedThread = {
   threadId: string;
@@ -171,24 +240,242 @@ const goalPacketSchema = z.object({
   protectedPaths: z.array(z.string().max(300)).max(60).default([]),
   verifyDone: z.array(z.string().trim().min(1).max(2000)).max(20).default([]),
 });
+const runLaneSchema = z.enum(["lite", "full"]);
+const runAutonomySchema = z.enum(["supervised", "auto"]);
+const runOriginSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("board") }),
+  z.object({ kind: z.literal("thread"), threadId: z.string() }),
+]);
+const runTaskIdSchema = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/, "Use letters, digits, dashes or underscores (max 24 chars)");
+const runCriterionInputSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  criterion: z.string().trim().min(1).max(4000),
+  verify: z.string().trim().min(1).max(2000),
+  command: z.string().trim().max(2000).optional().nullable(),
+});
+const runCriterionSchema = z.object({
+  id: z.string().min(1).max(64),
+  criterion: z.string().min(1).max(4000),
+  verify: z.string().min(1).max(2000),
+  command: z.string().max(2000).optional(),
+});
+const runCardReviewLensSchema = z.object({
+  lens: z.enum(["correctness", "standards", "ui"]),
+  findings: z.number().int().min(0).max(1000),
+  blocking: z.number().int().min(0).max(1000).optional(),
+  unverified: z.array(z.string().trim().min(1).max(2000)).max(20).default([]),
+});
+const reviewBacklogItemSchema = z.object({
+  lens: z.enum(["correctness", "standards", "ui"]),
+  severity: z.enum(["medium", "low"]),
+  file: z.string().trim().max(1000).optional(),
+  summary: z.string().trim().min(1).max(1200),
+  evidence: z.string().trim().max(2000).optional(),
+});
+const runCardReviewSchema = z.object({
+  policy: z.literal("lenses"),
+  at: z.number(),
+  verdict: z.enum(["passed", "fixed", "failed"]),
+  summary: z.string().min(1).max(4000),
+  citations: z.array(z.string().min(1).max(4000)).min(1).max(60),
+  lenses: z.array(runCardReviewLensSchema).min(1).max(10),
+  treeHash: z.string().max(128).nullable().optional(),
+  round: z.number().int().min(1).max(10).optional(),
+  acceptanceFailed: z.boolean().optional(),
+  backlog: z.array(reviewBacklogItemSchema).max(30).optional(),
+  via: z.enum(["handoff", "direct"]).optional(),
+});
+const runReviewInputSchema = z.object({
+  runId: z.string().trim().min(1).max(128),
+  taskKey: z.string().trim().min(1).max(64),
+  verdict: z.enum(["passed", "fixed", "failed"]),
+  summary: z.string().trim().min(1).max(4000),
+  citations: z.array(z.string().trim().min(1).max(4000)).min(1).max(60),
+  lenses: z.array(runCardReviewLensSchema).min(1).max(10),
+  treeHash: z.string().trim().max(128).optional(),
+  round: z.number().int().min(1).max(10).optional(),
+  confirm: z.boolean().optional(),
+  acceptanceFailed: z.boolean().optional(),
+  backlog: z.array(reviewBacklogItemSchema).max(30).optional(),
+});
+const pendingReviewSchema = z.object({
+  treeHash: z.string().max(128),
+  round: z.number().int().min(1).max(10),
+  lenses: z.array(z.enum(["correctness", "standards", "ui"])).min(1).max(3),
+  confirm: z.boolean().default(false),
+  at: z.number(),
+  awaitingSettles: z.number().int().min(0).max(20).default(0),
+  restarts: z.number().int().min(0).max(10).default(0),
+});
+const cardVerificationSchema = z.object({
+  treeHash: z.string().max(128),
+  commands: z.array(z.string()).default([]),
+  at: z.number(),
+  evidence: z.string().nullable().default(null),
+  results: z
+    .array(
+      z.object({
+        command: z.string(),
+        exitCode: z.number(),
+        outputTail: z.string(),
+      }),
+    )
+    .default([]),
+});
+const reasoningEscalationSchema = z.object({
+  stage: z.string(),
+  lens: z.string().optional(),
+  from: z.string(),
+  to: z.string(),
+  trigger: z.string(),
+  round: z.number().optional(),
+  evidenceRef: z.string().optional(),
+  at: z.number().optional(),
+});
+const reviewPolicySchema = z.enum(["lenses", "commands-only"]);
+const runTaskInputSchema = z.object({
+  id: runTaskIdSchema,
+  title: z.string().trim().min(1).max(160),
+  description: z.string().trim().min(1).max(8000),
+  files: z.array(z.string().max(300)).max(100).default([]),
+  constraints: z.string().max(4000).default(""),
+  criteriaIds: z.array(z.string().max(64)).min(1).max(40),
+  ui: z.boolean().default(false),
+  deps: z.array(z.string().max(32)).max(40).default([]),
+  protectedPaths: z.array(z.string().max(300)).max(60).default([]),
+});
+const runPlanSchema = z.object({
+  planGeneration: z.number().int().min(1).default(1),
+  tasks: z.array(runTaskInputSchema).max(40),
+  criteria: z.array(runCriterionSchema).max(80),
+  protectedPaths: z.array(z.string().max(300)).max(60).default([]),
+  interface: z.unknown().nullable().default(null),
+  assumptions: z.array(z.string().max(4000)).max(60).default([]),
+  risks: z.array(z.string().max(4000)).max(60).default([]),
+  answers: z.array(z.unknown()).max(100).default([]),
+  notes: z.string().max(8000).default(""),
+  verifyDone: z.array(z.string().max(2000)).max(20).default([]),
+  finalChecks: z.array(z.string().max(2000)).max(40).default([]),
+});
+const runApprovalSchema = z.object({
+  planVersion: z.string(),
+  planGeneration: z.number().int().min(1).optional(),
+  verdict: z.literal("approved"),
+  at: z.number(),
+  source: z.string(),
+  feedback: z.string().optional(),
+});
+const adviceOutcomeSchema = z.object({
+  question: z.string().optional(),
+  choice: z.string(),
+  confidence: z.number(),
+  confident: z.boolean(),
+  threshold: z.number(),
+  probabilities: z.array(z.object({ label: z.string(), probability: z.number() })).default([]),
+  model: z.string(),
+  latencyMs: z.number(),
+});
+const runConfigChoicesSchema = z.object({
+  invocation: adviceOutcomeSchema.nullable().optional(),
+  lane: adviceOutcomeSchema.nullable().optional(),
+  autonomy: adviceOutcomeSchema.nullable().optional(),
+});
+const runConfigAdviceSchema = z.object({
+  source: z.enum(["model-advised", "human-chosen", "default"]).default("model-advised"),
+  invocationOverridden: z.boolean().optional(),
+  overriddenBy: z.string().nullable().optional(),
+  lane: adviceOutcomeSchema.nullable().optional(),
+  autonomy: adviceOutcomeSchema.nullable().optional(),
+  choices: runConfigChoicesSchema.optional(),
+  model: z.string().optional(),
+  latencyMs: z.number().optional(),
+  at: z.number().optional(),
+});
+const runProvenanceSchema = z.object({ config: runConfigAdviceSchema.default({ source: "default" }) });
+const preflightAdviceSchema = z.object({
+  threadId: z.string(),
+  projectId: z.string().nullable().optional(),
+  requestHash: z.string(),
+  lane: z.enum(["lite", "full", "direct"]).nullable(),
+  autonomy: runAutonomySchema,
+  source: z.enum(["model-advised", "human-chosen"]),
+  invocationOverridden: z.boolean().optional(),
+  overriddenBy: z.string().nullable().optional(),
+  choices: runConfigChoicesSchema.default({}),
+  model: z.string().optional(),
+  latencyMs: z.number().optional(),
+  at: z.number(),
+});
+const runPlanPayloadSchema = z.object({
+  planGeneration: z.number().int().min(1),
+  lane: runLaneSchema,
+  tasks: z.array(runTaskInputSchema).min(1).max(40),
+  criteria: z.array(runCriterionInputSchema).min(1).max(80),
+  protectedPaths: z.array(z.string().max(300)).max(60).default([]),
+  interface: z.unknown().nullable().optional(),
+  assumptions: z.array(z.string().max(4000)).max(60).default([]),
+  risks: z.array(z.string().max(4000)).max(60).default([]),
+  answers: z.array(z.unknown()).max(100).default([]),
+  notes: z.string().max(8000).default(""),
+  verifyDone: z.array(z.string().max(2000)).max(20).default([]),
+  finalChecks: z.array(z.string().max(2000)).max(40).default([]),
+});
+const runCreateInputSchema = z.object({
+  projectId: z.string().trim().min(1).max(128),
+  objective: z.string().trim().min(3).max(600),
+  doneWhen: z.string().trim().max(1000).optional(),
+  limits: z.string().trim().max(1000).optional(),
+  lane: runLaneSchema.default("full"),
+  autonomy: runAutonomySchema.default("supervised"),
+  provenance: runConfigAdviceSchema.optional(),
+  originThreadId: z.string().trim().min(1).max(128).optional(),
+});
+const preflightAdviceSetSchema = z.object({
+  threadId: z.string().trim().max(128).optional(),
+  projectId: z.string().trim().max(128).nullable().optional(),
+  text: z.string().max(1000000),
+  lane: z.enum(["lite", "full", "direct"]).nullable().optional(),
+  autonomy: runAutonomySchema.default("supervised"),
+  source: z.enum(["model-advised", "human-chosen"]).default("model-advised"),
+  invocationOverridden: z.boolean().optional(),
+  overriddenBy: z.string().nullable().optional(),
+  choices: runConfigChoicesSchema.default({}),
+  model: z.string().max(200).optional(),
+  latencyMs: z.number().optional(),
+});
 const goalStatusSchema = z.enum([
   "planning",
   "awaiting_approval",
   "running",
   "paused",
+  "awaiting_review",
   "blocked",
   "complete",
   "failed",
   "cancelled",
 ]);
-const goalCardStateSchema = goalCardSpecSchema.extend({
+const goalCardStateSchema = z.object({
   key: z.string(),
+  title: z.string(),
+  desc: z.string().default(""),
+  deps: z.array(z.string()).default([]),
+  doneWhen: z.string().default(""),
   id: z.string(),
-  status: z.enum(["pending", "running", "green", "blocked"]),
-  attempts: z.number(),
-  threadId: z.string().nullable(),
-  lastError: z.string().nullable(),
-  evidence: z.string().nullable(),
+  status: z.enum(["pending", "running", "green", "blocked", "awaiting_review"]),
+  attempts: z.number().default(0),
+  threadId: z.string().nullable().default(null),
+  lastError: z.string().nullable().default(null),
+  evidence: z.string().nullable().default(null),
+  everStarted: z.boolean().default(false),
+  commands: z.array(z.string()).default([]),
+  criteriaIds: z.array(z.string()).default([]),
+  proof: z.enum(["observed", "judged"]).default("observed"),
+  review: runCardReviewSchema.nullable().default(null),
+  reviewRounds: z.number().int().min(0).default(0),
+  reviewHistory: z.array(runCardReviewSchema).default([]),
+  pendingReview: pendingReviewSchema.nullable().default(null),
+  verification: cardVerificationSchema.nullable().default(null),
+  reasoningEscalations: z.array(reasoningEscalationSchema).default([]),
 });
 const goalProtectedFileSchema = z.object({
   path: z.string(),
@@ -211,12 +498,24 @@ const goalRecordSchema = z.object({
   originThreadId: z.string().nullable(),
   plannerThreadId: z.string().nullable(),
   plannerFeedback: z.string().nullable(),
-  packet: goalPacketSchema.nullable(),
+  packet: goalPacketSchema.nullable().default(null),
   planMarkdown: z.string().nullable(),
+  previousPlanMarkdown: z.string().nullable().optional(),
   cards: z.array(goalCardStateSchema),
   protectedFiles: z.array(goalProtectedFileSchema),
   finalChecks: z.array(z.string()),
+  verificationCache: z.array(cardVerificationSchema).max(24).default([]),
   currentWorkerThreadId: z.string().nullable(),
+  origin: runOriginSchema.default({ kind: "board" }),
+  reviewPolicy: reviewPolicySchema.default("commands-only"),
+  lane: runLaneSchema.default("full"),
+  autonomy: runAutonomySchema.default("auto"),
+  planGeneration: z.number().int().min(1).default(1),
+  plan: runPlanSchema.nullable().default(null),
+  planVersion: z.string().nullable().default(null),
+  approval: runApprovalSchema.nullable().default(null),
+  provenance: runProvenanceSchema.default({ config: { source: "default" } }),
+  boardError: z.string().nullable().default(null),
 });
 const goalsSchema = z.record(z.string(), goalRecordSchema);
 const goalViewSchema = z.object({
@@ -235,20 +534,50 @@ const goalViewSchema = z.object({
     running: z.number(),
     green: z.number(),
     blocked: z.number(),
+    awaiting_review: z.number().optional(),
   }),
   cards: z.array(
     z.object({
       key: z.string(),
       id: z.string(),
       title: z.string(),
-      status: z.enum(["pending", "running", "green", "blocked"]),
+      status: z.enum(["pending", "running", "green", "blocked", "awaiting_review"]),
       attempts: z.number(),
       lastError: z.string().nullable(),
+      proof: z.enum(["observed", "judged"]).optional(),
+      everStarted: z.boolean().optional(),
+      review: runCardReviewSchema.nullable().optional(),
+      reviewRounds: z.number().optional(),
+      pendingReview: z
+        .object({
+          round: z.number(),
+          treeHash: z.string(),
+          lenses: z.array(z.string()),
+          at: z.number(),
+        })
+        .nullable()
+        .optional(),
+      reasoningEscalations: z.array(reasoningEscalationSchema).optional(),
+      threadId: z.string().nullable().optional(),
+      evidence: z.string().nullable().optional(),
     }),
   ),
   plannerThreadId: z.string().nullable(),
   createdAt: z.number(),
   updatedAt: z.number(),
+  origin: runOriginSchema.optional(),
+  reviewPolicy: reviewPolicySchema.optional(),
+  lane: runLaneSchema.optional(),
+  autonomy: runAutonomySchema.optional(),
+  planGeneration: z.number().optional(),
+  planVersion: z.string().nullable().optional(),
+  approval: runApprovalSchema.nullable().optional(),
+  provenance: runProvenanceSchema.optional(),
+  boardError: z.string().nullable().optional(),
+  plan: runPlanSchema.nullable().optional(),
+  currentWorkerThreadId: z.string().nullable().optional(),
+  canReplan: z.boolean(),
+  replanLockedReason: z.string().nullable(),
 });
 
 const topologyLaneSchema = z.enum(["direct", "lite", "full"]);
@@ -286,9 +615,17 @@ const configViewSchema = z.object({
   decisionModel: z.string().max(200),
   decisionThreshold: z.number().min(0).max(1),
   decisionDetectorEnabled: z.boolean(),
+  decisionInferRunConfigEnabled: z.boolean(),
   decisionDebounceMs: z.number().int().min(150).max(5000),
   decisionSuggestionThrottleMs: z.number().int().min(3000).max(120000),
   decisionInstructions: z.string().max(60000),
+  reviewMode: z.enum(["digest", "full"]),
+  reviewRoundCap: z.number().int().min(1).max(4),
+  adaptiveReasoning: z.boolean(),
+  freshWorkerContext: z.boolean(),
+  maxReasoningSteps: z.number().int().min(0).max(4),
+  workerTurnBudget: z.number().int().min(10).max(400),
+  workerTimeBudgetMinutes: z.number().int().min(5).max(240),
 });
 
 export const rpcContract = defineRpcContract({
@@ -377,6 +714,8 @@ export const rpcContract = defineRpcContract({
       model: z.string(),
       threshold: z.number(),
       detectorEnabled: z.boolean(),
+      inferRunConfigEnabled: z.boolean(),
+      inferRunConfigEffective: z.boolean(),
       debounceMs: z.number(),
       throttleMs: z.number(),
       health: z.object({
@@ -389,6 +728,10 @@ export const rpcContract = defineRpcContract({
   decision_invocation: {
     input: z.object({ text: z.string().trim().min(1).max(4000) }),
     output: decisionResultSchema,
+  },
+  decision_run_config: {
+    input: z.object({ text: z.string().trim().min(1).max(4000) }),
+    output: runConfigResultSchema,
   },
   decision_goal: {
     input: z.object({
@@ -416,7 +759,15 @@ export const rpcContract = defineRpcContract({
   },
   thread_topology_get: {
     input: z.object({ threadId: z.string().trim().min(1).max(128) }),
-    output: z.object({ lane: topologyLaneSchema.nullable(), updatedAt: z.number().nullable() }),
+    output: z.object({
+      lane: topologyLaneSchema.nullable(),
+      updatedAt: z.number().nullable(),
+      runId: z.string().nullable().optional(),
+      runStatus: z.string().nullable().optional(),
+      locked: z.boolean().optional(),
+      planGeneration: z.number().optional(),
+      autonomy: runAutonomySchema.optional(),
+    }),
   },
   thread_topology_set: {
     input: z.object({
@@ -471,7 +822,11 @@ export const rpcContract = defineRpcContract({
     output: z.object({ goal: goalViewSchema }),
   },
   goal_approve: {
-    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      planVersion: z.string().trim().max(200).optional(),
+      planGeneration: z.number().int().min(1).optional(),
+    }),
     output: z.object({ goal: goalViewSchema }),
   },
   goal_request_changes: {
@@ -500,6 +855,106 @@ export const rpcContract = defineRpcContract({
   goal_clear: {
     input: z.object({ projectId: z.string().trim().min(1).max(128) }),
     output: z.object({ cleared: z.boolean() }),
+  },
+  run_create: {
+    input: runCreateInputSchema,
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_get: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128).optional(),
+      threadId: z.string().trim().min(1).max(128).optional(),
+      projectId: z.string().trim().min(1).max(128).optional(),
+    }),
+    output: z.object({ run: goalViewSchema.nullable() }),
+  },
+  run_list: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ runs: z.array(goalViewSchema) }),
+  },
+  run_submit_plan: {
+    input: runPlanPayloadSchema.extend({
+      runId: z.string().trim().min(1).max(128),
+      threadId: z.string().trim().min(1).max(128),
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_approve: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      planVersion: z.string().trim().min(1).max(200),
+      planGeneration: z.number().int().min(1),
+      source: z.string().trim().max(64).optional(),
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_request_changes: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      comment: z.string().trim().min(1).max(2000),
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_pause: {
+    input: z.object({ runId: z.string().trim().min(1).max(128) }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_resume: {
+    input: z.object({ runId: z.string().trim().min(1).max(128) }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_cancel: {
+    input: z.object({ runId: z.string().trim().min(1).max(128) }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_retry_blocked: {
+    input: z.object({ runId: z.string().trim().min(1).max(128) }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_clear: {
+    input: z.object({ runId: z.string().trim().min(1).max(128) }),
+    output: z.object({ cleared: z.boolean() }),
+  },
+  run_lane_set: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      lane: topologyLaneSchema,
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_replan: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      lane: runLaneSchema.optional(),
+      reason: z.string().trim().max(2000).optional(),
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_accept: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      comment: z.string().trim().max(2000).optional(),
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_reject: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      comment: z.string().trim().max(2000).optional(),
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  preflight_advice_set: {
+    input: preflightAdviceSetSchema,
+    output: z.object({ advice: preflightAdviceSchema }),
+  },
+  preflight_advice_get: {
+    input: z.object({
+      threadId: z.string().trim().min(1).max(128),
+      projectId: z.string().trim().max(128).nullable().optional(),
+      text: z.string().max(1000000),
+    }),
+    output: z.object({ advice: preflightAdviceSchema.nullable() }),
   },
 });
 
@@ -567,6 +1022,10 @@ const STAGES_KEY = "stages";
 const WATCHED_KEY = "watched";
 const ORCHESTRATORS_KEY = "orchestrators";
 const GOALS_KEY = "goals";
+const RUNS_KEY = "runs";
+const RUNS_BACKUP_KEY = "runs_backup";
+const PREFLIGHT_KEY = "preflightAdvice";
+const PREFLIGHT_TTL_MS = 30 * 60 * 1000;
 const GOAL_MAX_FAILS = 2;
 const GOAL_COMMAND_TIMEOUT_MS = 120_000;
 const GOAL_PROTECTED_MAX_BYTES = 200_000;
@@ -782,7 +1241,15 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  type ThreadTopology = { lane: TopologyLane | null; updatedAt: number | null };
+  type ThreadTopology = {
+    lane: TopologyLane | null;
+    updatedAt: number | null;
+    runId?: string | null;
+    runStatus?: string | null;
+    locked?: boolean;
+    planGeneration?: number;
+    autonomy?: RunAutonomy;
+  };
   function parseThreadTopology(raw: unknown): ThreadTopology {
     const root =
       raw && typeof raw === "object" && "metadata" in raw
@@ -797,14 +1264,51 @@ export default async function plugin(bb: BbPluginApi) {
     return { lane: parsed.data.lane, updatedAt: parsed.data.updatedAt ?? null };
   }
   async function readThreadTopology(threadId: string): Promise<ThreadTopology> {
+    let stored: ThreadTopology = { lane: null, updatedAt: null };
     try {
-      return parseThreadTopology(await bb.sdk.threads.getPluginMetadata({ threadId }));
+      stored = parseThreadTopology(await bb.sdk.threads.getPluginMetadata({ threadId }));
     } catch (error) {
       bb.log.warn(`topology read failed: ${errorText(error)}`);
-      return { lane: null, updatedAt: null };
     }
+    const active = activeThreadRun(threadId);
+    if (active !== undefined) {
+      return {
+        lane: active.lane,
+        updatedAt: stored.updatedAt ?? active.updatedAt,
+        runId: active.id,
+        runStatus: active.status,
+        locked: laneLockedReason(active.status) !== null,
+        planGeneration: active.planGeneration,
+        autonomy: active.autonomy,
+      };
+    }
+    const latest = latestThreadRun(threadId);
+    const metadataIsNewer =
+      stored.lane !== null &&
+      stored.updatedAt !== null &&
+      (latest === undefined || stored.updatedAt >= latest.updatedAt);
+    if (latest !== undefined && !metadataIsNewer) {
+      return {
+        lane: latest.lane,
+        updatedAt: stored.updatedAt ?? latest.updatedAt,
+        runId: latest.id,
+        runStatus: latest.status,
+        locked: true,
+        planGeneration: latest.planGeneration,
+        autonomy: latest.autonomy,
+      };
+    }
+    return { ...stored, runId: null, runStatus: null, locked: false };
   }
   async function setThreadTopology(threadId: string, lane: TopologyLane, notify: boolean) {
+    const active = activeThreadRun(threadId);
+    let runMessage: string | null = null;
+    let runChanged = false;
+    if (active !== undefined && (lane === "direct" || active.lane !== lane)) {
+      const result = await applyRunLaneChange(active.id, lane, false);
+      runMessage = result.message;
+      runChanged = result.changed;
+    }
     const updatedAt = Date.now();
     await bb.sdk.threads.updatePluginMetadata({
       threadId,
@@ -814,15 +1318,18 @@ export default async function plugin(bb: BbPluginApi) {
     let notified = false;
     if (notify) {
       try {
-        await sendText(
-          threadId,
-          `The human changed this thread's Orchestrate topology to ${lane}: ${TOPOLOGY_LANE_LABELS[lane]}. Follow this lane from now (adjust or stop remaining steps as needed), update the header badge if you choose a different lane, and confirm the change.`,
-        );
+        const text =
+          active === undefined
+            ? `The human changed this thread's Orchestrate topology to ${lane}: ${TOPOLOGY_LANE_LABELS[lane]}. Follow this lane from now (adjust or stop remaining steps as needed), update the header badge if you choose a different lane, and confirm the change.`
+            : runMessage ??
+              `Run ${active.id}: lane is already ${lane} (planGeneration ${active.planGeneration}).`;
+        await sendText(threadId, text);
         notified = true;
       } catch (error) {
         bb.log.warn(`topology notify failed: ${errorText(error)}`);
       }
     }
+    void runChanged;
     return { lane, updatedAt, notified };
   }
 
@@ -833,6 +1340,7 @@ export default async function plugin(bb: BbPluginApi) {
     apiKey: string;
     threshold: number;
     detectorEnabled: boolean;
+    inferRunConfigEnabled: boolean;
     debounceMs: number;
     throttleMs: number;
     instructions: string;
@@ -866,6 +1374,7 @@ export default async function plugin(bb: BbPluginApi) {
         return Number.isFinite(number) ? Math.min(1, Math.max(0, number)) : 0.7;
       })(),
       detectorEnabled: values.decisionDetectorEnabled !== false,
+      inferRunConfigEnabled: values.decisionInferRunConfigEnabled !== false,
       debounceMs: clampNumber(values.decisionDebounceMs, 3000, 150, 5000),
       throttleMs: clampNumber(values.decisionSuggestionThrottleMs, 15000, 3000, 120000),
       instructions: String(values.decisionInstructions ?? "").trim(),
@@ -952,34 +1461,26 @@ export default async function plugin(bb: BbPluginApi) {
           plan: subject.slice(0, DECISION_MAX_STATE),
           additional_context: trimmedContext.slice(0, 2000),
         };
+      case "run-config":
+        return {
+          request: subject.slice(0, 4000),
+          observed_signals: trimmedContext.slice(0, 2000),
+        };
     }
   }
 
-  async function callDecision(
+  async function systemOneRequest(
     config: DecisionConfig,
-    kind: DecisionKind,
     state: Record<string, string>,
-    instructionOverride?: string,
-  ): Promise<DecisionOutcome> {
+    questions: Record<string, { type: "choice"; instructions: string; criteria: Record<string, string> }>,
+  ): Promise<{ answers: Record<string, unknown>; latencyMs: number }> {
     const started = performance.now();
     let response: Response;
     try {
       response = await fetch(`${config.baseUrl}/systemone`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${config.apiKey}` },
-        body: JSON.stringify({
-          model: config.model,
-          state,
-          questions: {
-            decision: {
-              type: "choice",
-              instructions: instructionOverride ?? decisionInstructions(kind, config.instructions),
-              criteria: Object.fromEntries(
-                DECISION_OPTIONS[kind].map((option) => [option.label, option.description]),
-              ),
-            },
-          },
-        }),
+        body: JSON.stringify({ model: config.model, state, questions }),
         signal: AbortSignal.timeout(8000),
       });
     } catch (cause) {
@@ -1013,7 +1514,154 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const parsed = systemOneResponseSchema.parse(payload);
     const latencyMs = Math.round(performance.now() - started);
-    return decisionFromAnswer(kind, parsed.answers.decision, config.threshold, config.model, latencyMs);
+    return { answers: parsed.answers, latencyMs };
+  }
+
+  async function callDecision(
+    config: DecisionConfig,
+    kind: DecisionKind,
+    state: Record<string, string>,
+    instructionOverride?: string,
+  ): Promise<DecisionOutcome> {
+    const { answers, latencyMs } = await systemOneRequest(config, state, {
+      decision: {
+        type: "choice",
+        instructions: instructionOverride ?? decisionInstructions(kind, config.instructions),
+        criteria: Object.fromEntries(
+          DECISION_OPTIONS[kind].map((option) => [option.label, option.description]),
+        ),
+      },
+    });
+    const answer = choiceAnswerSchema.safeParse(answers.decision);
+    if (!answer.success) {
+      throw new DecisionFailure(
+        "response",
+        "The decision endpoint's answer was not in System One format.",
+      );
+    }
+    try {
+      return decisionFromAnswer(kind, answer.data, config.threshold, config.model, latencyMs);
+    } catch (cause) {
+      throw new DecisionFailure("response", decisionFailureMessage(cause));
+    }
+  }
+
+  function decisionFailureMessage(cause: unknown): string {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+
+  async function callRunConfig(
+    config: DecisionConfig,
+    state: Record<string, string>,
+    includeInvocation: boolean,
+  ): Promise<z.infer<typeof runConfigResultSchema>> {
+    const criteria = (question: "invocation" | "lane" | "autonomy") =>
+      Object.fromEntries(
+        CHOICE_OPTIONS[question].map((option) => [option.label, option.description]),
+      );
+    const questions: Record<
+      string,
+      { type: "choice"; instructions: string; criteria: Record<string, string> }
+    > = {
+      lane: {
+        type: "choice",
+        instructions: questionInstructions("lane", config.instructions),
+        criteria: criteria("lane"),
+      },
+      autonomy: {
+        type: "choice",
+        instructions: questionInstructions("autonomy", config.instructions),
+        criteria: criteria("autonomy"),
+      },
+    };
+    if (includeInvocation) {
+      questions.invocation = {
+        type: "choice",
+        instructions: questionInstructions("invocation", config.instructions),
+        criteria: criteria("invocation"),
+      };
+    }
+    const { answers, latencyMs } = await systemOneRequest(config, state, questions);
+    if (Object.keys(answers).length === 0) {
+      throw new DecisionFailure(
+        "response",
+        "The decision endpoint's answer was not in System One format.",
+      );
+    }
+    const parseChoice = (name: "lane" | "autonomy"): ChoiceAnswer | undefined => {
+      const parsed = choiceAnswerSchema.safeParse(answers[name]);
+      return parsed.success ? parsed.data : undefined;
+    };
+    let invocation: DecisionOutcome | undefined;
+    if (includeInvocation) {
+      const parsed = choiceAnswerSchema.safeParse(answers.invocation);
+      if (parsed.success) {
+        try {
+          invocation = decisionFromAnswer(
+            "invocation",
+            parsed.data,
+            config.threshold,
+            config.model,
+            latencyMs,
+          );
+        } catch {
+          invocation = undefined;
+        }
+      }
+    }
+    const lane = optionalOutcomeFromChoiceAnswer(
+      "lane",
+      parseChoice("lane"),
+      config.threshold,
+      config.model,
+      latencyMs,
+    );
+    const autonomy = optionalOutcomeFromChoiceAnswer(
+      "autonomy",
+      parseChoice("autonomy"),
+      config.threshold,
+      config.model,
+      latencyMs,
+    );
+    return {
+      status: "ok",
+      ...(invocation === undefined ? {} : { invocation }),
+      lane,
+      autonomy,
+      model: config.model,
+      latencyMs,
+    };
+  }
+
+  async function runDecisionRunConfig(
+    subject: string,
+    context = "",
+    includeInvocation = false,
+    promptOnly = false,
+  ): Promise<z.infer<typeof runConfigResultSchema>> {
+    let config: DecisionConfig;
+    try {
+      config = decisionConfigOrThrow(await rawDecisionConfig());
+    } catch (cause) {
+      const failure = decisionFailureOf(cause, "");
+      return { status: "error", error: { kind: failure.kind, message: failure.message } };
+    }
+    try {
+      const result = await callRunConfig(
+        config,
+        promptOnly
+          ? { prompt: subject.slice(0, 4000) }
+          : { request: subject.slice(0, 4000), observed_signals: context.trim().slice(0, 2000) },
+        includeInvocation,
+      );
+      recordDecisionHealth(null);
+      return result;
+    } catch (cause) {
+      const failure = decisionFailureOf(cause, config.baseUrl);
+      const error = { kind: failure.kind, message: failure.message } satisfies DecisionError;
+      recordDecisionHealth(error);
+      return { status: "error", error };
+    }
   }
 
   async function runDecision(
@@ -1049,6 +1697,9 @@ export default async function plugin(bb: BbPluginApi) {
       model: config.model,
       threshold: config.threshold,
       detectorEnabled: config.detectorEnabled,
+      inferRunConfigEnabled: config.inferRunConfigEnabled,
+      inferRunConfigEffective:
+        decisionConfigured(config) && config.detectorEnabled && config.inferRunConfigEnabled,
       debounceMs: config.debounceMs,
       throttleMs: config.throttleMs,
       health: decisionHealthView(),
@@ -1385,7 +2036,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- state (loaded from kv at startup, persisted on change) -----------
   let roles: Role[] = [];
-  let stages: Record<string, string> = {};
+  let stages: Record<string, StageMapValue> = {};
   let watched: Record<string, WatchedRecord> = {};
   let orchestrators: Record<string, OrchestratorRecord> = {};
   let queue: Promise<void> = Promise.resolve();
@@ -1469,7 +2120,7 @@ export default async function plugin(bb: BbPluginApi) {
   function dropStageBindingsFor(roleName: string): boolean {
     let changed = false;
     for (const stage of Object.keys(stages)) {
-      if (stages[stage] === roleName) {
+      if (stages[stage]?.role === roleName) {
         delete stages[stage];
         changed = true;
       }
@@ -1482,14 +2133,29 @@ export default async function plugin(bb: BbPluginApi) {
     const extra = Object.keys(stages).filter(
       (stage) => !(DEFAULT_STAGES as readonly string[]).includes(stage),
     );
-    return [...DEFAULT_STAGES, ...extra].map((stage) => ({
-      stage,
-      role: stages[stage] ?? "",
-    }));
+    return [...DEFAULT_STAGES, ...extra].map((stage) => {
+      const binding = stages[stage];
+      const reasoningLevel = binding?.reasoningLevel?.trim() ?? "";
+      return {
+        stage,
+        role: binding?.role ?? "",
+        ...(reasoningLevel === "" ? {} : { reasoningLevel }),
+      };
+    });
+  }
+
+  function stageReasoningOverride(stage: string, fallbackStage?: string): string | undefined {
+    const direct = stages[stage]?.reasoningLevel?.trim() ?? "";
+    if (direct !== "") return direct;
+    if (fallbackStage !== undefined) {
+      const fallback = stages[fallbackStage]?.reasoningLevel?.trim() ?? "";
+      if (fallback !== "") return fallback;
+    }
+    return undefined;
   }
 
   async function saveStageBindings(next: StageBinding[]): Promise<StageBinding[]> {
-    const map: Record<string, string> = {};
+    const map: Record<string, StageMapValue> = {};
     for (const binding of next) {
       if (binding.role === "") continue;
       if (!roles.some((role) => role.name === binding.role)) {
@@ -1501,7 +2167,9 @@ export default async function plugin(bb: BbPluginApi) {
           },
         );
       }
-      map[binding.stage] = binding.role;
+      const reasoningLevel = binding.reasoningLevel?.trim() ?? "";
+      map[binding.stage] =
+        reasoningLevel === "" ? { role: binding.role } : { role: binding.role, reasoningLevel };
     }
     return enqueue(async () => {
       stages = map;
@@ -1514,7 +2182,7 @@ export default async function plugin(bb: BbPluginApi) {
   function roleForSpawn(roleName: string | undefined, stage: string | undefined): Role {
     let effectiveName = roleName;
     if (effectiveName === undefined && stage !== undefined) {
-      const bound = stages[stage];
+      const bound = stages[stage]?.role;
       if (bound === undefined || bound === "") {
         throw new PluginCliError(`No role bound to orchestration stage "${stage}"`, {
           code: "stage_unbound",
@@ -1885,27 +2553,784 @@ export default async function plugin(bb: BbPluginApi) {
   const goalShort = (text: string, max = 60): string => text.replace(/\s+/g, " ").trim().slice(0, max);
 
   async function persistGoals(): Promise<void> {
-    await bb.storage.kv.set(GOALS_KEY, goals);
+    await bb.storage.kv.set(RUNS_KEY, goals);
     bb.realtime.publish(CHANGED, { at: Date.now() });
   }
 
+  type PreflightAdvice = z.infer<typeof preflightAdviceSchema>;
+  const preflightAdvice = new Map<string, PreflightAdvice>();
+  const earlySettleEvents = new Map<string, { event: PluginThreadSettledEvent; at: number }>();
+
+  function rememberEarlySettle(event: PluginThreadSettledEvent): void {
+    const now = Date.now();
+    for (const [key, item] of earlySettleEvents) {
+      if (now - item.at > 60_000) earlySettleEvents.delete(key);
+    }
+    while (earlySettleEvents.size >= 100) {
+      const oldest = earlySettleEvents.keys().next().value;
+      if (oldest === undefined) break;
+      earlySettleEvents.delete(oldest);
+    }
+    earlySettleEvents.set(event.thread.id, { event, at: now });
+  }
+
+  function takeEarlySettle(threadId: string): PluginThreadSettledEvent | undefined {
+    const item = earlySettleEvents.get(threadId);
+    if (item === undefined) return undefined;
+    earlySettleEvents.delete(threadId);
+    return item.event;
+  }
+
+  function adviceRequestHash(text: string): string {
+    return requestHashOf(stripOrchestrateInvocation(text, []).text);
+  }
+
+  async function persistPreflightAdvice(): Promise<void> {
+    await bb.storage.kv.set(PREFLIGHT_KEY, Object.fromEntries(preflightAdvice));
+  }
+
+  async function storePreflightAdvice(args: z.infer<typeof preflightAdviceSetSchema>): Promise<PreflightAdvice> {
+    const now = Date.now();
+    for (const [key, item] of preflightAdvice) {
+      if (now - item.at > PREFLIGHT_TTL_MS) preflightAdvice.delete(key);
+    }
+    const requestHash = adviceRequestHash(args.text);
+    const projectId = args.projectId ?? null;
+    const key = args.threadId ?? `pending:${projectId ?? "any"}:${requestHash}`;
+    const advice: PreflightAdvice = {
+      threadId: key,
+      projectId,
+      requestHash,
+      lane: args.lane ?? null,
+      autonomy: args.autonomy,
+      source: args.source,
+      ...(args.invocationOverridden === undefined ? {} : { invocationOverridden: args.invocationOverridden }),
+      ...(args.overriddenBy === undefined ? {} : { overriddenBy: args.overriddenBy }),
+      choices: args.choices,
+      ...(args.model === undefined ? {} : { model: args.model }),
+      ...(args.latencyMs === undefined ? {} : { latencyMs: args.latencyMs }),
+      at: now,
+    };
+    preflightAdvice.set(key, advice);
+    await persistPreflightAdvice();
+    return advice;
+  }
+
+  async function lookupPreflightAdvice(
+    threadId: string,
+    text: string,
+    projectId?: string | null,
+  ): Promise<PreflightAdvice | null> {
+    const now = Date.now();
+    const requestHash = adviceRequestHash(text);
+    let pruned = false;
+    const consume = async (key: string, advice: PreflightAdvice): Promise<PreflightAdvice> => {
+      preflightAdvice.delete(key);
+      await persistPreflightAdvice();
+      return advice;
+    };
+    const matches = (advice: PreflightAdvice): boolean => {
+      if (now - advice.at > PREFLIGHT_TTL_MS) return false;
+      if (advice.requestHash !== requestHash) return false;
+      if (advice.threadId === threadId) return true;
+      if (!advice.threadId.startsWith("pending:")) return false;
+      if (advice.projectId != null && advice.projectId !== projectId) return false;
+      return true;
+    };
+    const direct = preflightAdvice.get(threadId);
+    if (direct !== undefined && matches(direct)) return consume(threadId, direct);
+    for (const [key, advice] of preflightAdvice) {
+      if (now - advice.at > PREFLIGHT_TTL_MS) {
+        preflightAdvice.delete(key);
+        pruned = true;
+        continue;
+      }
+      if (matches(advice)) return consume(key, advice);
+    }
+    if (pruned) await persistPreflightAdvice();
+    return null;
+  }
+
+  function activeGoal(projectId: string): GoalRecord | undefined {
+    return Object.values(goals)
+      .filter((goal) => goal.projectId === projectId && !goalIsTerminal(goal.status))
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))[0];
+  }
+
+  function latestGoal(projectId: string): GoalRecord | undefined {
+    const active = activeGoal(projectId);
+    if (active !== undefined) return active;
+    return Object.values(goals)
+      .filter((goal) => goal.projectId === projectId)
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))[0];
+  }
+
   function requireGoal(projectId: string): GoalRecord {
-    const goal = goals[projectId];
+    const goal = latestGoal(projectId);
     if (goal === undefined) {
-      throw new PluginCliError(`No goal for project ${projectId}.`, { code: "goal_not_found" });
+      throw new PluginCliError(`No active Run or Goal for project ${projectId}.`, { code: "goal_not_found" });
     }
     return goal;
   }
 
   function goalById(goalId: string): GoalRecord | undefined {
-    return Object.values(goals).find((goal) => goal.id === goalId);
+    return goals[goalId] ?? Object.values(goals).find((goal) => goal.id === goalId);
   }
 
-  function notifyGoalOrigin(goal: GoalRecord, text: string): void {
-    if (goal.originThreadId === null) return;
-    void sendText(goal.originThreadId, text).catch((error: unknown) => {
+  function resolveGoalForMutation(projectId: string, expectedRunId?: string): GoalRecord {
+    const current =
+      expectedRunId === undefined ? requireGoal(projectId) : requireRunById(expectedRunId);
+    if (current.projectId !== projectId) {
+      throw new PluginCliError(
+        expectedRunId === undefined
+          ? `${runLabel(current)} does not belong to project ${projectId}.`
+          : `Run ${expectedRunId} does not belong to project ${projectId}.`,
+        { code: expectedRunId === undefined ? "goal_not_found" : "run_not_found" },
+      );
+    }
+    return current;
+  }
+
+  function requireRunById(runId: string): GoalRecord {
+    const run = goalById(runId);
+    if (run === undefined) {
+      throw new PluginCliError(`No Run ${runId}.`, { code: "run_not_found" });
+    }
+    return run;
+  }
+
+  function originThreadOf(run: GoalRecord): string | null {
+    return run.origin.kind === "thread" ? run.origin.threadId : null;
+  }
+
+  function activeThreadRun(threadId: string): GoalRecord | undefined {
+    return Object.values(goals).find(
+      (run) =>
+        run.origin.kind === "thread" &&
+        run.origin.threadId === threadId &&
+        !goalIsTerminal(run.status),
+    );
+  }
+
+  function latestThreadRun(threadId: string): GoalRecord | undefined {
+    return Object.values(goals)
+      .filter((run) => run.origin.kind === "thread" && run.origin.threadId === threadId)
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))[0];
+  }
+
+  type GoalNotice = { sig: string; at: number; text: string };
+  const recentGoalNotices = new Map<string, GoalNotice>();
+  const reviewHandoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const REVIEW_HANDOFF_TIMEOUT_MS = 90 * 60 * 1000;
+  const REVIEW_DIGEST_MAX_CHARS = 16000;
+
+  function notifyGoalOrigin(
+    goal: GoalRecord,
+    text: string,
+    opts?: { kind?: "action" | "progress" },
+  ): void {
+    if (opts?.kind === "progress") return;
+    if (/plan approved|executing \d+ card/i.test(text)) return;
+    const actionableStatus =
+      goal.status === "awaiting_review" ||
+      goal.status === "blocked" ||
+      goal.status === "complete" ||
+      goal.status === "failed" ||
+      goal.status === "paused";
+    const actionableCard = goal.cards.some((card) => card.status === "blocked" || card.status === "awaiting_review");
+    const actionablePlanning = /requested changes|replan requested/i.test(text);
+    if (!actionableStatus && !actionableCard && !actionablePlanning) return;
+    const threadId = originThreadOf(goal) ?? goal.originThreadId;
+    if (threadId === null) return;
+    const compactText =
+      (text.length > 900 ? `${text.slice(0, 900)}…` : text) +
+      `\n— inspect: bb orchestrate goal-status --project ${goal.projectId} --json`;
+    const now = Date.now();
+    const sig = compactText.replace(/\s+/g, " ").trim().slice(0, 2000);
+    const recent = recentGoalNotices.get(goal.id);
+    if (recent !== undefined && recent.sig === sig && now - recent.at < 120_000) return;
+    if (
+      recent !== undefined &&
+      now - recent.at < 15_000 &&
+      /^(Goal|Run) .+ blocked/i.test(text) &&
+      /(blocked:|awaiting_review|needs your review)/i.test(recent.text)
+    ) {
+      return;
+    }
+    recentGoalNotices.set(goal.id, { sig, at: now, text: compactText });
+    void sendText(threadId, compactText).catch((error: unknown) => {
       bb.log.warn(`goal origin notify failed: ${errorText(error)}`);
     });
+  }
+
+  function reviewHandoffTimerKey(runId: string, cardKey: string): string {
+    return `${runId}:${cardKey}`;
+  }
+
+  function clearReviewHandoffTimer(runId: string, cardKey: string): void {
+    const key = reviewHandoffTimerKey(runId, cardKey);
+    const timer = reviewHandoffTimers.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      reviewHandoffTimers.delete(key);
+    }
+  }
+
+  function scheduleReviewHandoffTimeout(
+    runId: string,
+    projectId: string,
+    cardKey: string,
+    pendingAt: number,
+  ): void {
+    const key = reviewHandoffTimerKey(runId, cardKey);
+    clearReviewHandoffTimer(runId, cardKey);
+    const timer = setTimeout(() => {
+      reviewHandoffTimers.delete(key);
+      void (async () => {
+        const reason = `review workflow did not return evidence within ${Math.round(REVIEW_HANDOFF_TIMEOUT_MS / 60_000)} minutes`;
+        const applied = await enqueue(async () => {
+          const current = goals[runId];
+          if (current === undefined || current.projectId !== projectId || current.status !== "running") {
+            return null;
+          }
+          const card = current.cards.find((candidate) => candidate.key === cardKey || candidate.id === cardKey);
+          if (
+            card === undefined ||
+            card.status !== "running" ||
+            (card.pendingReview ?? null) === null ||
+            card.pendingReview?.at !== pendingAt
+          ) {
+            return null;
+          }
+          card.pendingReview = null;
+          card.status = "blocked";
+          card.lastError = reason;
+          const owner = card.threadId ?? null;
+          card.threadId = null;
+          if (current.currentWorkerThreadId === owner || current.currentWorkerThreadId !== null) {
+            current.currentWorkerThreadId = null;
+          }
+          current.updatedAt = Date.now();
+          await persistGoals();
+          return { goal: current, card };
+        });
+        if (applied === null) return;
+        await updateGoalBoard(
+          applied.goal,
+          (board) => {
+            const task = boardTaskObject(board, applied.card.id);
+            if (task === undefined) return;
+            task.state = "todo";
+            delete task.started;
+            const label = applied.goal.origin.kind === "thread" ? "Run" : "Goal";
+            addBoardTaskNote(task, `${label} blocked: ${reason}\\n\\nThe review handoff timed out.`);
+          },
+          applied.card.id,
+        );
+        const label = runLabel(applied.goal);
+        notifyGoalOrigin(applied.goal, `${label} ${applied.goal.id}: card ${applied.card.key} blocked: ${reason}`);
+        requestKick(projectId);
+      })().catch((error: unknown) => {
+        bb.log.warn(`review handoff timeout failed: ${errorText(error)}`);
+      });
+    }, REVIEW_HANDOFF_TIMEOUT_MS);
+    timer.unref?.();
+    reviewHandoffTimers.set(key, timer);
+  }
+
+  async function blockCardWithReason(
+    runId: string,
+    projectId: string,
+    cardKey: string,
+    reason: string,
+  ): Promise<void> {
+    const applied = await enqueue(async () => {
+      const current = goals[runId];
+      if (current === undefined || current.projectId !== projectId || current.status !== "running") {
+        return null;
+      }
+      const card = current.cards.find((candidate) => candidate.key === cardKey || candidate.id === cardKey);
+      if (card === undefined || card.status !== "running") return null;
+      clearReviewHandoffTimer(runId, card.key);
+      card.pendingReview = null;
+      card.status = "blocked";
+      card.lastError = reason;
+      card.threadId = null;
+      if (current.currentWorkerThreadId !== null) current.currentWorkerThreadId = null;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return { goal: current, card };
+    });
+    if (applied === null) return;
+    await updateGoalBoard(
+      applied.goal,
+      (board) => {
+        const task = boardTaskObject(board, applied.card.id);
+        if (task === undefined) return;
+        task.state = "todo";
+        delete task.started;
+        const label = runLabel(applied.goal);
+        addBoardTaskNote(task, `${label} blocked: ${reason}`);
+      },
+      applied.card.id,
+    );
+    const label = runLabel(applied.goal);
+    notifyGoalOrigin(applied.goal, `${label} ${applied.goal.id}: card ${applied.card.key} blocked: ${reason}`);
+    requestKick(projectId);
+  }
+
+  async function inspectWorktreeForGoal(goal: GoalRecord): Promise<WorktreeSnapshot> {
+    try {
+      const location = { ...goal.location, hostId: goal.location.hostId ?? undefined };
+      const result = await runHostCommand(location, worktreeSnapshotCommand(), 45_000, undefined, 131_072);
+      return parseWorktreeSnapshot(result.output);
+    } catch (error) {
+      bb.log.warn(`worktree snapshot unavailable: ${errorText(error)}`);
+      return parseWorktreeSnapshot("");
+    }
+  }
+
+  function digestCommands(
+    results: Array<{ command: string; exitCode: number; output: string }>,
+    criteria: Array<{ id: string; criterion: string; verify: string; command?: string }>,
+  ): DigestCommandEvidence[] {
+    return results.map((result) => {
+      const command = result.command.trim();
+      const criterion = criteria.find((candidate) => (candidate.command ?? "").trim() === command);
+      return {
+        ...(criterion === undefined ? {} : { criterionId: criterion.id }),
+        command: result.command,
+        exitCode: result.exitCode,
+        outputTail: tailText(result.output, 600),
+      };
+    });
+  }
+
+  type StageHarness = {
+    stage: string | null;
+    roleName: string | null;
+    providerId: string;
+    model: string;
+    reasoningLevel: string;
+    explicitReasoning?: string;
+  };
+
+  async function resolveStageHarness(
+    stageCandidates: string[],
+    originThreadId: string | null,
+  ): Promise<StageHarness> {
+    let lastError: unknown = null;
+    for (const stageName of stageCandidates) {
+      const binding = stages[stageName];
+      if (binding?.role === undefined || binding.role === "") continue;
+      const role = roles.find((candidate) => candidate.name === binding.role);
+      if (role === undefined) continue;
+      try {
+        const tuple = await resolveRoleTuple(role, originThreadId);
+        return {
+          stage: stageName,
+          roleName: role.name,
+          ...tuple,
+          explicitReasoning:
+            role.inherit === true ? undefined : role.reasoningLevel.trim() || undefined,
+        };
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lastError !== null) {
+      bb.log.warn(`review stage tuple fallback: ${errorText(lastError)}`);
+    }
+    const fallback = await defaultTuple();
+    return {
+      stage: null,
+      roleName: null,
+      ...fallback,
+      explicitReasoning: undefined,
+    };
+  }
+
+  function shellDoubleQuote(text: string): string {
+    return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\|/g, "\\|").replace(/&/g, "\\&");
+  }
+
+  function reviewArgsPath(goal: GoalRecord, cardKey: string, round: number): string {
+    const clean = `${goal.id}-${cardKey}-r${round}`.replace(/[^A-Za-z0-9_-]/g, "_");
+    return `/tmp/orchestrate-review-${clean}.json`;
+  }
+
+  async function writeReviewArgsFile(goal: GoalRecord, path: string, args: unknown): Promise<void> {
+    const base64 = Buffer.from(JSON.stringify(args), "utf8").toString("base64");
+    const location = { ...goal.location, hostId: goal.location.hostId ?? undefined };
+    const result = await runHostCommand(
+      location,
+      `printf %s '${base64}' | base64 -d > '${path}'`,
+      15_000,
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(`could not write review args file: ${tailText(result.output, 400)}`);
+    }
+  }
+
+  async function prepareReviewHandoff(args: {
+    goal: GoalRecord;
+    card: GoalCardState;
+    threadId: string;
+    task: { id: string; title: string; description: string; ui?: boolean };
+    plan: RunPlan;
+    criteria: Array<{ id: string; criterion: string; verify: string; command?: string }>;
+    snapshot: WorktreeSnapshot;
+    verification: VerificationOutcome;
+    cfg: OrchestrateConfig;
+    roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean };
+    lastReview: GoalCardState["review"];
+    priorRounds: number;
+  }): Promise<{
+    argsPath: string;
+    prompt: string;
+    escalations: EscalationRecord[];
+    models: Record<string, { providerId: string; model: string }>;
+    levels: Record<string, string>;
+  }> {
+    const { goal, card, task, plan, criteria, snapshot, verification, cfg, roundPlan, lastReview } = args;
+    const originThreadId = originThreadOf(goal);
+    const reviewHarness = await resolveStageHarness(
+      roundPlan.round === 1 ? ["review"] : ["review-delta", "review"],
+      originThreadId,
+    );
+    const verifyHarness = await resolveStageHarness(["verify", "review"], originThreadId);
+    const acceptanceHarness = await resolveStageHarness(["acceptance", "verify", "review"], originThreadId);
+    const reviewStageName =
+      roundPlan.round === 1
+        ? "review"
+        : (stages["review-delta"]?.role ?? "") !== ""
+          ? "review-delta"
+          : "review";
+    const reviewOverride = stageReasoningOverride(reviewStageName) ?? null;
+    const verifyOverride = stageReasoningOverride("verify") ?? null;
+    const acceptanceOverride = stageReasoningOverride("acceptance") ?? null;
+    const reasoning = resolveReasoningPlan({
+      round: roundPlan.round,
+      lensKeys: roundPlan.lenses,
+      reviewOverride,
+      roleReasoning: reviewHarness.explicitReasoning ?? null,
+      verifyOverride,
+      verifyRoleReasoning: verifyHarness.stage === "verify" ? (verifyHarness.explicitReasoning ?? null) : null,
+      acceptanceOverride,
+      acceptanceRoleReasoning: acceptanceHarness.stage === "acceptance" ? (acceptanceHarness.explicitReasoning ?? null) : null,
+      adaptive: cfg.adaptiveReasoning !== false,
+      maxSteps: cfg.maxReasoningSteps ?? 2,
+      lastReview:
+        lastReview === null || lastReview === undefined
+          ? null
+          : {
+              verdict: lastReview.verdict,
+              lenses: lastReview.lenses,
+              acceptanceFailed: lastReview.acceptanceFailed === true,
+            },
+      escalations: card.reasoningEscalations ?? [],
+    });
+    const models = {
+      review: { providerId: reviewHarness.providerId, model: reviewHarness.model },
+      verify: { providerId: verifyHarness.providerId, model: verifyHarness.model },
+      acceptance: { providerId: acceptanceHarness.providerId, model: acceptanceHarness.model },
+    };
+    const commands = digestCommands(verification.results, criteria);
+    const digest = buildReviewDigest({
+      snapshot,
+      commands,
+      criteria: criteria.map(({ id, criterion, verify, command }) => ({
+        id,
+        criterion,
+        verify,
+        command: command?.trim() ?? undefined,
+      })),
+      maxChars: REVIEW_DIGEST_MAX_CHARS,
+    });
+    const workflowArgs = {
+      task: task.description,
+      criteria: criteria.map(({ id, criterion, verify, command }) => ({
+        id,
+        criterion,
+        verify,
+        ...(command === undefined || command.trim() === "" ? {} : { command: command.trim() }),
+      })),
+      ui: task.ui === true,
+      interface: plan.interface ?? null,
+      lenses: roundPlan.lenses,
+      definitionOfDone: goal.definitionOfDone,
+      round: roundPlan.round,
+      evidence: {
+        mode: "digest",
+        treeHash: snapshot.treeHash,
+        digest,
+        commands,
+      },
+      models,
+      reasoningLevels: reasoning.levels,
+      prompts: {
+        reviewCorrectness: cfg.reviewCorrectnessPrompt,
+        reviewStandards: cfg.reviewStandardsPrompt,
+        reviewUi: cfg.reviewUiPrompt,
+        reviewVerify: cfg.reviewVerifyPrompt,
+        reviewAcceptance: cfg.reviewAcceptancePrompt,
+      },
+    };
+    const argsPath = reviewArgsPath(goal, card.key, roundPlan.round);
+    await writeReviewArgsFile(goal, argsPath, workflowArgs);
+    const escalations: EscalationRecord[] = reasoning.escalations.map((entry) => ({
+      ...entry,
+      round: roundPlan.round,
+      evidenceRef: `round:${roundPlan.round - 1}/${snapshot.treeHash.slice(0, 16)}`,
+      at: Date.now(),
+    }));
+    const roundCap = Math.max(1, Math.min(4, Math.floor(cfg.reviewRoundCap ?? 2)));
+    const baseReasoning = reasoning.levels[roundPlan.lenses[0] ?? "correctness"] ?? reviewHarness.reasoningLevel;
+    const commandLine = `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty)'); SKILL_DIR=$(dirname "$f"); src=$(mktemp); sed -e "s|__PROVIDER__|${shellDoubleQuote(reviewHarness.providerId)}|g" -e "s|__MODEL__|${shellDoubleQuote(reviewHarness.model)}|g" -e "s|__REASONING__|${shellDoubleQuote(baseReasoning)}|g" "$SKILL_DIR/references/review-workflow.js" > "$src"; bb workflows validate --script "$(cat "$src")" && bb workflows run --script "$(cat "$src")" --args "$(cat "${argsPath}")" --json`;
+    const lensLine = roundPlan.lenses.join(", ");
+    const confirmNote = roundPlan.confirm
+      ? ` This is the single confirmation round for blocking findings (pass confirm: true).`
+      : "";
+    const prompt = [
+      `## Review round ${roundPlan.round}/${roundCap} — runner-owned digest (${lensLine})`,
+      `Tree: \`${snapshot.treeHash}\`.${confirmNote} The runner verified this tree and wrote bounded review args to \`${argsPath}\` (changed-file diff + runner command exit codes). Do not scan unrelated files, do not run git status/diff, and do NOT rerun the runner verification commands in the digest.`,
+      "Run this exact command, then END YOUR TURN while the workflow runs:",
+      "```bash",
+      commandLine,
+      "```",
+      `When BB wakes you with the workflow result: if findings (blocking = critical/high only) are empty and allMet is true and acceptanceFailed is false, call \`orchestrate_run_review\` with runId \`${goal.id}\`, taskKey \`${card.key}\`, treeHash \`${snapshot.treeHash}\`, round ${roundPlan.round}, verdict \`passed\`, summary, non-empty citations (file:line or command evidence), lenses [${roundPlan.lenses.map((lens) => `{lens:"${lens}", findings:0, blocking:0, unverified:[]}`).join(", ")}], and copy the workflow's non-blocking \`backlog\` array (medium/low findings) into \`backlog\` for human follow-up; do NOT fix backlog items in this round.`,
+      `If blocking findings exist: fix ONLY those in scope, then call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`fixed\`, findings counts and \`blocking\` counts (verified critical/high findings), citations, summary, acceptanceFailed from the workflow, and copy non-blocking \`backlog\` items; then end your turn. The runner will verify your fix and start the next delta review.`,
+      `If there are no findings but a runner command criterion failed (commandFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed false, summary/citations naming the failed command.`,
+      `If there are no findings but a judged criterion / DoD failed (acceptanceFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed true, summary/citations explaining the failed acceptance item.`,
+      "Never start another review round yourself; wait for the runner's next digest. If the review cannot run, report that and end.",
+    ].join("\n");
+    return { argsPath, prompt, escalations, models, levels: reasoning.levels };
+  }
+
+  async function dispatchGoalReviewHandoff(args: {
+    projectId: string;
+    runId: string;
+    cardKey: string;
+    threadId: string;
+    roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean };
+    snapshot: WorktreeSnapshot;
+    verification: VerificationOutcome;
+    priorRounds: number;
+  }): Promise<void> {
+    const active = activeGoal(args.projectId);
+    if (active === undefined || active.id !== args.runId) return;
+    const card = active.cards.find((item) => item.key === args.cardKey);
+    const plan = active.plan;
+    if (card === undefined || card.status !== "running" || plan === null) return;
+    const task = plan.tasks.find((item) => item.id === card.key);
+    if (task === undefined) return;
+    const cfg = await getConfig();
+    const lastReview =
+      card.review ?? ((card.reviewHistory ?? []).length > 0 ? (card.reviewHistory ?? [])[(card.reviewHistory ?? []).length - 1] : null);
+    let prepared: Awaited<ReturnType<typeof prepareReviewHandoff>>;
+    try {
+      prepared = await prepareReviewHandoff({
+        goal: active,
+        card,
+        threadId: args.threadId,
+        task,
+        plan,
+        criteria: criteriaForTask(plan, task.id).map(({ id, criterion, verify, command }) => ({
+          id,
+          criterion,
+          verify,
+          ...(command === undefined || command.trim() === "" ? {} : { command: command.trim() }),
+        })),
+        snapshot: args.snapshot,
+        verification: args.verification,
+        cfg,
+        roundPlan: args.roundPlan,
+        lastReview,
+        priorRounds: args.priorRounds,
+      });
+    } catch (error) {
+      await blockCardWithReason(
+        args.runId,
+        args.projectId,
+        args.cardKey,
+        `Could not prepare the review handoff: ${errorText(error)}`,
+      );
+      return;
+    }
+    const storePending = async (fresh: boolean) =>
+      enqueue(async () => {
+        const current = activeGoal(args.projectId);
+        if (
+          current === undefined ||
+          current.id !== args.runId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== args.threadId
+        ) {
+          return null;
+        }
+        const currentCard = current.cards.find((item) => item.key === args.cardKey);
+        if (
+          currentCard === undefined ||
+          currentCard.status !== "running" ||
+          currentCard.threadId !== args.threadId
+        ) {
+          return null;
+        }
+        const previousPending = currentCard.pendingReview ?? null;
+        const restarts =
+          previousPending !== null && previousPending.treeHash !== args.snapshot.treeHash
+            ? previousPending.restarts + 1
+            : (previousPending?.restarts ?? 0);
+        if (restarts > 2) return { tooManyRestarts: true as const };
+        if ((currentCard.review ?? null) !== null && currentCard.review?.via === "handoff") {
+          currentCard.review = null;
+        }
+        const pendingAt = Date.now();
+        currentCard.pendingReview = {
+          treeHash: args.snapshot.treeHash,
+          round: args.roundPlan.round,
+          lenses: args.roundPlan.lenses,
+          confirm: args.roundPlan.confirm,
+          at: pendingAt,
+          awaitingSettles: 0,
+          restarts,
+        };
+        if (prepared.escalations.length > 0) {
+          currentCard.reasoningEscalations = [
+            ...(currentCard.reasoningEscalations ?? []),
+            ...prepared.escalations,
+          ].slice(-40);
+        }
+        if (fresh) {
+          current.currentWorkerThreadId = `starting-review:${args.cardKey}:${args.roundPlan.round}`;
+          currentCard.threadId = null;
+        }
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return { pendingAt };
+      });
+
+    if (cfg.freshWorkerContext === false) {
+      const stored = await storePending(false);
+      if (stored === null) return;
+      if ("tooManyRestarts" in stored) {
+        await blockCardWithReason(
+          args.runId,
+          args.projectId,
+          args.cardKey,
+          "Review handoff restarted too many times without a review result.",
+        );
+        return;
+      }
+      try {
+        await sendText(args.threadId, prepared.prompt);
+      } catch (error) {
+        await blockCardWithReason(
+          args.runId,
+          args.projectId,
+          args.cardKey,
+          `Could not send the review handoff to the worker: ${errorText(error)}`,
+        );
+        return;
+      }
+      const stillOwned = await enqueue(async () => {
+        const current = activeGoal(args.projectId);
+        const currentCard = current?.cards.find((item) => item.key === args.cardKey);
+        return (
+          current !== undefined &&
+          current.id === args.runId &&
+          current.status === "running" &&
+          current.currentWorkerThreadId === args.threadId &&
+          currentCard !== undefined &&
+          currentCard.status === "running" &&
+          currentCard.threadId === args.threadId &&
+          (currentCard.pendingReview ?? null) !== null &&
+          currentCard.pendingReview?.at === stored.pendingAt
+        );
+      });
+      if (stillOwned) {
+        scheduleReviewHandoffTimeout(args.runId, args.projectId, args.cardKey, stored.pendingAt);
+      }
+      return;
+    }
+
+    const stored = await storePending(true);
+    if (stored === null) return;
+    if ("tooManyRestarts" in stored) {
+      await blockCardWithReason(
+        args.runId,
+        args.projectId,
+        args.cardKey,
+        "Review handoff restarted too many times without a review result.",
+      );
+      return;
+    }
+    const sentinel = `starting-review:${args.cardKey}:${args.roundPlan.round}`;
+    const contextBrief = runTaskBrief(active, card);
+    const taskDescription = active.plan?.tasks.find((item) => item.id === card.key)?.description ?? card.desc;
+    const freshPrompt = [
+      `## Fresh worker context for review round ${args.roundPlan.round}`,
+      "You are a fresh worker thread; use only the structured task brief and bounded digest below plus the checkout state.",
+      contextBrief,
+      `Objective: ${active.objective.slice(0, 600)}`,
+      `Task description: ${taskDescription.slice(0, 1500)}`,
+      `Project root: ${active.location.rootPath}`,
+      `Shared Definition of Done:\n${definitionOfDoneOf(active.definitionOfDone).slice(0, 2000)}`,
+      prepared.prompt,
+    ]
+      .filter((part) => part.trim() !== "")
+      .join("\n\n");
+    let threadId: string;
+    try {
+      const thread = await spawnRole({
+        stage: "worker",
+        projectId: args.projectId,
+        parentThreadId: null,
+        prompt: freshPrompt,
+        title: `${args.cardKey} review r${args.roundPlan.round}`,
+        extraMetadata: { orchestrateGoalId: args.runId, orchestrateGoalCard: args.cardKey },
+        watchdog: false,
+        allowInheritFallback: true,
+      });
+      threadId = thread.threadId;
+      const accepted = await enqueue(async () => {
+        const current = activeGoal(args.projectId);
+        if (
+          current === undefined ||
+          current.id !== args.runId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== sentinel
+        ) {
+          return false;
+        }
+        const currentCard = current.cards.find((item) => item.key === args.cardKey);
+        if (currentCard === undefined || currentCard.status !== "running") return false;
+        current.currentWorkerThreadId = threadId;
+        currentCard.threadId = threadId;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return true;
+      });
+      if (!accepted) {
+        void bb.sdk.threads.stop({ threadId }).catch(() => {});
+        return;
+      }
+    } catch (error) {
+      await blockCardWithReason(
+        args.runId,
+        args.projectId,
+        args.cardKey,
+        `Could not spawn a fresh review worker: ${errorText(error)}`,
+      );
+      return;
+    }
+    scheduleReviewHandoffTimeout(args.runId, args.projectId, args.cardKey, stored.pendingAt);
+    const earlySettle = takeEarlySettle(threadId);
+    if (earlySettle !== undefined) {
+      void handleGoalSettled(earlySettle).catch((error: unknown) => {
+        bb.log.warn(`early review worker settle replay failed: ${errorText(error)}`);
+      });
+    }
   }
 
   function boardTaskObject(board: Record<string, unknown>, id: string): Record<string, unknown> | undefined {
@@ -1944,14 +3369,64 @@ export default async function plugin(bb: BbPluginApi) {
     throw new Error("Could not update kanvas.json: concurrent writes kept conflicting.");
   }
 
+  async function markRunCardsSuperseded(run: GoalRecord, reason: string): Promise<string | null> {
+    if (run.cards.length === 0) return null;
+    try {
+      const location = boardLocationOfGoal(run);
+      await mutateGoalBoard(location, (board) => {
+        for (const card of run.cards) {
+          const task = boardTaskObject(board, card.id);
+          if (task === undefined || task.state === "done") continue;
+          const notes = Array.isArray(task.notes) ? (task.notes as Array<Record<string, unknown>>) : [];
+          if (notes.some((note) => typeof note.text === "string" && /^Superseded\b/.test(note.text))) continue;
+          addBoardTaskNote(task, `Superseded: ${reason} Keep for history only; do not act on this card.`);
+        }
+      });
+      return null;
+    } catch (error) {
+      const message = `Kanvas sync failed: ${errorText(error)}`;
+      bb.log.warn(`could not mark old Run cards Superseded: ${errorText(error)}`);
+      return message;
+    }
+  }
+
+  async function discardDraftPreview(run: GoalRecord, reason: string): Promise<void> {
+    if (run.cards.length === 0) return;
+    const supersededError = await markRunCardsSuperseded(run, reason);
+    if (supersededError !== null) run.boardError = supersededError;
+    run.cards = [];
+    run.protectedFiles = [];
+    run.finalChecks = [];
+  }
+
   async function updateGoalBoard(
     goal: GoalRecord,
     mutate: (board: Record<string, unknown>) => void,
+    requiredCardId?: string,
   ): Promise<void> {
     try {
-      await mutateGoalBoard(boardLocationOfGoal(goal), mutate);
+      await mutateGoalBoard(boardLocationOfGoal(goal), (board) => {
+        if (
+          requiredCardId !== undefined &&
+          boardTaskObject(board, requiredCardId) === undefined
+        ) {
+          throw new Error(
+            `Kanvas card ${requiredCardId} is missing from ${goal.location.path} (edited or removed by hand).`,
+          );
+        }
+        mutate(board);
+      });
+      if (goal.boardError !== null) {
+        goal.boardError = null;
+        await persistGoals();
+      }
     } catch (error) {
-      bb.log.warn(`goal board update failed: ${errorText(error)}`);
+      const message = `Kanvas sync failed: ${errorText(error)}`;
+      if (goal.boardError !== message) {
+        goal.boardError = message;
+        bb.log.warn(`goal board update failed: ${errorText(error)}`);
+        await persistGoals();
+      }
     }
   }
 
@@ -1959,7 +3434,7 @@ export default async function plugin(bb: BbPluginApi) {
     const cfg = await getConfig();
     const feedback =
       goal.plannerFeedback !== null
-        ? `The human requested changes to the previous plan:\n${goal.plannerFeedback}\n\nPrevious plan:\n${goal.planMarkdown ?? "(none)"}`
+        ? `The human requested changes to the previous plan:\n${goal.plannerFeedback}\n\nPrevious plan:\n${goal.planMarkdown ?? goal.previousPlanMarkdown ?? "(none)"}`
         : "";
     return appendDefinitionOfDone(
       renderPromptTemplate(
@@ -1978,10 +3453,54 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }
 
+  async function reviewObligationBrief(prepared: {
+    runId: string;
+    label?: "Run" | "Goal";
+    originThreadId: string | null;
+    card: GoalCardState;
+    plan: RunPlan | null;
+    definitionOfDone: string;
+  }): Promise<string> {
+    const task = prepared.plan?.tasks.find((item) => item.id === prepared.card.key);
+    const description = task?.description ?? prepared.card.desc;
+    const criteria =
+      prepared.plan === null || task === undefined
+        ? []
+        : criteriaForTask(prepared.plan, task.id).map(({ id, criterion, verify }) => ({ id, criterion, verify }));
+    let tupleLine = "Resolve the review stage tuple with `bb orchestrate stage review --json`.";
+    if (prepared.originThreadId !== null) {
+      try {
+        const role = roleForSpawn(undefined, "review");
+        const tuple = await resolveRoleTuple(role, prepared.originThreadId);
+        tupleLine = `Review tuple (substitute into the script placeholders): __PROVIDER__=${tuple.providerId} __MODEL__=${tuple.model} __REASONING__=${tuple.reasoningLevel}.`;
+      } catch (error) {
+        tupleLine = `Could not resolve the review stage tuple (${errorText(error)}); run \`bb orchestrate stage review --json\` and use its provider/model/reasoning, or report the review unavailable.`;
+      }
+    }
+    const ui = task?.ui === true;
+    const lenses = ui ? ["correctness", "standards", "ui"] : ["correctness", "standards"];
+    const label = prepared.label ?? "Run";
+    return [
+      "## Review lens obligation (required before you finish)",
+      `This ${label} has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through \`orchestrate_run_review\`.`,
+      "1. Resolve the orchestrate plugin skill directory: `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name==\"orchestrate\" and .scope==\"plugin\") | .filePath) // empty)'); SKILL_DIR=$(dirname \"$f\")`. Copy `$SKILL_DIR/references/review-workflow.js` to a temp script, substituting `__PROVIDER__`, `__MODEL__`, `__REASONING__`, `__SKILL_DIR__`.",
+      tupleLine,
+      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=\`bb orchestrate prompts --json\`. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
+      "3. End your turn after starting the workflow; when BB wakes you with the result, fix ONLY blocking findings (critical/high verified findings), copy medium/low verified findings as backlog follow-ups without fixing them, and re-run only the affected lens(es) (at most 2 full rounds).",
+      `4. Before finishing, call \`orchestrate_run_review\` for runId \`${prepared.runId}\`, taskKey \`${prepared.card.key}\`, with verdict (\`passed\` only when blocking findings are zero, else \`fixed\` after resolving them), summary, non-empty cites (file:line or observed command output), one entry per tried lens with \`findings\` (blocking count), \`blocking\`, and \`unverified\` items, plus \`backlog\` copied from the workflow for human follow-up.`,
+      "If the review workflow cannot run in this environment, do not invent evidence: report that and end; the runner will block the card.",
+    ].join("\n");
+  }
+
   async function goalWorkerPrompt(prepared: {
+    runId: string;
+    label?: "Run" | "Goal";
+    originThreadId: string | null;
+    reviewPolicy: ReviewPolicy;
     objective: string;
     location: BoardLocation;
     card: GoalCardState;
+    plan: RunPlan | null;
     protectedPaths: string[];
     definitionOfDone: string;
   }): Promise<string> {
@@ -1991,7 +3510,7 @@ export default async function plugin(bb: BbPluginApi) {
       prepared.protectedPaths.length === 0
         ? "none"
         : prepared.protectedPaths.map((path) => `\`${path}\``).join(", ");
-    return appendDefinitionOfDone(
+    let prompt = appendDefinitionOfDone(
       renderPromptTemplate(
         cfg.goalWorkerPrompt === "" ? DEFAULT_GOAL_WORKER_PROMPT : cfg.goalWorkerPrompt,
         {
@@ -2007,6 +3526,24 @@ export default async function plugin(bb: BbPluginApi) {
       ),
       prepared.definitionOfDone,
     );
+    const budgetLines = [
+      "## Execution budget (runner policy)",
+      `- Aim to finish within ${cfg.workerTimeBudgetMinutes} minutes or ${cfg.workerTurnBudget} assistant turns, whichever comes first. Work only in this task's declared files and stop when the acceptance checks pass.`,
+      "- If the same command/check fails twice with the same error, stop and report the blocker and the observed output; do not loop.",
+      "- Run expensive build/test/render checks at most once after your last code change; reuse the runner's verification evidence and the last review digest. Do not re-render screenshots when UI files did not change; write long outputs under `$BB_THREAD_STORAGE` and cite the path instead of pasting them.",
+      "- At most one budget extension, and only when a check shows real progress; otherwise stop and report `blocked` with the partial evidence and next step.",
+      "- Do not run review or acceptance workflows unless the runner's handoff message asks you to; implementation output is verified by the runner.",
+    ];
+    if (prepared.reviewPolicy === "lenses") {
+      if (cfg.reviewMode === "full") {
+        const reviewBrief = await reviewObligationBrief(prepared);
+        if (reviewBrief !== "") prompt = `${prompt}\n\n${reviewBrief}`;
+      } else {
+        prompt = `${prompt}\n\n## Review handoff (runner-owned digest)\nThis Run has reviewPolicy=lenses. The runner verify pass runs after you end this turn, snapshots your worktree, and sends you a bounded review digest plus the exact workflow command and 'orchestrate_run_review' instructions. Do not start the review yourself before that message: just implement, run your local checks, and end your turn. Fresh lens reviews still remain mandatory; after the digest message, run exactly that review round and record its evidence through 'orchestrate_run_review'. If the runner sends a delta round after your fixes, only the affected lenses are re-reviewed.`;
+      }
+    }
+    prompt = `${prompt}\n\n${budgetLines.join("\n")}`;
+    return prompt;
   }
 
   async function goalRetryPrompt(args: {
@@ -2016,7 +3553,7 @@ export default async function plugin(bb: BbPluginApi) {
     failure: string;
   }): Promise<string> {
     const cfg = await getConfig();
-    return renderPromptTemplate(
+    const rendered = renderPromptTemplate(
       cfg.goalRetryPrompt === "" ? DEFAULT_GOAL_RETRY_PROMPT : cfg.goalRetryPrompt,
       {
         cardId: args.cardId,
@@ -2027,6 +3564,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       GOAL_RETRY_PLACEHOLDERS,
     );
+    return `${rendered}\n\nBudget: ${cfg.workerTimeBudgetMinutes} minutes / ${cfg.workerTurnBudget} turns; if the same check fails twice with the same output, stop and report the blocker instead of looping.`;
   }
 
   async function kanvasCardPrompt(args: {
@@ -2069,9 +3607,32 @@ export default async function plugin(bb: BbPluginApi) {
     return status === "idle" || status === "error";
   }
 
-  const sha256Bytes = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
-  const contentBytes = (content: string, encoding: "utf8" | "base64"): Buffer =>
-    encoding === "base64" ? Buffer.from(content, "base64") : Buffer.from(content, "utf8");
+  function protectedFileIo(location: BoardLocation): ProtectedFileIo {
+    return {
+      read: async (path) => {
+        try {
+          const file = await bb.sdk.files.read(locationArgs(location, path));
+          return {
+            content: file.content,
+            contentEncoding: file.contentEncoding === "utf8" ? "utf8" : "base64",
+          };
+        } catch (error) {
+          if (isMissingFileError(error)) return null;
+          throw error;
+        }
+      },
+      write: async (path, content, contentEncoding) => {
+        await bb.sdk.files.write({
+          ...locationArgs(location, path),
+          content,
+          contentEncoding,
+        });
+      },
+      remove: async (path) => {
+        await bb.sdk.files.remove(locationArgs(location, path));
+      },
+    };
+  }
 
   function assertProtectedPathsAllowed(location: BoardLocation, paths: string[]): void {
     const boardPath = resolve(location.path);
@@ -2090,36 +3651,21 @@ export default async function plugin(bb: BbPluginApi) {
     location: BoardLocation,
     paths: string[],
   ): Promise<GoalProtectedFile[]> {
-    const snapshots: GoalProtectedFile[] = [];
-    for (const path of paths) {
-      try {
-        const file = await bb.sdk.files.read(locationArgs(location, path));
-        const encoding: "utf8" | "base64" = file.contentEncoding === "utf8" ? "utf8" : "base64";
-        const bytes = contentBytes(file.content, encoding);
-        if (bytes.length > GOAL_PROTECTED_MAX_BYTES) {
-          throw new PluginCliError(
-            `Protected path "${path}" is ${bytes.length} bytes; protected files must be at most ${GOAL_PROTECTED_MAX_BYTES} bytes so the runner can restore them.`,
-            { code: "goal_protected_too_large" },
-          );
-        }
-        snapshots.push({
-          path,
-          sha256: sha256Bytes(bytes),
-          content: file.content,
-          contentEncoding: encoding,
+    try {
+      return await snapshotProtectedFilesHelper(
+        protectedFileIo(location),
+        paths,
+        GOAL_PROTECTED_MAX_BYTES,
+      );
+    } catch (error) {
+      if (error instanceof ProtectedFileError) {
+        throw new PluginCliError(error.message, {
+          code: error.code,
+          ...(error.hint === undefined ? {} : { hint: error.hint }),
         });
-      } catch (error) {
-        if (error instanceof PluginCliError) throw error;
-        if (!isMissingFileError(error)) {
-          throw new PluginCliError(
-            `Protected path "${path}" could not be read as a regular file: ${errorText(error)}`,
-            { code: "goal_protected_not_file", hint: "Protected paths must be files relative to the project root, not directories." },
-          );
-        }
-        snapshots.push({ path, sha256: null, content: null, contentEncoding: null });
       }
+      throw error;
     }
-    return snapshots;
   }
 
   /** Returns null when every protected path matches the approved snapshot; otherwise a failure reason. */
@@ -2127,48 +3673,18 @@ export default async function plugin(bb: BbPluginApi) {
     location: BoardLocation,
     guards: GoalProtectedFile[],
   ): Promise<string | null> {
-    for (const guard of guards) {
-      let currentSha: string | null = null;
-      try {
-        const file = await bb.sdk.files.read(locationArgs(location, guard.path));
-        const encoding: "utf8" | "base64" = file.contentEncoding === "utf8" ? "utf8" : "base64";
-        currentSha = sha256Bytes(contentBytes(file.content, encoding));
-      } catch (error) {
-        if (!isMissingFileError(error)) {
-          return `Could not check protected path ${guard.path}: ${errorText(error)}`;
-        }
-      }
-      if (currentSha === guard.sha256) continue;
-      if (guard.sha256 === null) {
-        try {
-          await bb.sdk.files.remove(locationArgs(location, guard.path));
-          return `Protected path ${guard.path} was created during the card; removed it because it did not exist when the plan was approved.`;
-        } catch (error) {
-          return `Protected path ${guard.path} was created during the card and could not be removed: ${errorText(error)}`;
-        }
-      }
-      if (guard.content !== null && guard.contentEncoding !== null) {
-        try {
-          await bb.sdk.files.write({
-            ...locationArgs(location, guard.path),
-            content: guard.content,
-            contentEncoding: guard.contentEncoding,
-          });
-          return `Protected path ${guard.path} was modified; restored its approved baseline. Workers must not edit protected paths.`;
-        } catch (error) {
-          return `Protected path ${guard.path} was modified and could not be restored: ${errorText(error)}`;
-        }
-      }
-      return `Protected path ${guard.path} was modified (too large to restore automatically). Workers must not edit protected paths.`;
-    }
-    return null;
+    return guardProtectedFilesHelper(protectedFileIo(location), guards);
   }
 
   async function runHostCommand(
     location: BoardLocation,
     command: string,
     timeoutMs: number,
+    signal?: AbortSignal,
+    tailBytes = 16384,
   ): Promise<{ exitCode: number; output: string }> {
+    const cancelled = (): Error => new Error("Verification cancelled: the card is no longer running in this worker thread.");
+    if (signal?.aborted) throw cancelled();
     let hostId: string | undefined = location.hostId;
     if (hostId === undefined) {
       const cfg = await bb.sdk.system.config();
@@ -2184,19 +3700,48 @@ export default async function plugin(bb: BbPluginApi) {
       start: { mode: "command", command },
       title: `goal verify: ${command.slice(0, 48)}`,
     });
+    let closed = false;
+    const forceClose = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      try {
+        await bb.sdk.terminals.close({ terminalId: session.id, mode: "force" });
+      } catch {
+        // Terminal may already be gone.
+      }
+    };
+    const waitAbortable = (ms: number): Promise<void> =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(cancelled());
+          return;
+        }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          reject(cancelled());
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
     try {
       let state = session;
       const deadline = Date.now() + timeoutMs;
       while (state.status === "starting" || state.status === "running") {
+        if (signal?.aborted) throw cancelled();
         if (Date.now() >= deadline) {
           throw new Error(`command timed out after ${Math.round(timeoutMs / 1000)}s`);
         }
-        await delay(150);
+        await waitAbortable(150);
+        if (signal?.aborted) throw cancelled();
         state = await bb.sdk.terminals.get({ terminalId: session.id });
       }
+      if (signal?.aborted) throw cancelled();
       const output = await bb.sdk.terminals.output({
         terminalId: session.id,
-        tailBytes: 16384,
+        tailBytes,
       });
       const text = output.chunks
         .map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8"))
@@ -2206,38 +3751,87 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return { exitCode: state.exitCode ?? 1, output: text };
     } finally {
-      try {
-        await bb.sdk.terminals.close({ terminalId: session.id, mode: "force" });
-      } catch {
-        // Terminal may already be gone.
-      }
+      await forceClose();
     }
-  }
-
-  function checkEvidenceText(results: Array<{ command: string; exitCode: number; output: string }>): string {
-    const lines = [`Goal verification passed (${results.length} check(s)):`];
-    for (const result of results) {
-      lines.push(`- \`${result.command}\` — exit ${result.exitCode}`);
-      const tail = tailText(result.output, 500);
-      if (tail !== "") {
-        lines.push(`  ${tail.replace(/\n/g, "\n  ")}`);
-      }
-    }
-    return lines.join("\n").slice(0, 4000);
   }
 
   const runnerBusy = new Set<string>();
   const runnerAgain = new Set<string>();
+  const activeVerifications = new Map<string, { cancel: () => void; done: Promise<void> }>();
+
+  function cancelVerification(goalId: string): void {
+    activeVerifications.get(goalId)?.cancel();
+  }
+
+  function runTaskBrief(run: GoalRecord, card: GoalCardState): string {
+    if (run.plan === null) return "";
+    const plan = run.plan;
+    const task = plan.tasks.find((item) => item.id === card.key);
+    if (task === undefined) return "";
+    const criteria = criteriaForTask(plan, task.id);
+    const lines: string[] = [
+      "## Task contract (runner-owned)",
+      `Task ${task.id}: ${task.title}`,
+      `Files: ${task.files.length === 0 ? "(verify-only / none declared)" : task.files.join(", ")}`,
+      `Depends on: ${task.deps.length === 0 ? "none" : task.deps.join(", ")}`,
+    ];
+    if (task.constraints !== "") lines.push(`Constraints: ${task.constraints}`);
+    lines.push("Acceptance criteria for this task:");
+    for (const criterion of criteria) {
+      const command =
+        criterion.command === undefined || criterion.command.trim() === ""
+          ? "judged: verification pauses for human acceptance"
+          : `command \`${criterion.command}\``;
+      lines.push(`- [${criterion.id}] ${criterion.criterion} — verify: ${criterion.verify} (${command})`);
+    }
+    if (plan.protectedPaths.length > 0) {
+      lines.push(`Protected paths (do not edit): ${plan.protectedPaths.map((path) => `\`${path}\``).join(", ")}`);
+    }
+    if (task.ui && plan.interface !== null) {
+      lines.push("Chosen interface direction (do not substitute another):", JSON.stringify(plan.interface).slice(0, 4000));
+    }
+    if (card.lastError !== null && card.lastError.trim() !== "") {
+      lines.push(`Previous attempt/review feedback to address:\n${card.lastError}`);
+    }
+    lines.push(
+      "Test value + red proof: add only tests/checks that prove an observable behaviour or a real regression risk; no mock-only or implementation-only tests, and no duplicate proof. Red means the expected assertion fails, not setup/import/syntax; do not add tests with no value.",
+      "The runner owns kanvas.json and verification; do not update Kanvas cards, do not spawn orchestrator gates, and report your diff and observed checks.",
+    );
+    return lines.join("\n");
+  }
 
   async function startGoalCard(projectId: string, cardKey: string): Promise<void> {
+    const activeGoalId = activeGoal(projectId)?.id;
+    const pendingVerification = activeGoalId === undefined ? undefined : activeVerifications.get(activeGoalId);
+    if (pendingVerification !== undefined) await pendingVerification.done;
     const prepared = await enqueue(async () => {
-      const goal = goals[projectId];
+      const goal = activeGoal(projectId);
       if (goal === undefined || goal.status !== "running" || goal.currentWorkerThreadId !== null) return null;
       const card = goal.cards.find((item) => item.key === cardKey && item.status === "pending");
       if (card === undefined) return null;
       const statusByKey = new Map(goal.cards.map((item) => [item.key, item.status]));
       if (!card.deps.every((dep) => statusByKey.get(dep) === "green")) return null;
+      const guardFailure = await guardProtectedFiles(boardLocationOfGoal(goal), goal.protectedFiles);
+      if (guardFailure !== null) {
+        const label = runLabel(goal);
+        card.status = "blocked";
+        card.lastError = guardFailure;
+        goal.updatedAt = Date.now();
+        await updateGoalBoard(goal, (board) => {
+          const task = boardTaskObject(board, card.id);
+          if (task === undefined) return;
+          task.state = "todo";
+          delete task.started;
+          addBoardTaskNote(
+            task,
+            `${label} blocked before spawn: ${guardFailure}\n\nQuestion: Restore or fix the protected path, then click Retry blocked in the ${label} bar.`,
+          );
+        }, card.id);
+        await persistGoals();
+        return null;
+      }
       card.status = "running";
+      card.everStarted = true;
       goal.currentWorkerThreadId = `starting:${card.key}`;
       goal.updatedAt = Date.now();
       await persistGoals();
@@ -2246,62 +3840,75 @@ export default async function plugin(bb: BbPluginApi) {
         if (task === undefined) return;
         task.state = "doing";
         task.started = { at: TRAILING_ISO(new Date()), by: "agent" };
-      });
+      }, card.id);
       return {
         goalId: goal.id,
+        runId: goal.id,
+        label: runLabel(goal),
+        originThreadId: goal.origin.kind === "thread" ? goal.origin.threadId : null,
+        reviewPolicy: goal.reviewPolicy ?? "commands-only",
         objective: goal.objective,
         location: boardLocationOfGoal(goal),
         card: { ...card },
-        protectedPaths: goal.packet?.protectedPaths ?? [],
+        plan: goal.plan ?? null,
+        protectedPaths: goal.plan?.protectedPaths ?? [],
         definitionOfDone: definitionOfDoneOf(goal.definitionOfDone),
+        brief: runTaskBrief(goal, card),
       };
     });
-    if (prepared === null) return;
+    if (prepared === null) {
+      requestKick(projectId);
+      return;
+    }
     try {
+      const basePrompt = await goalWorkerPrompt(prepared);
+      const prompt = prepared.brief === "" ? basePrompt : `${basePrompt}\n\n${prepared.brief}`;
       const thread = await spawnRole({
         stage: "worker",
         projectId,
         parentThreadId: null,
-        prompt: await goalWorkerPrompt(prepared),
+        prompt,
         title: `${prepared.card.id} ${prepared.card.title}`.slice(0, 120),
         extraMetadata: { orchestrateGoalId: prepared.goalId, orchestrateGoalCard: prepared.card.key },
         watchdog: false,
         allowInheritFallback: true,
       });
-      const syncGoal = goals[projectId];
-      let accepted = false;
-      if (
-        syncGoal !== undefined &&
-        syncGoal.id === prepared.goalId &&
-        syncGoal.status === "running" &&
-        syncGoal.currentWorkerThreadId === `starting:${prepared.card.key}`
-      ) {
-        const syncCard = syncGoal.cards.find((item) => item.key === prepared.card.key);
-        if (syncCard !== undefined && syncCard.status === "running") {
-          syncCard.threadId = thread.threadId;
-          syncGoal.currentWorkerThreadId = thread.threadId;
-          syncGoal.updatedAt = Date.now();
-          accepted = true;
+      const accepted = await enqueue(async () => {
+        const goal = activeGoal(projectId);
+        if (
+          goal === undefined ||
+          goal.id !== prepared.goalId ||
+          goal.status !== "running" ||
+          goal.currentWorkerThreadId !== `starting:${prepared.card.key}`
+        ) {
+          return false;
         }
-      }
+        const card = goal.cards.find((item) => item.key === prepared.card.key);
+        if (card === undefined || card.status !== "running") return false;
+        card.threadId = thread.threadId;
+        goal.currentWorkerThreadId = thread.threadId;
+        goal.updatedAt = Date.now();
+        await persistGoals();
+        return true;
+      });
       if (!accepted) {
         void bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
         return;
       }
-      await enqueue(async () => {
-        const goal = goals[projectId];
-        if (goal !== undefined && goal.id === prepared.goalId && goal.currentWorkerThreadId === thread.threadId) {
-          await persistGoals();
-        }
-      });
+      const earlySettle = takeEarlySettle(thread.threadId);
+      if (earlySettle !== undefined) {
+        void handleGoalSettled(earlySettle).catch((error: unknown) => {
+          bb.log.warn(`early worker settle replay failed: ${errorText(error)}`);
+        });
+      }
     } catch (error) {
       const reason = `Could not spawn worker: ${errorText(error)}`;
-      await enqueue(async () => {
-        const goal = goals[projectId];
-        if (goal === undefined || goal.id !== prepared.goalId) return;
-        if (goal.currentWorkerThreadId !== `starting:${prepared.card.key}`) return;
+      const blocked = await enqueue(async () => {
+        const goal = activeGoal(projectId);
+        if (goal === undefined || goal.id !== prepared.goalId) return null;
+        if (goal.currentWorkerThreadId !== `starting:${prepared.card.key}`) return null;
         const card = goal.cards.find((item) => item.key === prepared.card.key);
-        if (card === undefined) return;
+        if (card === undefined) return null;
         goal.currentWorkerThreadId = null;
         if (card.status === "running") {
           card.status = "blocked";
@@ -2313,11 +3920,16 @@ export default async function plugin(bb: BbPluginApi) {
             if (task === undefined) return;
             task.state = "todo";
             delete task.started;
-            addBoardTaskNote(task, `Goal blocked: ${reason}\n\nQuestion: Fix the role/environment, then click Retry blocked in the Goal bar.`);
-          });
+            const label = runLabel(goal);
+            addBoardTaskNote(task, `${label} blocked: ${reason}\n\nQuestion: Fix the role/environment, then click Retry blocked in the ${label} bar.`);
+          }, card.id);
           await persistGoals();
+          return goal;
         }
+        await persistGoals();
+        return null;
       });
+      if (blocked !== null) notifyGoalOrigin(blocked, `${runLabel(blocked)} ${blocked.id}: card ${prepared.card.key} blocked: ${reason}`);
       requestKick(projectId);
     }
   }
@@ -2329,7 +3941,7 @@ export default async function plugin(bb: BbPluginApi) {
     threadId: string,
     event: PluginThreadSettledEvent,
   ): Promise<void> {
-    const goal = goals[projectId];
+    const goal = activeGoal(projectId);
     if (goal === undefined || goal.id !== goalId || goal.status !== "running") return;
     if (goal.currentWorkerThreadId !== threadId) return;
     const card = goal.cards.find((item) => item.key === cardKey && item.threadId === threadId);
@@ -2340,7 +3952,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (event.outcome !== "completed") {
       const reason = `Worker thread ended with outcome ${event.outcome}.`;
       await enqueue(async () => {
-        const current = goals[projectId];
+        const current = activeGoal(projectId);
         if (
           current === undefined ||
           current.id !== goalId ||
@@ -2361,47 +3973,152 @@ export default async function plugin(bb: BbPluginApi) {
           if (task === undefined) return;
           task.state = "todo";
           delete task.started;
+          const label = runLabel(current);
           addBoardTaskNote(
             task,
-            `Goal blocked: ${reason}\n\nQuestion: Retry this card from the Goal bar after checking the worker role/environment.`,
+            `${label} blocked: ${reason}\n\nQuestion: Retry this card from the ${label} bar after checking the worker role/environment.`,
           );
-        });
+        }, currentCard.id);
         await persistGoals();
+        notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: card ${currentCard.key} blocked: ${reason}`);
       });
       requestKick(projectId);
       return;
     }
 
-    let failure: string | null = await guardProtectedFiles(location, goal.protectedFiles);
-    const results: Array<{ command: string; exitCode: number; output: string }> = [];
-    if (failure === null) {
-      const seen = new Set<string>();
-      const commands: string[] = [];
-      for (const command of [
-        card.doneWhen,
-        ...goal.cards.filter((item) => item.status === "green").map((item) => item.doneWhen),
-      ]) {
-        if (seen.has(command)) continue;
-        seen.add(command);
-        commands.push(command);
-      }
-      for (const command of commands) {
-        try {
-          const result = await runHostCommand(location, command, GOAL_COMMAND_TIMEOUT_MS);
-          results.push({ command, ...result });
-          if (result.exitCode !== 0) {
-            failure = `Command \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
-            break;
-          }
-        } catch (error) {
-          failure = `Command \`${command}\` could not run: ${errorText(error)}`;
-          break;
+    const cfg = await getConfig();
+    const reviewDigestMode = cfg.reviewMode !== "full";
+    const handoffEnabled =
+      reviewDigestMode &&
+      (goal.reviewPolicy ?? (goal.origin.kind === "thread" ? "lenses" : "commands-only")) === "lenses" &&
+      goal.origin.kind === "thread";
+    const verificationCommands = regressionCommands(goal, cardKey);
+    let snapshot: WorktreeSnapshot | null =
+      cfg.reviewMode !== "full" ? await inspectWorktreeForGoal(goal) : null;
+
+    const verificationStillOwned = async (): Promise<boolean> =>
+      enqueue(async () => {
+        const current = activeGoal(projectId);
+        if (
+          current === undefined ||
+          current.id !== goalId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== threadId
+        ) {
+          return false;
         }
+        const currentCard = current.cards.find((item) => item.key === cardKey);
+        return currentCard !== undefined && currentCard.status === "running" && currentCard.threadId === threadId;
+      });
+    if (!(await verificationStillOwned())) return;
+
+    let verification: VerificationOutcome | null = null;
+    if (snapshot !== null) {
+      const snapshotHash = snapshot.treeHash;
+      const cached = await enqueue(async (): Promise<VerificationOutcome | null> => {
+        const current = activeGoal(projectId);
+        if (
+          current === undefined ||
+          current.id !== goalId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== threadId
+        ) {
+          return null;
+        }
+        const currentCard = current.cards.find((item) => item.key === cardKey);
+        if (currentCard === undefined || currentCard.status !== "running") return null;
+        const matches = (candidate: CardVerification | null | undefined): candidate is CardVerification =>
+          candidate !== null &&
+          candidate !== undefined &&
+          candidate.evidence !== null &&
+          candidate.treeHash === snapshotHash &&
+          candidate.commands.length === verificationCommands.length &&
+          candidate.commands.every((command, index) => command === verificationCommands[index]);
+        const cachedVerification = matches(currentCard.verification)
+          ? currentCard.verification
+          : (current.verificationCache ?? []).find(matches);
+        if (!matches(cachedVerification)) {
+          return null;
+        }
+        return {
+          ok: true,
+          evidence: cachedVerification.evidence,
+          failure: null,
+          results: cachedVerification.results.map((row) => ({
+            command: row.command,
+            exitCode: row.exitCode,
+            output: row.outputTail,
+          })),
+        };
+      });
+      if (cached !== null) {
+        const guardFailure = await guardProtectedFiles(location, goal.protectedFiles);
+        if (!(await verificationStillOwned())) return;
+        verification =
+          guardFailure === null
+            ? cached
+            : { ok: false, evidence: null, failure: guardFailure, results: [] };
       }
     }
+    if (verification === null) {
+      const verificationController = new AbortController();
+      let verificationCancelled = false;
+      let resolveVerificationDone!: () => void;
+      const verificationDone = new Promise<void>((resolve) => {
+        resolveVerificationDone = resolve;
+      });
+      const verificationEntry = {
+        cancel: () => {
+          verificationCancelled = true;
+          verificationController.abort();
+        },
+        done: verificationDone,
+      };
+      activeVerifications.set(goalId, verificationEntry);
+      let freshVerification: Awaited<ReturnType<typeof runVerification>> | null = null;
+      try {
+        freshVerification = await runVerification({
+          commands: verificationCommands,
+          guard: async () => {
+            if (
+              verificationController.signal.aborted ||
+              !(await verificationStillOwned()) ||
+              verificationController.signal.aborted
+            ) {
+              verificationCancelled = true;
+              verificationController.abort();
+              return "Verification cancelled: the card is no longer running in this worker thread.";
+            }
+            return guardProtectedFiles(location, goal.protectedFiles);
+          },
+          runCommand: async (command) => {
+            if (
+              verificationController.signal.aborted ||
+              !(await verificationStillOwned()) ||
+              verificationController.signal.aborted
+            ) {
+              verificationCancelled = true;
+              verificationController.abort();
+              throw new Error("Verification cancelled: the card is no longer running in this worker thread.");
+            }
+            return runHostCommand(location, command, GOAL_COMMAND_TIMEOUT_MS, verificationController.signal);
+          },
+          header: `${runLabel(goal)} verification passed`,
+        });
+      } finally {
+        if (activeVerifications.get(goalId) === verificationEntry) activeVerifications.delete(goalId);
+        resolveVerificationDone();
+      }
+      if (verificationCancelled || verificationController.signal.aborted || freshVerification === null) return;
+      verification = freshVerification;
+      if (cfg.reviewMode !== "full") {
+        snapshot = await inspectWorktreeForGoal(goal);
+      }
+    }
+    const failure = verification.failure;
 
     const applied = await enqueue(async () => {
-      const current = goals[projectId];
+      const current = activeGoal(projectId);
       if (
         current === undefined ||
         current.id !== goalId ||
@@ -2414,56 +4131,323 @@ export default async function plugin(bb: BbPluginApi) {
       if (currentCard === undefined || currentCard.status !== "running" || currentCard.threadId !== threadId) {
         return { kind: "discard" as const };
       }
-      if (failure === null) {
-        const evidence = checkEvidenceText(results);
+      let effectiveFailure = failure;
+      let roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean } | null = null;
+      const taskDef = current.plan?.tasks.find((item) => item.id === currentCard.key);
+      const taskUi = taskDef?.ui === true;
+      const taskFiles =
+        taskDef !== undefined && taskDef.files.length > 0
+          ? taskDef.files
+          : (current.plan?.tasks.find((item) => item.id === currentCard.key)?.files ?? []);
+      if (snapshot !== null && verification.ok) {
+        const cacheEntry: CardVerification = {
+          treeHash: snapshot.treeHash,
+          commands: verificationCommands,
+          at: Date.now(),
+          evidence: verification.evidence ?? "",
+          results: verification.results.map((result) => ({
+            command: result.command,
+            exitCode: result.exitCode,
+            outputTail: tailText(result.output, 600),
+          })),
+        };
+        currentCard.verification = cacheEntry;
+        current.verificationCache = [
+          ...(current.verificationCache ?? []).filter(
+            (entry) =>
+              !(
+                entry.treeHash === cacheEntry.treeHash &&
+                entry.commands.length === cacheEntry.commands.length &&
+                entry.commands.every((command, index) => command === cacheEntry.commands[index])
+              ),
+          ),
+          cacheEntry,
+        ].slice(-24);
+      }
+      const history = currentCard.reviewHistory ?? [];
+      const latestHistoryReview = history.length > 0 ? history[history.length - 1] : null;
+      const lastReview = currentCard.review ?? latestHistoryReview;
+      const filesForLocalization =
+        snapshot !== null && snapshot.files.length > 0 ? snapshot.files : taskFiles;
+      const startReviewHandoff = (): { kind: "review"; roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean }; priorRounds: number } => {
+        const planned = planReviewRound({
+          roundCap: cfg.reviewRoundCap ?? 2,
+          taskUi,
+          files: filesForLocalization,
+          priorRounds: currentCard.reviewRounds ?? 0,
+          lastReview:
+            lastReview === null
+              ? null
+              : {
+                  verdict: lastReview.verdict,
+                  lenses: lastReview.lenses,
+                  acceptanceFailed: lastReview.acceptanceFailed === true,
+                },
+        });
+        if (!planned.ok) {
+          throw new PluginCliError(planned.reason, { code: "review_round_cap" });
+        }
+        return { kind: "review", roundPlan: planned, priorRounds: currentCard.reviewRounds ?? 0 };
+      };
+      if (effectiveFailure === null && current.reviewPolicy === "lenses") {
+        if (!reviewDigestMode || snapshot === null || current.origin.kind !== "thread") {
+          if (currentCard.review === null) {
+            effectiveFailure = `Review evidence missing for task ${currentCard.key}: run the review workflow and call orchestrate_run_review before finishing.`;
+          }
+        } else {
+          const pending = currentCard.pendingReview ?? null;
+          let needsHandoff = false;
+          if (pending !== null) {
+            const recordedForPending =
+              (currentCard.review ?? null) !== null &&
+              currentCard.review?.via === "handoff" &&
+              currentCard.review?.treeHash === pending.treeHash;
+            if (recordedForPending) {
+              currentCard.pendingReview = null;
+              clearReviewHandoffTimer(goalId, cardKey);
+            } else if (pending.treeHash !== snapshot.treeHash) {
+              if (pending.restarts > 2) {
+                effectiveFailure = "Review handoff restarted too many times without a review result.";
+                currentCard.pendingReview = null;
+                clearReviewHandoffTimer(goalId, cardKey);
+              }
+              // else: stale pending tree; fall through to plan a fresh handoff below
+            } else if (pending.awaitingSettles === 0) {
+              pending.awaitingSettles = 1;
+              current.updatedAt = Date.now();
+              await persistGoals();
+              scheduleReviewHandoffTimeout(goalId, projectId, cardKey, pending.at);
+              return { kind: "waiting" as const };
+            } else {
+              effectiveFailure = `Review evidence missing for task ${currentCard.key}: run the review workflow and call orchestrate_run_review before finishing.`;
+              currentCard.pendingReview = null;
+              clearReviewHandoffTimer(goalId, cardKey);
+            }
+          }
+          if (effectiveFailure === null) {
+            const recorded = currentCard.review ?? null;
+            if (recorded !== null && recorded.via !== "handoff") {
+              if (recorded.verdict === "failed") {
+                effectiveFailure = `Review/acceptance failed for task ${currentCard.key} (round ${recorded.round ?? 1}): ${recorded.summary.slice(0, 1200)}`;
+                currentCard.review = null;
+              }
+            } else if (recorded !== null && recorded.via === "handoff") {
+              const matchesTree =
+                recorded.treeHash === null ||
+                recorded.treeHash === undefined ||
+                recorded.treeHash === snapshot.treeHash;
+              if (recorded.verdict === "passed" && matchesTree) {
+                // accepted review evidence for the current tree; proceed to completion checks
+              } else if (recorded.verdict === "failed") {
+                effectiveFailure = `Review/acceptance failed for task ${currentCard.key} (round ${recorded.round ?? 1}): ${recorded.summary.slice(0, 1200)}`;
+                currentCard.review = null;
+              } else {
+                // fixed findings, or passed evidence from an older tree -> delta/confirm round
+                needsHandoff = true;
+              }
+            } else {
+              needsHandoff = true;
+            }
+            if (needsHandoff) {
+              try {
+                roundPlan = startReviewHandoff().roundPlan;
+              } catch (error) {
+                const reason = errorText(error);
+                currentCard.pendingReview = null;
+                currentCard.review = null;
+                clearReviewHandoffTimer(goalId, cardKey);
+                currentCard.status = "blocked";
+                currentCard.threadId = null;
+                current.currentWorkerThreadId = null;
+                currentCard.lastError = reason;
+                current.updatedAt = Date.now();
+                await updateGoalBoard(current, (board) => {
+                  const task = boardTaskObject(board, currentCard.id);
+                  if (task === undefined) return;
+                  task.state = "todo";
+                  delete task.started;
+                  addBoardTaskNote(task, `Review round cap reached: ${reason}`);
+                }, currentCard.id);
+                await persistGoals();
+                notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: card ${currentCard.key} blocked: ${reason}`);
+                return { kind: "blocked" as const };
+              }
+            }
+          }
+        }
+      }
+      if (roundPlan !== null) {
+        return { kind: "review" as const, roundPlan, priorRounds: currentCard.reviewRounds ?? 0 };
+      }
+      if (effectiveFailure === null) {
+        const evidence = verification.evidence ?? "";
+        const cardReview = currentCard.review ?? null;
+        const reviewBacklog = cardReview?.backlog ?? [];
+        const followUpNote =
+          reviewBacklog.length === 0
+            ? ""
+            : `\nNon-blocking follow-ups (${reviewBacklog.length}, pending your decision):\n${reviewBacklog
+                .map(
+                  (item) =>
+                    `- [${item.severity}] ${item.lens}${item.file ? ` ${item.file}` : ""}: ${item.summary.slice(0, 300)}`,
+                )
+                .join("\n")}`;
+        const reviewNote =
+          cardReview === null
+            ? ""
+            : `\n\nReview evidence (${cardReview.verdict}): ${cardReview.summary.slice(0, 1000)}\nCitations: ${cardReview.citations.join(" | ")}${followUpNote}`;
+        const judged = judgedCriteria(current.plan, currentCard.key);
+        if (current.autonomy === "auto" && (judged.length > 0 || currentCard.proof === "judged")) {
+          currentCard.status = "blocked";
+          currentCard.threadId = null;
+          currentCard.lastError = "Autonomy auto requires a command for every criterion; this card has judged criteria.";
+          current.currentWorkerThreadId = null;
+          current.updatedAt = Date.now();
+          await updateGoalBoard(current, (board) => {
+            const task = boardTaskObject(board, currentCard.id);
+            if (task === undefined) return;
+            task.state = "todo";
+            delete task.started;
+            addBoardTaskNote(task, `${runLabel(current)} blocked: ${currentCard.lastError}`);
+          }, currentCard.id);
+          await persistGoals();
+          notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: card ${currentCard.key} blocked: ${currentCard.lastError}`);
+          return { kind: "blocked" as const };
+        }
+        if (current.autonomy === "supervised" || judged.length > 0) {
+          currentCard.status = "awaiting_review";
+          currentCard.lastError = null;
+          currentCard.threadId = null;
+          currentCard.evidence = evidence;
+          current.currentWorkerThreadId = null;
+          current.status = "awaiting_review";
+          current.updatedAt = Date.now();
+          const judgedNote =
+            judged.length === 0
+              ? ""
+              : `\n\nJudged criteria awaiting human acceptance:\n${judged
+                  .map((criterion) => `- [${criterion.id}] ${criterion.criterion} — ${criterion.verify}`)
+                  .join("\n")}`;
+          await updateGoalBoard(current, (board) => {
+            const task = boardTaskObject(board, currentCard.id);
+            if (task === undefined) return;
+            task.state = "review";
+            addBoardTaskNote(task, `${evidence}${reviewNote}${judgedNote}\n\nAwaiting human acceptance.`);
+          }, currentCard.id);
+          await persistGoals();
+          notifyGoalOrigin(
+            current,
+            `${runLabel(current)} ${current.id}: task ${currentCard.key} passed its checks and awaits human acceptance. Accept or reject it in the ${runLabel(current)} bar; execution stays paused until then.`,
+          );
+          return { kind: "awaiting_review" as const };
+        }
         currentCard.status = "green";
         currentCard.lastError = null;
         currentCard.threadId = null;
         currentCard.evidence = evidence;
         current.currentWorkerThreadId = null;
         current.updatedAt = Date.now();
+        const greenCardReview = currentCard.review ?? null;
+        const greenBacklog = greenCardReview?.backlog ?? [];
+        const greenFollowUpNote =
+          greenBacklog.length === 0
+            ? ""
+            : `\nNon-blocking follow-ups (${greenBacklog.length}, pending your decision):\n${greenBacklog
+                .map(
+                  (item) =>
+                    `- [${item.severity}] ${item.lens}${item.file ? ` ${item.file}` : ""}: ${item.summary.slice(0, 300)}`,
+                )
+                .join("\n")}`;
+        const greenReviewNote =
+          greenCardReview === null
+            ? ""
+            : `\n\nReview evidence (${greenCardReview.verdict}): ${greenCardReview.summary.slice(0, 1000)}\nCitations: ${greenCardReview.citations.join(" | ")}${greenFollowUpNote}`;
         await updateGoalBoard(current, (board) => {
           const task = boardTaskObject(board, currentCard.id);
           if (task === undefined) return;
           task.state = goalCardIsLeaf(current, currentCard.key) ? "review" : "done";
-          addBoardTaskNote(task, evidence);
-        });
+          addBoardTaskNote(task, `${evidence}${greenReviewNote}`);
+        }, currentCard.id);
         await persistGoals();
         return { kind: "green" as const };
       }
       currentCard.attempts += 1;
-      currentCard.lastError = failure;
+      currentCard.lastError = effectiveFailure;
+      currentCard.review = null;
+      currentCard.pendingReview = null;
+      clearReviewHandoffTimer(goalId, cardKey);
       current.updatedAt = Date.now();
       if (currentCard.attempts >= GOAL_MAX_FAILS) {
         currentCard.status = "blocked";
         currentCard.threadId = null;
         current.currentWorkerThreadId = null;
-        const blockedText = `Goal blocked after ${currentCard.attempts} failed verification attempt(s):\n${failure}\n\nQuestion: Fix this card (or the plan), then click Retry blocked in the Goal bar.`;
+        const label = runLabel(current);
+        const blockedText = `${label} blocked after ${currentCard.attempts} failed verification attempt(s):\n${effectiveFailure}\n\nQuestion: Fix this card (or the plan), then click Retry blocked in the ${label} bar.`;
         await updateGoalBoard(current, (board) => {
           const task = boardTaskObject(board, currentCard.id);
           if (task === undefined) return;
           task.state = "todo";
           delete task.started;
           addBoardTaskNote(task, blockedText);
-        });
+        }, currentCard.id);
         await persistGoals();
+        notifyGoalOrigin(current, `${label} ${current.id}: card ${currentCard.key} blocked after ${currentCard.attempts} failed attempt(s): ${effectiveFailure.slice(0, 400)}`);
         return { kind: "blocked" as const };
       }
       await persistGoals();
       return {
         kind: "retry" as const,
         attempts: currentCard.attempts,
-        failure,
+        failure: effectiveFailure,
         title: currentCard.title,
       };
     });
 
+    if (applied.kind === "review") {
+      if (!handoffEnabled || snapshot === null) return;
+      await dispatchGoalReviewHandoff({
+        projectId,
+        runId: goalId,
+        cardKey,
+        threadId,
+        roundPlan: applied.roundPlan,
+        snapshot,
+        verification,
+        priorRounds: applied.priorRounds,
+      });
+      return;
+    }
     if (applied.kind === "green" || applied.kind === "blocked") {
       requestKick(projectId);
       return;
     }
-    if (applied.kind === "discard") return;
+    if (applied.kind === "discard" || applied.kind === "awaiting_review" || applied.kind === "waiting") return;
 
+    if (cfg.freshWorkerContext !== false) {
+      const requeued = await enqueue(async () => {
+        const current = activeGoal(projectId);
+        if (
+          current === undefined ||
+          current.id !== goalId ||
+          current.status !== "running" ||
+          current.currentWorkerThreadId !== threadId
+        ) {
+          return false;
+        }
+        const currentCard = current.cards.find((item) => item.key === cardKey);
+        if (currentCard === undefined || currentCard.status !== "running" || currentCard.threadId !== threadId) {
+          return false;
+        }
+        currentCard.status = "pending";
+        currentCard.threadId = null;
+        current.currentWorkerThreadId = null;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return true;
+      });
+      if (requeued) requestKick(projectId);
+      return;
+    }
     const retryPrompt = await goalRetryPrompt({
       cardId: cardKey,
       cardTitle: applied.title,
@@ -2473,7 +4457,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       await sendText(threadId, retryPrompt);
       const stillOwned = await enqueue(async () => {
-        const current = goals[projectId];
+        const current = activeGoal(projectId);
         const currentCard = current?.cards.find((item) => item.key === cardKey);
         return (
           current !== undefined &&
@@ -2493,7 +4477,7 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (error) {
       const reason = `Could not resume worker thread: ${errorText(error)}`;
       await enqueue(async () => {
-        const current = goals[projectId];
+        const current = activeGoal(projectId);
         if (
           current === undefined ||
           current.id !== goalId ||
@@ -2514,21 +4498,23 @@ export default async function plugin(bb: BbPluginApi) {
           if (task === undefined) return;
           task.state = "todo";
           delete task.started;
-          addBoardTaskNote(task, `Goal blocked: ${reason}\n\nThe previous verification failed:\n${applied.failure}`);
-        });
+          const label = runLabel(current);
+          addBoardTaskNote(task, `${label} blocked: ${reason}\n\nThe previous verification failed:\n${applied.failure}`);
+        }, currentCard.id);
         await persistGoals();
+        notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: card ${currentCard.key} blocked: ${reason}`);
       });
       requestKick(projectId);
     }
   }
 
   async function finishGoal(projectId: string): Promise<void> {
-    const goal = goals[projectId];
+    const goal = activeGoal(projectId);
     if (goal === undefined || goal.status !== "running" || goal.currentWorkerThreadId !== null) return;
     const blockedCard = goal.cards.find((card) => card.status === "blocked");
     if (blockedCard !== undefined) {
       const final = await enqueue(async () => {
-        const current = goals[projectId];
+        const current = activeGoal(projectId);
         if (current === undefined || current.id !== goal.id || current.status !== "running") return null;
         current.status = "blocked";
         current.error = `Card ${blockedCard.id} is blocked: ${blockedCard.lastError ?? "verification failed"}`;
@@ -2541,7 +4527,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (!goal.cards.every((card) => card.status === "green")) {
       await enqueue(async () => {
-        const current = goals[projectId];
+        const current = activeGoal(projectId);
         if (current === undefined || current.id !== goal.id || current.status !== "running") return;
         current.status = "blocked";
         current.error = "No runnable card: unresolved card dependencies.";
@@ -2552,23 +4538,69 @@ export default async function plugin(bb: BbPluginApi) {
     }
 
     const location = boardLocationOfGoal(goal);
-    let failure: string | null = await guardProtectedFiles(location, goal.protectedFiles);
-    if (failure === null) {
-      for (const command of goal.finalChecks) {
-        try {
-          const result = await runHostCommand(location, command, GOAL_COMMAND_TIMEOUT_MS);
-          if (result.exitCode !== 0) {
-            failure = `Final check \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
+    const finalStillOwned = async (): Promise<boolean> =>
+      enqueue(async () => {
+        const current = activeGoal(projectId);
+        return (
+          current !== undefined &&
+          current.id === goal.id &&
+          current.status === "running" &&
+          current.currentWorkerThreadId === null
+        );
+      });
+    if (!(await finalStillOwned())) return;
+    const finalController = new AbortController();
+    let finalCancelled = false;
+    let resolveFinalDone!: () => void;
+    const finalDone = new Promise<void>((resolve) => {
+      resolveFinalDone = resolve;
+    });
+    const finalEntry = {
+      cancel: () => {
+        finalCancelled = true;
+        finalController.abort();
+      },
+      done: finalDone,
+    };
+    activeVerifications.set(goal.id, finalEntry);
+    let failure: string | null = null;
+    try {
+      failure = await guardProtectedFiles(location, goal.protectedFiles);
+      if (finalController.signal.aborted || !(await finalStillOwned()) || finalController.signal.aborted) finalCancelled = true;
+      if (!finalCancelled && failure === null) {
+        for (const command of goal.finalChecks) {
+          if (finalController.signal.aborted || !(await finalStillOwned()) || finalController.signal.aborted) {
+            finalCancelled = true;
             break;
           }
-        } catch (error) {
-          failure = `Final check \`${command}\` could not run: ${errorText(error)}`;
-          break;
+          try {
+            const result = await runHostCommand(
+              location,
+              command,
+              GOAL_COMMAND_TIMEOUT_MS,
+              finalController.signal,
+            );
+            if (result.exitCode !== 0) {
+              failure = `Final check \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
+              break;
+            }
+          } catch (error) {
+            if (finalController.signal.aborted || finalCancelled) {
+              finalCancelled = true;
+              break;
+            }
+            failure = `Final check \`${command}\` could not run: ${errorText(error)}`;
+            break;
+          }
         }
       }
+    } finally {
+      if (activeVerifications.get(goal.id) === finalEntry) activeVerifications.delete(goal.id);
+      resolveFinalDone();
     }
+    if (finalCancelled || finalController.signal.aborted) return;
     const final = await enqueue(async () => {
-      const current = goals[projectId];
+      const current = activeGoal(projectId);
       if (
         current === undefined ||
         current.id !== goal.id ||
@@ -2592,9 +4624,14 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       while (true) {
         runnerAgain.delete(projectId);
-        const goal = goals[projectId];
+        const goal = activeGoal(projectId);
         if (goal === undefined || goal.status !== "running") return;
         if (goal.currentWorkerThreadId !== null) return;
+        const pendingVerification = activeVerifications.get(goal.id);
+        if (pendingVerification !== undefined) {
+          await pendingVerification.done;
+          continue;
+        }
         const next = goalReadyCard(goal);
         if (next === null) {
           await finishGoal(projectId);
@@ -2605,6 +4642,10 @@ export default async function plugin(bb: BbPluginApi) {
       }
     } finally {
       runnerBusy.delete(projectId);
+      if (runnerAgain.has(projectId)) {
+        runnerAgain.delete(projectId);
+        requestKick(projectId);
+      }
     }
   }
 
@@ -2616,9 +4657,15 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function spawnGoalPlanner(goalId: string, projectId: string): Promise<void> {
-    const goal = goals[projectId];
+    const goal = activeGoal(projectId);
     if (goal === undefined || goal.id !== goalId || goal.status !== "planning") return;
     try {
+      await enqueue(async () => {
+        const current = activeGoal(projectId);
+        if (current !== undefined && current.id === goalId && current.status === "planning") {
+          current.plannerThreadId = "starting:planner";
+        }
+      });
       const thread = await spawnRole({
         stage: "plan",
         projectId,
@@ -2629,41 +4676,49 @@ export default async function plugin(bb: BbPluginApi) {
         watchdog: false,
         allowInheritFallback: true,
       });
-      const syncGoal = goals[projectId];
-      if (syncGoal === undefined || syncGoal.id !== goalId || syncGoal.status !== "planning") {
+      const accepted = await enqueue(async () => {
+        const current = activeGoal(projectId);
+        if (
+          current === undefined ||
+          current.id !== goalId ||
+          current.status !== "planning" ||
+          current.plannerThreadId !== "starting:planner"
+        ) {
+          return false;
+        }
+        current.plannerThreadId = thread.threadId;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return true;
+      });
+      if (!accepted) {
         void bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
         return;
       }
-      syncGoal.plannerThreadId = thread.threadId;
-      syncGoal.updatedAt = Date.now();
-      await enqueue(async () => {
-        const current = goals[projectId];
-        if (current !== undefined && current.id === goalId && current.plannerThreadId === thread.threadId) {
-          await persistGoals();
-        }
-      });
+      const earlySettle = takeEarlySettle(thread.threadId);
+      if (earlySettle !== undefined) {
+        void handleGoalSettled(earlySettle).catch((error: unknown) => {
+          bb.log.warn(`early planner settle replay failed: ${errorText(error)}`);
+        });
+      }
     } catch (error) {
       const message = errorText(error);
-      await enqueue(async () => {
-        const current = goals[projectId];
-        if (current === undefined || current.id !== goalId || current.status !== "planning") return;
+      const failed = await enqueue(async () => {
+        const current = activeGoal(projectId);
+        if (current === undefined || current.id !== goalId || current.status !== "planning") return null;
         current.status = "failed";
         current.error = `Could not start the planner: ${message}`;
         current.updatedAt = Date.now();
         await persistGoals();
+        return current;
       });
+      if (failed !== null) notifyGoalOrigin(failed, goalSummary(failed));
       throw error;
     }
   }
 
-  async function createGoal(args: {
-    projectId: string;
-    objective: string;
-    doneWhen?: string;
-    limits?: string;
-    originThreadId?: string | null;
-  }): Promise<GoalRecord> {
-    const location = await boardLocation(args.projectId);
+  async function ensureProjectBoard(projectId: string): Promise<BoardLocation> {
+    const location = await boardLocation(projectId);
     let boardExists = true;
     try {
       await readBoardAt(location);
@@ -2672,6 +4727,20 @@ export default async function plugin(bb: BbPluginApi) {
       else throw error;
     }
     if (!boardExists) await initKanvasAt(location);
+    return location;
+  }
+
+  async function createRunRecord(args: {
+    projectId: string;
+    objective: string;
+    doneWhen?: string;
+    limits?: string;
+    origin: { kind: "board" } | { kind: "thread"; threadId: string };
+    lane: RunLane;
+    autonomy: RunAutonomy;
+    provenance: RunProvenance;
+    originThreadId?: string | null;
+  }): Promise<GoalRecord> {
     const objective = args.objective.trim();
     const doneWhen = (args.doneWhen ?? "").trim();
     const limits = (args.limits ?? "").trim();
@@ -2685,16 +4754,29 @@ export default async function plugin(bb: BbPluginApi) {
       throw new PluginCliError("Goal constraints must be at most 1000 characters.", { code: "goal_invalid_argument" });
     }
     const definitionOfDone = (await sharedDefinitionOfDone()).text;
-    const goal = await enqueue(async () => {
-      const existing = goals[args.projectId];
-      if (existing !== undefined && !goalIsTerminal(existing.status)) {
+    const activeCode = args.origin.kind === "thread" ? "run_active" : "goal_active";
+    const label = args.origin.kind === "thread" ? "Run" : "goal";
+    return enqueue(async () => {
+      const existing = activeGoal(args.projectId);
+      if (existing !== undefined) {
         throw new PluginCliError(
-          `A goal is already ${existing.status} for this project. Finish or stop it before starting another.`,
-          { code: "goal_active" },
+          `A ${label} is already ${existing.status} for this project. Finish or stop it before starting another.`,
+          { code: activeCode },
         );
       }
+      const location = await ensureProjectBoard(args.projectId);
+      const previous = latestGoal(args.projectId);
+      if (previous !== undefined) {
+        const supersededError = await markRunCardsSuperseded(
+          previous,
+          `a newer ${label === "Run" ? "Run" : "Goal"} replaced it for this project.`,
+        );
+        if (supersededError !== null) previous.boardError = supersededError;
+      }
+      const prefix = args.origin.kind === "thread" ? "run" : "goal";
+      const now = Date.now();
       const created: GoalRecord = {
-        id: `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `${prefix}-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         projectId: args.projectId,
         location: goalLocationOf(location),
         objective,
@@ -2703,8 +4785,8 @@ export default async function plugin(bb: BbPluginApi) {
         definitionOfDone,
         status: "planning",
         error: null,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+        createdAt: now,
+        updatedAt: now,
         originThreadId: args.originThreadId ?? null,
         plannerThreadId: null,
         plannerFeedback: null,
@@ -2714,36 +4796,412 @@ export default async function plugin(bb: BbPluginApi) {
         protectedFiles: [],
         finalChecks: [],
         currentWorkerThreadId: null,
+        origin: args.origin,
+        reviewPolicy: args.origin.kind === "thread" ? "lenses" : "commands-only",
+        lane: args.lane,
+        autonomy: args.autonomy,
+        planGeneration: 1,
+        plan: null,
+        planVersion: null,
+        approval: null,
+        provenance: args.provenance,
+        boardError: null,
       };
-      goals[args.projectId] = created;
+      goals[created.id] = created;
       await persistGoals();
       return created;
+    });
+  }
+
+  async function createGoal(args: {
+    projectId: string;
+    objective: string;
+    doneWhen?: string;
+    limits?: string;
+    originThreadId?: string | null;
+  }): Promise<GoalRecord> {
+    const goal = await createRunRecord({
+      ...args,
+      origin: { kind: "board" },
+      lane: "full",
+      autonomy: "auto",
+      provenance: { config: { source: "default" } },
     });
     await spawnGoalPlanner(goal.id, goal.projectId);
     return requireGoal(args.projectId);
   }
 
-  async function approveGoal(projectId: string): Promise<GoalRecord> {
-    const goal = await enqueue(async () => {
-      const current = requireGoal(projectId);
-      if (current.status !== "awaiting_approval" || current.packet === null) {
-        throw new PluginCliError(`Goal is ${current.status}, not awaiting plan approval.`, {
+  async function createThreadRun(args: {
+    projectId: string;
+    objective: string;
+    doneWhen?: string;
+    limits?: string;
+    originThreadId: string;
+    lane?: RunLane;
+    autonomy?: RunAutonomy;
+    provenance?: z.infer<typeof runConfigAdviceSchema>;
+  }): Promise<GoalRecord> {
+    const lane = args.lane ?? "full";
+    const autonomy = args.autonomy ?? "supervised";
+    const configInput = args.provenance ?? { source: "default" as const };
+    const provenance: RunProvenance = {
+      config: {
+        source: configInput.source,
+        ...(configInput.invocationOverridden === undefined
+          ? {}
+          : { invocationOverridden: configInput.invocationOverridden }),
+        ...(configInput.overriddenBy === undefined ? {} : { overriddenBy: configInput.overriddenBy }),
+        ...(configInput.lane === undefined || configInput.lane === null ? {} : { lane: configInput.lane as RunProvenance["config"]["lane"] }),
+        ...(configInput.autonomy === undefined || configInput.autonomy === null ? {} : { autonomy: configInput.autonomy as RunProvenance["config"]["autonomy"] }),
+        ...(configInput.choices === undefined ? {} : { choices: configInput.choices as RunProvenance["config"]["choices"] }),
+        ...(configInput.model === undefined ? {} : { model: configInput.model }),
+        ...(configInput.latencyMs === undefined ? {} : { latencyMs: configInput.latencyMs }),
+        at: configInput.at ?? Date.now(),
+      },
+    };
+    return createRunRecord({
+      projectId: args.projectId,
+      objective: args.objective,
+      doneWhen: args.doneWhen,
+      limits: args.limits,
+      origin: { kind: "thread", threadId: args.originThreadId },
+      originThreadId: args.originThreadId,
+      lane,
+      autonomy,
+      provenance,
+    });
+  }
+
+  function runGroupName(objective: string, origin: GoalRecord["origin"]): string {
+    const prefix = origin.kind === "thread" ? "Run" : "Goal";
+    return `${prefix}: ${objective.replace(/\s+/g, " ").trim().slice(0, 48)}`;
+  }
+
+  function runPlanCards(plan: RunPlan): {
+    boardCards: Array<{ key: string; title: string; desc: string; deps: string[] }>;
+    baseCards: GoalCardState[];
+  } {
+    const criterionById = new Map(plan.criteria.map((criterion) => [criterion.id, criterion]));
+    const boardCards = plan.tasks.map((task) => {
+      const criteria = task.criteriaIds
+        .map((id) => criterionById.get(id))
+        .filter((item): item is NonNullable<typeof item> => item !== undefined);
+      const criteriaLines = criteria
+        .map((criterion) => `[${criterion.id}] ${criterion.criterion} — verify: ${criterion.verify}`)
+        .join("\n");
+      const doneLines = criteria
+        .map((criterion) =>
+          criterion.command === undefined || criterion.command.trim() === ""
+            ? `- judged by acceptance: ${criterion.verify} (${criterion.id})`
+            : `- \`${criterion.command}\` (${criterion.id})`,
+        )
+        .join("\n");
+      const desc = `${task.description}${criteriaLines === "" ? "" : `\n\nAcceptance criteria:\n${criteriaLines}`}${doneLines === "" ? "" : `\n\nDone when:\n${doneLines}`}`;
+      return {
+        key: task.id,
+        title: task.title,
+        desc,
+        deps: task.deps,
+      };
+    });
+    const baseCards = plan.tasks.map((task) => {
+      const commands = taskCommands(plan, task.id);
+      return {
+        key: task.id,
+        id: "",
+        title: task.title,
+        desc: task.description,
+        deps: [...task.deps],
+        doneWhen: commands.join(" && "),
+        status: "pending" as const,
+        attempts: 0,
+        threadId: null,
+        lastError: null,
+        evidence: null,
+        everStarted: false,
+        commands,
+        criteriaIds: [...task.criteriaIds],
+        proof: taskProof(plan, task.id),
+        review: null,
+      };
+    });
+    return { boardCards, baseCards };
+  }
+
+  /** One plan submission path for thread-origin Runs and board Goals. Call inside enqueue. */
+  async function storePlanDraft(current: GoalRecord, plan: RunPlan): Promise<void> {
+    if (plan.finalChecks.length === 0) {
+      plan.finalChecks = finalChecksFrom(current.doneWhen, plan.verifyDone);
+    }
+    let issues = lintRunPlan(plan, { autonomy: current.autonomy });
+    let downgradeReason: string | null = null;
+    let downgradeOverride: string | null = null;
+    if (current.autonomy === "auto") {
+      const nonAutoIssues = issues.filter((issue) => issue.code !== "auto_without_command");
+      if (nonAutoIssues.length === 0 && issues.some((issue) => issue.code === "auto_without_command")) {
+        const judgedIds = plan.criteria
+          .filter((criterion) => criterion.command === undefined || criterion.command.trim() === "")
+          .map((criterion) => criterion.id);
+        const existingOverride = current.provenance.config.overriddenBy;
+        downgradeOverride = (
+          existingOverride === undefined || existingOverride === null || existingOverride === ""
+            ? "plan-lint:auto_without_command"
+            : `${existingOverride}; plan-lint:auto_without_command`
+        ).slice(0, 200);
+        downgradeReason = `Autonomy lowered to supervised: criteria ${judgedIds.join(", ")} are judged; auto requires a shell command for every criterion.`;
+        issues = lintRunPlan(plan, { autonomy: "supervised" });
+      }
+    }
+    if (issues.length > 0) {
+      throw new PluginCliError(
+        `Plan rejected: ${issues.map((issue) => issue.message).join("; ")}`,
+        { code: "plan_lint_failed" },
+      );
+    }
+    const location = boardLocationOfGoal(current);
+    assertProtectedPathsAllowed(location, plan.protectedPaths);
+    const planMarkdown = buildRunPlanMarkdown({
+      objective: current.objective,
+      doneWhen: current.doneWhen,
+      limits: current.limits,
+      definitionOfDone: current.definitionOfDone,
+      plan,
+      reviewPolicy: current.reviewPolicy,
+      label: runLabel(current),
+    });
+    const inputs = runPlanCards(plan);
+    let draftCards: GoalCardState[] = [];
+    try {
+      await mutateGoalBoard(location, (board) => {
+        const materialized = materializeCards(board, {
+          groupName: runGroupName(current.objective, current.origin),
+          yoloLeaves: false,
+          state: "proposed",
+          cards: inputs.boardCards,
+        });
+        draftCards = inputs.baseCards.map((card) => ({
+          ...card,
+          id: materialized.ids[card.key] as string,
+        }));
+      });
+    } catch (error) {
+      throw new PluginCliError(`Kanvas draft sync failed: ${errorText(error)}`, {
+        code: "board_sync_failed",
+      });
+    }
+    if (downgradeOverride !== null) {
+      current.autonomy = "supervised";
+      current.provenance = {
+        config: {
+          ...current.provenance.config,
+          overriddenBy: downgradeOverride,
+        },
+      };
+    }
+    current.packet = null;
+    current.plan = plan;
+    current.planVersion = planVersionOf(plan.tasks);
+    current.planGeneration = plan.planGeneration;
+    current.planMarkdown = planMarkdown;
+    current.cards = draftCards;
+    current.protectedFiles = [];
+    current.finalChecks = [];
+    current.boardError = null;
+    current.status = "awaiting_approval";
+    current.error = downgradeReason;
+    current.approval = null;
+    current.plannerFeedback = null;
+    current.previousPlanMarkdown = null;
+    current.updatedAt = Date.now();
+  }
+
+  async function approveRunInternal(
+    runId: string,
+    opts: { source: string; planVersion?: string; planGeneration?: number },
+  ): Promise<GoalRecord> {
+    const approved = await enqueue(async () => {
+      const current = requireRunById(runId);
+      const label = runLabel(current);
+      if (current.status !== "awaiting_approval") {
+        throw new PluginCliError(`${label} is ${current.status}, not awaiting plan approval.`, {
           code: "goal_not_awaiting_approval",
         });
       }
-      const location = boardLocationOfGoal(current);
-      assertProtectedPathsAllowed(location, current.packet.protectedPaths);
-      const protectedFiles = await snapshotProtectedFiles(location, current.packet.protectedPaths);
-      let cards: GoalCardState[] = [];
-      await mutateGoalBoard(location, (board) => {
-        cards = materializeGoalCards(board, {
-          objective: current.objective,
-          packet: current.packet as GoalPacket,
+      let plan: RunPlan | null = current.plan;
+      if (plan === null && current.packet !== null) {
+        try {
+          plan = goalPacketToPlan({
+            packet: current.packet,
+            doneWhen: current.doneWhen,
+            planGeneration: current.planGeneration,
+          });
+        } catch (error) {
+          throw new PluginCliError(`Plan rejected: ${errorText(error)}`, { code: "plan_invalid" });
+        }
+      }
+      if (plan === null) {
+        throw new PluginCliError(`No plan is awaiting approval for this ${label}.`, {
+          code: "goal_not_awaiting_approval",
         });
-      });
+      }
+      if (opts.planVersion === undefined || opts.planVersion.trim() === "") {
+        throw new PluginCliError("Approval requires the current planVersion.", {
+          code: "plan_version_required",
+        });
+      }
+      if (opts.planGeneration === undefined) {
+        throw new PluginCliError("Approval requires the current planGeneration.", {
+          code: "plan_generation_required",
+        });
+      }
+      if (opts.planGeneration !== current.planGeneration) {
+        throw new PluginCliError(
+          `Plan rejected: planGeneration ${opts.planGeneration} does not match the current plan generation ${current.planGeneration}.`,
+          { code: "stale_plan_generation" },
+        );
+      }
+      const expectedPlanVersion = current.planVersion ?? planVersionOf(plan.tasks);
+      if (opts.planVersion !== expectedPlanVersion) {
+        throw new PluginCliError(
+          `Plan rejected: planVersion ${opts.planVersion} does not match the current plan ${current.planVersion ?? "(none)"}.`,
+          { code: "stale_plan_version" },
+        );
+      }
+      const issues = lintRunPlan(plan, { autonomy: current.autonomy });
+      if (issues.length > 0) {
+        const autoIssue = issues.find((issue) => issue.code === "auto_without_command");
+        throw new PluginCliError(
+          `Plan rejected: ${issues.map((issue) => issue.message).join("; ")}`,
+          { code: autoIssue === undefined ? "plan_lint_failed" : "auto_without_command" },
+        );
+      }
+      const location = boardLocationOfGoal(current);
+      assertProtectedPathsAllowed(location, plan.protectedPaths);
+      const protectedFiles = await snapshotProtectedFiles(location, plan.protectedPaths);
+      const planVersion = expectedPlanVersion;
+      const inputs = runPlanCards(plan);
+      const groupName = runGroupName(current.objective, current.origin);
+      let cards: GoalCardState[] = [];
+      if (current.cards.length > 0) {
+        // Promote the draft cards materialized at plan submission; never duplicate them.
+        // The approved Run plan is authoritative: restore any manual edits made to the draft board cards.
+        const drafts = current.cards;
+        const expectedByKey = new Map(inputs.boardCards.map((card) => [card.key, card]));
+        const idByKey = new Map(drafts.map((card) => [card.key, card.id]));
+        const missingDraft = inputs.baseCards.find((card) => !idByKey.has(card.key));
+        if (missingDraft !== undefined) {
+          throw new PluginCliError(
+            `Kanvas draft cards are missing task ${missingDraft.key} from this ${label}; re-plan before approving.`,
+            { code: "board_draft_incomplete" },
+          );
+        }
+        const planned = drafts.map((card) => {
+          const expected = expectedByKey.get(card.key);
+          if (expected === undefined) {
+            throw new Error(
+              `Kanvas draft card ${card.id} for task ${card.key} does not match the approved plan; re-plan before approving.`,
+            );
+          }
+          const depIds = expected.deps.map((dep) => {
+            const depId = idByKey.get(dep);
+            if (depId === undefined) {
+              throw new Error(
+                `Kanvas draft card for dependency ${dep} of task ${card.key} is missing from ${location.path}; re-plan before approving.`,
+              );
+            }
+            return depId;
+          });
+          return { card, expected, depIds };
+        });
+        await mutateGoalBoard(location, (board) => {
+          const groups = Array.isArray(board.groups)
+            ? (board.groups as Array<Record<string, unknown>>)
+            : [];
+          const group = groups.find(
+            (item) => String(item.name ?? item.id).toLowerCase() === groupName.toLowerCase(),
+          );
+          if (group === undefined) {
+            throw new Error(
+              `Kanvas draft group "${groupName}" is missing from ${location.path}; re-plan before approving.`,
+            );
+          }
+          const groupId = String(group.id);
+          for (const { card, expected, depIds } of planned) {
+            const task = boardTaskObject(board, card.id);
+            if (task === undefined) {
+              throw new Error(
+                `Kanvas draft card ${card.id} for task ${card.key} is missing from ${location.path}; re-plan before approving.`,
+              );
+            }
+            task.title = expected.title;
+            task.desc = expected.desc;
+            task.group = groupId;
+            task.deps = depIds;
+            task.state = "todo";
+            delete task.started;
+            if (current.origin.kind === "board" && !inputs.baseCards.some((other) => other.deps.includes(card.key))) {
+              task.yolo = true;
+            } else {
+              delete task.yolo;
+            }
+          }
+        });
+        cards = inputs.baseCards.map((card) => ({
+          ...card,
+          id: idByKey.get(card.key) as string,
+        }));
+      } else {
+        const { board: existingBoard } = await readBoardAt(location);
+        const existingGroups = Array.isArray(existingBoard.groups)
+          ? (existingBoard.groups as Array<Record<string, unknown>>)
+          : [];
+        const existingGroup = existingGroups.find(
+          (item) => String(item.name ?? item.id).toLowerCase() === groupName.toLowerCase(),
+        );
+        const existingTasks = Array.isArray(existingBoard.tasks)
+          ? (existingBoard.tasks as Array<Record<string, unknown>>)
+          : [];
+        const hasOrphanProposed =
+          existingGroup !== undefined &&
+          existingTasks.some(
+            (task) =>
+              String(task.group ?? "") === String(existingGroup.id) && String(task.state ?? "") === "proposed",
+          );
+        if (hasOrphanProposed) {
+          throw new PluginCliError(
+            `Kanvas already has proposed draft cards under "${groupName}" that are not recorded on this ${label}; re-plan before approving.`,
+            { code: "board_draft_orphan" },
+          );
+        }
+        let materializedIds: Record<string, string> = {};
+        await mutateGoalBoard(location, (board) => {
+          materializedIds = materializeCards(board, {
+            groupName,
+            yoloLeaves: current.origin.kind === "board",
+            cards: inputs.boardCards,
+          }).ids;
+        });
+        cards = inputs.baseCards.map((card) => ({
+          ...card,
+          id: materializedIds[card.key] as string,
+        }));
+      }
+      current.packet = null;
+      current.plan = plan;
       current.cards = cards;
       current.protectedFiles = protectedFiles;
-      current.finalChecks = finalChecksFor(current.doneWhen, current.packet);
+      const finalChecks =
+        plan.finalChecks.length > 0 ? plan.finalChecks : finalChecksFrom(current.doneWhen, plan.verifyDone);
+      plan.finalChecks = finalChecks;
+      current.finalChecks = finalChecks;
+      current.planVersion = planVersion;
+      current.approval = {
+        planVersion,
+        planGeneration: current.planGeneration,
+        verdict: "approved",
+        at: Date.now(),
+        source: opts.source,
+      };
       current.status = "running";
       current.error = null;
       current.plannerFeedback = null;
@@ -2752,11 +5210,23 @@ export default async function plugin(bb: BbPluginApi) {
       await persistGoals();
       return current;
     });
-    requestKick(projectId);
-    return requireGoal(projectId);
+    requestKick(approved.projectId);
+    if (approved.origin.kind === "thread") {
+      notifyGoalOrigin(approved, planApprovedMessage(approved, approved.cards.length), { kind: "progress" });
+    }
+    return requireRunById(approved.id);
   }
 
-  async function requestGoalChanges(projectId: string, comment: string): Promise<GoalRecord> {
+  async function approveGoal(projectId: string, planVersion?: string, planGeneration?: number): Promise<GoalRecord> {
+    const current = requireGoal(projectId);
+    return approveRunInternal(current.id, {
+      source: "goal-dialog",
+      ...(planVersion === undefined ? {} : { planVersion }),
+      ...(planGeneration === undefined ? {} : { planGeneration }),
+    });
+  }
+
+  async function requestGoalChanges(projectId: string, comment: string, expectedRunId?: string): Promise<GoalRecord> {
     const trimmed = comment.trim();
     if (trimmed.length === 0 || trimmed.length > 2000) {
       throw new PluginCliError("Request changes needs a comment of 1..2000 characters.", {
@@ -2764,27 +5234,48 @@ export default async function plugin(bb: BbPluginApi) {
       });
     }
     const result = await enqueue(async () => {
-      const current = requireGoal(projectId);
+      const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status !== "awaiting_approval") {
-        throw new PluginCliError(`Goal is ${current.status}, not awaiting plan approval.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not awaiting plan approval.`, {
           code: "goal_not_awaiting_approval",
         });
       }
       const oldPlanner = current.plannerThreadId;
+      await discardDraftPreview(current, "the plan was sent back for changes before approval.");
+      current.previousPlanMarkdown = current.planMarkdown ?? current.previousPlanMarkdown ?? null;
       current.status = "planning";
       current.plannerThreadId = null;
       current.plannerFeedback = trimmed;
       current.packet = null;
+      current.planGeneration += 1;
+      current.plan = null;
+      current.planVersion = null;
+      current.planMarkdown = null;
+      current.approval = null;
       current.error = null;
       current.updatedAt = Date.now();
       await persistGoals();
-      return { goalId: current.id, projectId: current.projectId, oldPlanner };
+      return {
+        goalId: current.id,
+        projectId: current.projectId,
+        oldPlanner,
+        threadOrigin: current.origin.kind === "thread",
+        planGeneration: current.planGeneration,
+      };
     });
     if (result.oldPlanner !== null) {
       const oldPlanner = result.oldPlanner;
       void bb.sdk.threads.stop({ threadId: oldPlanner }).catch((error: unknown) => {
         bb.log.warn(`old planner stop failed: ${errorText(error)}`);
       });
+    }
+    if (result.threadOrigin) {
+      const changed = requireRunById(result.goalId);
+      notifyGoalOrigin(
+        changed,
+        `Run ${changed.id}: the human requested changes: ${trimmed}\nRe-plan and resubmit with planGeneration ${changed.planGeneration} via orchestrate_run_plan.`,
+      );
+      return changed;
     }
     await spawnGoalPlanner(result.goalId, result.projectId);
     return requireGoal(projectId);
@@ -2796,16 +5287,16 @@ export default async function plugin(bb: BbPluginApi) {
       if (task === undefined) return;
       task.state = "todo";
       delete task.started;
-    });
+    }, cardId);
   }
 
-  async function pauseGoal(projectId: string): Promise<GoalRecord> {
+  async function pauseGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {
     const threadToStop: { threadId: string | null } = { threadId: null };
     const paused = await enqueue(async () => {
-      const current = requireGoal(projectId);
+      const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status === "paused") return current;
       if (current.status !== "running") {
-        throw new PluginCliError(`Goal is ${current.status}, not running.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not running.`, {
           code: "goal_not_running",
         });
       }
@@ -2821,6 +5312,7 @@ export default async function plugin(bb: BbPluginApi) {
       current.error = null;
       current.updatedAt = Date.now();
       await persistGoals();
+      notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: paused. Resume in the ${runLabel(current)} bar when ready.`);
       return current;
     });
     if (threadToStop.threadId !== null) {
@@ -2829,15 +5321,16 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.warn(`goal pause stop failed: ${errorText(error)}`);
       });
     }
+    cancelVerification(paused.id);
     return paused;
   }
 
-  async function resumeGoal(projectId: string): Promise<GoalRecord> {
+  async function resumeGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {
     const resumed = await enqueue(async () => {
-      const current = requireGoal(projectId);
+      const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status === "running") return current;
       if (current.status !== "paused") {
-        throw new PluginCliError(`Goal is ${current.status}, not paused.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not paused.`, {
           code: "goal_not_paused",
         });
       }
@@ -2847,21 +5340,28 @@ export default async function plugin(bb: BbPluginApi) {
       await persistGoals();
       return current;
     });
+    cancelVerification(resumed.id);
     requestKick(projectId);
     return resumed;
   }
 
-  async function stopGoal(projectId: string): Promise<GoalRecord> {
+  async function stopGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {
     const threadsToStop: string[] = [];
+    let newlyStopped = false;
     const stopped = await enqueue(async () => {
-      const current = requireGoal(projectId);
+      const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status === "cancelled") return current;
       if (goalIsTerminal(current.status)) {
-        throw new PluginCliError(`Goal is already ${current.status}.`, {
+        throw new PluginCliError(`${runLabel(current)} is already ${current.status}.`, {
           code: "goal_terminal",
         });
       }
-      const card = current.cards.find((item) => item.status === "running");
+      if (current.status === "awaiting_approval") {
+        await discardDraftPreview(current, "the plan was cancelled by the human.");
+      }
+      const card = current.cards.find(
+        (item) => item.status === "running" || item.status === "awaiting_review",
+      );
       if (card !== undefined) {
         if (card.threadId !== null) threadsToStop.push(card.threadId);
         card.status = "pending";
@@ -2875,21 +5375,24 @@ export default async function plugin(bb: BbPluginApi) {
       current.error = "Stopped by the human.";
       current.updatedAt = Date.now();
       await persistGoals();
+      newlyStopped = true;
       return current;
     });
+    cancelVerification(stopped.id);
     for (const threadId of threadsToStop) {
       void bb.sdk.threads.stop({ threadId }).catch((error: unknown) => {
         bb.log.warn(`goal stop failed: ${errorText(error)}`);
       });
     }
+    if (newlyStopped) notifyGoalOrigin(stopped, goalSummary(stopped), { kind: "progress" });
     return stopped;
   }
 
-  async function retryBlockedGoal(projectId: string): Promise<GoalRecord> {
+  async function retryBlockedGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {
     const retried = await enqueue(async () => {
-      const current = requireGoal(projectId);
+      const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status !== "blocked") {
-        throw new PluginCliError(`Goal is ${current.status}, not blocked.`, {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not blocked.`, {
           code: "goal_not_blocked",
         });
       }
@@ -2897,9 +5400,9 @@ export default async function plugin(bb: BbPluginApi) {
         if (card.status !== "blocked") continue;
         card.status = "pending";
         card.attempts = 0;
-        card.lastError = null;
         card.threadId = null;
         card.evidence = null;
+        card.review = null;
         await resetGoalCardBoard(current, card.id);
       }
       current.status = "running";
@@ -2913,19 +5416,556 @@ export default async function plugin(bb: BbPluginApi) {
     return retried;
   }
 
-  async function clearGoal(projectId: string): Promise<boolean> {
+  async function clearGoal(projectId: string, expectedRunId?: string): Promise<boolean> {
     return enqueue(async () => {
-      const current = goals[projectId];
+      const current =
+        expectedRunId !== undefined
+          ? requireRunById(expectedRunId)
+          : latestGoal(projectId);
       if (current === undefined) return false;
-      if (!goalIsTerminal(current.status) && current.status !== "cancelled") {
-        throw new PluginCliError(`Goal is ${current.status}; stop it before clearing.`, {
-          code: "goal_active",
+      if (expectedRunId !== undefined && current.projectId !== projectId) {
+        throw new PluginCliError(`Run ${expectedRunId} does not belong to project ${projectId}.`, {
+          code: "run_not_found",
         });
       }
-      delete goals[projectId];
+      if (!goalIsTerminal(current.status)) {
+        const isRun = expectedRunId !== undefined;
+        throw new PluginCliError(
+          `${runLabel(current)} is ${current.status}; stop it before clearing.`,
+          { code: isRun ? "run_active" : "goal_active" },
+        );
+      }
+      const supersededError = await markRunCardsSuperseded(
+        current,
+        `this ${runLabel(current)} was cleared; kept for history only.`,
+      );
+      if (supersededError !== null) {
+        throw new PluginCliError(supersededError, { code: "board_sync_failed" });
+      }
+      delete goals[current.id];
       await persistGoals();
       return true;
     });
+  }
+
+  async function submitThreadPlan(
+    runId: string,
+    payload: z.infer<typeof runPlanPayloadSchema>,
+    threadId: string | null,
+  ): Promise<GoalRecord> {
+    return enqueue(async () => {
+      const current = requireRunById(runId);
+      if (current.origin.kind !== "thread") {
+        throw new PluginCliError(
+          `Run ${runId} is not a thread-origin Run; use orchestrate_goal_packet for Goal mode.`,
+          { code: "run_not_thread_origin" },
+        );
+      }
+      if (threadId === null || current.origin.threadId !== threadId) {
+        throw new PluginCliError("Only this Run's origin thread can submit its plan.", {
+          code: "run_wrong_thread",
+        });
+      }
+      if (current.status !== "planning") {
+        throw new PluginCliError(
+          `Run is ${current.status}; only a Run in planning accepts a plan.`,
+          { code: "run_not_planning" },
+        );
+      }
+      if (payload.planGeneration !== current.planGeneration) {
+        throw new PluginCliError(
+          stalePlanMessage({
+            got: payload.planGeneration,
+            current: current.planGeneration,
+            lane: current.lane,
+          }),
+          { code: "stale_plan_generation" },
+        );
+      }
+      if (payload.lane !== current.lane) {
+        throw new PluginCliError(
+          `Plan rejected: lane ${payload.lane} does not match the Run lane ${current.lane} (planGeneration ${current.planGeneration}). Submit for ${current.lane} or ask the human to change lane.`,
+          { code: "lane_mismatch" },
+        );
+      }
+      let plan: RunPlan;
+      try {
+        plan = normalizeRunPlan(
+          { ...payload, planGeneration: current.planGeneration } as Record<string, unknown>,
+          { planGeneration: current.planGeneration },
+        );
+      } catch (error) {
+        throw new PluginCliError(`Plan rejected: ${errorText(error)}`, { code: "plan_invalid" });
+      }
+      await storePlanDraft(current, plan);
+      await persistGoals();
+      return current;
+    });
+  }
+
+  async function applyRunLaneChange(
+    runId: string,
+    lane: TopologyLane,
+    sendMessage: boolean,
+  ): Promise<{ run: GoalRecord; message: string; changed: boolean }> {
+    const result = await enqueue(async () => {
+      const current = requireRunById(runId);
+      if (current.origin.kind !== "thread") {
+        throw new PluginCliError(
+          `Run ${current.id} is a Goal-origin run; its lane is fixed.`,
+          { code: "lane_locked" },
+        );
+      }
+      const locked = laneLockedReason(current.status);
+      if (locked !== null) {
+        throw new PluginCliError(
+          locked === "run_terminal"
+            ? `Run ${current.id} is ${current.status}; its lane is final.`
+            : `Run ${current.id}: lane is locked while ${current.status}. Only planning or an unapproved plan can change lane.`,
+          { code: locked },
+        );
+      }
+      if (lane === "direct") {
+        const message = `Run ${current.id}: lane changed to direct; planning is cancelled. Implement directly in this thread, without the Run engine.`;
+        await discardDraftPreview(current, "the Run was cancelled by changing lane to direct.");
+        current.status = "cancelled";
+        current.error = "Lane changed to direct.";
+        current.plan = null;
+        current.planVersion = null;
+        current.planMarkdown = null;
+        current.packet = null;
+        current.approval = null;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        const threadId = originThreadOf(current);
+        if (threadId !== null) {
+          const updatedAt = Date.now();
+          try {
+            await bb.sdk.threads.updatePluginMetadata({
+              threadId,
+              set: { topology: { lane: "direct", updatedAt } },
+            });
+            bb.realtime.publish(CHANGED, { at: updatedAt, threadId });
+          } catch (error) {
+            bb.log.warn(`topology direct metadata failed: ${errorText(error)}`);
+          }
+        }
+        return { run: current, message, changed: true };
+      }
+      if (current.lane === lane) {
+        return {
+          run: current,
+          message: `Run ${current.id}: lane is already ${lane} (planGeneration ${current.planGeneration}).`,
+          changed: false,
+        };
+      }
+      const reset = planningReset(current, lane);
+      await discardDraftPreview(current, "the Run was replanned with a new lane.");
+      current.lane = reset.lane;
+      current.planGeneration = reset.planGeneration;
+      current.status = "planning";
+      current.error = null;
+      current.plan = null;
+      current.planVersion = null;
+      current.planMarkdown = null;
+      current.packet = null;
+      current.approval = null;
+      current.plannerFeedback = null;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return { run: current, message: reset.message, changed: true };
+    });
+    if (sendMessage && result.changed) {
+      const threadId = originThreadOf(result.run);
+      if (threadId !== null) {
+        try {
+          await sendText(threadId, result.message);
+        } catch (error) {
+          bb.log.warn(`lane change notify failed: ${errorText(error)}`);
+        }
+      }
+    }
+    return result;
+  }
+
+  async function resetRunPlanning(
+    runId: string,
+    opts: { lane?: RunLane; reason?: string },
+  ): Promise<GoalRecord> {
+    const updated = await enqueue(async () => {
+      const current = requireRunById(runId);
+      if (current.origin.kind !== "thread") {
+        throw new PluginCliError(
+          `Run ${current.id} is a Goal-origin run; replanning belongs to its planner thread.`,
+          { code: "replan_not_allowed" },
+        );
+      }
+      if (!canReplan(current)) {
+        const locked = laneLockedReason(current.status);
+        throw new PluginCliError(
+          `Run ${current.id} cannot be replanned after a card started or while ${current.status}. Only a planning or unapproved run with no card started can be replanned.`,
+          {
+            code:
+              locked === "run_terminal"
+                ? "run_terminal"
+                : current.currentWorkerThreadId !== null
+                  ? "lane_locked"
+                  : "replan_requires_new_run",
+          },
+        );
+      }
+      if (current.cards.length > 0) {
+        const supersededError = await markRunCardsSuperseded(
+          current,
+          "the Run was replanned before execution started.",
+        );
+        if (supersededError !== null) current.boardError = supersededError;
+      }
+      if (opts.lane !== undefined && opts.lane !== current.lane) {
+        const reset = planningReset(current, opts.lane);
+        current.lane = reset.lane;
+        current.planGeneration = reset.planGeneration;
+      } else {
+        current.planGeneration += 1;
+      }
+      current.status = "planning";
+      current.error = null;
+      current.plan = null;
+      current.planVersion = null;
+      current.planMarkdown = null;
+      current.packet = null;
+      current.approval = null;
+      current.plannerFeedback = null;
+      current.cards = [];
+      current.protectedFiles = [];
+      current.finalChecks = [];
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    const threadId = originThreadOf(updated);
+    if (threadId !== null) {
+      const reason = opts.reason?.trim();
+      notifyGoalOrigin(
+        updated,
+        `Run ${updated.id}: replan requested${reason ? `: ${reason}` : ""}. Start ${updated.lane} planning again and submit with planGeneration ${updated.planGeneration}; older plans will be rejected.`,
+      );
+    }
+    return updated;
+  }
+
+  async function recordRunCardReview(
+    input: z.infer<typeof runReviewInputSchema>,
+    threadId: string | null,
+  ): Promise<GoalRecord> {
+    if (threadId === null) {
+      throw new PluginCliError("Review evidence must be reported from the task's worker thread.", {
+        code: "thread_required",
+      });
+    }
+    const cfg = await getConfig();
+    return enqueue(async () => {
+      const current = requireRunById(input.runId);
+      if (current.reviewPolicy !== "lenses") {
+        throw new PluginCliError("This Run/Goal does not use the review-lenses policy.", {
+          code: "review_policy_unavailable",
+        });
+      }
+      if (current.status !== "running" || current.currentWorkerThreadId !== threadId) {
+        throw new PluginCliError("Only the active Run/Goal task's current worker thread may record review evidence.", {
+          code: "review_not_owner",
+        });
+      }
+      const card = current.cards.find((item) => item.key === input.taskKey);
+      if (card === undefined) {
+        throw new PluginCliError(`Task ${input.taskKey} does not belong to this ${runLabel(current)}.`, {
+          code: "review_task_not_found",
+        });
+      }
+      if (card.status !== "running" || card.threadId !== threadId) {
+        throw new PluginCliError(`Task ${card.key} is not running in this worker thread.`, {
+          code: "review_not_owner",
+        });
+      }
+      const task = current.plan?.tasks.find((item) => item.id === card.key);
+      if (task === undefined) {
+        throw new PluginCliError(`Task ${card.key} is missing from the approved plan.`, {
+          code: "review_task_not_found",
+        });
+      }
+      const seen = new Set<string>();
+      for (const entry of input.lenses) {
+        if (seen.has(entry.lens)) {
+          throw new PluginCliError(`Review lens ${entry.lens} is reported more than once.`, {
+            code: "review_lens_duplicate",
+          });
+        }
+        if ((entry.blocking ?? 0) > entry.findings) {
+          throw new PluginCliError(
+            `Review lens ${entry.lens} reports ${entry.blocking ?? 0} blocking finding(s) but only ${entry.findings} total finding(s).`,
+            { code: "review_blocking_exceeds_findings" },
+          );
+        }
+        seen.add(entry.lens);
+      }
+      const pending = card.pendingReview ?? null;
+      if (pending === null && cfg.reviewMode !== "full") {
+        throw new PluginCliError(
+          "Review evidence must come from the runner's review handoff in digest mode.",
+          { code: "review_handoff_required" },
+        );
+      }
+      const priorHistory = card.reviewHistory ?? [];
+      const historyLast = priorHistory.length > 0 ? priorHistory[priorHistory.length - 1] : null;
+      const lastReviewBefore = card.review ?? historyLast;
+      const roundCap = Math.max(1, Math.min(4, Math.floor(cfg.reviewRoundCap ?? 2)));
+      let round = input.round ?? pending?.round ?? (card.reviewRounds ?? 0) + 1;
+      let treeHash: string | null = input.treeHash?.trim() || pending?.treeHash || null;
+      if (pending !== null) {
+        if (input.treeHash !== undefined && input.treeHash.trim() !== pending.treeHash) {
+          throw new PluginCliError(
+            `Review evidence treeHash ${input.treeHash.trim()} does not match the runner handoff tree ${pending.treeHash}.`,
+            { code: "review_tree_mismatch" },
+          );
+        }
+        if (input.round !== undefined && input.round !== pending.round) {
+          throw new PluginCliError(
+            `Review evidence round ${input.round} does not match the runner handoff round ${pending.round}.`,
+            { code: "review_round_mismatch" },
+          );
+        }
+        if (pending.confirm && input.confirm !== true) {
+          throw new PluginCliError(
+            `Round ${pending.round} is the confirmation round for blocking findings; pass confirm: true.`,
+            { code: "review_confirm_required" },
+          );
+        }
+        round = pending.round;
+        treeHash = pending.treeHash;
+        const expected = new Set<string>(pending.lenses);
+        const missing = pending.lenses.filter((lens) => !seen.has(lens));
+        const extra = [...seen].filter((lens) => !expected.has(lens));
+        if (missing.length > 0) {
+          throw new PluginCliError(`Review evidence is missing handoff lens(es): ${missing.join(", ")}.`, {
+            code: "review_lenses_missing",
+          });
+        }
+        if (extra.length > 0) {
+          throw new PluginCliError(
+            `Review evidence reports lens(es) not allowed for this localized round: ${extra.join(", ")}.`,
+            { code: "review_lenses_unexpected" },
+          );
+        }
+      } else {
+        if (round > roundCap) {
+          const hasBlocking =
+            lastReviewBefore !== null &&
+            lastReviewBefore.verdict === "fixed" &&
+            lastReviewBefore.lenses.some((entry) => (entry.blocking ?? 0) > 0);
+          if (!(round === roundCap + 1 && input.confirm === true && hasBlocking)) {
+            throw new PluginCliError(
+              `Review round cap reached (${roundCap} round(s) configured; requested round ${round}).`,
+              { code: "review_round_cap" },
+            );
+          }
+        }
+        if (round === 1) {
+          const required = ["correctness", "standards", ...(task.ui ? ["ui"] : [])];
+          const missing = required.filter((lens) => !seen.has(lens));
+          if (missing.length > 0) {
+            throw new PluginCliError(`Review evidence is missing required lens(es): ${missing.join(", ")}.`, {
+              code: "review_lenses_missing",
+            });
+          }
+        } else {
+          const priorLenses = (lastReviewBefore?.lenses ?? [])
+            .filter((entry) => entry.findings > 0)
+            .map((entry) => entry.lens);
+          const allowed =
+            priorLenses.length > 0
+              ? priorLenses
+              : ["correctness", "standards", ...(task.ui ? ["ui"] : [])];
+          const allowedSet = new Set<string>(allowed);
+          const missing = allowed.filter((lens) => !seen.has(lens));
+          const extra = [...seen].filter((lens) => !allowedSet.has(lens));
+          if (missing.length > 0) {
+            throw new PluginCliError(`Review evidence is missing delta lens(es): ${missing.join(", ")}.`, {
+              code: "review_lenses_missing",
+            });
+          }
+          if (extra.length > 0) {
+            throw new PluginCliError(
+              `Review evidence reports lens(es) not allowed for this delta round: ${extra.join(", ")}.`,
+              { code: "review_lenses_unexpected" },
+            );
+          }
+        }
+      }
+      const findings = input.lenses.reduce((total, entry) => total + entry.findings, 0);
+      const backlog = (input.backlog ?? []).map((item) => ({
+        lens: item.lens,
+        severity: item.severity,
+        ...(item.file === undefined || item.file === "" ? {} : { file: item.file }),
+        summary: item.summary,
+        ...(item.evidence === undefined || item.evidence === "" ? {} : { evidence: item.evidence }),
+      }));
+      const strayBacklog = backlog.find((item) => !seen.has(item.lens));
+      if (strayBacklog !== undefined) {
+        throw new PluginCliError(
+          `Backlog finding reports lens ${strayBacklog.lens}, which was not reported in review lenses.`,
+          { code: "review_backlog_lens_unexpected" },
+        );
+      }
+      if (input.verdict === "passed" && findings > 0) {
+        throw new PluginCliError("A passed review verdict must report zero findings; use verdict fixed after resolving them.", {
+          code: "review_findings_unresolved",
+        });
+      }
+      if (input.verdict === "fixed" && findings === 0) {
+        throw new PluginCliError("A fixed review verdict must report at least one finding.", {
+          code: "review_invalid_verdict",
+        });
+      }
+      const mergedBacklog = mergeReviewBacklog([
+        ...(card.reviewHistory ?? []).flatMap((entry) => entry.backlog ?? []),
+        ...(card.review?.backlog ?? []),
+        ...backlog,
+      ]);
+      const review = {
+        policy: "lenses" as const,
+        at: Date.now(),
+        verdict: input.verdict,
+        summary: input.summary.trim(),
+        citations: input.citations.map((citation) => citation.trim()),
+        lenses: input.lenses.map((entry) => ({
+          lens: entry.lens,
+          findings: entry.findings,
+          ...(entry.blocking === undefined ? {} : { blocking: entry.blocking }),
+          unverified: entry.unverified.map((item) => item.trim()).filter((item) => item !== ""),
+        })),
+        ...(treeHash === null ? {} : { treeHash }),
+        round,
+        ...(input.acceptanceFailed === undefined ? {} : { acceptanceFailed: input.acceptanceFailed }),
+        ...(mergedBacklog.length === 0 ? {} : { backlog: mergedBacklog }),
+        via: pending === null ? ("direct" as const) : ("handoff" as const),
+      };
+      card.review = review;
+      card.reviewHistory = [...(card.reviewHistory ?? []), review].slice(-4);
+      card.reviewRounds = Math.max(card.reviewRounds ?? 0, round);
+      card.pendingReview = null;
+      clearReviewHandoffTimer(current.id, card.key);
+      current.updatedAt = Date.now();
+      const backlogNote =
+        backlog.length === 0
+          ? ""
+          : `\nFollow-ups (non-blocking, pending human decision):\n${backlog
+              .map(
+                (item) =>
+                  `- [${item.severity}] ${item.lens}${item.file ? ` ${item.file}` : ""}: ${item.summary.slice(0, 300)}`,
+              )
+              .join("\n")}`;
+      await updateGoalBoard(current, (board) => {
+        const taskRecord = boardTaskObject(board, card.id);
+        if (taskRecord === undefined) return;
+        addBoardTaskNote(
+          taskRecord,
+          `Review lenses round ${round} (${review.verdict}${treeHash === null ? "" : `, tree ${treeHash.slice(0, 16)}`}): ${review.summary.slice(0, 1000)}\nCitations: ${review.citations.join(" | ")}${backlogNote}`,
+        );
+      }, card.id);
+      await persistGoals();
+      return current;
+    });
+  }
+
+  async function acceptRunReview(runId: string, comment?: string): Promise<GoalRecord> {
+    const accepted = await enqueue(async () => {
+      const current = requireRunById(runId);
+      if (current.status !== "awaiting_review") {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not awaiting review.`, {
+          code: "run_not_awaiting_review",
+        });
+      }
+      const card = current.cards.find((item) => item.status === "awaiting_review");
+      if (card === undefined) {
+        throw new PluginCliError("No card is awaiting review.", { code: "run_not_awaiting_review" });
+      }
+      const judged = current.plan === null ? [] : judgedCriteria(current.plan, card.key);
+      const commentText = (comment ?? "").trim();
+      if (card.proof === "judged" || judged.length > 0) {
+        if (commentText === "") {
+          throw new PluginCliError(
+            "Accepting judged criteria requires a comment citing the evidence you checked (file:line, command output or rationale).",
+            { code: "review_comment_required" },
+          );
+        }
+      }
+      if (current.reviewPolicy === "lenses" && card.review === null) {
+        throw new PluginCliError("This task uses reviewPolicy=lenses; the card cannot be accepted without review evidence.", {
+          code: "review_evidence_required",
+        });
+      }
+      const humanEvidence =
+        commentText === ""
+          ? "Accepted by human."
+          : `Accepted by human${judged.length > 0 || card.proof === "judged" ? " (citation)" : ""}: ${commentText}`;
+      card.status = "green";
+      card.threadId = null;
+      card.lastError = null;
+      card.evidence = card.evidence === null ? humanEvidence : `${card.evidence}\n${humanEvidence}`;
+      current.currentWorkerThreadId = null;
+      current.status = "running";
+      current.error = null;
+      current.updatedAt = Date.now();
+      await updateGoalBoard(current, (board) => {
+        const task = boardTaskObject(board, card.id);
+        if (task === undefined) return;
+        task.state = goalCardIsLeaf(current, card.key) ? "review" : "done";
+        addBoardTaskNote(task, humanEvidence);
+      }, card.id);
+      await persistGoals();
+      return current;
+    });
+    requestKick(accepted.projectId);
+    return accepted;
+  }
+
+  async function rejectRunReview(runId: string, comment?: string): Promise<GoalRecord> {
+    let rejectedCardKey = "task";
+    const rejected = await enqueue(async () => {
+      const current = requireRunById(runId);
+      if (current.status !== "awaiting_review") {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not awaiting review.`, {
+          code: "run_not_awaiting_review",
+        });
+      }
+      const card = current.cards.find((item) => item.status === "awaiting_review");
+      if (card === undefined) {
+        throw new PluginCliError("No card is awaiting review.", { code: "run_not_awaiting_review" });
+      }
+      const commentText = (comment ?? "").trim();
+      rejectedCardKey = card.key;
+      card.status = "blocked";
+      card.threadId = null;
+      card.lastError = `Rejected at review${commentText === "" ? "" : `: ${commentText}`}`;
+      current.currentWorkerThreadId = null;
+      current.status = "blocked";
+      current.error = `Task ${card.id} was rejected at review${commentText === "" ? "" : `: ${commentText}`}`;
+      current.updatedAt = Date.now();
+      await updateGoalBoard(current, (board) => {
+        const task = boardTaskObject(board, card.id);
+        if (task === undefined) return;
+        task.state = "todo";
+        delete task.started;
+        addBoardTaskNote(task, `${runLabel(current)} blocked: rejected at review.\n\nQuestion:${commentText === "" ? ` Re-brief the task and click Retry blocked in the ${runLabel(current)} bar.` : ` ${commentText}`}`);
+      }, card.id);
+      await persistGoals();
+      return current;
+    });
+    notifyGoalOrigin(
+      rejected,
+      `${runLabel(rejected)} ${rejected.id}: card ${rejectedCardKey} blocked: rejected at review. Retry blocked in the ${runLabel(rejected)} bar.`,
+    );
+    return rejected;
   }
 
   async function saveGoalPacket(raw: {
@@ -2935,40 +5975,45 @@ export default async function plugin(bb: BbPluginApi) {
     protectedPaths?: string[];
     verifyDone?: string[];
   }, threadId: string | null): Promise<GoalRecord> {
-    if (threadId === null) throw new Error("A goal plan packet must be submitted from a thread.");
-    let packet: GoalPacket;
-    try {
-      packet = normalizeGoalPacket({
-        notes: raw.notes ?? "",
-        cards: raw.cards,
-        protectedPaths: raw.protectedPaths ?? [],
-        verifyDone: raw.verifyDone ?? [],
+    if (threadId === null) {
+      throw new PluginCliError("A goal plan packet must be submitted from a thread.", {
+        code: "thread_required",
       });
-    } catch (error) {
-      throw new Error(`Goal packet rejected: ${errorText(error)}`);
     }
     return enqueue(async () => {
       const current = goalById(raw.goalId);
       if (current === undefined) {
-        throw new Error(`Goal ${raw.goalId} was not found.`);
+        throw new PluginCliError(`Goal ${raw.goalId} was not found.`, { code: "goal_not_found" });
       }
-      if (current.status !== "planning") {
-        throw new Error(`Goal is ${current.status}; only a goal in planning accepts a plan packet.`);
+      if (current.origin.kind !== "board" || current.status !== "planning") {
+        throw new PluginCliError(
+          `${runLabel(current)} is ${current.status}; only a board Goal in planning accepts a plan packet.`,
+          { code: "goal_not_planning" },
+        );
       }
       if (current.plannerThreadId !== threadId) {
-        throw new Error("Only this goal's current planner thread can submit its plan packet.");
+        throw new PluginCliError("Only this goal's current planner thread can submit its plan packet.", {
+          code: "goal_wrong_planner",
+        });
       }
-      current.packet = packet;
-      current.planMarkdown = buildPlanMarkdown({
-        objective: current.objective,
-        doneWhen: current.doneWhen,
-        limits: current.limits,
-        definitionOfDone: current.definitionOfDone,
-        packet,
-      });
-      current.status = "awaiting_approval";
-      current.error = null;
-      current.updatedAt = Date.now();
+      let plan: RunPlan;
+      try {
+        plan = goalPacketToPlan({
+          packet: {
+            notes: raw.notes ?? "",
+            cards: raw.cards,
+            protectedPaths: raw.protectedPaths ?? [],
+            verifyDone: raw.verifyDone ?? [],
+          },
+          doneWhen: current.doneWhen,
+          planGeneration: current.planGeneration,
+        });
+      } catch (error) {
+        throw new PluginCliError(`Goal packet rejected: ${errorText(error)}`, {
+          code: "plan_invalid",
+        });
+      }
+      await storePlanDraft(current, plan);
       await persistGoals();
       return current;
     });
@@ -2979,13 +6024,22 @@ export default async function plugin(bb: BbPluginApi) {
     const goal = Object.values(goals).find(
       (item) => item.plannerThreadId === threadId || item.currentWorkerThreadId === threadId,
     );
-    if (goal === undefined) return false;
+    if (goal === undefined) {
+      rememberEarlySettle(event);
+      return false;
+    }
     if (goal.plannerThreadId === threadId) {
-      await enqueue(async () => {
-        const current = goals[goal.projectId];
-        if (current === undefined || current.id !== goal.id || current.plannerThreadId !== threadId) return;
-        if (current.status !== "planning") return;
-        if (event.outcome === "completed" && current.packet !== null) return;
+      const failed = await enqueue(async () => {
+        const current = goalById(goal.id);
+        if (current === undefined || current.id !== goal.id || current.plannerThreadId !== threadId) return null;
+        if (current.status !== "planning") {
+          if (current.plannerThreadId === threadId) {
+            current.plannerThreadId = null;
+            current.updatedAt = Date.now();
+            await persistGoals();
+          }
+          return null;
+        }
         current.status = "failed";
         current.error =
           event.outcome === "completed"
@@ -2993,7 +6047,9 @@ export default async function plugin(bb: BbPluginApi) {
             : `Planner thread ended (${event.outcome}).`;
         current.updatedAt = Date.now();
         await persistGoals();
+        return current;
       });
+      if (failed !== null) notifyGoalOrigin(failed, goalSummary(failed));
       return true;
     }
     if (goal.status === "running" && goal.currentWorkerThreadId === threadId) {
@@ -3044,6 +6100,10 @@ export default async function plugin(bb: BbPluginApi) {
       } else {
         throw error;
       }
+    }
+    if (args.stage !== undefined) {
+      const stageOverride = stageReasoningOverride(args.stage);
+      if (stageOverride !== undefined) tuple = { ...tuple, reasoningLevel: stageOverride };
     }
     const { providerId, model, reasoningLevel } = tuple;
     const thread = await bb.sdk.threads.spawn({
@@ -3123,6 +6183,11 @@ export default async function plugin(bb: BbPluginApi) {
     },
     decision_config: async () => decisionConfigView(),
     decision_invocation: async ({ text }) => runDecision("invocation", text),
+    decision_run_config: async ({ text }) => runDecisionRunConfig(text, "", true, true),
+    preflight_advice_set: async (args) => ({ advice: await storePreflightAdvice(args) }),
+    preflight_advice_get: async ({ threadId, projectId, text }) => ({
+      advice: await lookupPreflightAdvice(threadId, text, projectId),
+    }),
     decision_goal: async ({ objective, doneWhen, limits }) => {
       const parts: string[] = [];
       if (doneWhen !== undefined && doneWhen.trim() !== "") {
@@ -3210,7 +6275,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { threadId: thread.threadId, title };
     },
     goal_get: async ({ projectId }) => {
-      const goal = goals[projectId];
+      const goal = latestGoal(projectId);
       return { goal: goal === undefined ? null : goalView(goal) };
     },
     goal_create: async ({ projectId, objective, doneWhen, limits }) => ({
@@ -3224,7 +6289,9 @@ export default async function plugin(bb: BbPluginApi) {
         }),
       ),
     }),
-    goal_approve: async ({ projectId }) => ({ goal: goalView(await approveGoal(projectId)) }),
+    goal_approve: async ({ projectId, planVersion, planGeneration }) => ({
+      goal: goalView(await approveGoal(projectId, planVersion, planGeneration)),
+    }),
     goal_request_changes: async ({ projectId, comment }) => ({
       goal: goalView(await requestGoalChanges(projectId, comment)),
     }),
@@ -3233,6 +6300,105 @@ export default async function plugin(bb: BbPluginApi) {
     goal_stop: async ({ projectId }) => ({ goal: goalView(await stopGoal(projectId)) }),
     goal_retry_blocked: async ({ projectId }) => ({ goal: goalView(await retryBlockedGoal(projectId)) }),
     goal_clear: async ({ projectId }) => ({ cleared: await clearGoal(projectId) }),
+    run_create: async (args) => {
+      if (args.originThreadId === undefined) {
+        throw new PluginCliError("A thread-origin Run needs the originating thread id.", {
+          code: "run_origin_required",
+        });
+      }
+      const run = await createThreadRun({
+        projectId: args.projectId,
+        objective: args.objective,
+        ...(args.doneWhen === undefined ? {} : { doneWhen: args.doneWhen }),
+        ...(args.limits === undefined ? {} : { limits: args.limits }),
+        originThreadId: args.originThreadId,
+        lane: args.lane,
+        autonomy: args.autonomy,
+        ...(args.provenance === undefined ? {} : { provenance: args.provenance }),
+      });
+      return { run: goalView(run) };
+    },
+    run_get: async ({ runId, threadId, projectId }) => {
+      let run: GoalRecord | undefined;
+      if (runId !== undefined) run = goalById(runId);
+      else if (threadId !== undefined) {
+        run =
+          activeThreadRun(threadId) ??
+          Object.values(goals)
+            .filter((item) => item.origin.kind === "thread" && item.origin.threadId === threadId)
+            .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+      } else if (projectId !== undefined) run = latestGoal(projectId);
+      return { run: run === undefined ? null : goalView(run) };
+    },
+    run_list: async ({ projectId }) => ({
+      runs: Object.values(goals)
+        .filter((run) => run.projectId === projectId)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .map(goalView),
+    }),
+    run_submit_plan: async ({ runId, threadId, ...payload }) => ({
+      run: goalView(await submitThreadPlan(runId, payload, threadId)),
+    }),
+    run_approve: async ({ runId, planVersion, planGeneration, source }) => ({
+      run: goalView(
+        await approveRunInternal(runId, {
+          source: source ?? "run-dialog",
+          planVersion,
+          planGeneration,
+        }),
+      ),
+    }),
+    run_request_changes: async ({ runId, comment }) => {
+      const run = requireRunById(runId);
+      return { run: goalView(await requestGoalChanges(run.projectId, comment, runId)) };
+    },
+    run_pause: async ({ runId }) => {
+      const run = requireRunById(runId);
+      return { run: goalView(await pauseGoal(run.projectId, runId)) };
+    },
+    run_resume: async ({ runId }) => {
+      const run = requireRunById(runId);
+      return { run: goalView(await resumeGoal(run.projectId, runId)) };
+    },
+    run_cancel: async ({ runId }) => {
+      const run = requireRunById(runId);
+      try {
+        return { run: goalView(await stopGoal(run.projectId, runId)) };
+      } catch (error) {
+        if (error instanceof PluginCliError && error.code === "goal_terminal") {
+          throw new PluginCliError(`Run ${run.id} is ${run.status}; terminal runs are read-only.`, {
+            code: "run_terminal",
+          });
+        }
+        throw error;
+      }
+    },
+    run_retry_blocked: async ({ runId }) => {
+      const run = requireRunById(runId);
+      return { run: goalView(await retryBlockedGoal(run.projectId, runId)) };
+    },
+    run_clear: async ({ runId }) => {
+      const current = requireRunById(runId);
+      return { cleared: await clearGoal(current.projectId, runId) };
+    },
+    run_lane_set: async ({ runId, lane }) => {
+      const result = await applyRunLaneChange(runId, lane, true);
+      return { run: goalView(result.run) };
+    },
+    run_replan: async ({ runId, lane, reason }) => ({
+      run: goalView(
+        await resetRunPlanning(runId, {
+          ...(lane === undefined ? {} : { lane }),
+          ...(reason === undefined ? {} : { reason }),
+        }),
+      ),
+    }),
+    run_accept: async ({ runId, comment }) => ({
+      run: goalView(await acceptRunReview(runId, comment)),
+    }),
+    run_reject: async ({ runId, comment }) => ({
+      run: goalView(await rejectRunReview(runId, comment)),
+    }),
   });
 
   // ---- agent tools ------------------------------------------------------
@@ -3261,7 +6427,9 @@ export default async function plugin(bb: BbPluginApi) {
     parameters: z.object({ stage: z.string().min(1) }),
     async execute({ stage }, context) {
       const role = roleForSpawn(undefined, stage);
-      const tuple = await resolveRoleTuple(role, context.threadId ?? null);
+      let tuple = await resolveRoleTuple(role, context.threadId ?? null);
+      const stageOverride = stageReasoningOverride(stage);
+      if (stageOverride !== undefined) tuple = { ...tuple, reasoningLevel: stageOverride };
       return JSON.stringify({
         stage,
         role: role.name,
@@ -3306,7 +6474,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: "orchestrate_goal",
     description:
-      "Start an Orchestrate Goal for the project: spawns a planner thread that decomposes the objective into verified Kanvas cards. The plan awaits human approval before the goal runner executes cards.",
+      "Start an Orchestrate Goal for the project (board-origin, autonomous command-verified): spawns a planner thread that decomposes the objective into verified Kanvas cards. The plan awaits human approval before the goal runner executes cards. For a thread-owned task where this thread shapes, plans, asks the human and reviews, use orchestrate_run instead.",
     presentation: {
       label: { pending: "Starting orchestration goal", completed: "Started orchestration goal" },
     },
@@ -3329,6 +6497,82 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.agents.registerTool({
+    name: "orchestrate_run",
+    description:
+      "Start a thread-origin Orchestrate Run owned by this thread. It does not spawn a planner: shape, plan, questions and plan review stay in this thread's gates, then submit the plan with orchestrate_run_plan. After human approval the runner spawns workers, guards protected paths, runs verification commands and moves Kanvas cards. Lane (lite/full) and autonomy (supervised/auto) are fixed for the run.",
+    presentation: {
+      label: { pending: "Starting orchestration run", completed: "Started orchestration run" },
+    },
+    parameters: z.object({
+      objective: z.string().trim().min(3).max(600),
+      doneWhen: z.string().trim().max(1000).optional(),
+      limits: z.string().trim().max(1000).optional(),
+      lane: runLaneSchema.default("full"),
+      autonomy: runAutonomySchema.default("supervised"),
+      provenance: runConfigAdviceSchema.optional(),
+      projectId: z.string().optional(),
+    }),
+    async execute({ objective, doneWhen, limits, lane, autonomy, provenance, projectId }, context) {
+      if (context.threadId === undefined) {
+        throw new Error("orchestrate_run must run inside a thread.");
+      }
+      const run = await createThreadRun({
+        projectId: projectId ?? context.projectId,
+        objective,
+        ...(doneWhen === undefined ? {} : { doneWhen }),
+        ...(limits === undefined ? {} : { limits }),
+        originThreadId: context.threadId,
+        lane,
+        autonomy,
+        ...(provenance === undefined ? {} : { provenance }),
+      });
+      return JSON.stringify({ run: goalView(run) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_run_plan",
+    description:
+      "Submit the plan for a thread-origin Run in planning. Validates the plan contract and deterministic lint (stale planGeneration and lane mismatch are rejected; an auto Run whose plan has judged criteria is downgraded to supervised with the reason recorded), then moves the Run to awaiting_approval. Only the Run's origin thread may call this.",
+    presentation: {
+      label: { pending: "Submitting run plan", completed: "Submitted run plan" },
+    },
+    parameters: runPlanPayloadSchema.extend({ runId: z.string().min(1) }),
+    async execute({ runId, ...payload }, context) {
+      if (context.threadId === undefined) {
+        throw new Error("orchestrate_run_plan must run inside the Run's origin thread.");
+      }
+      const run = await submitThreadPlan(runId, payload, context.threadId);
+      return JSON.stringify({
+        saved: true,
+        message: `Run plan saved (planGeneration ${run.planGeneration}, planVersion ${run.planVersion}) — awaiting human approval in the Run bar.`,
+        run: goalView(run),
+      });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_run_review",
+    description:
+      "Record the active Run or Goal task's final fresh-review evidence (reviewPolicy=lenses). Only the task's current worker thread may call it while the task is running. It requires correctness+standards lenses (plus ui when the task changes UI), unique lens entries, non-empty citations, findings=0 for verdict passed or findings>0 for verdict fixed. The runner will not accept the task without this evidence.",
+    presentation: {
+      label: { pending: "Recording review evidence", completed: "Recorded review evidence" },
+    },
+    parameters: runReviewInputSchema,
+    async execute(input, context) {
+      if (context.threadId === undefined) {
+        throw new Error("orchestrate_run_review must run inside the task's worker thread.");
+      }
+      const run = await recordRunCardReview(input, context.threadId);
+      return JSON.stringify({
+        saved: true,
+        message: `Review evidence saved for task ${input.taskKey} (${input.verdict}).`,
+        run: goalView(run),
+      });
+    },
+  });
+
+  bb.agents.registerTool({
     name: "orchestrate_goal_packet",
     description:
       "Submit the plan packet for an Orchestrate Goal you are planning. The packet becomes the plan shown to the human for approval and then the Kanvas cards executed by the goal runner. Only the goal's current planner thread may call this.",
@@ -3343,7 +6587,10 @@ export default async function plugin(bb: BbPluginApi) {
       verifyDone: z.array(z.string().trim().min(1).max(1000)).max(20).optional(),
     }),
     async execute(input, context) {
-      const goal = await saveGoalPacket(input, context.threadId ?? null);
+      if (context.threadId === undefined) {
+        throw new Error("orchestrate_goal_packet must run inside the Goal's planner thread.");
+      }
+      const goal = await saveGoalPacket(input, context.threadId);
       return JSON.stringify({
         saved: true,
         message: `Goal plan saved for "${goalShort(goal.objective, 60)}" — awaiting human approval in the Orchestrate Goal bar.`,
@@ -3380,14 +6627,27 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: "orchestrate_decide",
     description:
-      "Ask the optional configured System One decision model for an advisory classification. Kinds: invocation (orchestrate vs direct for a user request), preflight (direct vs lite vs full orchestrate), plan-review (whether a fresh independent plan review is warranted beyond deterministic lint), goal (goal vs orchestrate vs direct), goal-plan (looks_ready vs needs_attention for a goal card plan). Advisory only: deterministic rules, hard triggers and human choices always win. If status is error (including setup), continue without the decision model and follow the deterministic rules.",
+      "Ask the optional configured System One decision model for an advisory classification. Kinds: invocation (orchestrate vs direct for a user request), preflight (direct vs lite vs full orchestrate), plan-review (whether a fresh independent plan review is warranted beyond deterministic lint), goal (goal vs orchestrate vs direct), goal-plan (looks_ready vs needs_attention for a goal card plan), run-config (lane lite/full and autonomy supervised/auto for a Run). Advisory only: deterministic rules, hard triggers and human choices always win. If status is error (including setup), continue without the decision model and follow the deterministic rules.",
     presentation: { label: { pending: "Asking the decision model", completed: "Decision model answered" } },
     parameters: z.object({
       kind: decisionKindSchema,
       subject: z.string().trim().min(1).max(6000),
       context: z.string().trim().max(4000).optional(),
+      withInvocation: z.boolean().optional(),
     }),
-    async execute({ kind, subject, context }) {
+    async execute({ kind, subject, context, withInvocation }) {
+      if (kind === "run-config") {
+        const result = await runDecisionRunConfig(subject, context ?? "", withInvocation === true);
+        if (result.status === "ok") {
+          return JSON.stringify({
+            ...result,
+            advisory: true,
+            note: "Advisory only: deterministic rules, hard triggers and human choices still win. Auto requires a command for every criterion.",
+          });
+        }
+        const copy = decisionErrorCopy(result.error);
+        return JSON.stringify({ ...result, hint: copy.hint });
+      }
       const result = await runDecision(kind, subject, context ?? "");
       if (result.status === "ok") {
         return JSON.stringify({
@@ -3409,6 +6669,20 @@ export default async function plugin(bb: BbPluginApi) {
     parameters: z.object({}),
     async execute() {
       return (await sharedDefinitionOfDone()).text;
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_preflight_advice",
+    description:
+      "Read the pending preflight decision-model advice (lane and autonomy) recorded by the composer for this thread and the given request text. Returns {advice: null} when absent, expired or for a different request text.",
+    presentation: {
+      label: { pending: "Reading preflight advice", completed: "Read preflight advice" },
+    },
+    parameters: z.object({ text: z.string().max(1000000) }),
+    async execute({ text }, context) {
+      if (context.threadId === undefined) return JSON.stringify({ advice: null });
+      return JSON.stringify({ advice: await lookupPreflightAdvice(context.threadId, text, context.projectId) });
     },
   });
 
@@ -3509,6 +6783,8 @@ export default async function plugin(bb: BbPluginApi) {
                   // inherit roles cannot resolve without a parent thread
                 }
               }
+              const stageOverride = stageReasoningOverride(binding.stage);
+              if (stageOverride !== undefined) tuple = { ...tuple, reasoningLevel: stageOverride };
               described.push({
                 stage: binding.stage,
                 role: binding.role,
@@ -3516,6 +6792,7 @@ export default async function plugin(bb: BbPluginApi) {
                 providerId: tuple.providerId,
                 model: tuple.model,
                 reasoningLevel: tuple.reasoningLevel,
+                reasoningOverride: binding.reasoningLevel ?? "",
                 instructions: role?.instructions ?? "",
               });
             }
@@ -3523,7 +6800,7 @@ export default async function plugin(bb: BbPluginApi) {
               .map((stage) =>
                 stage.role === ""
                   ? `${stage.stage} -> (unbound)`
-                  : `${stage.stage} -> ${stage.role} ${stage.inherit ? "inherit" : `${stage.providerId}/${stage.model} reasoning=${stage.reasoningLevel}`}`,
+                  : `${stage.stage} -> ${stage.role} ${stage.inherit ? "inherit" : `${stage.providerId}/${stage.model} reasoning=${stage.reasoningLevel}`}${stage.reasoningOverride === "" ? "" : ` (stage override reasoning=${stage.reasoningOverride})`}`,
               )
               .join("\n");
             return { exitCode: 0, stdout: input.options.json ? JSON.stringify(described) : text };
@@ -3535,14 +6812,34 @@ export default async function plugin(bb: BbPluginApi) {
             { name: "stage", description: "Stage name", required: true },
             { name: "role", description: "Role name, or none", required: true },
           ],
-          options: { ...jsonOption },
+          options: {
+            reasoning: {
+              type: "string",
+              description: "Optional reasoning override for this stage (empty clears it)",
+            },
+            ...jsonOption,
+          },
           async run(input) {
             const stage = input.positionals.stage;
             const wanted = input.positionals.role;
             const role = wanted === "none" || wanted === "-" ? "" : wanted;
+            const existing = listStageBindings().find((binding) => binding.stage === stage);
+            const reasoningOption = input.options.reasoning;
+            const reasoningLevel =
+              role === ""
+                ? ""
+                : reasoningOption === undefined
+                  ? (existing?.reasoningLevel ?? "")
+                  : reasoningOption.trim();
             const next = listStageBindings()
               .filter((binding) => binding.stage !== stage)
-              .concat([{ stage, role }]);
+              .concat([
+                {
+                  stage,
+                  role,
+                  ...(reasoningLevel === "" ? {} : { reasoningLevel }),
+                },
+              ]);
             const bindings = await saveStageBindings(next);
             const bound = bindings.find((binding) => binding.stage === stage);
             return {
@@ -3551,7 +6848,7 @@ export default async function plugin(bb: BbPluginApi) {
                 ? JSON.stringify(bound ?? { stage, role: "" })
                 : bound?.role === ""
                   ? `${stage} -> (unbound)`
-                  : `${stage} -> ${bound?.role}`,
+                  : `${stage} -> ${bound?.role}${bound?.reasoningLevel ? ` (reasoning override ${bound.reasoningLevel})` : ""}`,
             };
           },
         }),
@@ -3800,7 +7097,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-status": cliCommand({
-          summary: "Show the current goal, its progress and plan for the project",
+          summary: "Show the active Run/Goal, its progress and plan for the project",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -3810,17 +7107,17 @@ export default async function plugin(bb: BbPluginApi) {
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", { code: "project_required" });
             }
-            const goal = goals[projectId];
+            const goal = latestGoal(projectId);
             const view = goal === undefined ? null : goalView(goal);
             return {
               exitCode: 0,
               stdout: input.options.json
                 ? JSON.stringify(view)
                 : goal === undefined || view === null
-                  ? "No goal for this project."
+                  ? "No active Run or Goal for this project."
                   : [
                       goalSummary(goal),
-                      `Plan: ${view.planMarkdown === null ? "(none yet)" : "ready (see goal-status --json or the Orchestrate Goal bar)"}`,
+                      `Plan: ${view.planMarkdown === null ? "(none yet)" : `ready (see goal-status --json or the Orchestrate ${view.origin?.kind === "thread" ? "Run" : "Goal"} bar)`}`,
                       `Cards: ${view.cards.map((card) => `${card.id}=${card.status}`).join(" ") || "(none)"}`,
                       goal.error === null ? "" : `Error: ${goal.error}`,
                     ]
@@ -3830,9 +7127,11 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-approve": cliCommand({
-          summary: "Approve the goal plan, materialize cards on the board and start the runner",
+          summary: "Approve the active Run/Goal plan, promote its proposed draft cards on the board and start the runner",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            planVersion: { type: "string", description: "Expected planVersion for approve" },
+            generation: { type: "integer", min: 1, max: 1000000, description: "planGeneration for approve" },
             ...jsonOption,
           },
           async run(input, context) {
@@ -3840,7 +7139,15 @@ export default async function plugin(bb: BbPluginApi) {
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", { code: "project_required" });
             }
-            const goal = await approveGoal(projectId);
+            const planVersion = String(input.options.planVersion ?? "").trim();
+            const planGeneration =
+              typeof input.options.generation === "number" ? input.options.generation : undefined;
+            if (planVersion === "" || planGeneration === undefined) {
+              throw new PluginCliError("Pass --planVersion and --generation for approve", {
+                code: "plan_version_required",
+              });
+            }
+            const goal = await approveGoal(projectId, planVersion, planGeneration);
             return {
               exitCode: 0,
               stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
@@ -3848,7 +7155,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-request-changes": cliCommand({
-          summary: "Send the goal plan back to a fresh planner with a comment",
+          summary: "Send the active Run/Goal plan back for changes with a comment",
           positionals: [{ name: "comment", description: "What the planner should change", required: true }],
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
@@ -3867,7 +7174,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-pause": cliCommand({
-          summary: "Pause a running goal (keeps the current card pending)",
+          summary: "Pause the active Run/Goal (keeps the current card pending)",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -3883,7 +7190,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-resume": cliCommand({
-          summary: "Resume a paused goal",
+          summary: "Resume a paused Run/Goal",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -3899,7 +7206,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-stop": cliCommand({
-          summary: "Stop and cancel the current goal",
+          summary: "Stop and cancel the current Run/Goal",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -3915,7 +7222,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-retry-blocked": cliCommand({
-          summary: "Retry blocked cards and resume the goal runner",
+          summary: "Retry blocked cards and resume the Run/Goal runner",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -3931,7 +7238,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         "goal-clear": cliCommand({
-          summary: "Dismiss a finished/failed/cancelled goal",
+          summary: "Dismiss a finished/failed/cancelled Run/Goal",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
@@ -3942,7 +7249,243 @@ export default async function plugin(bb: BbPluginApi) {
             const cleared = await clearGoal(projectId);
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify({ cleared }) : cleared ? "Goal cleared." : "No goal to clear.",
+              stdout: input.options.json ? JSON.stringify({ cleared }) : cleared ? "Run/Goal cleared." : "No Run/Goal to clear.",
+            };
+          },
+        }),
+        run: cliCommand({
+          summary:
+            "Operate a thread-origin Run (get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept, reject)",
+          positionals: [
+            {
+              name: "action",
+              description:
+                "get | list | submit | approve | request-changes | pause | resume | cancel | retry-blocked | clear | lane | replan | accept | reject",
+              required: true,
+            },
+            { name: "target", description: "Run id (or project id for list)", required: false },
+            { name: "extra", description: "Comment, reason or lane when the action takes one", required: false },
+          ],
+          options: {
+            project: { type: "string", description: "Project id" },
+            thread: { type: "string", description: "Origin thread id (get)" },
+            lane: { type: "string", description: "lite, full or direct (lane/replan/submit)" },
+            planVersion: { type: "string", description: "Expected planVersion for approve" },
+            comment: { type: "string", description: "Comment for request-changes or reject" },
+            "plan-file": { type: "string", description: "Plan JSON file for submit" },
+            generation: { type: "integer", min: 1, max: 1000000, description: "planGeneration for submit or approve" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const action = String(input.positionals.action ?? "").trim();
+            const targetRaw = input.positionals.target;
+            const target = (Array.isArray(targetRaw) ? targetRaw.join(" ") : String(targetRaw ?? "")).trim();
+            const extraRaw = input.positionals.extra;
+            const extra = (Array.isArray(extraRaw) ? extraRaw.join(" ") : String(extraRaw ?? "")).trim();
+            const json = input.options.json === true;
+            const threadOption =
+              input.options.thread === undefined ? undefined : String(input.options.thread);
+            const projectOption =
+              input.options.project !== undefined
+                ? String(input.options.project)
+                : action === "list" && target !== ""
+                  ? target
+                  : context.projectId;
+            const emit = (value: unknown, text: string) => ({
+              exitCode: 0,
+              stdout: json ? JSON.stringify(value) : text,
+            });
+            if (action === "list") {
+              if (projectOption === undefined) {
+                throw new PluginCliError("No project id available", { code: "project_required" });
+              }
+              const runs = Object.values(goals)
+                .filter((run) => run.projectId === projectOption)
+                .sort((a, b) => b.updatedAt - a.updatedAt)
+                .map(goalView);
+              return emit(
+                { runs },
+                runs.length === 0
+                  ? "No runs for this project."
+                  : runs.map((run) => `${run.id} — ${run.status} (${run.lane}/${run.autonomy})`).join("\n"),
+              );
+            }
+            let runId = target;
+            if (action === "get" && runId === "") {
+              if (threadOption !== undefined) {
+                const found = activeThreadRun(threadOption);
+                if (found !== undefined) runId = found.id;
+              } else if (projectOption !== undefined) {
+                const latest = latestGoal(projectOption);
+                if (latest !== undefined) runId = latest.id;
+              }
+            }
+            if (action === "get" && runId === "") {
+              return emit({ run: null }, "No run.");
+            }
+            if (runId === "") {
+              throw new PluginCliError("Pass the Run id as the target", { code: "run_required" });
+            }
+            let run: GoalRecord;
+            switch (action) {
+              case "get": {
+                const view = goalView(requireRunById(runId));
+                return emit({ run: view }, `${view.id} — ${view.status} (${view.lane}/${view.autonomy})`);
+              }
+              case "submit": {
+                const planFileRaw = input.options["plan-file"];
+                if (planFileRaw === undefined || typeof planFileRaw === "boolean") {
+                  throw new PluginCliError("Pass --plan-file for submit", { code: "plan_file_required" });
+                }
+                const rawPlan = JSON.parse(
+                  await readFile(String(planFileRaw), "utf8"),
+                ) as Record<string, unknown>;
+                const payload = runPlanPayloadSchema.parse({
+                  ...rawPlan,
+                  planGeneration: input.options.generation ?? rawPlan.planGeneration,
+                  lane: input.options.lane ?? rawPlan.lane,
+                });
+                if (context.threadId === undefined) {
+                  throw new PluginCliError("Run submit must be invoked from this Run's origin thread.", {
+                    code: "thread_required",
+                  });
+                }
+                run = await submitThreadPlan(runId, payload, context.threadId);
+                break;
+              }
+              case "approve": {
+                const planVersion = String(input.options.planVersion ?? "").trim();
+                const planGeneration =
+                  typeof input.options.generation === "number" ? input.options.generation : undefined;
+                if (planVersion === "" || planGeneration === undefined) {
+                  throw new PluginCliError("Pass --plan-version and --generation for approve", {
+                    code: "plan_version_required",
+                  });
+                }
+                run = await approveRunInternal(runId, {
+                  source: "cli",
+                  planVersion,
+                  planGeneration,
+                });
+                break;
+              }
+              case "request-changes": {
+                const comment = String(input.options.comment ?? extra).trim();
+                if (comment === "") {
+                  throw new PluginCliError("Pass a comment for request-changes", { code: "comment_required" });
+                }
+                const current = requireRunById(runId);
+                run = await requestGoalChanges(current.projectId, comment, runId);
+                break;
+              }
+              case "pause": {
+                const current = requireRunById(runId);
+                run = await pauseGoal(current.projectId, runId);
+                break;
+              }
+              case "resume": {
+                const current = requireRunById(runId);
+                run = await resumeGoal(current.projectId, runId);
+                break;
+              }
+              case "cancel": {
+                const current = requireRunById(runId);
+                try {
+                  run = await stopGoal(current.projectId, runId);
+                } catch (error) {
+                  if (error instanceof PluginCliError && error.code === "goal_terminal") {
+                    throw new PluginCliError(`Run ${current.id} is ${current.status}; terminal runs are read-only.`, {
+                      code: "run_terminal",
+                    });
+                  }
+                  throw error;
+                }
+                break;
+              }
+              case "retry-blocked": {
+                const current = requireRunById(runId);
+                run = await retryBlockedGoal(current.projectId, runId);
+                break;
+              }
+              case "clear": {
+                const current = requireRunById(runId);
+                const cleared = await clearGoal(current.projectId, runId);
+                return emit({ cleared }, cleared ? "Run cleared." : "No run to clear.");
+              }
+              case "lane": {
+                const laneText = String(input.options.lane ?? extra).trim();
+                const parsed = topologyLaneSchema.safeParse(laneText);
+                if (!parsed.success) {
+                  throw new PluginCliError(`Unknown lane "${laneText}"`, {
+                    code: "invalid_lane",
+                    hint: "Use lite, full or direct.",
+                  });
+                }
+                run = (await applyRunLaneChange(runId, parsed.data, true)).run;
+                break;
+              }
+              case "replan": {
+                const laneText = String(input.options.lane ?? "").trim();
+                const lane = laneText === "" ? undefined : runLaneSchema.parse(laneText);
+                const reason = String(input.options.comment ?? extra).trim();
+                run = await resetRunPlanning(runId, {
+                  ...(lane === undefined ? {} : { lane }),
+                  ...(reason === "" ? {} : { reason }),
+                });
+                break;
+              }
+              case "accept": {
+                const comment = String(input.options.comment ?? extra).trim();
+                run = await acceptRunReview(runId, comment === "" ? undefined : comment);
+                break;
+              }
+              case "reject": {
+                const comment = String(input.options.comment ?? extra).trim();
+                run = await rejectRunReview(runId, comment === "" ? undefined : comment);
+                break;
+              }
+              default:
+                throw new PluginCliError(`Unknown run action "${action}"`, {
+                  code: "invalid_run_action",
+                  hint: "Use get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept or reject.",
+                });
+            }
+            return emit({ run: goalView(run) }, goalSummary(run));
+          },
+        }),
+        "preflight-advice": cliCommand({
+          summary:
+            "Read the pending preflight decision-model advice (lane + autonomy) for this thread and request text",
+          options: {
+            thread: { type: "string", description: "Thread id (defaults to the invoker's thread)" },
+            project: { type: "string", description: "Project id for new-thread pending advice" },
+            "request-file": { type: "string", description: "File holding the request text" },
+            request: { type: "string", description: "Request text (instead of --request-file)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const threadId = input.options.thread ?? context.threadId;
+            if (threadId === undefined) {
+              throw new PluginCliError("Pass --thread or run inside a thread", { code: "thread_required" });
+            }
+            let text = String(input.options.request ?? "");
+            const file = input.options["request-file"];
+            if (file !== undefined && typeof file !== "boolean") {
+              text = await readFile(String(file), "utf8");
+            }
+            if (text === "") {
+              throw new PluginCliError("Pass --request-file or --request", { code: "request_required" });
+            }
+            const projectId =
+              typeof input.options.project === "string" ? input.options.project : context.projectId;
+            const advice = await lookupPreflightAdvice(threadId, text, projectId);
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify({ advice })
+                : advice === null
+                  ? "No pending preflight advice."
+                  : `${advice.lane ?? "(lane not advised)"} / ${advice.autonomy} (${advice.source})`,
             };
           },
         }),
@@ -3963,6 +7506,10 @@ export default async function plugin(bb: BbPluginApi) {
           ],
           options: {
             context: { type: "string", description: "Observed signals or extra context" },
+            "with-invocation": {
+              type: "boolean",
+              description: "run-config: also ask invocation in the same call",
+            },
             ...jsonOption,
           },
           async run(input) {
@@ -3981,6 +7528,31 @@ export default async function plugin(bb: BbPluginApi) {
               throw new PluginCliError("Pass a subject to decide, e.g. bb orchestrate decide preflight \"add X\"", {
                 code: "missing_subject",
               });
+            }
+            if (parsedKind.data === "run-config") {
+              const configResult = await runDecisionRunConfig(
+                subject,
+                String(input.options.context ?? ""),
+                input.options["with-invocation"] === true,
+              );
+              if (input.options.json) {
+                return {
+                  exitCode: configResult.status === "ok" ? 0 : 1,
+                  stdout: JSON.stringify(configResult, null, 2) + "\n",
+                };
+              }
+              if (configResult.status === "error") {
+                const copy = decisionErrorCopy(configResult.error);
+                return {
+                  exitCode: 1,
+                  stdout: `${copy.title} (${configResult.error.kind}): ${configResult.error.message}\nHint: ${copy.hint}\n`,
+                };
+              }
+              const lines = [
+                `Run config advice: lane=${configResult.lane?.choice ?? "(none)"}${configResult.lane === null ? "" : ` (${configResult.lane.confident ? "confident" : "below threshold"})`}, autonomy=${configResult.autonomy?.choice ?? "(none)"}${configResult.autonomy === null ? "" : ` (${configResult.autonomy.confident ? "confident" : "below threshold"})`}`,
+                "Advisory only: deterministic lint and human choices always win; auto requires a command for every criterion.",
+              ];
+              return { exitCode: 0, stdout: lines.join("\n") + "\n" };
             }
             const result = await runDecision(parsedKind.data, subject, input.options.context ?? "");
             if (input.options.json) {
@@ -4060,9 +7632,14 @@ export default async function plugin(bb: BbPluginApi) {
 
     const rawStages = await bb.storage.kv.get<unknown>(STAGES_KEY);
     const parsedStages = stageMapSchema.safeParse(rawStages);
-    stages = parsedStages.success ? parsedStages.data : {};
-    for (const stage of Object.keys(stages)) {
-      if (!roles.some((role) => role.name === stages[stage])) delete stages[stage];
+    stages = {};
+    if (parsedStages.success) {
+      for (const [stage, value] of Object.entries(parsedStages.data)) {
+        const role = typeof value === "string" ? value : value.role;
+        const reasoningLevel = typeof value === "string" ? "" : (value.reasoningLevel?.trim() ?? "");
+        if (role === "" || !roles.some((candidate) => candidate.name === role)) continue;
+        stages[stage] = reasoningLevel === "" ? { role } : { role, reasoningLevel };
+      }
     }
 
     const rawWatched = await bb.storage.kv.get<unknown>(WATCHED_KEY);
@@ -4073,26 +7650,177 @@ export default async function plugin(bb: BbPluginApi) {
     const parsedOrchestrators = orchestratorsSchema.safeParse(rawOrchestrators);
     orchestrators = parsedOrchestrators.success ? parsedOrchestrators.data : {};
 
-    const rawGoals = await bb.storage.kv.get<unknown>(GOALS_KEY);
-    goals = {};
-    if (rawGoals !== null && rawGoals !== undefined) {
-      if (typeof rawGoals !== "object" || Array.isArray(rawGoals)) {
-        bb.log.warn("ignoring stored goals: expected an object keyed by project id");
-      } else {
-        for (const [projectId, rawGoal] of Object.entries(rawGoals as Record<string, unknown>)) {
-          const parsed = goalRecordSchema.safeParse(rawGoal);
-          if (!parsed.success) {
-            bb.log.warn(`ignoring invalid stored goal for ${projectId}: ${parsed.error.message}`);
-            continue;
-          }
-          goals[projectId] = parsed.data;
+    const rawPreflight = await bb.storage.kv.get<unknown>(PREFLIGHT_KEY);
+    preflightAdvice.clear();
+    if (rawPreflight !== null && rawPreflight !== undefined) {
+      const parsedAdvice = z.record(z.string(), preflightAdviceSchema).safeParse(rawPreflight);
+      if (parsedAdvice.success) {
+        const now = Date.now();
+        for (const [threadId, advice] of Object.entries(parsedAdvice.data)) {
+          if (now - advice.at <= PREFLIGHT_TTL_MS) preflightAdvice.set(threadId, advice);
         }
       }
     }
+
+    const rawRuns = await bb.storage.kv.get<unknown>(RUNS_KEY);
+    goals = {};
     let goalsChanged = false;
+    const backupStored = async (source: string, raw: unknown): Promise<void> => {
+      try {
+        const existing = await bb.storage.kv.get<{ source?: string; raw?: unknown } | null>(RUNS_BACKUP_KEY);
+        if (source === "runs") {
+          if (
+            existing !== null &&
+            existing !== undefined &&
+            existing.source !== undefined &&
+            existing.source !== "runs"
+          ) {
+            await bb.storage.kv.set(`${existing.source}_backup`, existing);
+          }
+          await bb.storage.kv.set(RUNS_BACKUP_KEY, { source, at: Date.now(), raw });
+        } else if (existing === null || existing === undefined || existing.source === source) {
+          await bb.storage.kv.set(RUNS_BACKUP_KEY, { source, at: Date.now(), raw });
+        } else {
+          await bb.storage.kv.set(`${source}_backup`, { source, at: Date.now(), raw });
+        }
+      } catch (error) {
+        bb.log.warn(`runs backup failed: ${errorText(error)}`);
+      }
+    };
+    const loadRunMap = (
+      raw: unknown,
+      source: string,
+    ): { loaded: Record<string, GoalRecord>; entries: number; bad: boolean; rekeyed: boolean } => {
+      const loaded: Record<string, GoalRecord> = {};
+      if (raw === null || raw === undefined) return { loaded, entries: 0, bad: false, rekeyed: false };
+      if (typeof raw !== "object" || Array.isArray(raw)) {
+        bb.log.warn(`ignoring stored ${source}: expected an object keyed by run id`);
+        return { loaded, entries: 0, bad: true, rekeyed: false };
+      }
+      let entries = 0;
+      let bad = false;
+      let rekeyed = false;
+      for (const [key, rawGoal] of Object.entries(raw as Record<string, unknown>)) {
+        entries += 1;
+        const parsed = goalRecordSchema.safeParse(rawGoal);
+        if (!parsed.success) {
+          bb.log.warn(`ignoring invalid stored run ${key}: ${parsed.error.message}`);
+          bad = true;
+          continue;
+        }
+        const record = parsed.data;
+        if (record.id !== key) rekeyed = true;
+        loaded[record.id] = record;
+      }
+      return { loaded, entries, bad, rekeyed };
+    };
+
+    let loadedSource: string | null = null;
+    let loadedRaw: unknown = null;
+    const loadLegacyGoals = async (): Promise<void> => {
+      const rawGoals = await bb.storage.kv.get<unknown>(GOALS_KEY);
+      if (rawGoals === null || rawGoals === undefined) return;
+      loadedSource = "goals";
+      loadedRaw = rawGoals;
+      const result = loadRunMap(rawGoals, "goals");
+      if (result.bad || result.rekeyed) await backupStored("goals", rawGoals);
+      if (Object.keys(result.loaded).length > 0) {
+        goals = result.loaded;
+        goalsChanged = true;
+        if (result.entries > 0) {
+          bb.log.info(`migrated ${Object.keys(goals).length} stored goal(s) to run ids`);
+        }
+      }
+    };
+    if (rawRuns !== null && rawRuns !== undefined) {
+      loadedSource = "runs";
+      loadedRaw = rawRuns;
+      const result = loadRunMap(rawRuns, "runs");
+      goals = result.loaded;
+      if (result.bad || result.rekeyed) {
+        await backupStored("runs", rawRuns);
+        if (Object.keys(goals).length > 0) goalsChanged = true;
+      }
+      if (result.bad && Object.keys(goals).length === 0) await loadLegacyGoals();
+    } else {
+      await loadLegacyGoals();
+    }
+    let migrationChanged = false;
+    const sameStringList = (left: string[], right: string[]): boolean =>
+      left.length === right.length && left.every((value, index) => value === right[index]);
+    for (const goal of Object.values(goals)) {
+      let changed = false;
+      if (goal.packet !== null) {
+        if (goal.plan === null) {
+          try {
+            goal.plan = goalPacketToPlan({
+              packet: goal.packet,
+              doneWhen: goal.doneWhen,
+              planGeneration: goal.planGeneration,
+            });
+            changed = true;
+          } catch (error) {
+            bb.log.warn(
+              `could not migrate stored goal packet ${goal.id}: ${errorText(error)}; keeping the record untouched`,
+            );
+            continue;
+          }
+        }
+        goal.packet = null;
+        changed = true;
+      }
+      const plan = goal.plan;
+      if (plan === null) continue;
+      if (plan.finalChecks.length === 0) {
+        const derived = finalChecksFrom(goal.doneWhen, plan.verifyDone);
+        if (derived.length > 0) {
+          plan.finalChecks = derived;
+          changed = true;
+        }
+      }
+      if (goal.planVersion === null) {
+        goal.planVersion = planVersionOf(plan.tasks);
+        changed = true;
+      }
+      const normalizedCards = goal.cards.map((card) => {
+        const task = plan.tasks.find((item) => item.id === card.key);
+        if (task === undefined) return card;
+        const commands = taskCommands(plan, task.id);
+        const criteriaIds = [...task.criteriaIds];
+        const proof = taskProof(plan, task.id);
+        const doneWhen = commands.join(" && ");
+        if (
+          card.doneWhen === doneWhen &&
+          card.proof === proof &&
+          sameStringList(card.commands ?? [], commands) &&
+          sameStringList(card.criteriaIds ?? [], criteriaIds)
+        ) {
+          return card;
+        }
+        changed = true;
+        return { ...card, doneWhen, commands, criteriaIds, proof };
+      });
+      if (changed) goal.cards = normalizedCards;
+      if (
+        goal.finalChecks.length === 0 &&
+        plan.finalChecks.length > 0 &&
+        goal.status !== "planning" &&
+        goal.status !== "awaiting_approval"
+      ) {
+        goal.finalChecks = [...plan.finalChecks];
+        changed = true;
+      }
+      if (changed) {
+        migrationChanged = true;
+        goalsChanged = true;
+      }
+    }
+    if (migrationChanged && loadedSource !== null) {
+      await backupStored(loadedSource, loadedRaw);
+    }
     const resumeGoalProjects: string[] = [];
     const resumePlannerGoals: Array<{ goalId: string; projectId: string }> = [];
-    for (const [projectId, goal] of Object.entries(goals)) {
+    for (const goal of Object.values(goals)) {
       if (goal.status === "running" && goal.currentWorkerThreadId !== null) {
         const staleThread = goal.currentWorkerThreadId;
         const card = goal.cards.find((item) => item.status === "running");
@@ -4103,7 +7831,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         goal.currentWorkerThreadId = null;
         goal.status = "paused";
-        goal.error = "Goal interrupted by a plugin restart; resume to continue.";
+        goal.error = `${runLabel(goal)} interrupted by a plugin restart; resume to continue.`;
         goal.updatedAt = Date.now();
         goalsChanged = true;
         if (!staleThread.startsWith("starting:")) {
@@ -4114,7 +7842,13 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
       } else if (goal.status === "running") {
-        resumeGoalProjects.push(projectId);
+        resumeGoalProjects.push(goal.projectId);
+      } else if (goal.status === "planning" && goal.plannerThreadId === "starting:planner") {
+        goal.plannerThreadId = null;
+        goalsChanged = true;
+        if (goal.origin.kind === "board") {
+          resumePlannerGoals.push({ goalId: goal.id, projectId: goal.projectId });
+        }
       } else if (goal.status === "planning" && goal.plannerThreadId !== null) {
         try {
           const thread = await bb.sdk.threads.get({ threadId: goal.plannerThreadId });
@@ -4124,19 +7858,25 @@ export default async function plugin(bb: BbPluginApi) {
               "Planner thread stopped before submitting a plan packet (plugin restarted and the planner is no longer active).";
             goal.updatedAt = Date.now();
             goalsChanged = true;
+            notifyGoalOrigin(goal, goalSummary(goal));
           }
         } catch {
           goal.status = "failed";
           goal.error = "Planner thread no longer exists.";
           goal.updatedAt = Date.now();
           goalsChanged = true;
+          notifyGoalOrigin(goal, goalSummary(goal));
         }
-      } else if (goal.status === "planning") {
-        resumePlannerGoals.push({ goalId: goal.id, projectId });
+      } else if (
+        goal.status === "planning" &&
+        goal.plannerThreadId === null &&
+        goal.origin.kind === "board"
+      ) {
+        resumePlannerGoals.push({ goalId: goal.id, projectId: goal.projectId });
       }
     }
     if (goalsChanged) {
-      await bb.storage.kv.set(GOALS_KEY, goals);
+      await bb.storage.kv.set(RUNS_KEY, goals);
       bb.realtime.publish(CHANGED, { at: Date.now() });
     }
 

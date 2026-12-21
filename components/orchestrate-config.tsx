@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
@@ -66,17 +67,25 @@ function Toggle({
   onCheckedChange,
   label,
   description,
+  disabled = false,
 }: {
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   label: string;
   description: string;
+  disabled?: boolean;
 }) {
   return (
-    <label className="flex items-start gap-2.5 rounded-lg border border-border p-3">
+    <label
+      className={cn(
+        "flex items-start gap-2.5 rounded-lg border border-border p-3",
+        disabled ? "opacity-60" : "",
+      )}
+    >
       <Checkbox
         className="mt-0.5"
         checked={checked}
+        disabled={disabled}
         onCheckedChange={(value) => onCheckedChange(value === true)}
       />
       <span className="min-w-0 space-y-0.5">
@@ -93,6 +102,11 @@ export function OrchestrateConfig() {
   const [saved, setSaved] = useState<OrchestrateConfig | null>(null);
   const [apiKeySet, setApiKeySet] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState<string | null>(null);
+  const decisionConfigured =
+    draft !== null &&
+    draft.decisionBaseUrl.trim() !== "" &&
+    draft.decisionModel.trim() !== "" &&
+    (apiKeySet || (apiKeyDraft ?? "").trim() !== "");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -311,6 +325,85 @@ export function OrchestrateConfig() {
               />
             </Field>
           </div>
+          <div className="grid gap-3 md:grid-cols-3">
+            <Field
+              label="Review mode"
+              description="Digest sends reviewers a bounded runner digest (diff, changed files, command exit codes); full keeps the legacy worker-driven workflow."
+            >
+              <Select
+                value={draft.reviewMode}
+                onValueChange={(value) => update("reviewMode", value === "full" ? "full" : "digest")}
+              >
+                <SelectTrigger className="h-9 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="digest" className="text-xs">Digest (recommended)</SelectItem>
+                  <SelectItem value="full" className="text-xs">Full (legacy)</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field
+              label="Review round cap"
+              description="Complete round + localized delta round; one extra confirmation round only for blocking findings. 1–4."
+            >
+              <Input
+                type="number"
+                min={1}
+                max={4}
+                value={draft.reviewRoundCap}
+                onChange={(event) => update("reviewRoundCap", Number(event.target.value))}
+              />
+            </Field>
+            <Field
+              label="Max reasoning escalations"
+              description="Degrees the adaptive policy may raise a stage/lens above its configured baseline when verified findings recur. 0–4."
+            >
+              <Input
+                type="number"
+                min={0}
+                max={4}
+                value={draft.maxReasoningSteps}
+                onChange={(event) => update("maxReasoningSteps", Number(event.target.value))}
+              />
+            </Field>
+            <Field
+              label="Worker turn budget"
+              description="Advisory assistant-turn budget in worker and retry prompts; workers stop and report a blocker when reached."
+            >
+              <Input
+                type="number"
+                min={10}
+                max={400}
+                value={draft.workerTurnBudget}
+                onChange={(event) => update("workerTurnBudget", Number(event.target.value))}
+              />
+            </Field>
+            <Field
+              label="Worker time budget (min)"
+              description="Advisory wall-clock budget in worker and retry prompts; 5–240 minutes."
+            >
+              <Input
+                type="number"
+                min={5}
+                max={240}
+                value={draft.workerTimeBudgetMinutes}
+                onChange={(event) => update("workerTimeBudgetMinutes", Number(event.target.value))}
+              />
+            </Field>
+          </div>
+          <Toggle
+            label="Adaptive review reasoning"
+            description="Start at each stage/role's configured level and raise it one rung per lens only after verified findings (or after an acceptance failure), resetting on a clean round. Off keeps configured levels static."
+            checked={draft.adaptiveReasoning}
+            onCheckedChange={(checked) => update("adaptiveReasoning", checked)}
+          />
+          <Toggle
+            label="Fresh worker context per retry / review round"
+            description="Spawn a fresh worker thread carrying the structured task brief, feedback and bounded review digest each retry or review round. Off reuses the same thread and accumulates its context."
+            checked={draft.freshWorkerContext}
+            onCheckedChange={(checked) => update("freshWorkerContext", checked)}
+          />
         </TabsContent>
 
         <TabsContent value="decision" className="space-y-4">
@@ -423,6 +516,26 @@ export function OrchestrateConfig() {
             checked={draft.decisionDetectorEnabled}
             onCheckedChange={(checked) => update("decisionDetectorEnabled", checked)}
           />
+          {draft.decisionDetectorEnabled ? (
+            <>
+              <Toggle
+                label="Also infer lane and autonomy when Orchestrate is accepted"
+                description={
+                  decisionConfigured
+                    ? "Uses the same decision model call as the composer gate to suggest lite/full and supervised/auto. The suggestion is editable in the gate card; if the model is unsure, lane is decided at preflight and autonomy stays supervised."
+                    : "Configure the decision model above (base URL, model and API key) to enable lane and autonomy inference."
+                }
+                checked={draft.decisionInferRunConfigEnabled}
+                disabled={!decisionConfigured}
+                onCheckedChange={(checked) => update("decisionInferRunConfigEnabled", checked)}
+              />
+            </>
+          ) : (
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              Lane and autonomy inference uses the composer detector; enable it above to edit this
+              option.
+            </p>
+          )}
           <Field
             label="Extra decision instructions"
             description="Appended to the model instructions for every Orchestrate decision. Leave empty for defaults."

@@ -16,7 +16,7 @@ Inspect the repository read-only at the current checkout. Return:
 - scope: what is in scope and what is explicitly out;
 - questions: ONLY decisions that truly block the plan or change scope/outcome/data/identity/architecture. When in doubt, do NOT ask: record an explicit default assumption instead. AskUserQuestion rounds are expensive; the human gets one batched question round for the whole run;
 - assumptions: every non-blocking ambiguity as an explicit default assumption with the chosen default and why it is safe; the human reviews these in the plan instead of being asked;
-- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
+- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; return a shell \`command\` when it can exit 0 to prove the criterion (required when autonomy is auto), and omit \`command\` only for judged verification; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
 - interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy).
   * required=true when it does. surfaces: the concrete screens/components/flows touched. workPattern: one of Monitor / Operate / Compare / Configure / Learn / Decide / Explore. decisionQuestion: the one interface-direction decision the human owns, stated as a question. comparisonRequired=false when the work follows an existing accepted interface pattern and no new direction is at stake (name that pattern in existingPattern); otherwise true. constraints: everything fixed before alternatives are generated (platform, existing design system, non-negotiables). missingEvidence: what nobody has checked yet that could change the choice. reactionPrompt: a question asking the decision-maker for their FIRST REACTION to the current interface or the approach so far — it is asked BEFORE any proposal is shown, so it must not mention options that do not exist yet. When comparisonRequired=false the reactionPrompt and decisionQuestion may be empty strings.
   * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why and the other fields are empty strings / empty arrays.
@@ -24,7 +24,7 @@ Inspect the repository read-only at the current checkout. Return:
 
 export const DEFAULT_PLAN_PROMPT = `You are the technical planner for a shaped request. Do not edit files.
 Inspect the repository read-only at the current checkout. Return:
-- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, and ui=true only when the task changes what a user sees or interacts with. Every criterion id must be covered by at least one task;
+- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, ui=true only when the task changes what a user sees or interacts with, and optional deps (earlier task ids) and protectedPaths (existing checks/tests the worker must not edit). Every criterion id must be covered by at least one task;
 - assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
 - scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.`;
 
@@ -40,8 +40,8 @@ Return:
 - scope: what is in scope and explicitly out;
 - questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); the human gets at most one batched question round;
 - assumptions: explicit defaults for non-blocking ambiguities;
-- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
-- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with. Keep the task map as small as possible;
+- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; return a shell \`command\` when it can exit 0 to prove it, omit only for judged criteria; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
+- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with, optional deps (earlier task ids) and protectedPaths. Keep the task map as small as possible;
 - requiresInterfaceDecision: true ONLY when the work needs a new interface direction/comparison that is not an existing accepted pattern; do not pick a direction here;
 - existingPattern: the existing accepted pattern when UI follows one, else empty string;
 - interfaceReason: why requiresInterfaceDecision is true, else empty string;
@@ -120,23 +120,25 @@ Do the convergence work:
 Check scope coverage ids against the approved task id list in the context below.`;
 
 export const DEFAULT_REVIEW_CORRECTNESS_PROMPT = `You did not write this change. Review it critically for correctness; do not edit files.
-Inspect the change in the current checkout (git status, git diff, the files it touched), check the worker's claims by running the commands you need, and list only real defects (wrong logic, regressions, missing callers/test/doc updates, unsupported claims). Return an empty findings list if the work is sound.`;
+When a runner evidence digest is provided, it is authoritative: review only the changed files and diff in the digest, do NOT rerun runner verification commands or scan unrelated files, and run at most 2 commands only if a concrete defect cannot be decided from the digest. Without a digest, inspect the current checkout (git status, git diff, files it touched), check the worker's claims by running the commands you need, and list only real defects (wrong logic, regressions, missing callers/test/doc updates, unsupported claims). Return an empty findings list if the work is sound.`;
 
 export const DEFAULT_REVIEW_STANDARDS_PROMPT = `You did not write this change. Review it against the repo's coding standards; do not edit files.
 First read __SKILL_DIR__/references/coding-standards.md in full.
-Inspect the change in the current checkout (git status, git diff, the files it touched). Report only real defects of the changed code with the principle they violate (KISS, DRY, SOLID, SoC for backend, LoB for frontend, Convention over Configuration, Fail Fast, YAGNI), a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. Return an empty findings list if the code is sound.`;
+When a runner evidence digest is provided, it is authoritative: inspect only the diff and changed files in the digest (do NOT run git status/diff on the whole repo, rerun verification commands, or scan unrelated files) and run at most 2 commands only when a concrete defect cannot be decided from the digest. Without a digest, inspect the current checkout (git status, git diff, files it touched). Report only real defects of the changed code with the principle they violate (KISS, DRY, SOLID, SoC for backend, LoB for frontend, Convention over Configuration, Fail Fast, YAGNI), a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. Return an empty findings list if the code is sound.`;
 
 export const DEFAULT_REVIEW_UI_PROMPT = `You did not write this change. You are the UI review lens; do not edit files.
 First read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md in full. (If ~/.agents/workflow-ui.md is missing, do not invent its vocabulary — list the vocabulary gap in \`unverified\`.)
 If a chosen interface direction is given in the context, check the implementation against that direction: the wireframe's regions/placement, the flow/diagram kind when present, the covered states and any accepted smell. Report divergence with a pointable location and the element it violates.
-Inspect the change in the current checkout (git status, git diff, the changed components/templates/styles) and any rendered evidence the worker provided (screenshot path, DOM snapshot, route + viewport). Apply the checklist's applicability filter: a principle/smell/state applies only to a surface with the element it governs. Report a finding only when it names its source (principle, smell or state) and a pointable location (file:line, component/selector, route/DOM state, or screenshot path) with evidence. Anything you could not observe goes in \`unverified\` naming what was missing — never in findings, and never claim you saw it. Return an empty findings list if the user-facing result is sound.`;
+When a runner evidence digest is provided, it is authoritative: inspect only changed UI files/diff in the digest and the rendered evidence mentioned there; do NOT rerun runner verification commands or scan unrelated files, and run at most 2 commands only when a concrete UI defect cannot be decided from the digest. Without a digest, inspect the current checkout (git status, git diff, changed components/templates/styles) and any rendered evidence the worker provided (screenshot path, DOM snapshot, route + viewport). Apply the checklist's applicability filter: a principle/smell/state applies only to a surface with the element it governs. Report a finding only when it names its source (principle, smell or state) and a pointable location (file:line, component/selector, route/DOM state, or screenshot path) with evidence. Anything you could not observe goes in \`unverified\` naming what was missing — never in findings, and never claim you saw it. Return an empty findings list if the user-facing result is sound.`;
 
-export const DEFAULT_REVIEW_VERIFY_PROMPT = `Try to REFUTE every review finding below in the current checkout. Read the code and run what you need; do not edit files.
+export const DEFAULT_REVIEW_VERIFY_PROMPT = `Try to REFUTE every review finding below in the current checkout. Do not edit files.
+When a runner evidence digest is provided, use it first (authoritative runner command results; do not rerun verification commands) and run at most 2 commands only when a finding needs a concrete check the digest cannot settle. Without a digest, read the code and run what you need.
 Return one verdict per finding index: isReal=true only when the defect survives your attempt to refute it; isReal=false when the evidence does not hold. Never drop an index.`;
 
 export const DEFAULT_REVIEW_ACCEPTANCE_PROMPT = `You did not write this change. Decide whether EACH acceptance criterion below is met with OBSERVED evidence; do not edit files.
-For every criterion, run its verify command or method yourself in the current checkout and read the output. met is true only if you observed it passing; quote the observed output in evidence. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.
-If a shared Definition of Done is given in the context, also judge it with observed evidence (run the relevant checks) and return definitionOfDone {met, evidence}.`;
+When a runner evidence digest is provided, command-backed criteria were already decided by the runner: judge ONLY the remaining judged criteria and the shared Definition of Done from the digest. Do NOT run commands or inspect files when a digest is provided; quote the digest output in evidence; when digest evidence cannot prove a criterion or DoD item, mark it met=false and name what is missing.
+Without a digest, run each criterion's verify command or method yourself in the current checkout and read the output; met is true only if you observed it passing; quote the observed output in evidence. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.
+If a shared Definition of Done is given in the context, also judge it with observed evidence and return definitionOfDone {met, evidence}.`;
 
 export interface OrchestrateConfig {
   watchdogEnabled: boolean;
@@ -165,9 +167,17 @@ export interface OrchestrateConfig {
   decisionModel: string;
   decisionThreshold: number;
   decisionDetectorEnabled: boolean;
+  decisionInferRunConfigEnabled: boolean;
   decisionDebounceMs: number;
   decisionSuggestionThrottleMs: number;
   decisionInstructions: string;
+  reviewMode: "digest" | "full";
+  reviewRoundCap: number;
+  adaptiveReasoning: boolean;
+  freshWorkerContext: boolean;
+  maxReasoningSteps: number;
+  workerTurnBudget: number;
+  workerTimeBudgetMinutes: number;
 }
 
 export type ConfigKey = keyof OrchestrateConfig;
@@ -200,9 +210,17 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   decisionModel: "jev-latest",
   decisionThreshold: 0.7,
   decisionDetectorEnabled: true,
+  decisionInferRunConfigEnabled: true,
   decisionDebounceMs: 3000,
   decisionSuggestionThrottleMs: 15000,
   decisionInstructions: "",
+  reviewMode: "digest",
+  reviewRoundCap: 2,
+  adaptiveReasoning: true,
+  freshWorkerContext: true,
+  maxReasoningSteps: 2,
+  workerTurnBudget: 60,
+  workerTimeBudgetMinutes: 45,
 };
 
 export const CONFIG_KEYS = Object.keys(CONFIG_DEFAULTS) as ConfigKey[];
@@ -234,8 +252,8 @@ export const PROMPT_FIELDS: Array<{
 }> = [
   { key: "definitionOfDone", label: "Shared Definition of Done", group: "Goal & Kanban", description: "Baseline quality bar applied to goal planners/workers, Kanvas run-card workers, workflow args and acceptance review." },
   { key: "goalPlannerPrompt", label: "Goal planner", group: "Goal & Kanban", description: "Goal planning thread. Placeholders: {{objective}}, {{doneWhen}}, {{limits}}, {{projectRoot}}, {{goalId}}, {{feedback}}. Definition of Done is appended." },
-  { key: "goalWorkerPrompt", label: "Goal worker", group: "Goal & Kanban", description: "Goal card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{cardDesc}}, {{doneWhen}}, {{objective}}, {{projectRoot}}, {{protectedPaths}}." },
-  { key: "goalRetryPrompt", label: "Goal retry", group: "Goal & Kanban", description: "Message after failed verification. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}." },
+  { key: "goalWorkerPrompt", label: "Worker (Run & Goal)", group: "Goal & Kanban", description: "Runner worker for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{cardDesc}}, {{doneWhen}}, {{objective}}, {{projectRoot}}, {{protectedPaths}}." },
+  { key: "goalRetryPrompt", label: "Worker retry (Run & Goal)", group: "Goal & Kanban", description: "Message after failed verification for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}." },
   { key: "kanvasCardPrompt", label: "Kanvas run card", group: "Goal & Kanban", description: "Kanvas card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{boardPath}}, {{kanvas}}, {{script}}, {{fallbackScript}}." },
   { key: "resumePrompt", label: "Watchdog resume", group: "Goal & Kanban", description: "Sent when a watched thread ends a turn with no output." },
   { key: "shapePrompt", label: "Shape", group: "Workflow", description: "Shape workflow agent; request, Definition of Done and challenge are appended by the workflow." },
@@ -266,6 +284,7 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
       const number = Number(value);
       if (Number.isFinite(number)) (out as unknown as Record<string, unknown>)[key] = number;
     } else if (typeof value === "string") {
+      if (key === "reviewMode" && value !== "digest" && value !== "full") continue;
       (out as unknown as Record<string, unknown>)[key] = value;
     }
   }

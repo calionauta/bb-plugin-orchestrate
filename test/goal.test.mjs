@@ -17,15 +17,18 @@ import {
   renderPromptTemplate,
 } from "../lib/prompts.ts";
 import {
-  buildPlanMarkdown,
   goalCardIsLeaf,
   goalReadyCard,
   goalView,
-  materializeGoalCards,
-  normalizeGoalPacket,
+  mergeReviewBacklog,
   normalizeProtectedPath,
   serializeBoard,
 } from "../lib/goal.ts";
+import {
+  parseWorktreeSnapshot,
+  worktreeSnapshotCommand,
+} from "../lib/review.ts";
+import { buildRunPlanMarkdown, goalPacketToPlan } from "../lib/run.ts";
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -44,6 +47,46 @@ function packet(goalId, cards, extra = {}) {
   return { goalId, cards, ...extra };
 }
 
+async function approveGoalRpc(harness, projectId = "p1") {
+  const current = (await harness.behavior.callRpc("goal_get", { projectId })).goal;
+  return harness.behavior.callRpc("goal_approve", {
+    projectId,
+    planVersion: current.planVersion,
+    planGeneration: current.planGeneration,
+  });
+}
+
+async function waitForWorker(harness, runId, threadId) {
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return (
+      res.run.currentWorkerThreadId === threadId &&
+      res.run.cards.some((card) => card.status === "running")
+    );
+  }, `worker ${threadId} bound`);
+}
+
+async function recordRunReview(harness, ctx, runId, threadId, taskKey = "T1", extra = {}) {
+  const raw = await harness.behavior.callAgentTool(
+    "orchestrate_run_review",
+    {
+      runId,
+      taskKey,
+      verdict: "passed",
+      summary: "Fresh review passed.",
+      citations: ["src/a.ts:1"],
+      lenses: [
+        { lens: "correctness", findings: 0, unverified: [] },
+        { lens: "standards", findings: 0, unverified: [] },
+        ...(extra.ui === true ? [{ lens: "ui", findings: 0, unverified: [] }] : []),
+      ],
+      ...extra,
+    },
+    { ...ctx, threadId },
+  );
+  return JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw));
+}
+
 async function patchConfig(harness, patch) {
   const resets = Object.entries(patch).filter(([, value]) => value === null).map(([key]) => key);
   const values = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== null));
@@ -53,7 +96,7 @@ async function patchConfig(harness, patch) {
   return harness.behavior.callRpc("config_save", { values: { ...current, ...values } });
 }
 
-test("goal helpers validate packets, derive plans and materialize Kanvas cards", () => {
+test("goal packets project into the unified RunPlan and validate like Runs", () => {
   assert.throws(() => normalizeProtectedPath("/etc/passwd"), /relative to the project root/);
   assert.throws(() => normalizeProtectedPath("../secret"), /must not leave the project root/);
   assert.throws(() => normalizeProtectedPath("tests/*.py"), /explicit file/);
@@ -69,13 +112,15 @@ test("goal helpers validate packets, derive plans and materialize Kanvas cards",
     deps: [],
     doneWhen: "check-a",
   };
+  const project = (packet) =>
+    goalPacketToPlan({ packet, doneWhen: "", planGeneration: 1 });
   assert.throws(
-    () => normalizeGoalPacket({ notes: "", cards: [minimal, { ...minimal, deps: ["a"] }], protectedPaths: [], verifyDone: [] }),
-    /duplicate card key/,
+    () => project({ notes: "", cards: [minimal, { ...minimal, deps: ["a"] }], protectedPaths: [], verifyDone: [] }),
+    /duplicate task id/,
   );
   assert.throws(
     () =>
-      normalizeGoalPacket({
+      project({
         notes: "",
         cards: [
           { ...minimal, key: "a", deps: ["b"] },
@@ -88,53 +133,77 @@ test("goal helpers validate packets, derive plans and materialize Kanvas cards",
   );
   assert.throws(
     () =>
-      normalizeGoalPacket({
+      project({
         notes: "",
         cards: [{ ...minimal, deps: ["ghost"] }],
         protectedPaths: [],
         verifyDone: [],
       }),
-    /unknown card/,
+    /depends on unknown task "ghost"/,
+  );
+  assert.throws(
+    () => project({ notes: "", cards: [{ ...minimal, doneWhen: "  " }], protectedPaths: [], verifyDone: [] }),
+    /no Done when command/,
+  );
+  assert.throws(
+    () => project({ notes: "", cards: [minimal], protectedPaths: ["tests/"], verifyDone: [] }),
+    /normalized file path/,
   );
 
-  const normalized = normalizeGoalPacket({
-    notes: " be careful ",
-    cards: [
-      minimal,
-      { ...minimal, key: "b", title: "B", desc: "Do B", deps: ["a"], doneWhen: "check-b" },
-    ],
-    protectedPaths: ["./tests/test_a.py", "tests/test_a.py"],
-    verifyDone: ["check-final"],
+  const plan = goalPacketToPlan({
+    packet: {
+      notes: " be careful ",
+      cards: [
+        minimal,
+        { ...minimal, key: "b", title: "B", desc: "Do B", deps: ["a"], doneWhen: "check-b" },
+      ],
+      protectedPaths: ["./tests/test_a.py", "tests/test_a.py"],
+      verifyDone: ["check-final"],
+    },
+    doneWhen: "check-done",
+    planGeneration: 1,
   });
-  assert.deepEqual(normalized.protectedPaths, ["tests/test_a.py"]);
-  const markdown = buildPlanMarkdown({
+  assert.deepEqual(plan.protectedPaths, ["tests/test_a.py"]);
+  assert.deepEqual(plan.criteria.map((c) => [c.id, c.command]), [["c-a", "check-a"], ["c-b", "check-b"]]);
+  assert.equal(plan.tasks[0].criteriaIds[0], "c-a");
+  assert.deepEqual(plan.finalChecks, ["check-done", "check-final"]);
+  const markdown = buildRunPlanMarkdown({
     objective: "Ship it",
     doneWhen: "",
     limits: "No new deps",
-    packet: normalized,
+    definitionOfDone: DEFAULT_DEFINITION_OF_DONE,
+    plan,
+    reviewPolicy: "commands-only",
+    label: "Goal",
   });
   assert.match(markdown, /# Goal: Ship it/);
+  assert.match(markdown, /\*\*Review policy:\*\* commands-only/);
   assert.match(markdown, /```mermaid[\s\S]*flowchart/);
   assert.match(markdown, /check-b/);
   assert.match(markdown, /No new deps/);
 
-  const board = { kanvas: 1, title: "Board", groups: [], tasks: [{ id: "X-1", title: "Old", state: "todo" }] };
-  const cards = materializeGoalCards(board, { objective: "Ship it", packet: normalized, now: "2026-01-01T00:00:00Z" });
-  assert.equal(cards.length, 2);
-  assert.equal(cards[0].status, "pending");
-  assert.deepEqual(board.tasks.map((task) => task.id), ["X-1", cards[0].id, cards[1].id]);
-  assert.equal(cards[0].id, "SI-01");
-  assert.equal(board.tasks[1].yolo, undefined);
-  assert.equal(board.tasks[2].yolo, true);
-  assert.deepEqual(board.tasks[2].deps, [cards[0].id]);
-  assert.equal(board.groups[0].name, "Goal: Ship it");
-
+  const cards = plan.tasks.map((task, index) => ({
+    key: task.id,
+    title: task.title,
+    desc: task.description,
+    deps: [...task.deps],
+    doneWhen: index === 0 ? "check-a" : "check-b",
+    id: `SI-0${index + 1}`,
+    status: "pending",
+    attempts: 0,
+    threadId: null,
+    lastError: null,
+    evidence: null,
+    commands: [index === 0 ? "check-a" : "check-b"],
+    criteriaIds: [...task.criteriaIds],
+    proof: "observed",
+  }));
   const goal = {
     id: "goal-1",
     projectId: "p1",
     location: { hostId: "h1", rootPath: "/repo", path: "/repo/kanvas.json" },
     objective: "Ship it",
-    doneWhen: "",
+    doneWhen: "check-done",
     limits: "",
     definitionOfDone: DEFAULT_DEFINITION_OF_DONE,
     status: "running",
@@ -144,12 +213,22 @@ test("goal helpers validate packets, derive plans and materialize Kanvas cards",
     originThreadId: null,
     plannerThreadId: null,
     plannerFeedback: null,
-    packet: normalized,
+    packet: null,
     planMarkdown: markdown,
+    plan,
     cards,
     protectedFiles: [],
-    finalChecks: ["check-final"],
+    finalChecks: ["check-done", "check-final"],
     currentWorkerThreadId: null,
+    origin: { kind: "board" },
+    reviewPolicy: "commands-only",
+    lane: "full",
+    autonomy: "auto",
+    planGeneration: 1,
+    planVersion: null,
+    approval: null,
+    provenance: { config: { source: "default" } },
+    boardError: null,
   };
   assert.equal(goalCardIsLeaf(goal, "a"), false);
   assert.equal(goalCardIsLeaf(goal, "b"), true);
@@ -374,11 +453,11 @@ async function setup({
     },
   });
   await plugin(bb);
-  if (Object.keys(extraSettings).length > 0) {
+  {
     const current = (await harness.behavior.callRpc("config_get", null)).values;
-    const { decisionApiKey, ...values } = extraSettings;
+    const { decisionApiKey, ...values } = extraSettings ?? {};
     await harness.behavior.callRpc("config_save", {
-      values: { ...current, ...values },
+      values: { ...current, reviewMode: "full", freshWorkerContext: false, ...values },
       ...(decisionApiKey === undefined ? {} : { apiKey: decisionApiKey }),
     });
   }
@@ -495,15 +574,19 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   assert.equal(awaiting.goal.status, "awaiting_approval");
   assert.match(awaiting.goal.planMarkdown, /# Goal: Ship feature X/);
   assert.match(awaiting.goal.planMarkdown, /```mermaid/);
-  assert.equal(awaiting.goal.progress.total, 0);
+  assert.equal(awaiting.goal.progress.total, 2);
+  assert.equal(awaiting.goal.cards.length, 2);
+  assert.deepEqual(boardTasks().map((task) => task.state), ["proposed", "proposed"]);
+  assert.equal(boardTasks().some((task) => task.yolo === true), false, "drafts never carry yolo");
 
   // The planner finishing its turn after submitting the packet must not fail the goal.
   await settle(plannerId, "completed", { lastAssistantText: "Plan submitted." });
   await sleep(30);
   assert.equal((await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status, "awaiting_approval");
 
-  const approved = await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  const approved = await approveGoalRpc(harness, "p1");
   assert.equal(approved.goal.status, "running");
+  assert.equal(approved.goal.reviewPolicy, "commands-only");
   assert.equal(approved.goal.cards.length, 2);
   const [cardA, cardB] = approved.goal.cards;
   assert.equal(cardA.id, "SFX-01");
@@ -524,6 +607,7 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   assert.equal(workerA.pluginMetadata.orchestrateGoalCard, "a");
   assert.match(workerA.prompt, /check-a/);
   assert.match(workerA.prompt, /tests\/test_a\.py/);
+  assert.doesNotMatch(workerA.prompt, /Review lens obligation/);
   const workerAId = "th_2";
 
   await settle(workerAId, "completed", { lastAssistantText: "A done" });
@@ -587,7 +671,7 @@ test("goal protects files, retries twice, blocks, continues independent cards, a
     ], { protectedPaths: ["tests/guard.txt"] }),
     { threadId: plannerId, projectId: "p1", signal: new AbortController().signal },
   );
-  const approved = await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  const approved = await approveGoalRpc(harness, "p1");
   const [cardC, cardD] = approved.goal.cards;
 
   await waitFor(() => spawnCalls.length === 2, "worker C spawn");
@@ -634,6 +718,9 @@ test("goal protects files, retries twice, blocks, continues independent cards, a
   assert.equal(retried.goal.cards[0].attempts, 0);
   await waitFor(() => spawnCalls.length === 4, "worker C retry spawn");
   assert.equal(spawnCalls[3].pluginMetadata.orchestrateGoalCard, "c");
+  assert.match(spawnCalls[3].prompt, /## Task contract \(runner-owned\)/);
+  assert.match(spawnCalls[3].prompt, /Previous attempt\/review feedback/);
+  assert.match(spawnCalls[3].prompt, /assertion failed: C/);
   const workerCRetry = "th_4";
   await settle(workerCRetry, "completed", { lastAssistantText: "C fixed" });
   const complete = await waitFor(async () => {
@@ -659,7 +746,7 @@ test("goal pause stops the worker, resume starts a fresh card attempt, stop canc
     packet(goalId, [{ key: "e", title: "Card E", desc: "Do E", deps: [], doneWhen: "check-e" }]),
     { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
   );
-  const approved = await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  const approved = await approveGoalRpc(harness, "p1");
   const cardE = approved.goal.cards[0];
   await waitFor(() => spawnCalls.length === 2, "worker E spawn");
   const workerE = "th_2";
@@ -783,7 +870,7 @@ test("goal reload recovery pauses a running worker and resume finishes the goal"
     packet(goalId, [{ key: "r", title: "Card R", desc: "Do R", deps: [], doneWhen: "check-r" }]),
     { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
   );
-  const approved = await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  const approved = await approveGoalRpc(harness, "p1");
   const cardId = approved.goal.cards[0].id;
   await waitFor(() => spawnCalls.length === 2, "worker spawn before reload");
   const staleWorker = "th_2";
@@ -827,7 +914,7 @@ test("goal final check failure blocks the goal and retry reruns final checks", a
     packet(goalId, [{ key: "f", title: "Card F", desc: "Do F", deps: [], doneWhen: "check-f" }]),
     { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
   );
-  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnCalls.length === 2, "worker F spawn");
   queueCommand("check-final", { exitCode: 1, output: "final failed" });
   await settle("th_2", "completed", { lastAssistantText: "F done" });
@@ -857,7 +944,7 @@ test("goal removes a protected file that did not exist at approval and recovers 
     cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
     protectedPaths: ["tests/absent.txt"],
   });
-  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnCalls.length === 2, "worker A spawn");
   files.set("/repo/tests/absent.txt", "created by worker\n");
   await settle("th_2", "completed", { lastAssistantText: "Done" });
@@ -903,16 +990,19 @@ test("goal rejects unsafe protected paths and retries board write conflicts", as
     } else {
       await call;
       await assert.rejects(
-        harness.behavior.callRpc("goal_approve", { projectId: "p1" }),
+        approveGoalRpc(harness, "p1"),
         approveError,
       );
     }
-    assert.equal(env.boardTasks().length, 0, "no goal cards materialized on rejected approval");
+    assert.ok(
+      env.boardTasks().every((task) => task.state !== "todo" && task.yolo === undefined),
+      "no runnable cards materialized on rejected approval",
+    );
     await harness.behavior.callRpc("goal_stop", { projectId: "p1" });
     await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
   };
 
-  await tryGoal(["kanvas.json"], /Kanvas board itself/);
+  await tryGoal(["kanvas.json"], undefined, /Kanvas board itself/);
   await tryGoal(["tests/"], undefined, /normalized file path/);
   hooks.readFailures.set("/repo/tests/dir", "EISDIR: illegal operation on a directory");
   await tryGoal(["tests/dir"], /could not be read as a regular file/);
@@ -923,18 +1013,62 @@ test("goal rejects unsafe protected paths and retries board write conflicts", as
   const draft = await openGoalWithPacket(env, { objective: "Board conflicts", doneWhen: undefined });
   hooks.boardWriteConflicts = 5;
   await assert.rejects(
-    harness.behavior.callRpc("goal_approve", { projectId: "p1" }),
+    approveGoalRpc(harness, "p1"),
     /concurrent writes kept conflicting/,
   );
-  assert.equal((await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status, "awaiting_approval");
-  assert.equal(env.boardTasks().length, 0);
+  const conflictsGoal = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(conflictsGoal.status, "awaiting_approval");
+  const conflictTaskId = conflictsGoal.cards[0].id;
+  assert.equal(env.boardTasks().find((task) => task.id === conflictTaskId).state, "proposed");
   hooks.boardWriteConflicts = 2;
-  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
-  assert.equal(env.boardTasks().length, 1);
+  await approveGoalRpc(harness, "p1");
+  assert.equal(env.boardTasks().find((task) => task.id === conflictTaskId).state, "todo");
   await harness.behavior.callRpc("goal_stop", { projectId: "p1" });
   await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
   await harness.lifecycle.dispose();
   assert.ok(draft.goalId);
+});
+
+test("goal approval restores draft card fields edited on Kanvas before approval", async () => {
+  const env = await setup();
+  const { harness, files, boardGroups, boardTasks, spawnCalls } = env;
+  const opened = await openGoalWithPacket(env, {
+    objective: "Restore edited drafts",
+    cards: [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+      { key: "b", title: "Card B", desc: "Do B", deps: ["a"], doneWhen: "check-b" },
+    ],
+  });
+  const goal = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  const draftA = goal.cards.find((card) => card.key === "a");
+  const draftB = goal.cards.find((card) => card.key === "b");
+  const group = boardGroups().find((item) => item.name.startsWith("Goal: "));
+  const board = JSON.parse(files.get("/repo/kanvas.json"));
+  const taskA = board.tasks.find((task) => task.id === draftA.id);
+  const taskB = board.tasks.find((task) => task.id === draftB.id);
+  taskA.title = "Tampered title";
+  taskA.desc = "Tampered description";
+  taskA.group = "WF";
+  taskA.deps = ["NOPE-99"];
+  taskB.title = "Tampered B";
+  taskB.desc = "Tampered B description";
+  taskB.group = "WF";
+  taskB.deps = [];
+  files.set("/repo/kanvas.json", JSON.stringify(board, null, 2) + "\n");
+  await approveGoalRpc(harness, "p1");
+  const restoredA = boardTasks().find((task) => task.id === draftA.id);
+  const restoredB = boardTasks().find((task) => task.id === draftB.id);
+  assert.equal(restoredA.title, "Card A");
+  assert.match(restoredA.desc, /Do A[\s\S]*Acceptance criteria:[\s\S]*Done when:\n- `check-a`/);
+  assert.equal(restoredA.group, group.id);
+  assert.deepEqual(restoredA.deps ?? [], []);
+  assert.equal(restoredB.title, "Card B");
+  assert.match(restoredB.desc, /Do B[\s\S]*Acceptance criteria:[\s\S]*Done when:\n- `check-b`/);
+  assert.equal(restoredB.group, group.id);
+  assert.deepEqual(restoredB.deps, [draftA.id]);
+  await waitFor(() => spawnCalls.length === 2, "worker spawned after approval");
+  await harness.behavior.callRpc("goal_stop", { projectId: "p1" });
+  await harness.lifecycle.dispose();
 });
 
 test("goal pause during spawn or verification discards in-flight work", async () => {
@@ -952,7 +1086,7 @@ test("goal pause during spawn or verification discards in-flight work", async ()
     }
   };
   await openGoalWithPacket(env, { objective: "Pause during spawn" });
-  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnStarted, "worker spawn blocked");
   await harness.behavior.callRpc("goal_pause", { projectId: "p1" });
   let goal = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
@@ -975,7 +1109,7 @@ test("goal pause during spawn or verification discards in-flight work", async ()
     objective: "Pause during verification",
     cards: [{ key: "v", title: "Card V", desc: "Do V", deps: [], doneWhen: "check-v" }],
   });
-  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnCalls.length === 2, "worker V spawn");
   let releaseTerminal;
   let terminalStarted = false;
@@ -1016,6 +1150,46 @@ test("goal pause during spawn or verification discards in-flight work", async ()
   await harness.lifecycle.dispose();
 });
 
+test("goal resume waits for cancelled in-flight verification before spawning the replacement worker", async () => {
+  const env = await setup();
+  const { harness, hooks, spawnCalls, sendCalls, boardTasks, settle } = env;
+  await openGoalWithPacket(env, {
+    objective: "Resume waits for verification cancellation",
+    cards: [{ key: "v", title: "Card V", desc: "Do V", deps: [], doneWhen: "check-v" }],
+  });
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker V spawn");
+  let releaseTerminal;
+  let terminalStarted = false;
+  hooks.beforeTerminalCommand = async ({ command }) => {
+    if (command === "check-v") {
+      terminalStarted = true;
+      await new Promise((resolve) => {
+        releaseTerminal = resolve;
+      });
+    }
+  };
+  const settlingV = settle("th_2", "completed", { lastAssistantText: "V done" });
+  await waitFor(() => terminalStarted, "verification command blocked");
+  await harness.behavior.callRpc("goal_pause", { projectId: "p1" });
+  const resumed = await harness.behavior.callRpc("goal_resume", { projectId: "p1" });
+  assert.equal(resumed.goal.status, "running");
+  await sleep(50);
+  assert.equal(spawnCalls.length, 2, "no replacement worker spawns while the old verification is still in flight");
+  hooks.beforeTerminalCommand = null;
+  releaseTerminal();
+  await settlingV;
+  await waitFor(() => spawnCalls.length === 3, "worker V respawn after cancelled verification finishes");
+  assert.equal(boardTasks()[0].state, "doing");
+  await settle("th_3", "completed", { lastAssistantText: "V done again" });
+  await waitFor(
+    async () => (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status === "complete",
+    "goal complete after resumed verification",
+  );
+  assert.equal(sendCalls.some((call) => call.input[0].text.includes("Verification failed")), false);
+  await harness.lifecycle.dispose();
+});
+
 test("goal pause while a retry message is being sent stops the reactivated worker", async () => {
   const env = await setup();
   const { harness, hooks, spawnCalls, stopCalls, sendCalls, queueCommand, settle } = env;
@@ -1023,7 +1197,7 @@ test("goal pause while a retry message is being sent stops the reactivated worke
     objective: "Retry send race",
     cards: [{ key: "r", title: "Card R", desc: "Do R", deps: [], doneWhen: "check-r" }],
   });
-  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnCalls.length === 2, "worker R spawn");
   queueCommand("check-r", { exitCode: 1, output: "still broken" });
   let releaseSend;
@@ -1069,7 +1243,7 @@ test("goal retry_blocked resets every blocked card; clear refuses active and ter
   });
   queueCommand("check-c", { exitCode: 1, output: "c1" }, { exitCode: 1, output: "c2" });
   queueCommand("check-d", { exitCode: 1, output: "d1" }, { exitCode: 1, output: "d2" });
-  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnCalls.length === 2, "worker C spawn");
   await settle("th_2", "completed");
   await waitFor(() => sendCalls.some((call) => call.threadId === "th_2"), "C retry send");
@@ -1146,7 +1320,7 @@ test("goal planner spawn failure fails fast and worker spawn failure blocks one 
       { key: "b", title: "Card B", desc: "Do B", deps: [], doneWhen: "check-b" },
     ],
   });
-  await h2.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await approveGoalRpc(h2, "p1");
   const afterApprove = await waitFor(async () => {
     const res = await h2.behavior.callRpc("goal_get", { projectId: "p1" });
     return res.goal.cards[0].status === "blocked" && res.goal.cards[1].status === "running"
@@ -1271,6 +1445,34 @@ test("goal reload fails an idle planner, keeps an active planner, and resumes a 
   );
   assert.ok(env2.commands.some((entry) => entry.command === "check-resume"));
   await r3.lifecycle.dispose();
+
+  // Corrupt non-object runs must back up raw data and fall back to valid legacy goals.
+  const env3 = await setup();
+  const legacyPaused = { ...seeded, id: "goal-legacy-paused", objective: "Legacy fallback", status: "paused", cards: [], finalChecks: [] };
+  await env3.api.storage.kv.set("runs", "corrupt-runs-data");
+  await env3.api.storage.kv.set("goals", { p1: legacyPaused });
+  const { harness: r4, bb: api4 } = await env3.harness.lifecycle.reload(plugin);
+  const legacy = (await r4.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(legacy.id, "goal-legacy-paused");
+  assert.equal(legacy.status, "paused");
+  const backup = await api4.storage.kv.get("runs_backup");
+  assert.equal(backup.raw, "corrupt-runs-data");
+  await r4.lifecycle.dispose();
+
+  // A board planner stuck at the starting:planner placeholder is respawned, not failed, on reload.
+  const env4 = await setup();
+  const created = await env4.harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Placeholder planner" });
+  const runs = await env4.api.storage.kv.get("runs");
+  runs[created.goal.id].plannerThreadId = "starting:planner";
+  await env4.api.storage.kv.set("runs", runs);
+  const { harness: r5 } = await env4.harness.lifecycle.reload(plugin);
+  const recovered = await waitFor(async () => {
+    const goal = (await r5.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+    return goal !== null && goal.plannerThreadId !== null && goal.plannerThreadId !== "starting:planner" ? goal : null;
+  }, "placeholder planner respawned on reload");
+  assert.equal(recovered.status, "planning");
+  assert.equal(env4.spawnCalls.length, 2);
+  await r5.lifecycle.dispose();
 });
 
 test("goal CLI honors --project, validates input, notifies origin threads, and tool goals notify too", async () => {
@@ -1304,7 +1506,22 @@ test("goal CLI honors --project, validates input, notifies origin threads, and t
   );
   assert.notEqual(blankComment.exitCode, 0);
   assert.match(blankComment.stderr, /1\.\.2000/);
-  const approved = await cli(["goal-approve", "--project", "p2"], { projectId: "p1" });
+  const pending = (await rpc("goal_get", { projectId: "p2" })).goal;
+  const missingFlags = await cli(["goal-approve", "--project", "p2"], { projectId: "p1" });
+  assert.notEqual(missingFlags.exitCode, 0);
+  assert.match(missingFlags.stderr, /--planVersion and --generation/);
+  const approved = await cli(
+    [
+      "goal-approve",
+      "--project",
+      "p2",
+      "--planVersion",
+      pending.planVersion,
+      "--generation",
+      String(pending.planGeneration),
+    ],
+    { projectId: "p1" },
+  );
   assert.equal(approved.exitCode, 0, approved.stderr);
   await waitFor(() => spawnCalls.length === 2, "CLI goal worker spawned");
   await env.settle("th_2", "completed", { lastAssistantText: "Done" });
@@ -1334,7 +1551,7 @@ test("goal CLI honors --project, validates input, notifies origin threads, and t
     packet(toolGoal.id, [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }]),
     { threadId: toolGoal.plannerThreadId, projectId: "p3", signal: new AbortController().signal },
   );
-  await rpc("goal_approve", { projectId: "p3" });
+  await approveGoalRpc(harness, "p3");
   await waitFor(() => spawnCalls.length === 4, "tool goal worker spawned");
   await env.settle("th_4", "completed", { lastAssistantText: "Done" });
   await waitFor(
@@ -1385,11 +1602,11 @@ test("shared Definition of Done is snapshotted into goals, appended to prompts a
   const planned = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
   assert.match(planned.planMarkdown, /## Definition of Done \(shared baseline\)/);
   assert.match(planned.planMarkdown, /SHIP ONLY WHEN tests, lint and docs are verified\./);
-  assert.match(planned.planMarkdown, /## Acceptance criteria & cards \(1\)/);
+  assert.match(planned.planMarkdown, /## Tasks & acceptance criteria \(1\)/);
   assert.match(planned.planMarkdown, /Final verification command/);
   assert.doesNotMatch(planned.planMarkdown, /CHANGED LATER/);
 
-  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnCalls.length === 2, "goal worker spawned for DoD test");
   assert.match(spawnCalls[1].prompt, /SHIP ONLY WHEN tests, lint and docs are verified\./);
   queueCommand("check-a");
@@ -1504,7 +1721,7 @@ test("prompt templates validate placeholders, runtime prompt settings override a
     ),
     { threadId: planner, projectId: "p1", signal: new AbortController().signal },
   );
-  await harness.behavior.callRpc("goal_approve", { projectId: "p1" });
+  await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnCalls.length === 2, "custom prompt worker spawn");
   assert.match(spawnCalls[1].prompt, /CUSTOM WORK \S+ :: Card A :: Do A :: check-a :: Custom prompt goal :: \/repo :: `tests\/keep\.py`/);
   queueCommand("check-a", { exitCode: 1, output: "bad" });
@@ -1609,5 +1826,1865 @@ test("config RPC saves, exposes to workflow CLI, and resets individual keys or a
   assert.equal(resetAll.values.maxResumeAttempts, initial.defaults.maxResumeAttempts);
   assert.equal(resetAll.values.goalPlannerPrompt, initial.defaults.goalPlannerPrompt);
   assert.equal(resetAll.apiKeySet, false);
+  await harness.lifecycle.dispose();
+});
+
+test("thread-origin Run lifecycle: gates, lint, runner execution, supervised acceptance and Kanvas ledger", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, sendCalls, queueCommand, settle, boardTasks, hooks } = env;
+  const ctx = { threadId: "thr_run", projectId: "p1", signal: new AbortController().signal };
+
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Unified run flow", lane: "full", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  assert.equal(created.run.status, "planning");
+  assert.deepEqual(created.run.origin, { kind: "thread", threadId: "thr_run" });
+  assert.equal(created.run.lane, "full");
+  assert.equal(created.run.autonomy, "supervised");
+  assert.equal(created.run.planGeneration, 1);
+  assert.equal(created.run.reviewPolicy, "lenses");
+  assert.equal(created.run.provenance.config.source, "default");
+  assert.equal(spawnCalls.length, 0, "thread-origin Run must not spawn a planner");
+  const runId = created.run.id;
+
+  await assert.rejects(
+    () =>
+      harness.behavior.callRpc("run_create", {
+        projectId: "p1",
+        objective: "Another run",
+        lane: "full",
+        autonomy: "supervised",
+        originThreadId: "thr_run",
+      }),
+    /already planning for this project/,
+  );
+
+  await assert.rejects(
+    () => harness.behavior.callRpc("run_clear", { runId }),
+    /stop it before clearing/,
+  );
+
+  const plan = {
+    planGeneration: 1,
+    lane: "full",
+    tasks: [
+      {
+        id: "T1",
+        title: "Verify only task",
+        description: "Change the behavior",
+        files: [],
+        constraints: "keep it small",
+        criteriaIds: ["C1"],
+        ui: false,
+        deps: [],
+      },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Behavior works", verify: "run check-a", command: "check-a" },
+    ],
+    protectedPaths: ["tests/keep.py"],
+    verifyDone: [],
+    notes: "runner-owned execution",
+  };
+
+  await assert.rejects(
+    () =>
+      harness.behavior.callAgentTool(
+        "orchestrate_run_plan",
+        { runId, ...plan, planGeneration: 2 },
+        ctx,
+      ),
+    /planGeneration 2 is stale.*current 1/,
+  );
+  await assert.rejects(
+    () => harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...plan }, { ...ctx, threadId: "thr_other" }),
+    /Only this Run's origin thread/,
+  );
+  await assert.rejects(
+    () => harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...plan, lane: "lite" }, ctx),
+    /lane lite does not match the Run lane full/,
+  );
+
+  const submittedRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    { runId, ...plan },
+    ctx,
+  );
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  assert.equal(submitted.run.status, "awaiting_approval");
+  assert.match(submitted.run.planVersion, /^[0-9a-f]{64}$/);
+  assert.match(submitted.run.planMarkdown, /# Run: Unified run flow/);
+  assert.match(submitted.run.planMarkdown, /verify-only \/ none declared/);
+  assert.equal(spawnCalls.length, 0);
+
+  await assert.rejects(
+    () => harness.behavior.callRpc("run_approve", { runId }),
+    /rpc input validation failed|required/i,
+  );
+  await assert.rejects(
+    () => harness.behavior.callRpc("run_approve", { runId, planVersion: "wrong", planGeneration: 1 }),
+    /planVersion wrong does not match/,
+  );
+  await assert.rejects(
+    () => harness.behavior.callRpc("run_approve", { runId, planVersion: submitted.run.planVersion, planGeneration: 2 }),
+    /planGeneration 2 does not match/,
+  );
+  const approved = await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+    source: "test",
+  });
+  assert.equal(approved.run.status, "running");
+  assert.equal(approved.run.approval.planVersion, submitted.run.planVersion);
+  assert.equal(approved.run.approval.planGeneration, 1);
+  assert.equal(approved.run.approval.verdict, "approved");
+  const group = env.boardGroups().find((item) => item.name.startsWith("Run: "));
+  assert.ok(group, "Run group materialized on Kanvas");
+  const runTask = boardTasks().find((task) => task.group === group.id);
+  assert.ok(["todo", "doing"].includes(runTask.state));
+  assert.equal(runTask.yolo, undefined, "thread-origin cards are not yolo");
+
+  await waitFor(() => spawnCalls.length === 1, "runner spawns worker");
+  assert.match(spawnCalls[0].prompt, /Task contract \(runner-owned\)/);
+  assert.match(spawnCalls[0].prompt, /\[C1\] Behavior works — verify: run check-a \(command `check-a`\)/);
+  assert.match(spawnCalls[0].prompt, /tests\/keep\.py/);
+  assert.match(spawnCalls[0].prompt, /Review lens obligation \(required before you finish\)/);
+  assert.match(spawnCalls[0].prompt, /orchestrate_run_review/);
+  await waitForWorker(harness, runId, "th_1");
+  const savedReview = await recordRunReview(harness, ctx, runId, "th_1");
+  assert.equal(savedReview.saved, true);
+  assert.equal(savedReview.run.cards.find((card) => card.key === "T1").review.verdict, "passed");
+
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  await settle("th_1", "completed", { lastAssistantText: "Done" });
+  const review = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review" ? res.run : null;
+  }, "supervised run awaits human acceptance");
+  assert.equal(review.progress.awaiting_review, 1);
+  assert.ok(sendCalls.some((call) => call.threadId === "thr_run" && /awaits human acceptance/.test(call.input[0].text)));
+  const reviewTask = boardTasks().find((task) => task.id === runTask.id);
+  assert.equal(reviewTask.state, "review");
+  assert.match(reviewTask.notes.at(-1).text, /Run verification passed \(1 check\(s\)\)/);
+
+  const accepted = await harness.behavior.callRpc("run_accept", { runId });
+  assert.equal(accepted.run.status, "running");
+  const complete = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "complete" ? res.run : null;
+  }, "run completes after acceptance");
+  assert.equal(complete.cards[0].status, "green");
+  assert.equal(complete.approval.planVersion, submitted.run.planVersion);
+
+  await assert.rejects(
+    () => harness.behavior.callRpc("run_cancel", { runId }),
+    /terminal runs are read-only/,
+  );
+  const terminalTopo = await harness.behavior.callRpc("thread_topology_get", { threadId: "thr_run" });
+  assert.equal(terminalTopo.runId, runId);
+  assert.equal(terminalTopo.runStatus, "complete");
+  assert.equal(terminalTopo.locked, true);
+  const resetTopo = await harness.behavior.callRpc("thread_topology_set", {
+    threadId: "thr_run",
+    lane: "direct",
+    notify: false,
+  });
+  assert.equal(resetTopo.lane, "direct");
+  const directTopo = await harness.behavior.callRpc("thread_topology_get", { threadId: "thr_run" });
+  assert.equal(directTopo.lane, "direct");
+  assert.equal(directTopo.runId, null);
+  assert.equal(directTopo.locked, false);
+  // A Kanvas sync failure is visible on the Run view without blocking execution.
+  await harness.behavior.callRpc("run_clear", { runId });
+  const clearedTask = boardTasks().find((task) => task.id === runTask.id);
+  assert.ok(
+    clearedTask.notes.some((note) => /^Superseded:/.test(note.text)),
+    "clearing a Run marks its non-done cards Superseded",
+  );
+  const secondRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Board drift run", lane: "lite", autonomy: "auto" },
+    ctx,
+  );
+  const second = JSON.parse(typeof secondRaw === "string" ? secondRaw : JSON.stringify(secondRaw));
+  const secondPlan = {
+    planGeneration: 1,
+    lane: "lite",
+    tasks: [
+      {
+        id: "T1",
+        title: "Lite task",
+        description: "Do it",
+        files: ["src/a.ts"],
+        constraints: "",
+        criteriaIds: ["C1"],
+        ui: false,
+        deps: [],
+      },
+    ],
+    criteria: [{ id: "C1", criterion: "Works", verify: "check-b", command: "check-b" }],
+    protectedPaths: [],
+    verifyDone: [],
+  };
+  await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    { runId: second.run.id, ...secondPlan },
+    ctx,
+  );
+  const secondState = (await harness.behavior.callRpc("run_get", { runId: second.run.id })).run;
+  await harness.behavior.callRpc("run_approve", {
+    runId: second.run.id,
+    planVersion: secondState.planVersion,
+    planGeneration: secondState.planGeneration,
+  });
+  await waitFor(() => spawnCalls.length === 2, "second run worker spawned");
+  await waitForWorker(harness, second.run.id, "th_2");
+  await recordRunReview(harness, ctx, second.run.id, "th_2");
+  hooks.readFailures.set("/repo/kanvas.json", "simulated board read failure");
+  queueCommand("check-b", { exitCode: 0, output: "fine" });
+  await settle("th_2", "completed", { lastAssistantText: "Done" });
+  const drifted = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId: second.run.id });
+    return res.run.boardError !== null ? res.run : null;
+  }, "board error propagated");
+  assert.match(drifted.boardError, /Kanvas sync failed: simulated board read failure/);
+  hooks.readFailures.delete("/repo/kanvas.json");
+  const finished = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId: second.run.id });
+    return res.run.status === "complete" ? res.run : null;
+  }, "auto run completes despite board error");
+  assert.equal(finished.boardError, "Kanvas sync failed: simulated board read failure");
+  // Creating a newer Run while the previous terminal record still exists supersedes its old cards and reuses a same-named group.
+  const thirdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Unified run flow", lane: "full", autonomy: "supervised" },
+    ctx,
+  );
+  const third = JSON.parse(typeof thirdRaw === "string" ? thirdRaw : JSON.stringify(thirdRaw));
+  assert.equal(third.run.reviewPolicy, "lenses");
+  const oldSecondTask = boardTasks().find((task) => task.title === "Lite task");
+  assert.ok(
+    oldSecondTask.notes.some((note) => /^Superseded:/.test(note.text)),
+    "replacing a terminal Run supersedes its old non-done cards",
+  );
+  assert.equal(
+    env.boardGroups().filter((group) => group.name === "Run: Unified run flow").length,
+    1,
+    "materializing the same Run group name must not duplicate the group",
+  );
+});
+
+test("failed draft board sync does not leak an auto downgrade into the planning Run", async () => {
+  const env = await setup();
+  const { harness, hooks } = env;
+  const ctx = { threadId: "thr_auto_fail", projectId: "p1", signal: new AbortController().signal };
+  const raw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Auto draft failure", lane: "full", autonomy: "auto" },
+    ctx,
+  );
+  const created = JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw));
+  const runId = created.run.id;
+  const judgedPlan = {
+    planGeneration: 1,
+    lane: "full",
+    tasks: [
+      {
+        id: "T1",
+        title: "Judged task",
+        description: "Do it",
+        files: [],
+        constraints: "",
+        criteriaIds: ["C1"],
+        ui: false,
+        deps: [],
+      },
+    ],
+    criteria: [{ id: "C1", criterion: "Looks right", verify: "human review" }],
+    protectedPaths: [],
+    verifyDone: [],
+  };
+  hooks.boardWriteConflicts = 5;
+  await assert.rejects(
+    () => harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...judgedPlan }, ctx),
+    /Kanvas draft sync failed/,
+  );
+  hooks.boardWriteConflicts = 0;
+  const unchanged = (await harness.behavior.callRpc("run_get", { runId })).run;
+  assert.equal(unchanged.status, "planning");
+  assert.equal(unchanged.autonomy, "auto");
+  assert.equal(unchanged.provenance.config.overriddenBy, undefined);
+  assert.equal(unchanged.plan, null);
+  await harness.behavior.callRpc("run_cancel", { runId });
+  await harness.behavior.callRpc("run_clear", { runId });
+  await harness.lifecycle.dispose();
+});
+
+test("Run lint downgrades auto without commands to supervised with a reason, lane/state locks hold, and judged criteria pause for review", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, sendCalls, settle, boardTasks } = env;
+  const ctx = { threadId: "thr_lint", projectId: "p1", signal: new AbortController().signal };
+  const judgedPlanFields = {
+    tasks: [
+      {
+        id: "T1",
+        title: "Judge me",
+        description: "Prose criteria only",
+        files: [],
+        criteriaIds: ["C1"],
+      },
+    ],
+    criteria: [{ id: "C1", criterion: "Looks right", verify: "human review" }],
+    protectedPaths: [],
+    verifyDone: [],
+  };
+  const autoRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Auto lint run", lane: "full", autonomy: "auto" },
+    ctx,
+  );
+  const autoRun = JSON.parse(typeof autoRaw === "string" ? autoRaw : JSON.stringify(autoRaw));
+  const downgradedRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    { runId: autoRun.run.id, ...judgedPlanFields, planGeneration: 1, lane: "full" },
+    ctx,
+  );
+  const downgraded = JSON.parse(
+    typeof downgradedRaw === "string" ? downgradedRaw : JSON.stringify(downgradedRaw),
+  );
+  assert.equal(downgraded.run.status, "awaiting_approval");
+  assert.equal(downgraded.run.autonomy, "supervised");
+  assert.match(downgraded.run.error, /Autonomy lowered to supervised: criteria C1 are judged/);
+  assert.equal(downgraded.run.provenance.config.overriddenBy, "plan-lint:auto_without_command");
+  await harness.behavior.callRpc("run_cancel", { runId: autoRun.run.id });
+  await harness.behavior.callRpc("run_clear", { runId: autoRun.run.id });
+
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Lane state run", lane: "full", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const judgedPlan = { ...judgedPlanFields, planGeneration: 1, lane: "full" };
+
+  const topology = await harness.behavior.callRpc("thread_topology_set", {
+    threadId: "thr_lint",
+    lane: "lite",
+    notify: true,
+  });
+  assert.equal(topology.lane, "lite");
+  assert.equal(topology.notified, true);
+  const topoMessage = sendCalls.find((call) =>
+    /lane changed from full to lite \(planGeneration 2\)/.test(call.input[0].text),
+  )?.input[0].text;
+  assert.match(topoMessage ?? "", /lane changed from full to lite \(planGeneration 2\)/);
+  const runAfterLane = (await harness.behavior.callRpc("run_get", { runId })).run;
+  assert.equal(runAfterLane.lane, "lite");
+  assert.equal(runAfterLane.planGeneration, 2);
+  assert.equal(runAfterLane.status, "planning");
+  const topoGet = await harness.behavior.callRpc("thread_topology_get", { threadId: "thr_lint" });
+  assert.equal(topoGet.runId, runId);
+  assert.equal(topoGet.locked, false);
+  assert.equal(topoGet.planGeneration, 2);
+
+  await assert.rejects(
+    () => harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...judgedPlan }, ctx),
+    /Plan rejected: lane full does not match the Run lane lite|planGeneration 1 is stale/,
+  );
+
+  const supervisedPlan = { ...judgedPlan, planGeneration: 2, lane: "lite" };
+  await harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...supervisedPlan }, ctx);
+  // Replan on an unapproved plan increments the generation and drops the old plan.
+  const replanned = await harness.behavior.callRpc("run_replan", { runId, reason: "scope changed" });
+  assert.equal(replanned.run.status, "planning");
+  assert.equal(replanned.run.planGeneration, 3);
+  assert.equal(replanned.run.plan, null);
+  assert.match(sendCalls.at(-1).input[0].text, /replan requested: scope changed.*planGeneration 3/);
+
+  // Create a new supervised Run because the first is now at generation 3; submit the judged plan at generation 3.
+  const judgedRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    { runId, ...judgedPlan, planGeneration: 3, lane: "lite" },
+    ctx,
+  );
+  const judged = JSON.parse(typeof judgedRaw === "string" ? judgedRaw : JSON.stringify(judgedRaw));
+  assert.equal(judged.run.status, "awaiting_approval");
+  const approved = await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: judged.run.planVersion,
+    planGeneration: 3,
+  });
+  assert.equal(approved.run.status, "running");
+  await waitFor(() => spawnCalls.length === 1, "judged task worker spawned");
+  await waitForWorker(harness, runId, "th_1");
+  await recordRunReview(harness, ctx, runId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Done" });
+  const review = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review" ? res.run : null;
+  }, "judged criterion awaits review");
+  const task = boardTasks().find((item) => item.id === approved.run.cards[0].id);
+  assert.equal(task.state, "review");
+  assert.match(task.notes.at(-1).text, /Judged criteria awaiting human acceptance/);
+  assert.match(task.notes.at(-1).text, /\[C1\] Looks right/);
+
+  await assert.rejects(
+    () => harness.behavior.callRpc("thread_topology_set", { threadId: "thr_lint", lane: "full", notify: false }),
+    /lane is locked while awaiting_review/,
+  );
+  await assert.rejects(
+    () => harness.behavior.callRpc("run_lane_set", { runId, lane: "full" }),
+    /lane is locked while awaiting_review/,
+  );
+  const rejected = await harness.behavior.callRpc("run_reject", { runId, comment: "not yet" });
+  assert.equal(rejected.run.status, "blocked");
+  assert.match(rejected.run.error, /rejected at review: not yet/);
+  assert.ok(
+    sendCalls.some((call) => /blocked: rejected at review/.test(call.input[0].text)),
+    "rejecting an awaiting-review card notifies the origin thread",
+  );
+  const retried = await harness.behavior.callRpc("run_retry_blocked", { runId });
+  assert.equal(retried.run.status, "running");
+  await waitFor(() => spawnCalls.length === 2, "judged task retry spawn");
+  assert.match(spawnCalls[1].prompt, /Previous attempt\/review feedback to address:[\s\S]*not yet/);
+  await waitForWorker(harness, runId, "th_2");
+  await recordRunReview(harness, ctx, runId, "th_2", "T1", {
+    summary: "Re-review passed after addressing the rejection.",
+    citations: ["src/a.ts:12"],
+  });
+  await settle("th_2", "completed", { lastAssistantText: "Done" });
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review";
+  }, "judged retry awaits review");
+  await assert.rejects(
+    () => harness.behavior.callRpc("run_accept", { runId }),
+    /requires a comment citing/,
+  );
+  const acceptedCli = await harness.behavior.runCli(
+    [
+      "run",
+      "accept",
+      runId,
+      "--comment",
+      "src/a.ts:12 verified and matches the expected behavior.",
+      "--json",
+    ],
+    { projectId: "p1", threadId: "thr_lint" },
+  );
+  assert.equal(acceptedCli.exitCode, 0, acceptedCli.stderr);
+  const acceptedJudged = JSON.parse(acceptedCli.stdout);
+  assert.equal(acceptedJudged.run.cards.find((card) => card.key === "T1").status, "green");
+  assert.match(acceptedJudged.run.cards.find((card) => card.key === "T1").lastError ?? "", /^$/);
+  assert.equal(acceptedJudged.run.status, "running");
+});
+
+test("review lenses validate required lenses and judged acceptance records a citation", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, settle, boardTasks } = env;
+  const ctx = { threadId: "thr_review", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "UI review run", lane: "full", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const plan = {
+    planGeneration: 1,
+    lane: "full",
+    tasks: [
+      {
+        id: "T1",
+        title: "UI task",
+        description: "Change the visible control",
+        files: [],
+        constraints: "",
+        criteriaIds: ["C1"],
+        ui: true,
+        deps: [],
+      },
+    ],
+    criteria: [{ id: "C1", criterion: "Control works", verify: "check-ui", command: "check-ui" }],
+    protectedPaths: [],
+    verifyDone: [],
+  };
+  const submittedRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    { runId, ...plan },
+    ctx,
+  );
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  await waitFor(() => spawnCalls.length === 1, "UI worker spawned");
+  assert.match(spawnCalls[0].prompt, /Review lens obligation \(required before you finish\)/);
+  assert.match(spawnCalls[0].prompt, /Execution budget \(runner policy\)/);
+  await waitForWorker(harness, runId, "th_1");
+  const baseReview = {
+    runId,
+    taskKey: "T1",
+    summary: "Fixed the visible defect.",
+    citations: ["src/ui.tsx:12"],
+  };
+  await assert.rejects(
+    () =>
+      harness.behavior.callAgentTool(
+        "orchestrate_run_review",
+        {
+          ...baseReview,
+          verdict: "passed",
+          lenses: [
+            { lens: "correctness", findings: 0, unverified: [] },
+            { lens: "standards", findings: 0, unverified: [] },
+          ],
+        },
+        { ...ctx, threadId: "th_1" },
+      ),
+    /missing required lens\(es\): ui/,
+  );
+  await assert.rejects(
+    () =>
+      harness.behavior.callAgentTool(
+        "orchestrate_run_review",
+        {
+          ...baseReview,
+          verdict: "passed",
+          lenses: [
+            { lens: "correctness", findings: 1, unverified: [] },
+            { lens: "standards", findings: 0, unverified: [] },
+            { lens: "ui", findings: 0, unverified: [] },
+          ],
+        },
+        { ...ctx, threadId: "th_1" },
+      ),
+    /zero findings/,
+  );
+  const savedReview = await recordRunReview(harness, ctx, runId, "th_1", "T1", {
+    ui: true,
+    verdict: "fixed",
+    summary: "Fixed the visible defect.",
+    citations: ["src/ui.tsx:12"],
+    lenses: [
+      { lens: "correctness", findings: 1, unverified: [] },
+      { lens: "standards", findings: 0, unverified: [] },
+      { lens: "ui", findings: 1, unverified: [] },
+    ],
+  });
+  assert.equal(savedReview.saved, true);
+  assert.equal(savedReview.run.cards[0].review.verdict, "fixed");
+  assert.match(boardTasks()[0].notes.at(-1).text, /Review lenses round 1 \(fixed\)/);
+
+  await settle("th_1", "completed", { lastAssistantText: "Done" });
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review";
+  }, "UI task awaits review");
+  const accepted = await harness.behavior.callRpc("run_accept", {
+    runId,
+    comment: "src/ui.tsx:12 checked in rendered DOM",
+  });
+  const acceptedCard = accepted.run.cards[0];
+  assert.equal(acceptedCard.status, "green");
+  assert.equal(acceptedCard.review.verdict, "fixed");
+  assert.ok(accepted.run.cards[0].review.citations.includes("src/ui.tsx:12"));
+});
+
+test("runner blocks a card that never records review evidence", async () => {
+  const env = await setup({ settings: { reviewMode: "digest" } });
+  const { harness, spawnCalls, sendCalls, settle } = env;
+  const ctx = { threadId: "thr_missing_review", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Missing review run", lane: "lite", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const plan = {
+    planGeneration: 1,
+    lane: "lite",
+    tasks: [
+      {
+        id: "T1",
+        title: "No review",
+        description: "Implement and forget review",
+        files: [],
+        constraints: "",
+        criteriaIds: ["C1"],
+        ui: false,
+        deps: [],
+      },
+    ],
+    criteria: [{ id: "C1", criterion: "Works", verify: "check-a", command: "check-a" }],
+    protectedPaths: [],
+    verifyDone: [],
+  };
+  const submittedRaw = await harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...plan }, ctx);
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  await waitFor(() => spawnCalls.length === 1, "worker spawned");
+  await waitForWorker(harness, runId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Done without review" });
+  const handoff = await waitFor(
+    () => sendCalls.find((call) => /Review round 1\/2 — runner-owned digest/.test(call.input[0].text)),
+    "runner sends review digest handoff",
+  );
+  assert.match(handoff.input[0].text, /\/tmp\/orchestrate-review-.*\.json/);
+  assert.equal(
+    sendCalls.some((call) => /Review evidence missing for task T1/.test(call.input[0].text)),
+    false,
+    "first settle hands off the review digest instead of failing immediately",
+  );
+  await settle("th_1", "completed", { lastAssistantText: "Workflow started" });
+  await settle("th_1", "completed", { lastAssistantText: "Still no review" });
+  const retrySend = await waitFor(
+    () => sendCalls.find((call) => /Review evidence missing for task T1/.test(call.input[0].text)),
+    "retry send for missing review",
+  );
+  assert.match(retrySend.input[0].text, /Review evidence missing for task T1/);
+  await settle("th_1", "completed", { lastAssistantText: "Still no review" });
+  await waitFor(
+    () => sendCalls.filter((call) => /Review round 1\/2 — runner-owned digest/.test(call.input[0].text)).length === 2,
+    "second review handoff after retry",
+  );
+  await settle("th_1", "completed", { lastAssistantText: "Workflow started" });
+  await settle("th_1", "completed", { lastAssistantText: "Never records review" });
+  const blocked = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "blocked" ? res.run : null;
+  }, "Run blocks without review evidence");
+  assert.match(blocked.error, /Review evidence missing for task T1/);
+  assert.equal(spawnCalls.length, 1, "the same worker gets only handoff/retry turns");
+});
+
+
+test("stage reasoning override and adaptive toggle control Run review workflow args", async () => {
+  const env = await setup();
+  const { harness, commands, queueCommand, sendCalls, settle, spawnCalls } = env;
+  const currentRoles = (await harness.behavior.callRpc("roles_list", null)).roles;
+  await harness.behavior.callRpc("roles_save", {
+    roles: [
+      ...currentRoles,
+      {
+        name: "review",
+        providerId: "pi",
+        model: "harness-coding",
+        reasoningLevel: "high",
+        inherit: false,
+        instructions: "Review it.",
+      },
+    ],
+  });
+  const savedStages = await harness.behavior.callRpc("stages_save", {
+    bindings: [
+      { stage: "plan", role: "plan" },
+      { stage: "worker", role: "worker" },
+      { stage: "review", role: "review", reasoningLevel: "low" },
+    ],
+  });
+  assert.equal(savedStages.bindings.find((binding) => binding.stage === "review").reasoningLevel, "low");
+  const currentConfig = (await harness.behavior.callRpc("config_get", null)).values;
+  const savedConfig = await harness.behavior.callRpc("config_save", {
+    values: { ...currentConfig, adaptiveReasoning: false, reviewMode: "digest", reviewRoundCap: 2 },
+  });
+  assert.equal(savedConfig.values.adaptiveReasoning, false);
+  assert.equal(savedConfig.values.reviewRoundCap, 2);
+  assert.equal(savedConfig.values.reviewMode, "digest");
+
+  const snap = "@@ORCH_SNAPSHOT_BEGIN@@\n@@HEAD@@\nabc\n@@FILES@@\nsrc/a.ts\n@@DIFFSTAT@@\n 1 file changed\n@@DIFF@@\n+const a = 1;\n@@UNTRACKED@@\n\n@@ORCH_SNAPSHOT_END@@\n";
+  queueCommand(worktreeSnapshotCommand(), ...[[snap], [snap]].map(([output]) => ({ exitCode: 0, output })));
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+
+  const ctx = { threadId: "thr_stage_config", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Stage reasoning run", lane: "lite", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const submittedRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    {
+      runId,
+      planGeneration: 1,
+      lane: "lite",
+      tasks: [
+        {
+          id: "T1",
+          title: "Task",
+          description: "Change src/a.ts",
+          files: ["src/a.ts"],
+          constraints: "",
+          criteriaIds: ["C1"],
+          ui: true,
+          deps: [],
+        },
+      ],
+      criteria: [{ id: "C1", criterion: "Works", verify: "check-a", command: "check-a" }],
+      protectedPaths: [],
+      verifyDone: [],
+    },
+    ctx,
+  );
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  await waitFor(() => spawnCalls.length === 1, "stage config worker spawned");
+  await waitForWorker(harness, runId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Implemented" });
+  await waitFor(
+    () => sendCalls.some((call) => /Review round 1\/2 — runner-owned digest/.test(call.input[0].text)),
+    "stage config review handoff",
+  );
+  const argsCommand = commands.find((entry) => entry.command.startsWith("printf %s '"));
+  const match = /^printf %s '([^']+)' \| base64 -d/.exec(argsCommand.command);
+  const args = JSON.parse(Buffer.from(match[1], "base64").toString("utf8"));
+  assert.deepEqual(args.reasoningLevels, {
+    correctness: "low",
+    standards: "low",
+    ui: "low",
+    verify: "low",
+    acceptance: "low",
+  });
+  assert.match(
+    sendCalls.map((call) => call.input[0].text).join("\n"),
+    /s\|__REASONING__\|low\|g/,
+  );
+  const stageRaw = await harness.behavior.callAgentTool("orchestrate_stage", { stage: "review" }, ctx);
+  const stage = JSON.parse(typeof stageRaw === "string" ? stageRaw : JSON.stringify(stageRaw));
+  assert.equal(stage.reasoningLevel, "low");
+  const stagesCli = await harness.behavior.runCli(["stages", "--json"], {});
+  assert.equal(stagesCli.exitCode, 0, stagesCli.stderr);
+  const stageRow = JSON.parse(stagesCli.stdout).find((row) => row.stage === "review");
+  assert.equal(stageRow.reasoningLevel, "low");
+});
+
+test("runner-owned digest rounds localize review, cap confirmation for blocking findings, reuse verification and escalate reasoning", async () => {
+  const env = await setup({ settings: { reviewMode: "digest" } });
+  const { harness, commands, queueCommand, sendCalls, settle, spawnCalls } = env;
+  const snapshotOutput = (files, diff) =>
+    [
+      "@@ORCH_SNAPSHOT_BEGIN@@",
+      "@@HEAD@@",
+      "head123",
+      "@@FILES@@",
+      ...files,
+      "@@DIFFSTAT@@",
+      " 1 file changed",
+      "@@DIFF@@",
+      diff,
+      "@@UNTRACKED@@",
+      "",
+      "@@ORCH_SNAPSHOT_END@@",
+    ].join("\n");
+  const snapA = snapshotOutput(["src/a.ts"], "+const a = 1;");
+  const snapB = snapshotOutput(["styles.css"], "+a { color: red; }");
+  const snapC = snapshotOutput(["styles.css"], "+a { color: blue; }");
+  const hashA = parseWorktreeSnapshot(snapA).treeHash;
+  const hashB = parseWorktreeSnapshot(snapB).treeHash;
+  const hashC = parseWorktreeSnapshot(snapC).treeHash;
+  queueCommand(
+    worktreeSnapshotCommand(),
+    ...[[snapA], [snapA], [snapB], [snapB], [snapC], [snapC], [snapC]].map(([output]) => ({
+      exitCode: 0,
+      output,
+    })),
+  );
+  queueCommand("check-a", { exitCode: 0, output: "ok" }, { exitCode: 0, output: "ok" }, { exitCode: 0, output: "ok" });
+
+  const ctx = { threadId: "thr_digest_run", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Digest review run", lane: "lite", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const plan = {
+    planGeneration: 1,
+    lane: "lite",
+    tasks: [
+      {
+        id: "T1",
+        title: "UI fix",
+        description: "Change the visible control",
+        files: ["src/a.ts"],
+        constraints: "",
+        criteriaIds: ["C1"],
+        ui: true,
+        deps: [],
+      },
+    ],
+    criteria: [{ id: "C1", criterion: "Control works", verify: "check-ui", command: "check-a" }],
+    protectedPaths: [],
+    verifyDone: [],
+  };
+  const submittedRaw = await harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...plan }, ctx);
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  await waitFor(() => spawnCalls.length === 1, "digest worker spawned");
+  await waitForWorker(harness, runId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Implemented" });
+  await waitFor(
+    () => sendCalls.some((call) => /Review round 1\/2 — runner-owned digest \(correctness, standards, ui\)/.test(call.input[0].text)),
+    "round 1 digest handoff",
+  );
+  const decodeArgs = (command) => {
+    const match = /^printf %s '([^']+)' \| base64 -d/.exec(command);
+    return match ? JSON.parse(Buffer.from(match[1], "base64").toString("utf8")) : null;
+  };
+  const argsCommands = () => commands.map((entry) => decodeArgs(entry.command)).filter(Boolean);
+  const round1Args = argsCommands()[0];
+  assert.deepEqual(round1Args.reasoningLevels, {
+    correctness: "high",
+    standards: "medium",
+    ui: "medium",
+    verify: "low",
+    acceptance: "low",
+  });
+  assert.deepEqual(round1Args.lenses, ["correctness", "standards", "ui"]);
+  assert.equal(round1Args.evidence.treeHash, hashA);
+  assert.equal(round1Args.evidence.commands[0].criterionId, "C1");
+  assert.equal(round1Args.evidence.commands[0].exitCode, 0);
+  assert.match(round1Args.evidence.digest, /src\/a\.ts/);
+  assert.match(round1Args.evidence.digest, /exit 0/);
+  assert.match(round1Args.prompts.reviewCorrectness, /runner evidence digest/i);
+
+  const reviewTool = async (payload) => {
+    const raw = await harness.behavior.callAgentTool(
+      "orchestrate_run_review",
+      {
+        runId,
+        taskKey: "T1",
+        summary: "Reviewed on the runner digest.",
+        citations: ["src/a.ts:1"],
+        ...payload,
+      },
+      { ...ctx, threadId: "th_1" },
+    );
+    return JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw));
+  };
+  await reviewTool({
+    treeHash: hashA,
+    round: 1,
+    verdict: "fixed",
+    lenses: [
+      { lens: "correctness", findings: 0, unverified: [] },
+      { lens: "standards", findings: 0, unverified: [] },
+      { lens: "ui", findings: 1, blocking: 0, unverified: [] },
+    ],
+  });
+
+  await settle("th_1", "completed", { lastAssistantText: "Fixed UI finding" });
+  await waitFor(
+    () => sendCalls.some((call) => /Review round 2\/2 — runner-owned digest \(ui\)/.test(call.input[0].text)),
+    "localized delta round",
+  );
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.cards[0].reviewRounds === 1;
+  }, "round 1 recorded");
+  const round2Args = argsCommands().at(-1);
+  assert.deepEqual(round2Args.lenses, ["ui"]);
+  assert.equal(round2Args.evidence.treeHash, hashB);
+  assert.match(round2Args.evidence.digest, /styles\.css/);
+  assert.equal(round2Args.reasoningLevels.ui, "medium", "adaptive policy raises the verified UI lens one rung");
+  const afterRound2 = await harness.behavior.callRpc("run_get", { runId });
+  assert.equal(afterRound2.run.cards[0].pendingReview.round, 2);
+
+  await reviewTool({
+    treeHash: hashB,
+    round: 2,
+    verdict: "fixed",
+    lenses: [{ lens: "ui", findings: 1, blocking: 1, unverified: [] }],
+  });
+  await settle("th_1", "completed", { lastAssistantText: "Fixed blocking UI finding" });
+  const confirmSend = await waitFor(
+    () => sendCalls.find((call) => /Review round 3\/2 — runner-owned digest \(ui\)[\s\S]*confirmation round for blocking findings/.test(call.input[0].text)),
+    "blocking confirmation handoff",
+  );
+  assert.match(confirmSend.input[0].text, /pass confirm: true/);
+  const round3Args = argsCommands().at(-1);
+  assert.deepEqual(round3Args.lenses, ["ui"]);
+  assert.equal(round3Args.evidence.treeHash, hashC);
+  assert.equal(round3Args.reasoningLevels.ui, "high", "second verified finding escalates again within maxSteps");
+
+  await assert.rejects(
+    () =>
+      reviewTool({
+        treeHash: hashC,
+        round: 3,
+        verdict: "passed",
+        lenses: [{ lens: "ui", findings: 0, unverified: [] }],
+      }),
+    /confirmation round for blocking findings; pass confirm: true/,
+  );
+  await reviewTool({
+    treeHash: hashC,
+    round: 3,
+    confirm: true,
+    verdict: "passed",
+    lenses: [{ lens: "ui", findings: 0, unverified: [] }],
+  });
+
+  // Verification commands ran once per changed tree (3), not again on the unchanged cache hit.
+  assert.equal(commands.filter((entry) => entry.command === "check-a").length, 3);
+  await settle("th_1", "completed", { lastAssistantText: "Confirmed clean" });
+  const finished = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review" ? res.run : null;
+  }, "Run awaits acceptance after clean confirmation");
+  const card = finished.cards[0];
+  assert.equal(card.reviewRounds, 3);
+  assert.equal(card.review.round, 3);
+  assert.equal(card.review.treeHash, hashC);
+  assert.equal(card.review.verdict, "passed");
+  assert.equal(card.pendingReview, undefined);
+});
+
+test("guard before spawn restores protected drift and blocks without spawning a worker", async () => {
+  const env = await setup({ files: { "/repo/tests/keep.py": "keep" } });
+  const { harness, files, spawnCalls, sendCalls, settle } = env;
+  const ctx = { threadId: "thr_guard", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Guard before spawn", lane: "lite", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const plan = {
+    planGeneration: 1,
+    lane: "lite",
+    tasks: [
+      {
+        id: "T1",
+        title: "Protected drift",
+        description: "Change behavior",
+        files: [],
+        constraints: "",
+        criteriaIds: ["C1"],
+        ui: false,
+        deps: [],
+      },
+    ],
+    criteria: [{ id: "C1", criterion: "Works", verify: "check-a", command: "check-a" }],
+    protectedPaths: ["tests/keep.py"],
+    verifyDone: [],
+  };
+  const submittedRaw = await harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...plan }, ctx);
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  await waitFor(() => spawnCalls.length === 1, "worker spawned");
+  await waitForWorker(harness, runId, "th_1");
+  env.queueCommand("check-a", { exitCode: 1, output: "boom" }, { exitCode: 1, output: "boom" });
+  await settle("th_1", "completed", { lastAssistantText: "Broken" });
+  const firstRetry = await waitFor(
+    () => sendCalls.find((call) => /Verification failed|exited 1|boom/.test(call.input[0].text)),
+    "first retry sent",
+  );
+  assert.match(firstRetry.input[0].text, /exited 1|boom/);
+  await settle("th_1", "completed", { lastAssistantText: "Still broken" });
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "blocked";
+  }, "card blocked after two failed verifications");
+  files.set("/repo/tests/keep.py", "tampered");
+  await harness.behavior.callRpc("run_retry_blocked", { runId });
+  const blockedByGuard = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "blocked" && res.run.cards[0].lastError?.includes("restored its approved baseline")
+      ? res.run
+      : null;
+  }, "guard blocks before spawn");
+  assert.equal(files.get("/repo/tests/keep.py"), "keep");
+  assert.equal(spawnCalls.length, 1, "no second worker spawned after guard failure");
+  assert.match(blockedByGuard.cards[0].lastError, /restored its approved baseline/);
+  assert.ok(env.boardTasks()[0].notes.some((note) => /blocked before spawn/.test(note.text)));
+});
+
+test("T8: an 8-task / 11-criterion verify-only Run plans, reviews, verifies and materializes", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, settle, boardTasks, boardGroups } = env;
+  const ctx = { threadId: "thr_t8", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "T8 verify-only scale run", lane: "full", autonomy: "auto" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const criterionIds = (n) => {
+    if (n === 1) return ["C1", "C2"];
+    if (n === 2) return ["C3", "C4"];
+    if (n === 3) return ["C5", "C6"];
+    return [`C${n + 3}`];
+  };
+  const tasks = Array.from({ length: 8 }, (_, index) => {
+    const n = index + 1;
+    return {
+      id: `T${n}`,
+      title: `Task ${n}`,
+      description: `Verify-only task ${n}`,
+      ...(n % 2 === 0 ? { files: [] } : {}),
+      constraints: "",
+      criteriaIds: criterionIds(n),
+      ui: false,
+      deps: n === 1 ? [] : [`T${n - 1}`],
+    };
+  });
+  const criteria = Array.from({ length: 11 }, (_, index) => {
+    const n = index + 1;
+    return {
+      id: `C${n}`,
+      criterion: `Criterion ${n}`,
+      verify: `check-${n}`,
+      command: `check-${n}`,
+    };
+  });
+  const plan = {
+    planGeneration: 1,
+    lane: "full",
+    tasks,
+    criteria,
+    protectedPaths: [],
+    verifyDone: [],
+    finalChecks: [],
+  };
+  const submittedRaw = await harness.behavior.callAgentTool("orchestrate_run_plan", { runId, ...plan }, ctx);
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  assert.equal(submitted.run.plan.tasks.length, 8);
+  assert.equal(submitted.run.plan.criteria.length, 11);
+  assert.ok(submitted.run.plan.tasks.every((task) => Array.isArray(task.files) && task.files.length === 0));
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  for (let n = 1; n <= 8; n += 1) {
+    await waitFor(() => spawnCalls.length === n, `task ${n} worker spawned`);
+    const threadId = `th_${n}`;
+    await waitForWorker(harness, runId, threadId);
+    await recordRunReview(harness, ctx, runId, threadId, `T${n}`);
+    await settle(threadId, "completed", { lastAssistantText: `Done ${n}` });
+  }
+  const completed = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "complete" ? res.run : null;
+  }, "T8 Run completes");
+  assert.equal(completed.progress.green, 8);
+  assert.equal(completed.cards.length, 8);
+  const group = boardGroups().find((item) => item.name === "Run: T8 verify-only scale run");
+  assert.ok(group);
+  assert.equal(boardGroups().filter((item) => item.name === "Run: T8 verify-only scale run").length, 1);
+  const groupTasks = boardTasks().filter((task) => task.group === group.id);
+  assert.equal(groupTasks.length, 8);
+  assert.equal(groupTasks.find((task) => task.title === "Task 1").state, "done");
+  assert.equal(groupTasks.find((task) => task.title === "Task 8").state, "review");
+});
+
+test("thread Run provenance keeps per-question choices and run_get exposes card threadId and evidence", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, settle } = env;
+  const ctx = { threadId: "thr_prov", projectId: "p1", signal: new AbortController().signal };
+  const outcome = (question, choice) => ({
+    question,
+    choice,
+    confidence: 0.92,
+    confident: true,
+    threshold: 0.7,
+    probabilities: [{ label: choice, probability: 0.92 }],
+    model: "judge-1",
+    latencyMs: 42,
+  });
+  const raw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    {
+      objective: "Provenance choices run",
+      lane: "lite",
+      autonomy: "supervised",
+      provenance: {
+        source: "model-advised",
+        choices: {
+          invocation: outcome("invocation", "orchestrate"),
+          lane: outcome("lane", "lite"),
+          autonomy: outcome("autonomy", "supervised"),
+        },
+        lane: outcome("lane", "lite"),
+        autonomy: outcome("autonomy", "supervised"),
+        model: "judge-1",
+        latencyMs: 42,
+        at: 123456,
+      },
+    },
+    ctx,
+  );
+  const created = JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw));
+  const provenance = created.run.provenance.config;
+  assert.equal(provenance.source, "model-advised");
+  assert.equal(provenance.choices.lane.choice, "lite");
+  assert.equal(provenance.choices.invocation.choice, "orchestrate");
+  assert.equal(provenance.choices.autonomy.choice, "supervised");
+  assert.equal(provenance.choices.lane.confidence, 0.92);
+  assert.equal(provenance.at, 123456);
+
+  const runId = created.run.id;
+  const plan = {
+    planGeneration: 1,
+    lane: "lite",
+    tasks: [{ id: "T1", title: "Task", description: "Do task", criteriaIds: ["C1"] }],
+    criteria: [{ id: "C1", criterion: "Command passes", verify: "exit 0", command: "check-a" }],
+  };
+  const submittedRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    { runId, ...plan },
+    ctx,
+  );
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  await waitFor(() => spawnCalls.length === 1, "provenance task spawned");
+  await waitForWorker(harness, runId, "th_1");
+  const running = (await harness.behavior.callRpc("run_get", { runId })).run;
+  assert.equal(running.cards[0].threadId, "th_1");
+  await recordRunReview(harness, ctx, runId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Done" });
+  const awaiting = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review" ? res.run : null;
+  }, "provenance task awaits review");
+  assert.match(awaiting.cards[0].evidence ?? "", /check-a/);
+  await harness.behavior.callRpc("run_cancel", { runId });
+  await harness.behavior.callRpc("run_clear", { runId });
+});
+
+test("preflight advice is hashed, TTL-scoped and cleared mismatch; decision config exposes the infer toggle", async () => {
+  const env = await setup();
+  const { harness } = env;
+  const set = await harness.behavior.callRpc("preflight_advice_set", {
+    threadId: "thr_a",
+    text: "  /orchestrate add X\n",
+    lane: "full",
+    autonomy: "auto",
+    source: "model-advised",
+    choices: {
+      lane: { question: "lane", choice: "full", confidence: 0.9, confident: true, threshold: 0.7, probabilities: [], model: "jev", latencyMs: 10 },
+      autonomy: { question: "autonomy", choice: "auto", confidence: 0.8, confident: true, threshold: 0.7, probabilities: [], model: "jev", latencyMs: 10 },
+    },
+  });
+  assert.equal(set.advice.lane, "full");
+  const hit = await harness.behavior.callRpc("preflight_advice_get", {
+    threadId: "thr_a",
+    text: "/orchestrate add X",
+  });
+  assert.equal(hit.advice.lane, "full");
+  assert.equal(hit.advice.autonomy, "auto");
+  const consumed = await harness.behavior.callRpc("preflight_advice_get", {
+    threadId: "thr_a",
+    text: "/orchestrate add X",
+  });
+  assert.equal(consumed.advice, null);
+  const longRequest = "build a long request ".repeat(250);
+  await harness.behavior.callRpc("preflight_advice_set", {
+    projectId: "p1",
+    text: longRequest,
+    lane: "lite",
+    autonomy: "supervised",
+    source: "model-advised",
+  });
+  const longHit = await harness.behavior.callRpc("preflight_advice_get", {
+    threadId: "thr_new",
+    projectId: "p1",
+    text: longRequest,
+  });
+  assert.equal(longHit.advice.lane, "lite");
+  const longAgain = await harness.behavior.callRpc("preflight_advice_get", {
+    threadId: "thr_other",
+    projectId: "p1",
+    text: longRequest,
+  });
+  assert.equal(longAgain.advice, null);
+  const miss = await harness.behavior.callRpc("preflight_advice_get", {
+    threadId: "thr_a",
+    text: "different request",
+  });
+  assert.equal(miss.advice, null);
+  const otherThread = await harness.behavior.callRpc("preflight_advice_get", {
+    threadId: "thr_b",
+    text: "/orchestrate add X",
+  });
+  assert.equal(otherThread.advice, null);
+  await harness.behavior.callRpc("preflight_advice_set", {
+    projectId: "p1",
+    text: "/orchestrate add Y",
+    lane: "lite",
+    autonomy: "supervised",
+    source: "human-chosen",
+  });
+  const newThread = await harness.behavior.callRpc("preflight_advice_get", {
+    threadId: "thr_brand_new",
+    projectId: "p1",
+    text: "add Y",
+  });
+  assert.equal(newThread.advice?.lane, "lite");
+  assert.equal(newThread.advice?.autonomy, "supervised");
+  const wrongProject = await harness.behavior.callRpc("preflight_advice_get", {
+    threadId: "thr_brand_new",
+    projectId: "p2",
+    text: "add Y",
+  });
+  assert.equal(wrongProject.advice, null);
+
+  const cfg = await harness.behavior.callRpc("decision_config", null);
+  assert.equal(cfg.inferRunConfigEnabled, true);
+  // Model is unconfigured in this harness, so effective inference stays off.
+  assert.equal(cfg.inferRunConfigEffective, false);
+});
+
+test("goal approval enforces strict CAS and refuses orphan proposed drafts", async () => {
+  const env = await setup();
+  const { harness, files } = env;
+  await openGoalWithPacket(env, {
+    objective: "CAS goal",
+    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+  });
+  const pending = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(pending.status, "awaiting_approval");
+  await assert.rejects(
+    harness.behavior.callRpc("goal_approve", { projectId: "p1" }),
+    /requires the current planVersion/,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc("goal_approve", {
+      projectId: "p1",
+      planVersion: "wrong",
+      planGeneration: pending.planGeneration,
+    }),
+    /planVersion wrong does not match/,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc("goal_approve", {
+      projectId: "p1",
+      planVersion: pending.planVersion,
+      planGeneration: pending.planGeneration + 1,
+    }),
+    /does not match the current plan generation/,
+  );
+
+  // Simulate a record without recorded cards whose draft group is still on Kanvas.
+  const runs = await env.api.storage.kv.get("runs");
+  const stored = Object.values(runs).find((item) => item.objective === "CAS goal");
+  stored.cards = [];
+  await env.api.storage.kv.set("runs", runs);
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  await assert.rejects(
+    approveGoalRpc(reloaded, "p1"),
+    /already has proposed draft cards/,
+  );
+  const board = JSON.parse(files.get("/repo/kanvas.json"));
+  assert.deepEqual(
+    board.tasks.map((task) => task.state),
+    ["proposed"],
+    "orphan approval leaves the board untouched",
+  );
+  await reloaded.lifecycle.dispose();
+});
+
+test("legacy goal packets migrate into RunPlan idempotently, keep draft IDs and materialize once", async () => {
+  const now = Date.now();
+  const legacyBase = {
+    projectId: "p1",
+    location: { hostId: "h1", rootPath: "/repo", path: "/repo/kanvas.json" },
+    limits: "",
+    definitionOfDone: DEFAULT_DEFINITION_OF_DONE,
+    status: "awaiting_approval",
+    error: null,
+    createdAt: now,
+    updatedAt: now,
+    originThreadId: null,
+    plannerThreadId: null,
+    plannerFeedback: null,
+    planMarkdown: "# Legacy plan",
+    protectedFiles: [],
+    finalChecks: [],
+    currentWorkerThreadId: null,
+    origin: { kind: "board" },
+    reviewPolicy: "commands-only",
+    lane: "full",
+    autonomy: "auto",
+    planGeneration: 1,
+    plan: null,
+    planVersion: null,
+    approval: null,
+    provenance: { config: { source: "default" } },
+    boardError: null,
+  };
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [{ id: "LB", name: "Goal: Legacy board" }],
+    tasks: [
+      {
+        id: "LB-01",
+        title: "Card A",
+        state: "proposed",
+        group: "LB",
+        deps: [],
+        at: "2026-01-01T00:00:00Z",
+        by: "human",
+        desc: "Do A\n\nDone when: `check-a`",
+        notes: [],
+      },
+    ],
+  };
+  const env = await setup({
+    board,
+    files: { "/repo/tests/test_a.py": "ok\n" },
+  });
+  const legacy = {
+    ...legacyBase,
+    id: "goal-legacy",
+    objective: "Legacy board",
+    doneWhen: "check-final",
+    packet: {
+      notes: "old packet",
+      cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+      protectedPaths: ["tests/test_a.py"],
+      verifyDone: ["check-extra"],
+    },
+    cards: [
+      {
+        key: "a",
+        title: "Card A",
+        desc: "Do A",
+        deps: [],
+        doneWhen: "check-a",
+        id: "LB-01",
+        status: "pending",
+        attempts: 0,
+        threadId: null,
+        lastError: null,
+        evidence: null,
+        everStarted: false,
+        commands: ["check-a"],
+        criteriaIds: ["a"],
+        proof: "observed",
+      },
+    ],
+  };
+  const legacyNoDraft = {
+    ...legacyBase,
+    id: "goal-legacy-2",
+    projectId: "p2",
+    objective: "Legacy matrix",
+    doneWhen: "check-b",
+    packet: {
+      notes: "",
+      cards: [{ key: "b", title: "Card B", desc: "Do B", deps: [], doneWhen: "check-b" }],
+      protectedPaths: [],
+      verifyDone: [],
+    },
+    cards: [],
+  };
+  await env.api.storage.kv.set("runs", { [legacy.id]: legacy, [legacyNoDraft.id]: legacyNoDraft });
+  const { harness: r1, bb: api1 } = await env.harness.lifecycle.reload(plugin);
+  const migrated = (await r1.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(migrated.status, "awaiting_approval");
+  assert.equal(migrated.plan.criteria[0].id, "c-a");
+  assert.equal(migrated.plan.tasks[0].criteriaIds[0], "c-a");
+  const storedRuns = await api1.storage.kv.get("runs");
+  assert.equal(storedRuns["goal-legacy"].packet, null);
+  assert.equal(storedRuns["goal-legacy"].plan.tasks[0].id, "a");
+  assert.deepEqual(storedRuns["goal-legacy"].plan.finalChecks, ["check-final", "check-extra"]);
+  assert.deepEqual(storedRuns["goal-legacy"].cards[0].criteriaIds, ["c-a"]);
+  assert.match(storedRuns["goal-legacy"].planVersion, /^[0-9a-f]{64}$/);
+  const backup = await api1.storage.kv.get("runs_backup");
+  assert.ok(backup && backup.raw, "raw runs map backed up before migration");
+  assert.equal(Object.values(backup.raw).find((item) => item.id === "goal-legacy").packet.cards[0].key, "a");
+
+  // Second load is idempotent: same stored record and no duplicate drafts.
+  const snapshot = JSON.stringify(storedRuns);
+  const { harness: r2, bb: api2 } = await r1.lifecycle.reload(plugin);
+  const again = await r2.behavior.callRpc("goal_get", { projectId: "p1" });
+  assert.equal(again.goal.status, "awaiting_approval");
+  const storedAgain = await api2.storage.kv.get("runs");
+  assert.equal(JSON.stringify(storedAgain), snapshot);
+  assert.equal(JSON.parse(env.files.get("/repo/kanvas.json")).tasks.length, 1);
+
+  // Approve the migrated record: same draft ID promoted, no duplicate card.
+  const approved = await approveGoalRpc(r2, "p1");
+  assert.equal(approved.goal.status, "running");
+  assert.equal(approved.goal.cards[0].id, "LB-01");
+  const boardState = JSON.parse(env.files.get("/repo/kanvas.json"));
+  assert.deepEqual(boardState.tasks.map((task) => task.id), ["LB-01"]);
+  assert.equal(boardState.tasks[0].state, "todo");
+  assert.equal(boardState.tasks[0].yolo, true);
+
+  // A legacy packet with no recorded drafts materializes once at approval.
+  await r2.behavior.callRpc("goal_stop", { projectId: "p1" });
+  const noDraftView = (await r2.behavior.callRpc("goal_get", { projectId: "p2" })).goal;
+  assert.equal(noDraftView.status, "awaiting_approval");
+  const approved2 = await r2.behavior.callRpc("goal_approve", {
+    projectId: "p2",
+    planVersion: noDraftView.planVersion,
+    planGeneration: noDraftView.planGeneration,
+  });
+  assert.equal(approved2.goal.status, "running");
+  const board2 = JSON.parse(env.files.get("/repo/kanvas.json"));
+  const matrixGroup = board2.groups.find((group) => group.name === "Goal: Legacy matrix");
+  assert.ok(matrixGroup);
+  const matrixTasks = board2.tasks.filter((task) => task.group === matrixGroup.id);
+  assert.equal(matrixTasks.length, 1);
+  assert.equal(matrixTasks[0].state, "todo");
+  await r2.behavior.callRpc("goal_stop", { projectId: "p2" });
+  await r2.lifecycle.dispose();
+});
+
+test("board Goals with reviewPolicy lenses require review evidence and use the shared brief", async () => {
+  const env = await setup({ files: { "/repo/tests/test_a.py": "ok\n" } });
+  const { harness, spawnCalls, sendCalls, queueCommand, settle } = env;
+  const ctx = { projectId: "p1", signal: new AbortController().signal };
+  const { goalId } = await openGoalWithPacket(env, {
+    objective: "Board lenses",
+    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+  });
+  const runs = await env.api.storage.kv.get("runs");
+  runs[goalId].reviewPolicy = "lenses";
+  await env.api.storage.kv.set("runs", runs);
+  const { harness: r } = await harness.lifecycle.reload(plugin);
+  const settleR = (threadId, outcome = "completed", extra = {}) =>
+    r.behavior.emitThreadEvent("experimental_thread.settled", {
+      outcome,
+      thread: makeThreadResponse({ id: threadId }),
+      ...extra,
+    });
+  const pending = (await r.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  const approved = await r.behavior.callRpc("goal_approve", {
+    projectId: "p1",
+    planVersion: pending.planVersion,
+    planGeneration: pending.planGeneration,
+  });
+  assert.equal(approved.goal.reviewPolicy, "lenses");
+  await waitFor(() => spawnCalls.length === 2, "board lenses worker spawn");
+  const workerId = "th_2";
+  const prompt = spawnCalls[1].prompt;
+  assert.match(prompt, /Review lens obligation/);
+  assert.match(prompt, /This Goal has reviewPolicy=lenses/);
+  assert.match(prompt, /## Task contract \(runner-owned\)/);
+  assert.match(prompt, /check-a/);
+
+  // First attempt passes commands but has no review evidence: runner retries the same worker.
+  queueCommand("check-a");
+  await settleR(workerId, "completed", { lastAssistantText: "Done without review" });
+  await waitFor(
+    () => sendCalls.some((call) => call.threadId === workerId && /Review evidence missing/.test(call.input[0].text)),
+    "review evidence retry",
+  );
+  queueCommand("check-a");
+  const saved = await recordRunReview(r, ctx, goalId, workerId, "a");
+  assert.equal(saved.saved, true);
+  await settleR(workerId, "completed", { lastAssistantText: "Done with review" });
+  const done = await waitFor(async () => {
+    const res = await r.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "board lenses goal complete");
+  assert.equal(done.progress.green, 1);
+  assert.equal(done.cards[0].review.verdict, "passed");
+  await r.lifecycle.dispose();
+});
+
+test("startup derives plan-only migrations, normalizes legacy cards, and leaves malformed packets untouched", async () => {
+  const now = Date.now();
+  const base = {
+    projectId: "p1",
+    location: { hostId: "h1", rootPath: "/repo", path: "/repo/kanvas.json" },
+    objective: "Plan only legacy",
+    doneWhen: "check-final",
+    limits: "",
+    definitionOfDone: DEFAULT_DEFINITION_OF_DONE,
+    status: "awaiting_approval",
+    error: null,
+    createdAt: now,
+    updatedAt: now,
+    originThreadId: null,
+    plannerThreadId: null,
+    plannerFeedback: null,
+    planMarkdown: "# Legacy plan-only",
+    protectedFiles: [],
+    finalChecks: [],
+    currentWorkerThreadId: null,
+    origin: { kind: "board" },
+    reviewPolicy: "commands-only",
+    lane: "full",
+    autonomy: "auto",
+    planGeneration: 1,
+    approval: null,
+    provenance: { config: { source: "default" } },
+    boardError: null,
+  };
+  const plan = goalPacketToPlan({
+    packet: {
+      notes: "",
+      cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+      protectedPaths: [],
+      verifyDone: ["check-extra"],
+    },
+    doneWhen: "check-final",
+    planGeneration: 1,
+  });
+  plan.finalChecks = [];
+  const planOnly = {
+    ...base,
+    id: "goal-plan-only",
+    packet: null,
+    plan,
+    planVersion: null,
+    cards: [
+      {
+        key: "a",
+        title: "Card A",
+        desc: "Do A",
+        deps: [],
+        doneWhen: "legacy",
+        id: "PO-01",
+        status: "pending",
+        attempts: 0,
+        threadId: null,
+        lastError: null,
+        evidence: null,
+        everStarted: false,
+        commands: ["legacy"],
+        criteriaIds: ["a"],
+        proof: "judged",
+      },
+    ],
+  };
+  const malformedPacket = {
+    ...base,
+    id: "goal-malformed",
+    projectId: "p2",
+    objective: "Bad legacy packet",
+    doneWhen: "check-bad",
+    packet: {
+      notes: "",
+      cards: [
+        { key: "a", title: "A", desc: "Do A", deps: ["b"], doneWhen: "check-a" },
+        { key: "b", title: "B", desc: "Do B", deps: ["a"], doneWhen: "check-b" },
+      ],
+      protectedPaths: [],
+      verifyDone: [],
+    },
+    plan: null,
+    planVersion: null,
+    cards: [],
+  };
+  const env = await setup();
+  await env.api.storage.kv.set("runs", {
+    [planOnly.id]: planOnly,
+    [malformedPacket.id]: malformedPacket,
+  });
+  const { harness: r1, bb: api1 } = await env.harness.lifecycle.reload(plugin);
+  const stored = await api1.storage.kv.get("runs");
+  const migrated = stored["goal-plan-only"];
+  assert.equal(migrated.packet, null);
+  assert.deepEqual(migrated.plan.finalChecks, ["check-final", "check-extra"]);
+  assert.match(migrated.planVersion, /^[0-9a-f]{64}$/);
+  assert.deepEqual(migrated.cards[0].commands, ["check-a"]);
+  assert.deepEqual(migrated.cards[0].criteriaIds, ["c-a"]);
+  assert.equal(migrated.cards[0].doneWhen, "check-a");
+  assert.equal(migrated.cards[0].proof, "observed");
+  assert.deepEqual(migrated.finalChecks, [], "awaiting approval keeps finalChecks unset until approval");
+  const bad = stored["goal-malformed"];
+  assert.equal(bad.plan, null, "malformed packet is not partially converted");
+  assert.equal(bad.packet.cards.length, 2);
+  assert.equal(bad.planVersion, null);
+  const backup = await api1.storage.kv.get("runs_backup");
+  assert.ok(backup && backup.raw);
+  assert.deepEqual(backup.raw["goal-plan-only"].plan.finalChecks, []);
+  assert.equal(backup.raw["goal-malformed"].packet.cards.length, 2);
+  const snapshot = JSON.stringify(stored);
+  const { bb: api2 } = await r1.lifecycle.reload(plugin);
+  assert.equal(JSON.stringify(await api2.storage.kv.get("runs")), snapshot);
+  await r1.lifecycle.dispose();
+});
+
+test("approval rejects a draft card set missing an approved plan task without touching the board", async () => {
+  const env = await setup();
+  const { goalId } = await openGoalWithPacket(env, {
+    objective: "Incomplete drafts",
+    cards: [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+      { key: "b", title: "Card B", desc: "Do B", deps: ["a"], doneWhen: "check-b" },
+    ],
+  });
+  const runs = await env.api.storage.kv.get("runs");
+  runs[goalId].cards = runs[goalId].cards.filter((card) => card.key !== "b");
+  await env.api.storage.kv.set("runs", runs);
+  const { harness: r, bb: api } = await env.harness.lifecycle.reload(plugin);
+  const pending = (await r.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  await assert.rejects(
+    () =>
+      r.behavior.callRpc("goal_approve", {
+        projectId: "p1",
+        planVersion: pending.planVersion,
+        planGeneration: pending.planGeneration,
+      }),
+    /Kanvas draft cards are missing task b/,
+  );
+  const board = JSON.parse(env.files.get("/repo/kanvas.json"));
+  assert.equal(board.tasks.length, 2);
+  assert.ok(board.tasks.every((task) => task.state === "proposed"));
+  const stored = await api.storage.kv.get("runs");
+  assert.equal(stored[goalId].status, "awaiting_approval");
+  await r.lifecycle.dispose();
+});
+
+test("final checks come from the approved plan: explicit wins and doneWhen + verifyDone is the fallback", async () => {
+  const env = await setup();
+  const ctx = { threadId: "thr_final", projectId: "p1", signal: new AbortController().signal };
+  const task = {
+    id: "T1",
+    title: "Final task",
+    description: "Do the work",
+    files: [],
+    constraints: "",
+    criteriaIds: ["C1"],
+    ui: false,
+    deps: [],
+  };
+  const criterion = { id: "C1", criterion: "Works", verify: "run check-a", command: "check-a" };
+  const createdRaw = await env.harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Fallback final checks", doneWhen: "check-final", lane: "full", autonomy: "auto" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const submittedRaw = await env.harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    {
+      runId,
+      planGeneration: 1,
+      lane: "full",
+      tasks: [task],
+      criteria: [criterion],
+      verifyDone: ["check-extra"],
+    },
+    ctx,
+  );
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  let stored = await env.api.storage.kv.get("runs");
+  assert.deepEqual(stored[runId].plan.finalChecks, ["check-final", "check-extra"]);
+  const approved = await env.harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+    source: "test",
+  });
+  assert.equal(approved.run.status, "running");
+  stored = await env.api.storage.kv.get("runs");
+  assert.deepEqual(stored[runId].plan.finalChecks, ["check-final", "check-extra"]);
+  assert.deepEqual(stored[runId].finalChecks, ["check-final", "check-extra"]);
+  assert.deepEqual(stored[runId].cards[0].commands, ["check-a"]);
+  await waitFor(() => env.spawnCalls.length === 1, "final checks worker spawn");
+  await env.harness.behavior.callRpc("run_cancel", { runId });
+  await env.harness.lifecycle.dispose();
+
+  const env2 = await setup();
+  const created2Raw = await env2.harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Explicit final checks", doneWhen: "check-final", lane: "full", autonomy: "auto" },
+    ctx,
+  );
+  const created2 = JSON.parse(typeof created2Raw === "string" ? created2Raw : JSON.stringify(created2Raw));
+  await env2.harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    {
+      runId: created2.run.id,
+      planGeneration: 1,
+      lane: "full",
+      tasks: [task],
+      criteria: [criterion],
+      verifyDone: ["check-extra"],
+      finalChecks: ["check-explicit"],
+    },
+    ctx,
+  );
+  const stored2 = await env2.api.storage.kv.get("runs");
+  assert.deepEqual(stored2[created2.run.id].plan.finalChecks, ["check-explicit"]);
+  await env2.harness.lifecycle.dispose();
+});
+
+test("fresh worker context retries in a new thread with the structured failure brief", async () => {
+  const env = await setup({ settings: { freshWorkerContext: true } });
+  const { harness, spawnCalls, sendCalls, queueCommand, settle } = env;
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Fresh retry" });
+  const goalId = created.goal.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [{ key: "c", title: "Card C", desc: "Do C", deps: [], doneWhen: "check-c" }]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "initial worker spawn after planner");
+  assert.equal(spawnCalls[1].pluginMetadata.orchestrateGoalCard, "c");
+  queueCommand("check-c", { exitCode: 1, output: "assertion failed: C" }, { exitCode: 0, output: "C green" });
+  await settle("th_2", "completed", { lastAssistantText: "Claimed done without fix" });
+  await waitFor(() => spawnCalls.length === 3, "fresh retry worker spawn");
+  assert.match(spawnCalls[2].prompt, /Previous attempt\/review feedback to address/);
+  assert.match(spawnCalls[2].prompt, /assertion failed: C/);
+  assert.match(spawnCalls[2].prompt, /Test value \+ red proof: add only tests\/checks that prove an observable behaviour or a real regression risk/);
+  assert.equal(sendCalls.filter((call) => /Previous attempt/.test(call.input[0].text)).length, 0, "legacy resume prompt not sent");
+  const afterRetry = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    const card = res.goal.cards[0];
+    return card.threadId && card.threadId !== "th_2" ? card.threadId : null;
+  }, "fresh retry thread id");
+  await settle(afterRetry, "completed", { lastAssistantText: "Fixed C" });
+  const complete = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal completed after fresh retry");
+  assert.equal(complete.cards[0].review ?? null, null);
+  await harness.lifecycle.dispose();
+});
+
+test("fresh review round spawns a new worker with structured context and keeps verified medium backlog", async () => {
+  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: true } });
+  const { harness, spawnCalls, sendCalls, commands, queueCommand, settle, boardTasks } = env;
+  const snapshot = ["@@ORCH_SNAPSHOT_BEGIN@@", "@@HEAD@@", "head-fresh", "@@FILES@@", "src/a.ts", "@@DIFFSTAT@@", "1 file changed", "@@DIFF@@", "+const a = 1;", "@@UNTRACKED@@", "", "@@ORCH_SNAPSHOT_END@@"].join("\n");
+  const treeHash = parseWorktreeSnapshot(snapshot).treeHash;
+  queueCommand(worktreeSnapshotCommand(), ...Array.from({ length: 4 }, () => ({ exitCode: 0, output: snapshot })));
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  const ctx = { threadId: "thr_fresh_review", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool("orchestrate_run", { objective: "Fresh review", lane: "lite", autonomy: "supervised" }, ctx);
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const submittedRaw = await harness.behavior.callAgentTool("orchestrate_run_plan", {
+    runId,
+    planGeneration: 1,
+    lane: "lite",
+    tasks: [{ id: "T1", title: "UI fix", description: "Change control", files: ["src/a.ts"], constraints: "", criteriaIds: ["C1"], ui: true, deps: [] }],
+    criteria: [{ id: "C1", criterion: "Control works", verify: "check-ui", command: "check-a" }],
+    protectedPaths: [],
+    verifyDone: [],
+  }, ctx);
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", { runId, planVersion: submitted.run.planVersion, planGeneration: 1 });
+  await waitFor(() => spawnCalls.length === 1, "initial worker spawn");
+  await settle("th_1", "completed", { lastAssistantText: "Implemented" });
+  await waitFor(() => spawnCalls.length === 2, "fresh review worker spawn");
+  assert.match(spawnCalls[1].prompt, /Fresh worker context for review round 1/);
+  assert.match(spawnCalls[1].prompt, /## Task contract \(runner-owned\)/);
+  assert.match(spawnCalls[1].prompt, /Review round 1\/2 — runner-owned digest/);
+  assert.match(spawnCalls[1].prompt, /Objective: Fresh review/);
+  assert.match(spawnCalls[1].prompt, /Task description: Change control/);
+  assert.match(spawnCalls[1].prompt, /Project root: \/repo/);
+  assert.match(spawnCalls[1].prompt, /Shared Definition of Done:/);
+  assert.equal(sendCalls.some((call) => /Review round/.test(call.input[0].text)), false, "no legacy handoff text to old worker");
+  const reviewerThread = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.cards[0].threadId && res.run.cards[0].threadId !== "th_1" ? res.run.cards[0].threadId : null;
+  }, "fresh reviewer thread id");
+  const raw = await harness.behavior.callAgentTool("orchestrate_run_review", {
+    runId,
+    taskKey: "T1",
+    verdict: "passed",
+    summary: "Blocking findings are zero; one medium UI polish item is backlog.",
+    citations: ["src/a.ts:1"],
+    treeHash,
+    round: 1,
+    lenses: [
+      { lens: "correctness", findings: 0, blocking: 0, unverified: [] },
+      { lens: "standards", findings: 0, blocking: 0, unverified: [] },
+      { lens: "ui", findings: 0, blocking: 0, unverified: [] },
+    ],
+    backlog: [{ lens: "ui", severity: "medium", file: "src/a.ts", summary: "Minor spacing polish", evidence: "line 1" }],
+  }, { ...ctx, threadId: reviewerThread });
+  const recorded = JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw));
+  assert.equal(recorded.run.cards[0].review.backlog.length, 1);
+  await settle(reviewerThread, "completed", { lastAssistantText: "Recorded passed review with backlog" });
+  const awaiting = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review" ? res.run : null;
+  }, "awaiting acceptance after fresh review");
+  assert.equal(awaiting.cards[0].review.backlog[0].summary, "Minor spacing polish");
+  assert.match(boardTasks()[0].notes.at(-1).text, /Non-blocking follow-ups \(1, pending your decision\)/);
+  assert.equal(commands.filter((entry) => entry.command === "check-a").length, 1, "verification result reused from the tree cache");
+  await harness.behavior.callRpc("run_accept", { runId });
+  const finalMessage = await waitFor(() => sendCalls.find((call) => /non-blocking follow-up/.test((call.input[0].text))), "goal summary includes backlog follow-up");
+  assert.match(finalMessage.input[0].text, /Minor spacing polish/);
+  await harness.lifecycle.dispose();
+});
+
+test("mergeReviewBacklog keeps prior follow-ups deduped and capped at 30", () => {
+  const prior = Array.from({ length: 30 }, (_, index) => ({
+    lens: "standards",
+    severity: "low",
+    file: "src/a.ts",
+    summary: `repeat ${index}`,
+  }));
+  const incoming = [{ lens: "ui", severity: "medium", file: "src/a.ts", summary: "new follow-up" }];
+  const merged = mergeReviewBacklog([...prior, prior[0], ...incoming]);
+  assert.equal(merged.length, 30);
+  assert.equal(merged.at(-1).summary, "new follow-up");
+  assert.equal(new Set(merged.map((item) => item.summary)).size, 30);
+});
+
+test("run-level verification cache reuses a green command result across independent cards on the same tree", async () => {
+  const env = await setup({ settings: { reviewMode: "digest" } });
+  const { harness, spawnCalls, commands, queueCommand, settle } = env;
+  const snapshot = ["@@ORCH_SNAPSHOT_BEGIN@@", "@@HEAD@@", "head-cache", "@@FILES@@", "", "@@DIFFSTAT@@", "", "@@DIFF@@", "", "@@UNTRACKED@@", "", "@@ORCH_SNAPSHOT_END@@"].join("\n");
+  queueCommand(worktreeSnapshotCommand(), ...Array.from({ length: 4 }, () => ({ exitCode: 0, output: snapshot })));
+  queueCommand("check-a", { exitCode: 0, output: "cache ok" });
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Cache verification" });
+  const goalId = created.goal.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [
+      { key: "c", title: "Card C", desc: "Do C", deps: [], doneWhen: "check-a" },
+      { key: "d", title: "Card D", desc: "Do D", deps: [], doneWhen: "check-a" },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "two worker spawns");
+  await settle("th_2", "completed", { lastAssistantText: "C done" });
+  await waitFor(() => spawnCalls.length === 2, "D spawned after C");
+  await settle("th_3", "completed", { lastAssistantText: "D done" });
+  const complete = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete with cached verification");
+  assert.equal(complete.progress.green, 2);
+  assert.equal(commands.filter((entry) => entry.command === "check-a").length, 1, "same tree + command signature should hit the run-level cache");
   await harness.lifecycle.dispose();
 });
