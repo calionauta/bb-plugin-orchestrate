@@ -210,9 +210,9 @@ the binding and the next run follows the new role without editing the skill.
 `orchestrate_plan_review({plan, title?})` opens a pending interaction in the
 thread composer: the plan renders as Markdown with Mermaid fences rendered
 locally by [pele.run](https://pele.run); Mermaid diagrams are display-only and
-never anchorable. Selecting text in the rendered plan (mouse, touch or a
-keyboard caret selection such as Shift+arrows) opens an annotation composer
-beside the selection, clamped inside the visual viewport. Saving the note
+never anchorable. Selecting text in the rendered plan with mouse or touch (or
+acting on an existing browser selection) opens an annotation composer beside
+the selection, clamped inside the visual viewport. Saving the note
 highlights that range with a numbered marker (numbered in annotation order and
 renumbered on removal). Selections shorter than 3 or longer than 1000
 characters, outside the plan container, inside a Mermaid diagram or crossing a
@@ -229,8 +229,9 @@ reserves or narrows plan width; collapsing or closing it keeps in-plan
 highlights visible. The optional labelled **General comment** field sits in the
 bottom action area with **Cancel**, **Request changes** and **Approve plan**.
 At compact widths the composer and editor stay clamped inside the visual
-viewport and the summary docks inside the plan area; every annotation control
-is keyboard reachable with distinct accessible names, visible focus rings and
+viewport and the summary docks inside the plan area; saved annotations,
+markers, the summary, the general comment and verdict actions are fully
+keyboard operable with distinct accessible names, visible focus rings and
 numbered non-colour markers. **Request changes** needs at least one annotation
 or a general comment. **Maximize** opens a full-screen dialog with focus kept
 inside; Esc closes the open inline editor first, then an open summary, then
