@@ -1,5 +1,5 @@
 import { useComposer } from "@get-bb/plugin-sdk/app";
-import { detectorActive } from "@/lib/decision-copy";
+import { decisionErrorCopy, detectorActive } from "@/lib/decision-copy";
 import { useDecisionConfig } from "@/components/decision-ui";
 import {
   setComposerDetectorMuted,
@@ -21,7 +21,9 @@ export function OrchestrateDetectorToggle() {
   const { config } = useDecisionConfig();
   const muted = useComposerDetectorMuted(composer.key);
   const phase = useComposerDetectorPhase(composer.key);
-  const available = detectorActive(config);
+  const healthError = config?.health.state === "error" ? config.health.error : null;
+  const problem = healthError === null ? null : decisionErrorCopy(healthError);
+  const available = detectorActive(config) && healthError === null;
   const enabled = available && !muted;
   const debounceMs = config?.debounceMs ?? 3000;
 
@@ -32,9 +34,11 @@ export function OrchestrateDetectorToggle() {
         ? "not set up"
         : !config.detectorEnabled
           ? "off in settings"
-          : muted
-            ? "muted for this composer"
-            : "on"
+          : healthError !== null
+            ? "decision model unavailable"
+            : muted
+              ? "muted for this composer"
+              : "on"
   }`;
   const description =
     config === null
@@ -43,9 +47,11 @@ export function OrchestrateDetectorToggle() {
         ? "Add the Decision API key in Settings → Orchestrate → Decision model."
         : !config.detectorEnabled
           ? "Turn it on in Settings → Orchestrate → Decision model."
-          : muted
-            ? "Click to turn the detector back on for this composer."
-            : "Checks /orchestrate prompts and suggests Orchestrate on other drafts. Click to mute for this composer.";
+          : healthError !== null
+            ? "Unavailable until the decision model answers again. Open the tooltip details or Settings → Orchestrate."
+            : muted
+              ? "Click to turn the detector back on for this composer."
+              : "Checks /orchestrate prompts and suggests Orchestrate on other drafts. Click to mute for this composer.";
 
   let status: string | null = null;
   if (enabled && phase !== null) {
@@ -77,7 +83,10 @@ export function OrchestrateDetectorToggle() {
               aria-pressed={enabled}
               aria-busy={enabled && phase !== null}
               disabled={!available}
-              className={cn("relative size-8 text-muted-foreground", enabled && "text-foreground")}
+              className={cn(
+                "relative size-8 text-muted-foreground disabled:pointer-events-auto disabled:cursor-not-allowed disabled:opacity-40",
+                enabled && "text-foreground",
+              )}
               onClick={() => setComposerDetectorMuted(composer.key, !muted)}
             >
               {enabled && phase !== null ? (
@@ -98,6 +107,13 @@ export function OrchestrateDetectorToggle() {
               <div className="font-medium text-foreground">{title}</div>
               <div className="mt-0.5 text-muted-foreground">{description}</div>
             </div>
+            {healthError === null ? null : (
+              <div className="space-y-0.5 border-t border-border pt-1.5">
+                <div className="font-medium text-destructive">{problem?.title ?? "Decision model failed"}</div>
+                <div className="break-words text-muted-foreground">{healthError.message}</div>
+                {problem === null ? null : <div className="text-muted-foreground">{problem.hint}</div>}
+              </div>
+            )}
             {status === null ? null : (
               <div className="space-y-0.5 border-t border-border pt-1.5">
                 <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Now</div>

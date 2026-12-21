@@ -38,6 +38,7 @@ import {
   escalateReasoning,
   parseWorktreeSnapshot,
   planReviewRound,
+  requiredLenses,
   resolveReasoningPlan,
   worktreeSnapshotCommand,
   type DigestCommandEvidence,
@@ -123,6 +124,7 @@ import {
   TRAILING_ISO,
   goalCardIsLeaf,
   goalReadyCard,
+  followUpSpecs,
   goalSummary,
   goalView,
   mergeReviewBacklog,
@@ -138,6 +140,47 @@ import {
   type GoalStatus,
   type ReviewPolicy,
 } from "./lib/goal.ts";
+import {
+  BUILTIN_REVIEW_LENSES,
+  MAX_CUSTOM_LENSES,
+  MAX_ROUTE_LENSES,
+  REVIEW_LENS_NAME,
+  normalizeTaskKind,
+  resolveAcceptanceStage,
+  resolveReviewStage,
+  resolveVerifyStage,
+  resolveWorkerStage,
+  routeStageProblem,
+  taskRouteFor,
+  type TaskRoute,
+} from "./lib/team.ts";
+import { ledgerRecord, ledgerReject, ledgerSummaries, normalizeLedger, type LedgerEntry } from "./lib/ledger.ts";
+import {
+  addDigestEntry,
+  digestEntryForGoal,
+  formatDigestBlock,
+  normalizeCleared,
+  normalizeDigest,
+  type DigestCleared,
+  type DigestEntry,
+  type ProjectDigest,
+} from "./lib/digest.ts";
+import { INTAKE_GROUP, INTAKE_MAX_TEXT, intakeSpec } from "./lib/intake.ts";
+import {
+  autoFollowDeadlineExceeded,
+  autoFollowEnabledFor,
+  autoFollowPlanCheck,
+  autoFollowPolicySnapshot,
+  autoFollowStartDecision,
+  buildAutoFollowLimits,
+  buildAutoFollowObjective,
+  defaultAutoFollowPolicy,
+  effectiveAutoFollowKinds,
+  normalizeAutoFollowPolicy,
+  normalizeAutoFollowSnapshot,
+  type AutoFollowPolicy,
+  type AutoFollowPolicySnapshot,
+} from "./lib/autofollow.ts";
 
 const ROLE_NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
@@ -161,6 +204,7 @@ export const DEFAULT_STAGES = [
   "review-delta",
   "verify",
   "acceptance",
+  "coordinator",
 ] as const;
 
 const stageBindingSchema = z.object({
@@ -221,12 +265,72 @@ const goalLocationSchema = z.object({
   rootPath: z.string(),
   path: z.string(),
 });
+const taskRouteSchema = z.object({
+  kind: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,31}$/, "Use lowercase letters, digits and dashes (max 32 chars)"),
+  stage: z.string().trim().min(1).max(64),
+  lenses: z
+    .array(z.string().trim().regex(REVIEW_LENS_NAME, "Use a lowercase lens slug (letters, digits, dashes; max 32 chars)"))
+    .max(MAX_ROUTE_LENSES)
+    .default([]),
+  escalateStage: z.string().trim().max(64).default(""),
+  reviewStage: z.string().trim().max(64).default(""),
+  verifyStage: z.string().trim().max(64).default(""),
+  acceptanceStage: z.string().trim().max(64).default(""),
+});
+const reviewLensDefSchema = z.object({
+  name: z.string().trim().regex(REVIEW_LENS_NAME, "Use a lowercase lens slug (letters, digits, dashes; max 32 chars)"),
+  prompt: z.string().trim().min(10).max(6000),
+});
+const cardAssignmentSchema = z.object({
+  kind: z.string().max(32).default(""),
+  stage: z.string().max(64),
+  role: z.string().max(64),
+  providerId: z.string().max(128),
+  model: z.string().max(200),
+  reasoningLevel: z.string().max(32),
+});
+const teamEscalationSchema = z.object({
+  at: z.number(),
+  attempt: z.number(),
+  fromStage: z.string().max(64),
+  toStage: z.string().max(64),
+  trigger: z.literal("failed-verification"),
+});
+const cardAttemptSchema = z.object({
+  attempt: z.number().int().min(1),
+  stage: z.string().max(64),
+  role: z.string().max(64),
+  providerId: z.string().max(128),
+  model: z.string().max(200),
+  reasoningLevel: z.string().max(32),
+  outcome: z.enum(["passed", "failed", "rejected"]),
+  durationMs: z.number().int().min(0),
+  at: z.number(),
+});
+const ledgerEntrySchema = z.object({
+  kind: z.string().default(""),
+  stage: z.string(),
+  role: z.string(),
+  providerId: z.string(),
+  model: z.string(),
+  reasoningLevel: z.string(),
+  passes: z.number(),
+  failures: z.number(),
+  rejections: z.number().default(0),
+  escalations: z.number(),
+  totalMs: z.number(),
+  lastAt: z.number(),
+  attempts: z.number().optional(),
+  passRate: z.number().optional(),
+  avgMs: z.number().optional(),
+});
 const goalCardSpecSchema = z.object({
   key: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,23}$/, "Use lowercase letters, digits and dashes (max 24 chars)"),
   title: z.string().trim().min(1).max(160),
   desc: z.string().trim().min(1).max(4000),
   deps: z.array(z.string().trim().min(1).max(32)).max(40).default([]),
   doneWhen: z.string().trim().min(1).max(2000),
+  kind: z.string().trim().max(32).default(""),
 });
 const goalPacketSchema = z.object({
   notes: z.string().trim().max(4000).default(""),
@@ -253,14 +357,15 @@ const runCriterionSchema = z.object({
   verify: z.string().min(1).max(2000),
   command: z.string().max(2000).optional(),
 });
+const reviewLensNameSchema = z.string().trim().regex(REVIEW_LENS_NAME, "Invalid review lens name");
 const runCardReviewLensSchema = z.object({
-  lens: z.enum(["correctness", "standards", "ui"]),
+  lens: reviewLensNameSchema,
   findings: z.number().int().min(0).max(1000),
   blocking: z.number().int().min(0).max(1000).optional(),
   unverified: z.array(z.string().trim().min(1).max(2000)).max(20).default([]),
 });
 const reviewBacklogItemSchema = z.object({
-  lens: z.enum(["correctness", "standards", "ui"]),
+  lens: reviewLensNameSchema,
   severity: z.enum(["medium", "low"]),
   file: z.string().trim().max(1000).optional(),
   summary: z.string().trim().min(1).max(1200),
@@ -295,7 +400,7 @@ const runReviewInputSchema = z.object({
 const pendingReviewSchema = z.object({
   treeHash: z.string().max(128),
   round: z.number().int().min(1).max(10),
-  lenses: z.array(z.enum(["correctness", "standards", "ui"])).min(1).max(3),
+  lenses: z.array(reviewLensNameSchema).min(1).max(12),
   confirm: z.boolean().default(false),
   at: z.number(),
   awaitingSettles: z.number().int().min(0).max(20).default(0),
@@ -335,6 +440,7 @@ const runTaskInputSchema = z.object({
   constraints: z.string().max(4000).default(""),
   criteriaIds: z.array(z.string().max(64)).min(1).max(40),
   ui: z.boolean().default(false),
+  kind: z.string().trim().max(32).default(""),
   deps: z.array(z.string().max(32)).max(40).default([]),
   protectedPaths: z.array(z.string().max(300)).max(60).default([]),
 });
@@ -470,6 +576,12 @@ const goalCardStateSchema = z.object({
   pendingReview: pendingReviewSchema.nullable().default(null),
   verification: cardVerificationSchema.nullable().default(null),
   reasoningEscalations: z.array(reasoningEscalationSchema).default([]),
+  kind: z.string().max(32).default(""),
+  assignment: cardAssignmentSchema.nullable().default(null),
+  teamEscalations: z.array(teamEscalationSchema).max(8).default([]),
+  startedAt: z.number().nullable().default(null),
+  durationMs: z.number().nullable().default(null),
+  attemptsLog: z.array(cardAttemptSchema).max(4).default([]),
 });
 const goalProtectedFileSchema = z.object({
   path: z.string(),
@@ -477,6 +589,14 @@ const goalProtectedFileSchema = z.object({
   content: z.string().nullable(),
   contentEncoding: z.enum(["utf8", "base64"]).nullable(),
 });
+const autoFollowPolicySnapshotSchema = z.object({
+  kinds: z.array(z.string()),
+  maxCards: z.number().int().min(1).max(5),
+  maxPerRun: z.number().int().min(1).max(3),
+  maxAttempts: z.number().int().min(1).max(2),
+  maxMinutes: z.number(),
+});
+
 const goalRecordSchema = z.object({
   id: z.string(),
   projectId: z.string(),
@@ -510,6 +630,25 @@ const goalRecordSchema = z.object({
   approval: runApprovalSchema.nullable().default(null),
   provenance: runProvenanceSchema.default({ config: { source: "default" } }),
   boardError: z.string().nullable().default(null),
+  autoFollow: z
+    .object({
+      parentRunId: z.string(),
+      maxCards: z.number().int().min(1).max(5),
+      items: z.array(z.string()).max(12),
+      policy: autoFollowPolicySnapshotSchema.optional(),
+      deadlineAt: z.number().nullable().optional(),
+      approved: z
+        .object({
+          at: z.number(),
+          cards: z.number(),
+          source: z.string(),
+          policy: autoFollowPolicySnapshotSchema.optional(),
+        })
+        .nullable()
+        .optional(),
+    })
+    .nullable()
+    .optional(),
 });
 const goalsSchema = z.record(z.string(), goalRecordSchema);
 const goalViewSchema = z.object({
@@ -554,6 +693,12 @@ const goalViewSchema = z.object({
       reasoningEscalations: z.array(reasoningEscalationSchema).optional(),
       threadId: z.string().nullable().optional(),
       evidence: z.string().nullable().optional(),
+      kind: z.string().optional(),
+      assignment: cardAssignmentSchema.nullable().optional(),
+      teamEscalations: z.array(teamEscalationSchema).optional(),
+      startedAt: z.number().nullable().optional(),
+      durationMs: z.number().nullable().optional(),
+      attemptsLog: z.array(cardAttemptSchema).optional(),
     }),
   ),
   plannerThreadId: z.string().nullable(),
@@ -572,6 +717,25 @@ const goalViewSchema = z.object({
   currentWorkerThreadId: z.string().nullable().optional(),
   canReplan: z.boolean(),
   replanLockedReason: z.string().nullable(),
+  autoFollow: z
+    .object({
+      parentRunId: z.string(),
+      maxCards: z.number().int().min(1).max(5),
+      items: z.array(z.string()).max(12),
+      policy: autoFollowPolicySnapshotSchema.optional(),
+      deadlineAt: z.number().nullable().optional(),
+      approved: z
+        .object({
+          at: z.number(),
+          cards: z.number(),
+          source: z.string(),
+          policy: autoFollowPolicySnapshotSchema.optional(),
+        })
+        .nullable()
+        .optional(),
+    })
+    .nullable()
+    .optional(),
 });
 
 const topologyLaneSchema = z.enum(["direct", "lite", "full"]);
@@ -592,6 +756,7 @@ const configViewSchema = z.object({
   goalWorkerPrompt: z.string().max(60000),
   goalRetryPrompt: z.string().max(60000),
   kanvasCardPrompt: z.string().max(60000),
+  coordinatorPrompt: z.string().max(60000),
   shapePrompt: z.string().max(60000),
   planPrompt: z.string().max(60000),
   planCritiquePrompt: z.string().max(60000),
@@ -620,6 +785,9 @@ const configViewSchema = z.object({
   maxReasoningSteps: z.number().int().min(0).max(4),
   workerTurnBudget: z.number().int().min(10).max(400),
   workerTimeBudgetMinutes: z.number().int().min(5).max(240),
+  taskRoutes: z.array(taskRouteSchema).max(20),
+  reviewLenses: z.array(reviewLensDefSchema).max(MAX_CUSTOM_LENSES),
+  discoverFollowUps: z.boolean(),
 });
 
 export const rpcContract = defineRpcContract({
@@ -938,6 +1106,133 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.object({ run: goalViewSchema }),
   },
+  capability_ledger: {
+    input: z.null(),
+    output: z.object({ entries: z.array(ledgerEntrySchema) }),
+  },
+  capability_ledger_clear: {
+    input: z.null(),
+    output: z.object({ cleared: z.number() }),
+  },
+  run_followups: {
+    input: z.object({ runId: z.string().trim().min(1).max(128) }),
+    output: z.object({
+      created: z.array(z.object({ id: z.string(), title: z.string() })),
+      skipped: z.number(),
+    }),
+  },
+  intake: {
+    input: z.object({
+      text: z.string().trim().min(1).max(INTAKE_MAX_TEXT),
+      title: z.string().trim().max(140).optional(),
+      kind: z.string().trim().max(32).optional(),
+      projectId: z.string().trim().min(1).max(128),
+    }),
+    output: z.object({
+      created: z.boolean(),
+      card: z.object({ id: z.string(), title: z.string() }).nullable(),
+    }),
+  },
+  coordinator: {
+    input: z.object({
+      message: z.string().trim().min(1).max(4000),
+      title: z.string().trim().max(140).optional(),
+      projectId: z.string().trim().min(1).max(128),
+    }),
+    output: z.object({
+      threadId: z.string(),
+      role: z.string(),
+      providerId: z.string(),
+      model: z.string(),
+      reasoningLevel: z.string(),
+      parentThreadId: z.string().nullable(),
+      reused: z.boolean(),
+    }),
+  },
+  digest_get: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ projectId: z.string(), text: z.string(), entries: z.number() }),
+  },
+  digest_clear: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({ cleared: z.number() }),
+  },
+  auto_follow_get: {
+    input: z.null(),
+    output: z.object({
+      policy: z.object({
+        enabled: z.boolean(),
+        projects: z.array(z.string()),
+        kinds: z.array(z.string()),
+        maxCards: z.number(),
+        maxPerRun: z.number(),
+        maxAttempts: z.number(),
+        maxMinutes: z.number(),
+      }),
+      log: z.array(
+        z.object({
+          at: z.number(),
+          parentRunId: z.string(),
+          projectId: z.string(),
+          outcome: z.string(),
+          reason: z.string().optional(),
+          detail: z.string(),
+          followUpRunId: z.string().optional(),
+        }),
+      ),
+      metrics: z.object({
+        log: z.object({
+          created: z.number(),
+          approved: z.number(),
+          skipped: z.number(),
+          awaitingHuman: z.number(),
+          timedOut: z.number(),
+          skippedByReason: z.record(z.string(), z.number()),
+        }),
+        goals: z.object({
+          total: z.number(),
+          byStatus: z.record(z.string(), z.number()),
+          autoApproved: z.number(),
+          cards: z.number(),
+          attempts: z.number(),
+          escalations: z.number(),
+          terminal: z.number(),
+          avgTerminalMs: z.number().nullable(),
+        }),
+        shadow: z.object({
+          total: z.number(),
+          proposed: z.number(),
+          active: z.number(),
+          done: z.number(),
+          discarded: z.number(),
+          other: z.number(),
+          acceptanceRate: z.number().nullable(),
+        }),
+      }),
+    }),
+  },
+  auto_follow_set: {
+    input: z.object({
+      enabled: z.boolean().optional(),
+      projects: z.array(z.string()).optional(),
+      kinds: z.array(z.string()).optional(),
+      maxCards: z.number().int().optional(),
+      maxPerRun: z.number().int().optional(),
+      maxAttempts: z.number().int().optional(),
+      maxMinutes: z.number().optional(),
+    }),
+    output: z.object({
+      policy: z.object({
+        enabled: z.boolean(),
+        projects: z.array(z.string()),
+        kinds: z.array(z.string()),
+        maxCards: z.number(),
+        maxPerRun: z.number(),
+        maxAttempts: z.number(),
+        maxMinutes: z.number(),
+      }),
+    }),
+  },
   preflight_advice_set: {
     input: preflightAdviceSetSchema,
     output: z.object({ advice: preflightAdviceSchema }),
@@ -1175,22 +1470,59 @@ export default async function plugin(bb: BbPluginApi) {
     } catch {
       return "Decision base URL must be a valid URL.";
     }
+    const customLensNames = new Set<string>();
+    for (const lens of values.reviewLenses) {
+      if (!REVIEW_LENS_NAME.test(lens.name)) {
+        return `Review lens name "${lens.name}" must be a lowercase slug (letters, digits, dashes; max 32 chars, starting with a letter).`;
+      }
+      if ((BUILTIN_REVIEW_LENSES as readonly string[]).includes(lens.name)) {
+        return `Review lens name "${lens.name}" is built in; choose another name.`;
+      }
+      if (customLensNames.has(lens.name)) return `Duplicate review lens name "${lens.name}".`;
+      if (lens.prompt.length < 10) return `Review lens "${lens.name}": prompt must be at least 10 characters.`;
+      customLensNames.add(lens.name);
+    }
+    const allowedLenses = new Set<string>(["ui", ...customLensNames]);
+    const seenKinds = new Set<string>();
+    for (const route of values.taskRoutes) {
+      if (seenKinds.has(route.kind)) return `Duplicate task route kind "${route.kind}".`;
+      seenKinds.add(route.kind);
+      for (const [label, stage] of [
+        ["stage", route.stage],
+        ["escalation stage", route.escalateStage],
+        ["review stage", route.reviewStage],
+        ["verify stage", route.verifyStage],
+        ["acceptance stage", route.acceptanceStage],
+      ] as const) {
+        if (stage === "" && label !== "stage") continue;
+        if ((stages[stage]?.role ?? "").trim() === "") {
+          return `Task route "${route.kind}": ${label} "${stage}" is not bound to a role (bind it in Flow or with bb orchestrate stage-set).`;
+        }
+      }
+      for (const lens of route.lenses) {
+        if (!allowedLenses.has(lens)) {
+          return `Task route "${route.kind}": review lens "${lens}" is not configured for this kind (available: ${[...allowedLenses].join(", ")}).`;
+        }
+      }
+    }
     if (JSON.stringify(values).length > 240000) return "Configuration is too large (max 240 KB).";
     return null;
   }
 
   async function saveConfig(values: OrchestrateConfig, apiKey?: string | null) {
-    const normalized = configWithDefaults(values);
-    const problem = validateConfigValues(normalized);
-    if (problem !== null) throw new Error(problem);
-    await bb.storage.kv.set(CONFIG_KV_KEY, normalized);
-    configCache = normalized;
-    if (apiKey !== undefined) {
-      decisionApiKeyCache = apiKey === null ? "" : apiKey.trim();
-      await writeStoredSecret(decisionApiKeyCache);
-    }
-    bb.realtime.publish(CHANGED, { at: Date.now(), config: true });
-    return { values: configView(), apiKeySet: apiKeySet() };
+    return enqueue(async () => {
+      const normalized = configWithDefaults(values);
+      const problem = validateConfigValues(normalized);
+      if (problem !== null) throw new Error(problem);
+      await bb.storage.kv.set(CONFIG_KV_KEY, normalized);
+      configCache = normalized;
+      if (apiKey !== undefined) {
+        decisionApiKeyCache = apiKey === null ? "" : apiKey.trim();
+        await writeStoredSecret(decisionApiKeyCache);
+      }
+      bb.realtime.publish(CHANGED, { at: Date.now(), config: true });
+      return { values: configView(), apiKeySet: apiKeySet() };
+    });
   }
 
   async function resetConfig(args: { keys?: string[]; all?: boolean; clearApiKey?: boolean }) {
@@ -1209,10 +1541,315 @@ export default async function plugin(bb: BbPluginApi) {
     return typeof value === "string" && value.trim() !== "" ? value : String(CONFIG_DEFAULTS[key]);
   }
 
-  function workflowPromptOverrides(): Record<string, string> {
+  const PROJECT_DIGEST_KEY = "project-digest:v1";
+  const PROJECT_DIGEST_CLEARED_KEY = "project-digest-cleared:v1";
+  let projectDigest: ProjectDigest = {};
+  let projectDigestCleared: DigestCleared = {};
+
+  // Auto-follow POC state: policy + bounded evidence log (never more than 50 entries).
+  const AUTO_FOLLOW_POLICY_KEY = "auto-follow-policy:v1";
+  const AUTO_FOLLOW_LOG_KEY = "auto-follow-log:v1";
+  const COORDINATOR_THREADS_KEY = "coordinator-threads:v1";
+  type CoordinatorThreadRecord = {
+    threadId: string;
+    updatedAt: number;
+    role: string;
+    providerId: string;
+    model: string;
+    reasoningLevel: string;
+    parentThreadId: string | null;
+  };
+  let coordinatorThreads: Record<string, CoordinatorThreadRecord> = {};
+  type AutoFollowLogEntry = {
+    at: number;
+    parentRunId: string;
+    projectId: string;
+    outcome: "created" | "skipped" | "approved" | "awaiting-human";
+    reason?: string;
+    detail: string;
+    followUpRunId?: string;
+  };
+  type AutoFollowMetrics = {
+    log: {
+      created: number;
+      approved: number;
+      skipped: number;
+      awaitingHuman: number;
+      timedOut: number;
+      skippedByReason: Record<string, number>;
+    };
+    goals: {
+      total: number;
+      byStatus: Record<string, number>;
+      autoApproved: number;
+      cards: number;
+      attempts: number;
+      escalations: number;
+      terminal: number;
+      avgTerminalMs: number | null;
+    };
+    shadow: {
+      total: number;
+      proposed: number;
+      active: number;
+      done: number;
+      discarded: number;
+      other: number;
+      acceptanceRate: number | null;
+    };
+  };
+  let autoFollowPolicy: AutoFollowPolicy = defaultAutoFollowPolicy();
+  let autoFollowLog: AutoFollowLogEntry[] = [];
+  const autoFollowTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function normalizeAutoFollowLog(raw: unknown): AutoFollowLogEntry[] {
+    if (!Array.isArray(raw)) return [];
+    const outcomes = new Set(["created", "skipped", "approved", "awaiting-human"]);
+    return raw
+      .filter(
+        (item): item is AutoFollowLogEntry =>
+          typeof item === "object" &&
+          item !== null &&
+          typeof (item as Record<string, unknown>).parentRunId === "string" &&
+          typeof (item as Record<string, unknown>).projectId === "string" &&
+          outcomes.has(String((item as Record<string, unknown>).outcome)) &&
+          typeof (item as Record<string, unknown>).detail === "string" &&
+          typeof (item as Record<string, unknown>).at === "number",
+      )
+      .map((item) => ({
+        ...item,
+        ...(typeof (item as Record<string, unknown>).reason === "string"
+          ? { reason: String((item as Record<string, unknown>).reason) }
+          : {}),
+      }))
+      .slice(-50);
+  }
+
+  const CAPABILITY_LEDGER_KEY = "capability-ledger:v1";
+  const LEDGER_CHANGED = "orchestrate-ledger";
+  let capabilityLedger: Record<string, LedgerEntry> = {};
+
+  function boundStageNames(): string[] {
+    return Object.entries(stages)
+      .filter(([, value]) => value.role !== "")
+      .map(([stage]) => stage);
+  }
+
+  /** A configured task-kind route decides the worker stage and extra review lenses. */
+  function routeForTask(task: { kind?: string } | undefined): TaskRoute | undefined {
+    return taskRouteFor(configCache.taskRoutes, task?.kind);
+  }
+
+  function routeLensesForTask(task: { kind?: string } | undefined): string[] {
+    return routeForTask(task)?.lenses ?? [];
+  }
+
+  function taskUsesUiLens(task: { ui?: boolean; kind?: string } | undefined): boolean {
+    if (task === undefined) return false;
+    return task.ui === true || routeLensesForTask(task).includes("ui");
+  }
+
+  function customLensesFor(selected: readonly string[]): Array<{ name: string; prompt: string }> {
+    const wanted = new Set(selected);
+    return configCache.reviewLenses.filter((lens) => wanted.has(lens.name));
+  }
+
+  function taskKindForCard(goal: GoalRecord, card: { key: string; kind?: string }): string {
+    const task = goal.plan?.tasks.find((item) => item.id === card.key);
+    return normalizeTaskKind(card.kind !== undefined && card.kind !== "" ? card.kind : task?.kind);
+  }
+
+  function workerStageFor(
+    goal: GoalRecord,
+    card: { key: string; kind?: string; attempts: number },
+    escalated = card.attempts >= 1,
+  ): string {
+    return resolveWorkerStage({
+      route: taskRouteFor(configCache.taskRoutes, taskKindForCard(goal, card)),
+      boundStages: boundStageNames(),
+      escalated,
+    });
+  }
+
+  function reviewStageForTask(task: { kind?: string } | undefined): string {
+    return resolveReviewStage({ route: routeForTask(task), boundStages: boundStageNames() });
+  }
+
+  function verifyStageForTask(task: { kind?: string } | undefined): string {
+    return resolveVerifyStage({ route: routeForTask(task), boundStages: boundStageNames() });
+  }
+
+  function acceptanceStageForTask(task: { kind?: string } | undefined): string {
+    return resolveAcceptanceStage({ route: routeForTask(task), boundStages: boundStageNames() });
+  }
+
+  function routeProblemForCard(goal: GoalRecord, card: { key: string; kind?: string }): string | null {
+    const route = taskRouteFor(configCache.taskRoutes, taskKindForCard(goal, card));
+    return routeStageProblem({ route, task: card.key, boundStages: boundStageNames() });
+  }
+
+  function unroutedKindIssue(plan: RunPlan): string | null {
+    const configured = configCache.taskRoutes.map((route) => route.kind).join(", ");
+    for (const task of plan.tasks) {
+      const kind = normalizeTaskKind(task.kind);
+      if (kind !== "" && taskRouteFor(configCache.taskRoutes, kind) === undefined) {
+        return `Task ${task.id} uses task kind "${kind}", which has no configured route. Configure it in Team settings (available kinds: ${configured === "" ? "none" : configured}) or omit kind.`;
+      }
+    }
+    return null;
+  }
+
+  async function persistCapabilityLedger(): Promise<void> {
+    try {
+      await bb.storage.kv.set(CAPABILITY_LEDGER_KEY, capabilityLedger);
+      bb.realtime.publish(LEDGER_CHANGED, { at: Date.now() });
+    } catch (error) {
+      bb.log.warn(`capability ledger persist failed: ${errorText(error)}`);
+    }
+  }
+
+  function assignmentWasEscalated(goal: GoalRecord, card: GoalCardState): boolean {
+    return card.assignment !== null && card.assignment !== undefined && card.assignment.stage !== workerStageFor(goal, card, false);
+  }
+
+  const MAX_CARD_ATTEMPTS_LOG = 4;
+
+  /** Append one settled attempt (verification outcome or human rejection) to the card trail. */
+  function appendAttemptLog(
+    card: GoalCardState,
+    outcome: "passed" | "failed" | "rejected",
+    durationMs: number | null,
+  ): void {
+    const assignment = card.assignment ?? null;
+    if (assignment === null) return;
+    // Failure logging happens after the attempt counter increments; pass/reject after a settled pass.
+    const attempt = outcome === "failed" ? Math.max(1, card.attempts) : card.attempts + 1;
+    const log = card.attemptsLog ?? [];
+    if (log.some((entry) => entry.attempt === attempt && entry.outcome === outcome && entry.stage === assignment.stage)) {
+      return;
+    }
+    card.attemptsLog = [
+      ...log,
+      {
+        attempt,
+        stage: assignment.stage,
+        role: assignment.role,
+        providerId: assignment.providerId,
+        model: assignment.model,
+        reasoningLevel: assignment.reasoningLevel,
+        outcome,
+        durationMs: Math.max(0, Math.floor(durationMs ?? 0)),
+        at: Date.now(),
+      },
+    ].slice(-MAX_CARD_ATTEMPTS_LOG);
+  }
+
+  /** Record one verified card outcome (pass/fail of an attempt) against its assigned tuple. */
+  async function recordCapability(
+    card: GoalCardState,
+    ok: boolean,
+    opts?: { escalated?: boolean; durationMs?: number },
+  ): Promise<void> {
+    const assignment = card.assignment ?? null;
+    if (assignment === null) return;
+    const durationMs =
+      opts?.durationMs ??
+      (card.startedAt !== null && card.startedAt !== undefined ? Math.max(0, Date.now() - card.startedAt) : undefined);
+    capabilityLedger = ledgerRecord(capabilityLedger, {
+      ...assignment,
+      kind: assignment.kind ?? "",
+      ok,
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(opts?.escalated === true ? { escalated: true } : {}),
+    });
+    await persistCapabilityLedger();
+  }
+
+  /** Record a human rejection of a card that had passed verification. */
+  async function recordRejection(card: GoalCardState): Promise<void> {
+    const assignment = card.assignment ?? null;
+    if (assignment === null) return;
+    capabilityLedger = ledgerReject(capabilityLedger, { ...assignment, kind: assignment.kind ?? "" });
+    await persistCapabilityLedger();
+  }
+
+  const FOLLOW_UP_STATUSES = new Set<GoalStatus>(["complete", "blocked", "failed"]);
+
+  async function proposeFollowUps(
+    goal: GoalRecord,
+  ): Promise<{ created: Array<{ id: string; title: string }>; skipped: number }> {
+    const current = goals[goal.id] ?? goal;
+    if (!FOLLOW_UP_STATUSES.has(current.status)) return { created: [], skipped: 0 };
+    const specs = followUpSpecs(current);
+    if (specs.length === 0) return { created: [], skipped: 0 };
+    let created: Array<{ id: string; title: string }> = [];
+    let skipped = 0;
+    await mutateGoalBoard(boardLocationOfGoal(current), (board) => {
+      const existing = JSON.stringify(board);
+      const fresh = specs.filter((spec) => !existing.includes(spec.marker));
+      skipped = specs.length - fresh.length;
+      created = [];
+      if (fresh.length === 0) return;
+      const materialized = materializeCards(board, {
+        groupName: `Follow-ups ${current.id}`,
+        state: "proposed",
+        by: "agent",
+        cards: fresh.map((spec) => ({ key: spec.key, title: spec.title, desc: spec.desc, deps: [] })),
+      });
+      created = fresh.map((spec) => ({ id: materialized.ids[spec.key] ?? "", title: spec.title }));
+    });
+    bb.realtime.publish(CHANGED, { at: Date.now() });
+    return { created, skipped };
+  }
+
+  function scheduleFollowUpDiscovery(goal: GoalRecord): void {
+    const goalId = goal.id;
+    if (!FOLLOW_UP_STATUSES.has(goal.status)) return;
+    if (
+      configCache.discoverFollowUps !== true &&
+      !autoFollowEnabledFor(autoFollowPolicy, goal.projectId)
+    ) {
+      return;
+    }
+    void enqueue(async () => {
+      // Re-read under the goal queue so a retry that already restarted the run is not given stale follow-ups.
+      const current = goals[goalId];
+      if (current === undefined || !FOLLOW_UP_STATUSES.has(current.status)) return null;
+      const autoFollowEligible = autoFollowEnabledFor(autoFollowPolicy, current.projectId);
+      if (configCache.discoverFollowUps !== true && !autoFollowEligible) return null;
+      return { current, autoFollowEligible };
+    })
+      .then(async (target) => {
+        if (target === null) return undefined;
+        const { created } = await proposeFollowUps(target.current);
+        if (created.length > 0) {
+          bb.log.info(`proposed ${created.length} follow-up card(s) for run ${target.current.id}: ${created.map((c) => c.id).join(", ")}`);
+        }
+        if (target.autoFollowEligible) return maybeStartAutoFollow(target.current);
+        return undefined;
+      })
+      .catch((error: unknown) => {
+        bb.log.warn(`follow-up discovery failed for run ${goalId}: ${errorText(error)}`);
+      });
+  }
+
+  async function workflowPromptOverrides(projectId?: string): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
     for (const [workflowKey, configKey] of Object.entries(WORKFLOW_PROMPT_KEYS)) {
       out[workflowKey] = effectivePrompt(configKey);
+    }
+    // Inject routes into planner prompts so agents skip the `bb orchestrate routes` shell call.
+    const routes = configCache.taskRoutes;
+    const kindNote =
+      routes.length === 0
+        ? "\n\nConfigured task kinds: none (omit kind)."
+        : `\n\nConfigured task kinds (set a task's kind when one matches; its route chooses the worker stage and review lenses):\n${routes
+            .map((route) => `- ${route.kind} -> stage ${route.stage}${route.lenses.length === 0 ? "" : ` (+ review lenses: ${route.lenses.join(", ")})`}`)
+            .join("\n")}`;
+    const digest = projectId === undefined ? "" : projectDigestBlock(projectId);
+    const suffix = kindNote + (digest === "" ? "" : `\n\n${digest}`);
+    for (const key of ["plan", "litePlan"]) {
+      if (out[key] !== undefined) out[key] += suffix;
     }
     return out;
   }
@@ -2058,6 +2695,12 @@ export default async function plugin(bb: BbPluginApi) {
       const removed = roles.filter(
         (role) => !normalized.some((candidate) => candidate.name === role.name),
       );
+      const removedNames = new Set(removed.map((role) => role.name));
+      const remainingBound = Object.keys(stages).filter(
+        (stage) => !removedNames.has(stages[stage]?.role ?? ""),
+      );
+      const conflict = routeStageConflict(remainingBound);
+      if (conflict !== null) throw conflict;
       roles = normalized;
       await persistRoles();
       let bindingsChanged = false;
@@ -2085,6 +2728,11 @@ export default async function plugin(bb: BbPluginApi) {
     return enqueue(async () => {
       const next = roles.filter((role) => role.name !== name);
       if (next.length === roles.length) return false;
+      const remainingBound = Object.keys(stages).filter(
+        (stage) => stages[stage]?.role !== name,
+      );
+      const conflict = routeStageConflict(remainingBound);
+      if (conflict !== null) throw conflict;
       roles = next;
       await persistRoles();
       if (dropStageBindingsFor(name)) {
@@ -2093,6 +2741,30 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return true;
     });
+  }
+
+  function routeStageConflict(boundStages: readonly string[]): PluginCliError | null {
+    const bound = new Set(boundStages);
+    for (const route of configCache.taskRoutes) {
+      for (const [field, label] of [
+        ["stage", "stage"],
+        ["escalateStage", "escalation stage"],
+        ["reviewStage", "review stage"],
+        ["verifyStage", "verify stage"],
+        ["acceptanceStage", "acceptance stage"],
+      ] as const) {
+        const stage = route[field];
+        if (stage === "" || bound.has(stage)) continue;
+        return new PluginCliError(
+          `Cannot unbind stage "${stage}": task route "${route.kind}" still uses it as its ${label}`,
+          {
+            code: "stage_in_use_by_route",
+            hint: `Update or remove the route for kind "${route.kind}" first (Orchestrate settings → Team, or RPC config_save).`,
+          },
+        );
+      }
+    }
+    return null;
   }
 
   function dropStageBindingsFor(roleName: string): boolean {
@@ -2133,23 +2805,25 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function saveStageBindings(next: StageBinding[]): Promise<StageBinding[]> {
-    const map: Record<string, StageMapValue> = {};
-    for (const binding of next) {
-      if (binding.role === "") continue;
-      if (!roles.some((role) => role.name === binding.role)) {
-        throw new PluginCliError(
-          `Stage "${binding.stage}" points at unknown role "${binding.role}"`,
-          {
-            code: "role_not_found",
-            hint: `Configured roles: ${roles.map((role) => role.name).join(", ") || "(none)"}.`,
-          },
-        );
-      }
-      const reasoningLevel = binding.reasoningLevel?.trim() ?? "";
-      map[binding.stage] =
-        reasoningLevel === "" ? { role: binding.role } : { role: binding.role, reasoningLevel };
-    }
     return enqueue(async () => {
+      const map: Record<string, StageMapValue> = {};
+      for (const binding of next) {
+        if (binding.role === "") continue;
+        if (!roles.some((role) => role.name === binding.role)) {
+          throw new PluginCliError(
+            `Stage "${binding.stage}" points at unknown role "${binding.role}"`,
+            {
+              code: "role_not_found",
+              hint: `Configured roles: ${roles.map((role) => role.name).join(", ") || "(none)"}.`,
+            },
+          );
+        }
+        const reasoningLevel = binding.reasoningLevel?.trim() ?? "";
+        map[binding.stage] =
+          reasoningLevel === "" ? { role: binding.role } : { role: binding.role, reasoningLevel };
+      }
+      const conflict = routeStageConflict(Object.keys(map));
+      if (conflict !== null) throw conflict;
       stages = map;
       await bb.storage.kv.set(STAGES_KEY, stages);
       bb.realtime.publish(CHANGED, { at: Date.now() });
@@ -2532,7 +3206,47 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function persistGoals(): Promise<void> {
     await bb.storage.kv.set(RUNS_KEY, goals);
+    await recordGoalDigests();
     bb.realtime.publish(CHANGED, { at: Date.now() });
+  }
+
+  // Keep the plugin-owned project digest in step with terminal Runs/Goals.
+  async function recordGoalDigests(): Promise<void> {
+    let next = projectDigest;
+    let changed = false;
+    for (const goal of Object.values(goals)) {
+      const entry = digestEntryForGoal(goal);
+      if (entry === null) continue;
+      if (entry.at <= (projectDigestCleared[goal.projectId] ?? 0)) continue;
+      const result = addDigestEntry(next, goal.projectId, entry);
+      next = result.digest;
+      changed = changed || result.changed;
+    }
+    if (!changed) return;
+    projectDigest = next;
+    try {
+      await bb.storage.kv.set(PROJECT_DIGEST_KEY, next);
+    } catch (error) {
+      bb.log.warn(`project digest persist failed: ${errorText(error)}`);
+    }
+  }
+
+  function digestEntriesFor(projectId: string): DigestEntry[] {
+    const clearedAt = projectDigestCleared[projectId] ?? 0;
+    return (projectDigest[projectId] ?? []).filter((entry) => entry.at > clearedAt);
+  }
+
+  function pruneClearedDigest(digest: ProjectDigest, cleared: DigestCleared): ProjectDigest {
+    const out: ProjectDigest = {};
+    for (const [projectId, entries] of Object.entries(digest)) {
+      const kept = entries.filter((entry) => entry.at > (cleared[projectId] ?? 0));
+      if (kept.length > 0) out[projectId] = kept;
+    }
+    return out;
+  }
+
+  function projectDigestBlock(projectId: string): string {
+    return formatDigestBlock(digestEntriesFor(projectId));
   }
 
   type PreflightAdvice = z.infer<typeof preflightAdviceSchema>;
@@ -2954,7 +3668,7 @@ export default async function plugin(bb: BbPluginApi) {
     goal: GoalRecord;
     card: GoalCardState;
     threadId: string;
-    task: { id: string; title: string; description: string; ui?: boolean };
+    task: { id: string; title: string; description: string; ui?: boolean; kind?: string };
     plan: RunPlan;
     criteria: Array<{ id: string; criterion: string; verify: string; command?: string }>;
     snapshot: WorktreeSnapshot;
@@ -2972,30 +3686,40 @@ export default async function plugin(bb: BbPluginApi) {
   }> {
     const { goal, card, task, plan, criteria, snapshot, verification, cfg, roundPlan, lastReview } = args;
     const originThreadId = originThreadOf(goal);
-    const reviewHarness = await resolveStageHarness(
-      roundPlan.round === 1 ? ["review"] : ["review-delta", "review"],
-      originThreadId,
-    );
-    const verifyHarness = await resolveStageHarness(["verify", "review"], originThreadId);
-    const acceptanceHarness = await resolveStageHarness(["acceptance", "verify", "review"], originThreadId);
-    const reviewStageName =
+    const routedReviewStage = reviewStageForTask(task);
+    const explicitReviewStage = routeForTask(task)?.reviewStage ?? "";
+    const reviewStageCandidates =
       roundPlan.round === 1
-        ? "review"
-        : (stages["review-delta"]?.role ?? "") !== ""
-          ? "review-delta"
-          : "review";
+        ? [routedReviewStage, "review"]
+        : (explicitReviewStage !== ""
+            ? [explicitReviewStage, "review-delta", "review"]
+            : ["review-delta", "review"]
+          ).filter((stage, index, all) => all.indexOf(stage) === index);
+    const reviewHarness = await resolveStageHarness(reviewStageCandidates, originThreadId);
+    const routedVerifyStage = verifyStageForTask(task);
+    const verifyStageCandidates = [routedVerifyStage, "verify", "review"].filter(
+      (stage, index, all) => all.indexOf(stage) === index,
+    );
+    const verifyHarness = await resolveStageHarness(verifyStageCandidates, originThreadId);
+    const routedAcceptanceStage = acceptanceStageForTask(task);
+    const acceptanceStageCandidates = [routedAcceptanceStage, "acceptance", "verify", "review"].filter(
+      (stage, index, all) => all.indexOf(stage) === index,
+    );
+    const acceptanceHarness = await resolveStageHarness(acceptanceStageCandidates, originThreadId);
+    const reviewStageName = reviewHarness.stage ?? routedReviewStage;
     const reviewOverride = stageReasoningOverride(reviewStageName) ?? null;
-    const verifyOverride = stageReasoningOverride("verify") ?? null;
-    const acceptanceOverride = stageReasoningOverride("acceptance") ?? null;
+    // A routed custom stage keeps its own override/role reasoning; only the selected stage's settings apply.
+    const verifyOverride = stageReasoningOverride(verifyHarness.stage ?? routedVerifyStage) ?? null;
+    const acceptanceOverride = stageReasoningOverride(acceptanceHarness.stage ?? routedAcceptanceStage) ?? null;
     const reasoning = resolveReasoningPlan({
       round: roundPlan.round,
       lensKeys: roundPlan.lenses,
       reviewOverride,
       roleReasoning: reviewHarness.explicitReasoning ?? null,
       verifyOverride,
-      verifyRoleReasoning: verifyHarness.stage === "verify" ? (verifyHarness.explicitReasoning ?? null) : null,
+      verifyRoleReasoning: verifyHarness.explicitReasoning ?? null,
       acceptanceOverride,
-      acceptanceRoleReasoning: acceptanceHarness.stage === "acceptance" ? (acceptanceHarness.explicitReasoning ?? null) : null,
+      acceptanceRoleReasoning: acceptanceHarness.explicitReasoning ?? null,
       adaptive: cfg.adaptiveReasoning !== false,
       maxSteps: cfg.maxReasoningSteps ?? 2,
       lastReview:
@@ -3033,9 +3757,10 @@ export default async function plugin(bb: BbPluginApi) {
         verify,
         ...(command === undefined || command.trim() === "" ? {} : { command: command.trim() }),
       })),
-      ui: task.ui === true,
+      ui: taskUsesUiLens(task),
       interface: plan.interface ?? null,
       lenses: roundPlan.lenses,
+      customLenses: customLensesFor(roundPlan.lenses),
       definitionOfDone: goal.definitionOfDone,
       round: roundPlan.round,
       evidence: {
@@ -3258,10 +3983,11 @@ export default async function plugin(bb: BbPluginApi) {
     ]
       .filter((part) => part.trim() !== "")
       .join("\n\n");
+    const reviewStage = workerStageFor(active, card);
     let threadId: string;
     try {
       const thread = await spawnRole({
-        stage: "worker",
+        stage: reviewStage,
         projectId: args.projectId,
         parentThreadId: null,
         prompt: freshPrompt,
@@ -3285,6 +4011,15 @@ export default async function plugin(bb: BbPluginApi) {
         if (currentCard === undefined || currentCard.status !== "running") return false;
         current.currentWorkerThreadId = threadId;
         currentCard.threadId = threadId;
+        currentCard.assignment = {
+          kind: taskKindForCard(active, { key: currentCard.key, kind: currentCard.kind }),
+          stage: reviewStage,
+          role: thread.role,
+          providerId: thread.providerId,
+          model: thread.model,
+          reasoningLevel: thread.reasoningLevel,
+        };
+        currentCard.startedAt = Date.now();
         current.updatedAt = Date.now();
         await persistGoals();
         return true;
@@ -3414,6 +4149,34 @@ export default async function plugin(bb: BbPluginApi) {
       goal.plannerFeedback !== null
         ? `The human requested changes to the previous plan:\n${goal.plannerFeedback}\n\nPrevious plan:\n${goal.planMarkdown ?? goal.previousPlanMarkdown ?? "(none)"}`
         : "";
+    const routes = configCache.taskRoutes;
+    const kindNote =
+      routes.length === 0
+        ? ""
+        : `\n\nConfigured task kinds (set a card's kind when it matches; the stage bound to that route spawns the card's worker):\n${routes
+            .map(
+              (route) =>
+                `- ${route.kind} -> stage ${route.stage}${route.lenses.length === 0 ? "" : ` (+ review lenses: ${route.lenses.join(", ")})`}${route.escalateStage === "" ? "" : `, on failed verification -> stage ${route.escalateStage}`}`,
+            )
+            .join("\n")}`;
+    const digest = projectDigestBlock(goal.projectId);
+    const autoFollow = goal.autoFollow ?? null;
+    const autoFollowCap = autoFollow?.policy?.maxCards ?? autoFollow?.maxCards ?? 0;
+    const autoFollowKinds = autoFollow?.policy?.kinds ?? [];
+    const autoFollowKindsNote =
+      autoFollowKinds.length === 0
+        ? ""
+        : `\nEvery card MUST set one of these kinds for auto-approval: ${autoFollowKinds.join(", ")}.`;
+    const autoFollowAttempts = autoFollow?.policy?.maxAttempts;
+    const autoFollowMinutes = autoFollow?.policy?.maxMinutes;
+    const autoFollowBudgetNote =
+      autoFollowAttempts === undefined && autoFollowMinutes === undefined
+        ? ""
+        : `\nPolicy budget: max ${autoFollowAttempts ?? 1} failed verification attempt(s) per card${autoFollowMinutes === undefined ? "" : `, ${autoFollowMinutes} minute(s) wall-clock`}.`;
+    const autoFollowNote =
+      autoFollow === null
+        ? ""
+        : `\n\n## Auto-follow source (POC policy cap: ${autoFollowCap} card(s))\nFix ONLY these follow-up items from ${autoFollow.parentRunId}; do not add unrelated work${autoFollowKindsNote}${autoFollowBudgetNote}:\n${autoFollow.items.map((item) => `- ${item}`).join("\n")}`;
     return appendDefinitionOfDone(
       renderPromptTemplate(
         cfg.goalPlannerPrompt === "" ? DEFAULT_GOAL_PLANNER_PROMPT : cfg.goalPlannerPrompt,
@@ -3426,7 +4189,10 @@ export default async function plugin(bb: BbPluginApi) {
           feedback,
         },
         GOAL_PLANNER_PLACEHOLDERS,
-      ),
+      ) +
+        kindNote +
+        (digest === "" ? "" : `\n\n${digest}`) +
+        autoFollowNote,
       goal.definitionOfDone,
     );
   }
@@ -3448,22 +4214,55 @@ export default async function plugin(bb: BbPluginApi) {
     let tupleLine = "Resolve the review stage tuple with `bb orchestrate stage review --json`.";
     if (prepared.originThreadId !== null) {
       try {
-        const role = roleForSpawn(undefined, "review");
+        const role = roleForSpawn(undefined, reviewStageForTask(task));
         const tuple = await resolveRoleTuple(role, prepared.originThreadId);
         tupleLine = `Review tuple (substitute into the script placeholders): __PROVIDER__=${tuple.providerId} __MODEL__=${tuple.model} __REASONING__=${tuple.reasoningLevel}.`;
       } catch (error) {
         tupleLine = `Could not resolve the review stage tuple (${errorText(error)}); run \`bb orchestrate stage review --json\` and use its provider/model/reasoning, or report the review unavailable.`;
       }
     }
-    const ui = task?.ui === true;
-    const lenses = ui ? ["correctness", "standards", "ui"] : ["correctness", "standards"];
+    const ui = taskUsesUiLens(task);
+    const lenses = requiredLenses(ui, routeLensesForTask(task));
+    const customLenses = customLensesFor(lenses);
+    let modelArgs = "";
+    if (prepared.originThreadId !== null) {
+      const originThreadId = prepared.originThreadId;
+      try {
+        const reviewHarness = await resolveStageHarness([reviewStageForTask(task), "review"], originThreadId);
+        const verifyHarness = await resolveStageHarness([verifyStageForTask(task), "verify", "review"], originThreadId);
+        const acceptanceHarness = await resolveStageHarness(
+          [acceptanceStageForTask(task), "acceptance", "verify", "review"],
+          originThreadId,
+        );
+        const reasoning = resolveReasoningPlan({
+          round: 1,
+          lensKeys: lenses,
+          reviewOverride: stageReasoningOverride(reviewHarness.stage ?? "review") ?? null,
+          roleReasoning: reviewHarness.explicitReasoning ?? null,
+          verifyOverride: stageReasoningOverride(verifyHarness.stage ?? "verify") ?? null,
+          verifyRoleReasoning: verifyHarness.explicitReasoning ?? null,
+          acceptanceOverride: stageReasoningOverride(acceptanceHarness.stage ?? "acceptance") ?? null,
+          acceptanceRoleReasoning: acceptanceHarness.explicitReasoning ?? null,
+          adaptive: false,
+          maxSteps: 0,
+          lastReview: null,
+        });
+        modelArgs = `; models=${JSON.stringify({
+          review: { providerId: reviewHarness.providerId, model: reviewHarness.model },
+          verify: { providerId: verifyHarness.providerId, model: verifyHarness.model },
+          acceptance: { providerId: acceptanceHarness.providerId, model: acceptanceHarness.model },
+        })}; reasoningLevels=${JSON.stringify(reasoning.levels)}`;
+      } catch (error) {
+        bb.log.warn(`review obligation full-mode tuples: ${errorText(error)}`);
+      }
+    }
     const label = prepared.label ?? "Run";
     return [
       "## Review lens obligation (required before you finish)",
       `This ${label} has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through \`orchestrate_run_review\`.`,
       "1. Resolve the orchestrate plugin skill directory: `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name==\"orchestrate\" and .scope==\"plugin\") | .filePath) // empty)'); SKILL_DIR=$(dirname \"$f\")`. Copy `$SKILL_DIR/references/review-workflow.js` to a temp script, substituting `__PROVIDER__`, `__MODEL__`, `__REASONING__`, `__SKILL_DIR__`.",
       tupleLine,
-      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=\`bb orchestrate prompts --json\`. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
+      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; customLenses=${JSON.stringify(customLenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=\`bb orchestrate prompts --json\`${modelArgs}. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
       "3. End your turn after starting the workflow; when BB wakes you with the result, fix ONLY blocking findings (critical/high verified findings), copy medium/low verified findings as backlog follow-ups without fixing them, and re-run only the affected lens(es) (at most 2 full rounds).",
       `4. Before finishing, call \`orchestrate_run_review\` for runId \`${prepared.runId}\`, taskKey \`${prepared.card.key}\`, with verdict (\`passed\` only when blocking findings are zero, else \`fixed\` after resolving them), summary, non-empty cites (file:line or observed command output), one entry per tried lens with \`findings\` (blocking count), \`blocking\`, and \`unverified\` items, plus \`backlog\` copied from the workflow for human follow-up.`,
       "If the review workflow cannot run in this environment, do not invent evidence: report that and end; the runner will block the card.",
@@ -3752,6 +4551,7 @@ export default async function plugin(bb: BbPluginApi) {
       `Task ${task.id}: ${task.title}`,
       `Files: ${task.files.length === 0 ? "(verify-only / none declared)" : task.files.join(", ")}`,
       `Depends on: ${task.deps.length === 0 ? "none" : task.deps.join(", ")}`,
+      ...(task.kind === "" ? [] : [`Task kind: ${task.kind}`]),
     ];
     if (task.constraints !== "") lines.push(`Constraints: ${task.constraints}`);
     lines.push("Acceptance criteria for this task:");
@@ -3765,7 +4565,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (plan.protectedPaths.length > 0) {
       lines.push(`Protected paths (do not edit): ${plan.protectedPaths.map((path) => `\`${path}\``).join(", ")}`);
     }
-    if (task.ui && plan.interface !== null) {
+    if (taskUsesUiLens(task) && plan.interface !== null) {
       lines.push("Chosen interface direction (do not substitute another):", JSON.stringify(plan.interface).slice(0, 4000));
     }
     if (card.lastError !== null && card.lastError.trim() !== "") {
@@ -3789,6 +4589,22 @@ export default async function plugin(bb: BbPluginApi) {
       if (card === undefined) return null;
       const statusByKey = new Map(goal.cards.map((item) => [item.key, item.status]));
       if (!card.deps.every((dep) => statusByKey.get(dep) === "green")) return null;
+      const routeProblem = routeProblemForCard(goal, card);
+      if (routeProblem !== null) {
+        const label = runLabel(goal);
+        card.status = "blocked";
+        card.lastError = routeProblem;
+        goal.updatedAt = Date.now();
+        await updateGoalBoard(goal, (board) => {
+          const task = boardTaskObject(board, card.id);
+          if (task === undefined) return;
+          task.state = "todo";
+          delete task.started;
+          addBoardTaskNote(task, `${label} blocked before spawn: ${routeProblem}`);
+        }, card.id);
+        await persistGoals();
+        return null;
+      }
       const guardFailure = await guardProtectedFiles(boardLocationOfGoal(goal), goal.protectedFiles);
       if (guardFailure !== null) {
         const label = runLabel(goal);
@@ -3832,6 +4648,8 @@ export default async function plugin(bb: BbPluginApi) {
         protectedPaths: goal.plan?.protectedPaths ?? [],
         definitionOfDone: definitionOfDoneOf(goal.definitionOfDone),
         brief: runTaskBrief(goal, card),
+        spawnStage: workerStageFor(goal, card),
+        baseStage: workerStageFor(goal, card, false),
       };
     });
     if (prepared === null) {
@@ -3842,7 +4660,7 @@ export default async function plugin(bb: BbPluginApi) {
       const basePrompt = await goalWorkerPrompt(prepared);
       const prompt = prepared.brief === "" ? basePrompt : `${basePrompt}\n\n${prepared.brief}`;
       const thread = await spawnRole({
-        stage: "worker",
+        stage: prepared.spawnStage,
         projectId,
         parentThreadId: null,
         prompt,
@@ -3864,6 +4682,33 @@ export default async function plugin(bb: BbPluginApi) {
         const card = goal.cards.find((item) => item.key === prepared.card.key);
         if (card === undefined || card.status !== "running") return false;
         card.threadId = thread.threadId;
+        card.assignment = {
+          kind: taskKindForCard(goal, { key: card.key, kind: card.kind }),
+          stage: prepared.spawnStage,
+          role: thread.role,
+          providerId: thread.providerId,
+          model: thread.model,
+          reasoningLevel: thread.reasoningLevel,
+        };
+        card.startedAt = Date.now();
+        card.durationMs = null;
+        if (prepared.spawnStage !== prepared.baseStage) {
+          const attempt = card.attempts + 1;
+          const last = (card.teamEscalations ?? [])[(card.teamEscalations ?? []).length - 1];
+          if (last === undefined || last.attempt !== attempt || last.toStage !== prepared.spawnStage) {
+            const trail = [
+              ...(card.teamEscalations ?? []),
+              {
+                at: Date.now(),
+                attempt,
+                fromStage: prepared.baseStage,
+                toStage: prepared.spawnStage,
+                trigger: "failed-verification" as const,
+              },
+            ];
+            card.teamEscalations = trail.slice(-8);
+          }
+        }
         goal.currentWorkerThreadId = thread.threadId;
         goal.updatedAt = Date.now();
         await persistGoals();
@@ -4112,7 +4957,7 @@ export default async function plugin(bb: BbPluginApi) {
       let effectiveFailure = failure;
       let roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean } | null = null;
       const taskDef = current.plan?.tasks.find((item) => item.id === currentCard.key);
-      const taskUi = taskDef?.ui === true;
+      const taskUi = taskUsesUiLens(taskDef);
       const taskFiles =
         taskDef !== undefined && taskDef.files.length > 0
           ? taskDef.files
@@ -4151,6 +4996,7 @@ export default async function plugin(bb: BbPluginApi) {
         const planned = planReviewRound({
           roundCap: cfg.reviewRoundCap ?? 2,
           taskUi,
+          extraLenses: routeLensesForTask(taskDef ?? { kind: currentCard.kind }),
           files: filesForLocalization,
           priorRounds: currentCard.reviewRounds ?? 0,
           lastReview:
@@ -4312,6 +5158,15 @@ export default async function plugin(bb: BbPluginApi) {
             task.state = "review";
             addBoardTaskNote(task, `${evidence}${reviewNote}${judgedNote}\n\nAwaiting human acceptance.`);
           }, currentCard.id);
+          currentCard.durationMs =
+            currentCard.startedAt !== null && currentCard.startedAt !== undefined
+              ? Math.max(0, Date.now() - currentCard.startedAt)
+              : null;
+          appendAttemptLog(currentCard, "passed", currentCard.durationMs);
+          await recordCapability(currentCard, true, {
+            ...(currentCard.durationMs === null ? {} : { durationMs: currentCard.durationMs }),
+            escalated: assignmentWasEscalated(current, currentCard),
+          });
           await persistGoals();
           notifyGoalOrigin(
             current,
@@ -4346,6 +5201,15 @@ export default async function plugin(bb: BbPluginApi) {
           task.state = goalCardIsLeaf(current, currentCard.key) ? "review" : "done";
           addBoardTaskNote(task, `${evidence}${greenReviewNote}`);
         }, currentCard.id);
+        currentCard.durationMs =
+          currentCard.startedAt !== null && currentCard.startedAt !== undefined
+            ? Math.max(0, Date.now() - currentCard.startedAt)
+            : null;
+        appendAttemptLog(currentCard, "passed", currentCard.durationMs);
+        await recordCapability(currentCard, true, {
+          ...(currentCard.durationMs === null ? {} : { durationMs: currentCard.durationMs }),
+          escalated: assignmentWasEscalated(current, currentCard),
+        });
         await persistGoals();
         return { kind: "green" as const };
       }
@@ -4354,8 +5218,21 @@ export default async function plugin(bb: BbPluginApi) {
       currentCard.review = null;
       currentCard.pendingReview = null;
       clearReviewHandoffTimer(goalId, cardKey);
+      currentCard.durationMs =
+        currentCard.startedAt !== null && currentCard.startedAt !== undefined
+          ? Math.max(0, Date.now() - currentCard.startedAt)
+          : null;
+      appendAttemptLog(currentCard, "failed", currentCard.durationMs);
+      const baseWorkerStage = workerStageFor(current, currentCard, false);
+      await recordCapability(currentCard, false, {
+        ...(currentCard.durationMs === null ? {} : { durationMs: currentCard.durationMs }),
+        escalated: assignmentWasEscalated(current, currentCard),
+      });
       current.updatedAt = Date.now();
-      if (currentCard.attempts >= GOAL_MAX_FAILS) {
+      const goalAttemptCap =
+        current.autoFollow?.policy?.maxAttempts ??
+        (current.autoFollow !== undefined && current.autoFollow !== null ? 1 : GOAL_MAX_FAILS);
+      if (currentCard.attempts >= goalAttemptCap) {
         currentCard.status = "blocked";
         currentCard.threadId = null;
         current.currentWorkerThreadId = null;
@@ -4378,6 +5255,7 @@ export default async function plugin(bb: BbPluginApi) {
         attempts: currentCard.attempts,
         failure: effectiveFailure,
         title: currentCard.title,
+        escalated: workerStageFor(current, currentCard, true) !== baseWorkerStage,
       };
     });
 
@@ -4401,7 +5279,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (applied.kind === "discard" || applied.kind === "awaiting_review" || applied.kind === "waiting") return;
 
-    if (cfg.freshWorkerContext !== false) {
+    if (cfg.freshWorkerContext !== false || applied.escalated) {
       const requeued = await enqueue(async () => {
         const current = activeGoal(projectId);
         if (
@@ -4433,6 +5311,30 @@ export default async function plugin(bb: BbPluginApi) {
       failure: applied.failure,
     });
     try {
+      const retryStarted = await enqueue(async () => {
+        const current = activeGoal(projectId);
+        const currentCard = current?.cards.find((item) => item.key === cardKey);
+        const owned =
+          current !== undefined &&
+          current.id === goalId &&
+          current.status === "running" &&
+          current.currentWorkerThreadId === threadId &&
+          currentCard !== undefined &&
+          currentCard.status === "running" &&
+          currentCard.threadId === threadId;
+        if (!owned) return false;
+        currentCard.startedAt = Date.now();
+        currentCard.durationMs = null;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return true;
+      });
+      if (!retryStarted) {
+        void bb.sdk.threads.stop({ threadId }).catch((error: unknown) => {
+          bb.log.warn(`retry-send stop failed: ${errorText(error)}`);
+        });
+        return;
+      }
       await sendText(threadId, retryPrompt);
       const stillOwned = await enqueue(async () => {
         const current = activeGoal(projectId);
@@ -4500,18 +5402,23 @@ export default async function plugin(bb: BbPluginApi) {
         await persistGoals();
         return current;
       });
-      if (final !== null) notifyGoalOrigin(final, goalSummary(final));
+      if (final !== null) {
+        notifyGoalOrigin(final, goalSummary(final));
+        scheduleFollowUpDiscovery(final);
+      }
       return;
     }
     if (!goal.cards.every((card) => card.status === "green")) {
-      await enqueue(async () => {
+      const unreachable = await enqueue(async () => {
         const current = activeGoal(projectId);
-        if (current === undefined || current.id !== goal.id || current.status !== "running") return;
+        if (current === undefined || current.id !== goal.id || current.status !== "running") return null;
         current.status = "blocked";
         current.error = "No runnable card: unresolved card dependencies.";
         current.updatedAt = Date.now();
         await persistGoals();
+        return current;
       });
+      if (unreachable !== null) scheduleFollowUpDiscovery(unreachable);
       return;
     }
 
@@ -4593,7 +5500,10 @@ export default async function plugin(bb: BbPluginApi) {
       await persistGoals();
       return current;
     });
-    if (final !== null) notifyGoalOrigin(final, goalSummary(final));
+    if (final !== null) {
+      notifyGoalOrigin(final, goalSummary(final));
+      scheduleFollowUpDiscovery(final);
+    }
   }
 
   async function kickGoal(projectId: string): Promise<void> {
@@ -4690,7 +5600,10 @@ export default async function plugin(bb: BbPluginApi) {
         await persistGoals();
         return current;
       });
-      if (failed !== null) notifyGoalOrigin(failed, goalSummary(failed));
+      if (failed !== null) {
+        notifyGoalOrigin(failed, goalSummary(failed));
+        scheduleFollowUpDiscovery(failed);
+      }
       throw error;
     }
   }
@@ -4718,6 +5631,8 @@ export default async function plugin(bb: BbPluginApi) {
     autonomy: RunAutonomy;
     provenance: RunProvenance;
     originThreadId?: string | null;
+    /** POC auto-follow only: replace a blocked parent goal with this follow-up. */
+    supersedeBlockedParent?: string;
   }): Promise<GoalRecord> {
     const objective = args.objective.trim();
     const doneWhen = (args.doneWhen ?? "").trim();
@@ -4737,10 +5652,16 @@ export default async function plugin(bb: BbPluginApi) {
     return enqueue(async () => {
       const existing = activeGoal(args.projectId);
       if (existing !== undefined) {
-        throw new PluginCliError(
-          `A ${label} is already ${existing.status} for this project. Finish or stop it before starting another.`,
-          { code: activeCode },
-        );
+        const blockedParent = args.supersedeBlockedParent === existing.id && existing.status === "blocked";
+        if (!blockedParent) {
+          throw new PluginCliError(
+            `A ${label} is already ${existing.status} for this project. Finish or stop it before starting another.`,
+            { code: activeCode },
+          );
+        }
+        existing.status = "cancelled";
+        existing.error = `Superseded by auto-follow POC follow-up for blocked ${runLabel(existing)} ${existing.id}.`;
+        existing.updatedAt = Date.now();
       }
       const location = await ensureProjectBoard(args.projectId);
       const previous = latestGoal(args.projectId);
@@ -4856,7 +5777,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function runPlanCards(plan: RunPlan): {
-    boardCards: Array<{ key: string; title: string; desc: string; deps: string[] }>;
+    boardCards: Array<{ key: string; title: string; desc: string; deps: string[]; kind: string }>;
     baseCards: GoalCardState[];
   } {
     const criterionById = new Map(plan.criteria.map((criterion) => [criterion.id, criterion]));
@@ -4874,12 +5795,14 @@ export default async function plugin(bb: BbPluginApi) {
             : `- \`${criterion.command}\` (${criterion.id})`,
         )
         .join("\n");
-      const desc = `${task.description}${criteriaLines === "" ? "" : `\n\nAcceptance criteria:\n${criteriaLines}`}${doneLines === "" ? "" : `\n\nDone when:\n${doneLines}`}`;
+      const kindLine = task.kind === "" ? "" : `\n\nTask kind: ${task.kind}`;
+      const desc = `${task.description}${kindLine}${criteriaLines === "" ? "" : `\n\nAcceptance criteria:\n${criteriaLines}`}${doneLines === "" ? "" : `\n\nDone when:\n${doneLines}`}`;
       return {
         key: task.id,
         title: task.title,
         desc,
         deps: task.deps,
+        kind: task.kind,
       };
     });
     const baseCards = plan.tasks.map((task) => {
@@ -4901,6 +5824,7 @@ export default async function plugin(bb: BbPluginApi) {
         criteriaIds: [...task.criteriaIds],
         proof: taskProof(plan, task.id),
         review: null,
+        kind: task.kind,
       };
     });
     return { boardCards, baseCards };
@@ -4910,6 +5834,10 @@ export default async function plugin(bb: BbPluginApi) {
   async function storePlanDraft(current: GoalRecord, plan: RunPlan): Promise<void> {
     if (plan.finalChecks.length === 0) {
       plan.finalChecks = finalChecksFrom(current.doneWhen, plan.verifyDone);
+    }
+    const kindIssue = unroutedKindIssue(plan);
+    if (kindIssue !== null) {
+      throw new PluginCliError(kindIssue, { code: "plan_kind_unrouted" });
     }
     let issues = lintRunPlan(plan, { autonomy: current.autonomy });
     let downgradeReason: string | null = null;
@@ -5115,6 +6043,8 @@ export default async function plugin(bb: BbPluginApi) {
             task.desc = expected.desc;
             task.group = groupId;
             task.deps = depIds;
+            if (expected.kind.trim() === "") delete task.kind;
+            else task.kind = expected.kind.trim();
             task.state = "todo";
             delete task.started;
             if (current.origin.kind === "board" && !inputs.baseCards.some((other) => other.deps.includes(card.key))) {
@@ -5381,6 +6311,12 @@ export default async function plugin(bb: BbPluginApi) {
         card.threadId = null;
         card.evidence = null;
         card.review = null;
+        // A human retry starts a fresh attempt cycle: clear the per-card trail so new attempts do not collide.
+        card.attemptsLog = [];
+        card.teamEscalations = [];
+        card.assignment = null;
+        card.startedAt = null;
+        card.durationMs = null;
         await resetGoalCardBoard(current, card.id);
       }
       current.status = "running";
@@ -5747,22 +6683,26 @@ export default async function plugin(bb: BbPluginApi) {
             );
           }
         }
+        const required = requiredLenses(taskUsesUiLens(task), routeLensesForTask(task));
         if (round === 1) {
-          const required = ["correctness", "standards", ...(task.ui ? ["ui"] : [])];
           const missing = required.filter((lens) => !seen.has(lens));
           if (missing.length > 0) {
             throw new PluginCliError(`Review evidence is missing required lens(es): ${missing.join(", ")}.`, {
               code: "review_lenses_missing",
             });
           }
+          const extra = [...seen].filter((lens) => !required.includes(lens));
+          if (extra.length > 0) {
+            throw new PluginCliError(
+              `Review evidence reports lens(es) not required for this task: ${extra.join(", ")}.`,
+              { code: "review_lenses_unexpected" },
+            );
+          }
         } else {
           const priorLenses = (lastReviewBefore?.lenses ?? [])
             .filter((entry) => entry.findings > 0)
             .map((entry) => entry.lens);
-          const allowed =
-            priorLenses.length > 0
-              ? priorLenses
-              : ["correctness", "standards", ...(task.ui ? ["ui"] : [])];
+          const allowed = priorLenses.length > 0 ? priorLenses : required;
           const allowedSet = new Set<string>(allowed);
           const missing = allowed.filter((lens) => !seen.has(lens));
           const extra = [...seen].filter((lens) => !allowedSet.has(lens));
@@ -5922,6 +6862,8 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const commentText = (comment ?? "").trim();
       rejectedCardKey = card.key;
+      appendAttemptLog(card, "rejected", 0);
+      await recordRejection(card);
       card.status = "blocked";
       card.threadId = null;
       card.lastError = `Rejected at review${commentText === "" ? "" : `: ${commentText}`}`;
@@ -5943,6 +6885,7 @@ export default async function plugin(bb: BbPluginApi) {
       rejected,
       `${runLabel(rejected)} ${rejected.id}: card ${rejectedCardKey} blocked: rejected at review. Retry blocked in the ${runLabel(rejected)} bar.`,
     );
+    scheduleFollowUpDiscovery(rejected);
     return rejected;
   }
 
@@ -5958,7 +6901,7 @@ export default async function plugin(bb: BbPluginApi) {
         code: "thread_required",
       });
     }
-    return enqueue(async () => {
+    const saved = await enqueue(async () => {
       const current = goalById(raw.goalId);
       if (current === undefined) {
         throw new PluginCliError(`Goal ${raw.goalId} was not found.`, { code: "goal_not_found" });
@@ -5995,6 +6938,12 @@ export default async function plugin(bb: BbPluginApi) {
       await persistGoals();
       return current;
     });
+    if ((saved.autoFollow ?? null) !== null) {
+      // POC: a follow-up plan inside the policy is auto-approved; anything else stays for the human.
+      await maybeAutoApproveFollowUp(saved);
+      return goalById(saved.id) ?? saved;
+    }
+    return saved;
   }
 
   async function handleGoalSettled(event: PluginThreadSettledEvent): Promise<boolean> {
@@ -6027,7 +6976,10 @@ export default async function plugin(bb: BbPluginApi) {
         await persistGoals();
         return current;
       });
-      if (failed !== null) notifyGoalOrigin(failed, goalSummary(failed));
+      if (failed !== null) {
+        notifyGoalOrigin(failed, goalSummary(failed));
+        scheduleFollowUpDiscovery(failed);
+      }
       return true;
     }
     if (goal.status === "running" && goal.currentWorkerThreadId === threadId) {
@@ -6188,6 +7140,27 @@ export default async function plugin(bb: BbPluginApi) {
       });
     },
     definition_of_done: async () => sharedDefinitionOfDone(),
+    capability_ledger: async () => ({ entries: ledgerSummaries(capabilityLedger) }),
+    capability_ledger_clear: async () => {
+      const cleared = Object.keys(capabilityLedger).length;
+      capabilityLedger = {};
+      await persistCapabilityLedger();
+      bb.realtime.publish(LEDGER_CHANGED, { at: Date.now() });
+      return { cleared };
+    },
+    run_followups: async ({ runId }) => {
+      const run = goals[runId];
+      if (run === undefined) {
+        throw new PluginCliError(`No run "${runId}"`, { code: "run_not_found" });
+      }
+      if (!FOLLOW_UP_STATUSES.has(run.status)) {
+        throw new PluginCliError(
+          `${runLabel(run)} is ${run.status}; follow-ups can be proposed when it is complete, blocked or failed.`,
+          { code: "run_not_terminal" },
+        );
+      }
+      return proposeFollowUps(run);
+    },
     thread_topology_get: async ({ threadId }) => readThreadTopology(threadId),
     thread_topology_set: async ({ threadId, lane, notify }) =>
       setThreadTopology(threadId, lane, notify === true),
@@ -6237,12 +7210,28 @@ export default async function plugin(bb: BbPluginApi) {
       if (existing !== undefined) {
         throw new Error(`Kanvas card ${task.id} already has thread ${existing} — refusing to spawn a second one.`);
       }
+      let stage = "worker";
+      if (task.kind !== undefined && task.kind !== "") {
+        const route = taskRouteFor(configCache.taskRoutes, task.kind);
+        if (route === undefined) {
+          throw new Error(
+            `Kanvas card ${task.id} uses task kind "${task.kind}", which has no configured route — configure it in Team settings or remove the kind.`,
+          );
+        }
+        const routeProblem = routeStageProblem({
+          route,
+          task: `card ${task.id}`,
+          boundStages: boundStageNames(),
+        });
+        if (routeProblem !== null) throw new Error(routeProblem);
+        stage = resolveWorkerStage({ route, boundStages: boundStageNames(), escalated: false });
+      }
       const title = `${task.id} ${task.title}`.slice(0, 120);
       const script = join(location.rootPath, ".agents/skills/kanvas/kanvas.py");
       const kanvas = `python3 ${script} -b ${location.path}`;
       const prompt = await kanvasCardPrompt({ task, location, script, kanvas });
       const thread = await spawnRole({
-        stage: "worker",
+        stage,
         projectId,
         parentThreadId: null,
         prompt,
@@ -6377,6 +7366,28 @@ export default async function plugin(bb: BbPluginApi) {
     run_reject: async ({ runId, comment }) => ({
       run: goalView(await rejectRunReview(runId, comment)),
     }),
+    intake: async (args) =>
+      createIntake({
+        text: args.text,
+        ...(args.title === undefined ? {} : { title: args.title }),
+        ...(args.kind === undefined ? {} : { kind: args.kind }),
+        projectId: requireProjectId(args.projectId),
+      }),
+    coordinator: async (args) =>
+      startCoordinator({
+        message: args.message,
+        ...(args.title === undefined ? {} : { title: args.title }),
+        projectId: requireProjectId(args.projectId),
+        parentThreadId: null,
+      }),
+    digest_get: async ({ projectId }) => digestView(requireProjectId(projectId)),
+    digest_clear: async ({ projectId }) => ({ cleared: await clearProjectDigest(requireProjectId(projectId)) }),
+    auto_follow_get: async () => ({
+      policy: autoFollowPolicy,
+      log: autoFollowLog,
+      metrics: await autoFollowMetrics(),
+    }),
+    auto_follow_set: async (input) => ({ policy: await saveAutoFollowPolicy({ ...input }) }),
   });
 
   // ---- agent tools ------------------------------------------------------
@@ -6446,6 +7457,66 @@ export default async function plugin(bb: BbPluginApi) {
         parentThreadId: context.threadId,
       });
       return JSON.stringify(result);
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_coordinator",
+    description:
+      "Start or resume the project's coordinator thread: a persistent agent bound to the `coordinator` stage that turns the human's direction into orchestrated Runs/Goals, reports status and follows up. Resends fresh project digest, current state and the message to the existing coordinator thread unless it is gone/archived; plans still need human approval in the Run/Goal bar.",
+    presentation: {
+      label: { pending: "Starting project coordinator", completed: "Started project coordinator" },
+    },
+    parameters: z.object({
+      message: z.string().trim().min(1).max(4000),
+      title: z.string().trim().max(140).optional(),
+      projectId: z.string().optional(),
+    }),
+    async execute({ message, title, projectId }, context) {
+      const result = await startCoordinator({
+        message,
+        ...(title === undefined ? {} : { title }),
+        projectId: projectId ?? requireProjectId(context.projectId),
+        parentThreadId: context.threadId ?? null,
+      });
+      return JSON.stringify(result);
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_intake",
+    description:
+      "Turn free-form feedback or a request into a proposed Kanvas card on this project's board — never runnable until the human approves it. Idempotent per source text; an optional kind must match a configured task route.",
+    presentation: {
+      label: { pending: "Recording intake", completed: "Recorded intake" },
+    },
+    parameters: z.object({
+      text: z.string().trim().min(1).max(INTAKE_MAX_TEXT),
+      title: z.string().trim().max(140).optional(),
+      kind: z.string().trim().max(32).optional(),
+      projectId: z.string().optional(),
+    }),
+    async execute({ text, title, kind, projectId }, context) {
+      const result = await createIntake({
+        text,
+        ...(title === undefined ? {} : { title }),
+        ...(kind === undefined ? {} : { kind }),
+        projectId: projectId ?? requireProjectId(context.projectId),
+      });
+      return JSON.stringify(result);
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_digest",
+    description:
+      "Read the plugin-owned project digest: compact outcomes of past terminal Runs/Goals (objective, status, verified cards, blocker note). It is already injected into planners and the coordinator.",
+    presentation: {
+      label: { pending: "Reading project digest", completed: "Read project digest" },
+    },
+    parameters: z.object({ projectId: z.string().optional() }),
+    async execute({ projectId }, context) {
+      return JSON.stringify(digestView(projectId ?? requireProjectId(context.projectId)));
     },
   });
 
@@ -6784,6 +7855,98 @@ export default async function plugin(bb: BbPluginApi) {
             return { exitCode: 0, stdout: input.options.json ? JSON.stringify(described) : text };
           },
         }),
+        routes: cliCommand({
+          summary: "Show configured task-kind routes (kind -> worker stage, extra review lenses, escalation, review, verify and acceptance stages)",
+          options: { ...jsonOption },
+          async run(input) {
+            const routes = configCache.taskRoutes;
+            const text =
+              routes.length === 0
+                ? "No task routes configured; every task spawns the worker stage."
+                : routes
+                    .map(
+                      (route) =>
+                        `${route.kind} -> ${route.stage}${route.lenses.length === 0 ? "" : ` + lenses: ${route.lenses.join(",")}`}${route.escalateStage === "" ? "" : ` (on failure -> ${route.escalateStage})`}${route.reviewStage === "" ? "" : ` (review -> ${route.reviewStage})`}${route.verifyStage === "" ? "" : ` (verify -> ${route.verifyStage})`}${route.acceptanceStage === "" ? "" : ` (acceptance -> ${route.acceptanceStage})`}`,
+                    )
+                    .join("\n");
+            return { exitCode: 0, stdout: input.options.json ? JSON.stringify(routes) : text };
+          },
+        }),
+        lenses: cliCommand({
+          summary: "List custom review lenses available to task-kind routes",
+          options: { ...jsonOption },
+          async run(input) {
+            const lenses = configCache.reviewLenses;
+            const text =
+              lenses.length === 0
+                ? "No custom review lenses (built-in: correctness, standards, ui)."
+                : lenses.map((lens) => `${lens.name}: ${lens.prompt}`).join("\n\n");
+            return { exitCode: 0, stdout: input.options.json ? JSON.stringify(lenses) : text };
+          },
+        }),
+        ledger: cliCommand({
+          summary: "Show observed outcomes per task kind/stage/role/model (capability ledger) or clear it",
+          options: {
+            ...jsonOption,
+            clear: { type: "boolean", description: "Clear all recorded capability entries" },
+          },
+          async run(input) {
+            if (input.options.clear === true) {
+              const cleared = Object.keys(capabilityLedger).length;
+              capabilityLedger = {};
+              await persistCapabilityLedger();
+              return {
+                exitCode: 0,
+                stdout: input.options.json ? JSON.stringify({ cleared }) : `Cleared ${cleared} capability record(s)`,
+              };
+            }
+            const entries = ledgerSummaries(capabilityLedger);
+            const text =
+              entries.length === 0
+                ? "Capability ledger is empty."
+                : entries
+                    .map(
+                      (entry) =>
+                        `${entry.kind === "" ? "" : `kind=${entry.kind} `}${entry.stage} (${entry.role}) ${entry.providerId}/${entry.model} reasoning=${entry.reasoningLevel}: ${entry.passes}/${entry.passes + entry.failures} passed, ${entry.rejections} rejected, ${entry.escalations} escalated, avg ${Math.round(entry.avgMs)}ms`,
+                    )
+                    .join("\n");
+            return { exitCode: 0, stdout: input.options.json ? JSON.stringify(entries) : text };
+          },
+        }),
+        followups: cliCommand({
+          summary: "Propose Kanvas follow-up cards from a Run's review backlog, blocked cards or run error (cards start proposed; human approves)",
+          positionals: [{ name: "runId", description: "Run id (defaults to the project's latest run)", required: false }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const runId = input.positionals.runId;
+            let run = runId === undefined ? undefined : goals[runId];
+            if (run === undefined && runId === undefined) {
+              const projectId = input.options.project ?? context.projectId;
+              if (projectId === undefined) {
+                throw new PluginCliError("No project id available", {
+                  code: "project_required",
+                  hint: "Run from a project thread or pass --project <id>.",
+                });
+              }
+              run = latestGoal(projectId);
+            }
+            if (run === undefined) {
+              throw new PluginCliError(`No run "${runId ?? "active"}"`, { code: "run_not_found" });
+            }
+            const result = await proposeFollowUps(run);
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(result)
+                : result.created.length === 0
+                  ? "No new follow-ups to propose."
+                  : `Proposed ${result.created.length} follow-up card(s) on Kanvas for human approval: ${result.created.map((card) => `${card.id} ${card.title}`).join(" | ")}`,
+            };
+          },
+        }),
         "stage-set": cliCommand({
           summary: "Bind a stage to a role (role '-' or 'none' unbinds it)",
           positionals: [
@@ -6975,8 +8138,8 @@ export default async function plugin(bb: BbPluginApi) {
         prompts: cliCommand({
           summary: "Print the effective workflow prompts as JSON (used by the /orchestrate workflows)",
           options: { ...jsonOption },
-          async run(input) {
-            const overrides = workflowPromptOverrides();
+          async run(input, context) {
+            const overrides = await workflowPromptOverrides(context.projectId);
             return {
               exitCode: 0,
               stdout: input.options.json
@@ -7228,6 +8391,156 @@ export default async function plugin(bb: BbPluginApi) {
             return {
               exitCode: 0,
               stdout: input.options.json ? JSON.stringify({ cleared }) : cleared ? "Run/Goal cleared." : "No Run/Goal to clear.",
+            };
+          },
+        }),
+        coordinator: cliCommand({
+          summary:
+            "Spawn a project coordinator thread seeded with the project digest, current state and your direction",
+          options: {
+            message: {
+              type: "string",
+              required: true,
+              description: "Your direction or question for the coordinator",
+            },
+            title: { type: "string", description: "Thread title (default: Project coordinator)" },
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const result = await startCoordinator({
+              message: input.options.message,
+              ...(input.options.title === undefined ? {} : { title: input.options.title }),
+              projectId: requireProjectId(input.options.project ?? context.projectId),
+              parentThreadId: context.threadId ?? null,
+            });
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(result)
+                : result.reused
+                  ? `Coordinator thread ${result.threadId} resumed (role ${result.role}) with fresh digest, state and your direction.`
+                  : `Coordinator thread ${result.threadId} started (role ${result.role}). Continue the conversation in that thread.`,
+            };
+          },
+        }),
+        intake: cliCommand({
+          summary:
+            "Record free-form feedback or a request as a proposed Kanvas card (idempotent; never runnable until approved)",
+          options: {
+            text: { type: "string", required: true, description: "Feedback, request or bug report text" },
+            title: { type: "string", description: "Card title (default: first non-empty line of the text)" },
+            kind: { type: "string", description: "Optional task kind; must match a configured route" },
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const result = await createIntake({
+              text: input.options.text,
+              ...(input.options.title === undefined ? {} : { title: input.options.title }),
+              ...(input.options.kind === undefined ? {} : { kind: input.options.kind }),
+              projectId: requireProjectId(input.options.project ?? context.projectId),
+            });
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(result)
+                : result.created
+                  ? `Proposed card ${result.card?.id} — ${result.card?.title} (awaiting human approval on the board).`
+                  : "Already recorded: this text already has a card on the board.",
+            };
+          },
+        }),
+        digest: cliCommand({
+          summary:
+            "Show or clear this project's Orchestrate digest (outcomes of past Runs/Goals injected into planners and the coordinator)",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            clear: { type: "boolean", description: "Clear the project's digest entries" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            if (input.options.clear === true) {
+              const cleared = await clearProjectDigest(projectId);
+              return {
+                exitCode: 0,
+                stdout: input.options.json ? JSON.stringify({ cleared }) : `Cleared ${cleared} digest entries.`,
+              };
+            }
+            const view = digestView(projectId);
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(view)
+                : view.text === ""
+                  ? "No project digest yet."
+                  : view.text,
+            };
+          },
+        }),
+        "auto-follow": cliCommand({
+          summary:
+            "POC: bounded auto-follow policy (projects, kinds, caps, attempts, time budget), evidence log and metrics; use discoverFollowUps for shadow proposals",
+          options: {
+            enable: { type: "boolean", description: "Enable auto-follow for the allowlisted projects" },
+            disable: { type: "boolean", description: "Disable auto-follow" },
+            projects: { type: "string", description: "Comma-separated allowlisted project ids" },
+            kinds: { type: "string", description: "Comma-separated allowlisted task kinds (empty = any)" },
+            "max-cards": { type: "string", description: "Max cards per follow-up plan (1..5)" },
+            "max-per-run": { type: "string", description: "Max auto-follow goals per parent run (1..3)" },
+            "max-attempts": { type: "string", description: "Max failed verification attempts per card (1..2)" },
+            "max-minutes": { type: "string", description: "Wall-clock budget per follow-up goal in minutes" },
+            stats: { type: "boolean", description: "Print only the metrics JSON" },
+            "clear-log": { type: "boolean", description: "Clear the POC evidence log" },
+            ...jsonOption,
+          },
+          async run(input) {
+            const o = input.options;
+            if (o["clear-log"] === true) {
+              autoFollowLog = [];
+              await bb.storage.kv.set(AUTO_FOLLOW_LOG_KEY, autoFollowLog);
+            }
+            const patch: Record<string, unknown> = {};
+            if (o.enable === true) patch.enabled = true;
+            if (o.disable === true) patch.enabled = false;
+            const parseList = (raw: unknown): string[] =>
+              String(raw)
+                .split(",")
+                .map((item) => item.trim())
+                .filter((item) => item !== "");
+            if (o.projects !== undefined) patch.projects = parseList(o.projects);
+            if (o.kinds !== undefined) patch.kinds = parseList(o.kinds);
+            for (const [key, flag, raw] of [
+              ["maxCards", "max-cards", o["max-cards"]],
+              ["maxPerRun", "max-per-run", o["max-per-run"]],
+              ["maxAttempts", "max-attempts", o["max-attempts"]],
+            ] as const) {
+              if (raw === undefined) continue;
+              const parsed = Number(raw);
+              if (!Number.isInteger(parsed)) {
+                throw new PluginCliError(`--${flag} must be an integer`, { code: "auto_follow_invalid" });
+              }
+              patch[key] = parsed;
+            }
+            if (o["max-minutes"] !== undefined) {
+              const parsed = Number(o["max-minutes"]);
+              if (!Number.isFinite(parsed)) {
+                throw new PluginCliError("--max-minutes must be a number", { code: "auto_follow_invalid" });
+              }
+              patch.maxMinutes = parsed;
+            }
+            if (Object.keys(patch).length > 0) await saveAutoFollowPolicy(patch);
+            const metrics = await autoFollowMetrics();
+            if (o.stats === true) {
+              return { exitCode: 0, stdout: JSON.stringify({ policy: autoFollowPolicy, metrics }) };
+            }
+            return {
+              exitCode: 0,
+              stdout:
+                o.json === true
+                  ? JSON.stringify({ policy: autoFollowPolicy, log: autoFollowLog, metrics })
+                  : `auto-follow: ${autoFollowPolicy.enabled ? "enabled" : "disabled"} · projects: ${autoFollowPolicy.projects.join(", ") || "(none)"} · kinds: ${autoFollowPolicy.kinds.join(", ") || "(any)"} · maxCards=${autoFollowPolicy.maxCards} · maxPerRun=${autoFollowPolicy.maxPerRun} · maxAttempts=${autoFollowPolicy.maxAttempts} · maxMinutes=${autoFollowPolicy.maxMinutes} · shadow=${metrics.shadow.total} (${metrics.shadow.proposed} proposed, ${metrics.shadow.active} active, ${metrics.shadow.done} done, ${metrics.shadow.discarded} discarded) · auto-follow goals=${metrics.goals.total} (${metrics.goals.autoApproved} auto-approved) · logged events=${autoFollowLog.length}`,
             };
           },
         }),
@@ -7602,6 +8915,561 @@ export default async function plugin(bb: BbPluginApi) {
     }),
   );
 
+  // ---- coordinator, intake and project digest --------------------------
+  function normalizeCoordinatorThreads(raw: unknown): Record<string, CoordinatorThreadRecord> {
+    const out: Record<string, CoordinatorThreadRecord> = {};
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return out;
+    for (const [projectId, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (projectId === "" || typeof value !== "object" || value === null || Array.isArray(value)) continue;
+      const v = value as Record<string, unknown>;
+      if (typeof v.threadId !== "string" || v.threadId === "") continue;
+      out[projectId] = {
+        threadId: v.threadId,
+        updatedAt: typeof v.updatedAt === "number" && Number.isFinite(v.updatedAt) ? v.updatedAt : 0,
+        role: typeof v.role === "string" ? v.role : "coord",
+        providerId: typeof v.providerId === "string" ? v.providerId : "",
+        model: typeof v.model === "string" ? v.model : "",
+        reasoningLevel: typeof v.reasoningLevel === "string" ? v.reasoningLevel : "",
+        parentThreadId: typeof v.parentThreadId === "string" ? v.parentThreadId : null,
+      };
+    }
+    return out;
+  }
+
+  function requireProjectId(projectId: string | undefined): string {
+    if (projectId === undefined || projectId.trim() === "") {
+      throw new PluginCliError("No project id available", {
+        code: "project_required",
+        hint: "Run from a project thread or pass --project <id>.",
+      });
+    }
+    return projectId;
+  }
+
+  function digestView(projectId: string) {
+    const entries = digestEntriesFor(projectId);
+    return { projectId, text: projectDigestBlock(projectId), entries: entries.length };
+  }
+
+  async function clearProjectDigest(projectId: string): Promise<number> {
+    const cleared = digestEntriesFor(projectId).length;
+    const next = { ...projectDigest };
+    delete next[projectId];
+    projectDigest = next;
+    projectDigestCleared = { ...projectDigestCleared, [projectId]: Date.now() };
+    // Persist the clear marker first: a crash before the second write still hides old entries.
+    await bb.storage.kv.set(PROJECT_DIGEST_CLEARED_KEY, projectDigestCleared);
+    await bb.storage.kv.set(PROJECT_DIGEST_KEY, next);
+    return cleared;
+  }
+
+  async function createIntake(args: {
+    text: string;
+    title?: string;
+    kind?: string;
+    projectId: string;
+  }): Promise<{ created: boolean; card: { id: string; title: string } | null }> {
+    const spec = intakeSpec({ text: args.text, ...(args.title === undefined ? {} : { title: args.title }) });
+    let kind = "";
+    if (args.kind !== undefined && args.kind.trim() !== "") {
+      kind = normalizeTaskKind(args.kind);
+      const configured = configCache.taskRoutes.map((route) => route.kind).join(", ");
+      if (kind === "" || taskRouteFor(configCache.taskRoutes, kind) === undefined) {
+        throw new PluginCliError(`Task kind "${args.kind.trim()}" has no configured route`, {
+          code: "kind_unrouted",
+          hint:
+            configured === ""
+              ? "Configure a task kind first in Team settings, or omit kind."
+              : `Configured kinds: ${configured}. Omit kind to leave the card unrouted.`,
+        });
+      }
+    }
+    let card: { id: string; title: string } | null = null;
+    await mutateGoalBoard(await boardLocation(args.projectId), (board) => {
+      card = null;
+      const duplicate = boardTasks(board).some(
+        (task) => (task.desc ?? "").includes(spec.marker) && task.state !== "done" && task.state !== "cancelled",
+      );
+      if (duplicate) return;
+      const materialized = materializeCards(board, {
+        groupName: INTAKE_GROUP,
+        state: "proposed",
+        by: "agent",
+        cards: [{ key: spec.key, title: spec.title, desc: spec.desc, deps: [], ...(kind === "" ? {} : { kind }) }],
+      });
+      card = { id: materialized.ids[spec.key] ?? "", title: spec.title };
+    });
+    if (card !== null) bb.realtime.publish(CHANGED, { at: Date.now() });
+    return { created: card !== null, card };
+  }
+
+  async function coordinatorPromptFor(projectId: string, message: string): Promise<string> {
+    const sections = [effectivePrompt("coordinatorPrompt"), `## Project\nProject id: ${projectId}`];
+    try {
+      const location = await boardLocation(projectId);
+      sections[1] += `\nBoard: ${location.path}`;
+    } catch (error) {
+      sections[1] += `\nBoard: unavailable (${errorText(error)}); no board context loaded.`;
+    }
+    const digest = projectDigestBlock(projectId);
+    if (digest !== "") sections.push(digest);
+    const active = activeGoal(projectId);
+    const latest = active ?? latestGoal(projectId);
+    const state =
+      active !== undefined
+        ? goalSummary(active)
+        : latest !== undefined
+          ? `No active Run/Goal. Latest: ${goalSummary(latest)}`
+          : "No Run/Goal yet for this project.";
+    sections.push(`## Current state\n${state}`);
+    sections.push(
+      `Tools: orchestrate_goal (new Goal), orchestrate_intake (proposed card), orchestrate_run (thread-origin Runs), orchestrate_digest; CLI \`bb orchestrate followups <runId>\` (proposed follow-ups) and \`bb orchestrate goal-status --project ${projectId} --json\`. Plan approval, acceptance and cancellation stay with the human in the Run/Goal bar.`,
+    );
+    sections.push(`## Human direction\n${message}`);
+    return sections.join("\n\n");
+  }
+
+  async function coordinatorThreadUsable(record: CoordinatorThreadRecord): Promise<boolean> {
+    try {
+      const thread = (await bb.sdk.threads.get({ threadId: record.threadId })) as {
+        status?: string;
+        archivedAt?: unknown;
+      } | null;
+      if (thread === null || thread === undefined) return false;
+      if (thread.archivedAt !== undefined && thread.archivedAt !== null) return false;
+      const status = thread.status ?? "";
+      return status !== "archived" && status !== "deleted" && status !== "cancelled";
+    } catch {
+      return false;
+    }
+  }
+
+  async function startCoordinator(args: {
+    message: string;
+    title?: string;
+    projectId: string;
+    parentThreadId: string | null;
+  }) {
+    const message = args.message.trim();
+    if (message === "") {
+      throw new PluginCliError("Coordinator message must not be empty", { code: "message_required" });
+    }
+    const prompt = await coordinatorPromptFor(args.projectId, message);
+    const stored = coordinatorThreads[args.projectId];
+    if (stored !== undefined && (await coordinatorThreadUsable(stored))) {
+      try {
+        await sendText(stored.threadId, prompt);
+        coordinatorThreads = {
+          ...coordinatorThreads,
+          [args.projectId]: { ...stored, updatedAt: Date.now() },
+        };
+        await bb.storage.kv.set(COORDINATOR_THREADS_KEY, coordinatorThreads);
+        return {
+          threadId: stored.threadId,
+          role: stored.role,
+          providerId: stored.providerId,
+          model: stored.model,
+          reasoningLevel: stored.reasoningLevel,
+          parentThreadId: stored.parentThreadId,
+          reused: true,
+        };
+      } catch (error) {
+        bb.log.warn(
+          `coordinator reuse failed for ${stored.threadId} (${errorText(error)}); spawning a new thread`,
+        );
+      }
+    }
+    const result = await spawnRole({
+      stage: "coordinator",
+      prompt,
+      title: args.title ?? "Project coordinator",
+      projectId: args.projectId,
+      parentThreadId: args.parentThreadId,
+      allowInheritFallback: true,
+    });
+    coordinatorThreads = {
+      ...coordinatorThreads,
+      [args.projectId]: {
+        threadId: result.threadId,
+        updatedAt: Date.now(),
+        role: result.role,
+        providerId: result.providerId,
+        model: result.model,
+        reasoningLevel: result.reasoningLevel,
+        parentThreadId: result.parentThreadId,
+      },
+    };
+    await bb.storage.kv.set(COORDINATOR_THREADS_KEY, coordinatorThreads);
+    return { ...result, reused: false };
+  }
+
+  // ---- auto-follow POC (bounded, opt-in, evidence-logged) --------------
+  async function saveAutoFollowPolicy(patch: Record<string, unknown>): Promise<AutoFollowPolicy> {
+    const cleaned = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
+    autoFollowPolicy = normalizeAutoFollowPolicy({ ...autoFollowPolicy, ...cleaned });
+    await bb.storage.kv.set(AUTO_FOLLOW_POLICY_KEY, autoFollowPolicy);
+    return autoFollowPolicy;
+  }
+
+  async function recordAutoFollow(entry: Omit<AutoFollowLogEntry, "at">): Promise<void> {
+    autoFollowLog = [...autoFollowLog, { ...entry, at: Date.now() }].slice(-50);
+    try {
+      await bb.storage.kv.set(AUTO_FOLLOW_LOG_KEY, autoFollowLog);
+    } catch (error) {
+      bb.log.warn(`auto-follow log persist failed: ${errorText(error)}`);
+    }
+  }
+
+  function clearAutoFollowTimer(goalId: string): void {
+    const timer = autoFollowTimers.get(goalId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      autoFollowTimers.delete(goalId);
+    }
+  }
+
+  function scheduleAutoFollowDeadline(goalId: string, deadlineAt: number | null | undefined): void {
+    clearAutoFollowTimer(goalId);
+    if (typeof deadlineAt !== "number" || !Number.isFinite(deadlineAt)) return;
+    const delay = Math.max(0, deadlineAt - Date.now());
+    const timer = setTimeout(() => {
+      void handleAutoFollowDeadline(goalId).catch((error: unknown) => {
+        bb.log.warn(`auto-follow deadline handler failed for ${goalId}: ${errorText(error)}`);
+      });
+    }, Math.min(delay, 2_147_483_647));
+    timer.unref?.();
+    autoFollowTimers.set(goalId, timer);
+  }
+
+  async function handleAutoFollowDeadline(goalId: string): Promise<void> {
+    autoFollowTimers.delete(goalId);
+    const threadsToStop: string[] = [];
+    const stopped = await enqueue(async () => {
+      const current = goalById(goalId);
+      if (current === undefined) return undefined;
+      const meta = current.autoFollow ?? null;
+      if (meta === null || (meta.approved?.source ?? "") !== "auto-follow-poc") return undefined;
+      if (goalIsTerminal(current.status) || current.status === "cancelled") return undefined;
+      // Human gates (awaiting approval/review) and pauses do not burn the execution budget.
+      if (current.status !== "running" && current.status !== "planning") return undefined;
+      const card = current.cards.find(
+        (item) => item.status === "running" || item.status === "awaiting_review",
+      );
+      if (card !== undefined) {
+        if (card.threadId !== null) threadsToStop.push(card.threadId);
+        card.status = "pending";
+        card.threadId = null;
+        await resetGoalCardBoard(current, card.id);
+      }
+      if (current.plannerThreadId !== null) threadsToStop.push(current.plannerThreadId);
+      current.currentWorkerThreadId = null;
+      current.plannerThreadId = null;
+      current.status = "blocked";
+      current.error = `Auto-follow time cap reached (${meta.policy?.maxMinutes ?? 0} min); stopped for human review.`;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    if (stopped === undefined) return;
+    cancelVerification(stopped.id);
+    for (const threadId of threadsToStop) {
+      try {
+        await bb.sdk.threads.stop({ threadId });
+      } catch (error) {
+        bb.log.warn(`auto-follow timeout stop failed: ${errorText(error)}`);
+      }
+    }
+    const meta = stopped.autoFollow ?? null;
+    await recordAutoFollow({
+      parentRunId: meta?.parentRunId ?? stopped.id,
+      projectId: stopped.projectId,
+      outcome: "awaiting-human",
+      reason: "time-budget",
+      detail: `time cap ${meta?.policy?.maxMinutes ?? 0} min reached; goal ${stopped.id} blocked for human review`,
+      followUpRunId: stopped.id,
+    });
+  }
+
+  async function autoFollowMetrics(): Promise<AutoFollowMetrics> {
+    const logMetrics: AutoFollowMetrics["log"] = {
+      created: 0,
+      approved: 0,
+      skipped: 0,
+      awaitingHuman: 0,
+      timedOut: 0,
+      skippedByReason: {},
+    };
+    for (const entry of autoFollowLog) {
+      if (entry.outcome === "created") logMetrics.created += 1;
+      else if (entry.outcome === "approved") logMetrics.approved += 1;
+      else if (entry.outcome === "skipped") {
+        logMetrics.skipped += 1;
+        const reason = entry.reason ?? "unknown";
+        logMetrics.skippedByReason[reason] = (logMetrics.skippedByReason[reason] ?? 0) + 1;
+      } else if (entry.outcome === "awaiting-human") {
+        logMetrics.awaitingHuman += 1;
+        if (entry.reason === "time-budget") logMetrics.timedOut += 1;
+      }
+    }
+    const followGoals = Object.values(goals).filter((goal) => (goal.autoFollow ?? null) !== null);
+    const byStatus: Record<string, number> = {};
+    let autoApproved = 0;
+    let cardCount = 0;
+    let attempts = 0;
+    let escalations = 0;
+    let terminal = 0;
+    let terminalMs = 0;
+    for (const goal of followGoals) {
+      byStatus[goal.status] = (byStatus[goal.status] ?? 0) + 1;
+      if (goal.autoFollow?.approved?.source === "auto-follow-poc") autoApproved += 1;
+      cardCount += goal.cards.length;
+      for (const card of goal.cards) {
+        attempts += card.attempts;
+        escalations += card.teamEscalations?.length ?? 0;
+      }
+      if (goalIsTerminal(goal.status)) {
+        terminal += 1;
+        terminalMs += Math.max(0, goal.updatedAt - goal.createdAt);
+      }
+    }
+    const shadow = { total: 0, proposed: 0, active: 0, done: 0, discarded: 0, other: 0 };
+    try {
+      const projects = await bb.sdk.projects.list({ includePersonal: false });
+      const seenBoards = new Set<string>();
+      for (const project of projects) {
+        let location: Awaited<ReturnType<typeof boardLocation>>;
+        try {
+          location = await boardLocation(project.id);
+        } catch {
+          continue;
+        }
+        const boardKey = `${location.hostId ?? ""}|${location.path}`;
+        if (seenBoards.has(boardKey)) continue;
+        seenBoards.add(boardKey);
+        let board: Record<string, unknown>;
+        try {
+          ({ board } = await readBoardAt(location));
+        } catch {
+          continue;
+        }
+        for (const task of boardTasks(board)) {
+          if (!(task.desc ?? "").includes("[orchestrate-followup:")) continue;
+          shadow.total += 1;
+          if (task.state === "proposed") shadow.proposed += 1;
+          else if (task.state === "done") shadow.done += 1;
+          else if (task.state === "cancelled") shadow.discarded += 1;
+          else if (task.state === "todo" || task.state === "in_progress" || task.state === "review" || task.state === "blocked") {
+            shadow.active += 1;
+          } else shadow.other += 1;
+        }
+      }
+    } catch (error) {
+      bb.log.warn(`auto-follow shadow metrics failed: ${errorText(error)}`);
+    }
+    const decided = shadow.active + shadow.done + shadow.discarded;
+    return {
+      log: logMetrics,
+      goals: {
+        total: followGoals.length,
+        byStatus,
+        autoApproved,
+        cards: cardCount,
+        attempts,
+        escalations,
+        terminal,
+        avgTerminalMs: terminal === 0 ? null : Math.round(terminalMs / terminal),
+      },
+      shadow: {
+        ...shadow,
+        acceptanceRate: decided === 0 ? null : Number((((shadow.active + shadow.done) / decided) * 100).toFixed(1)),
+      },
+    };
+  }
+
+  async function maybeStartAutoFollow(parent: GoalRecord): Promise<void> {
+    const policy = autoFollowPolicy;
+    const specs = followUpSpecs(parent);
+    const priorCreated = autoFollowLog.filter(
+      (entry) => entry.parentRunId === parent.id && entry.outcome === "created",
+    ).length;
+    const decision = autoFollowStartDecision({
+      policy,
+      projectId: parent.projectId,
+      parent: { id: parent.id, isFollowUp: (parent.autoFollow ?? null) !== null },
+      specs: specs.length,
+      priorCreated,
+      hasActiveRun: activeGoal(parent.projectId)?.id !== parent.id && activeGoal(parent.projectId) !== undefined,
+    });
+    if (!decision.ok) {
+      if (
+        decision.reason !== "policy-disabled" &&
+        decision.reason !== "project-not-allowed" &&
+        decision.reason !== "no-followups"
+      ) {
+        await recordAutoFollow({
+          parentRunId: parent.id,
+          projectId: parent.projectId,
+          outcome: "skipped",
+          reason: decision.reason,
+          detail: decision.reason,
+        });
+      }
+      return;
+    }
+    const items = specs.map((spec) => spec.title).slice(0, 8);
+    const snapshot = autoFollowPolicySnapshot(policy);
+    const deadlineAt = Date.now() + policy.maxMinutes * 60_000;
+    try {
+      const created = await createRunRecord({
+        projectId: parent.projectId,
+        objective: buildAutoFollowObjective(parent, items),
+        doneWhen: parent.doneWhen,
+        limits: buildAutoFollowLimits(parent.id, policy),
+        origin: { kind: "board" },
+        lane: parent.lane,
+        autonomy: "supervised",
+        provenance: { config: { source: "default" } },
+        supersedeBlockedParent: parent.id,
+      });
+      await enqueue(async () => {
+        const live = goalById(created.id);
+        if (live === undefined) return;
+        live.autoFollow = {
+          parentRunId: parent.id,
+          maxCards: snapshot.maxCards,
+          items,
+          policy: snapshot,
+          deadlineAt,
+          approved: null,
+        };
+        live.updatedAt = Date.now();
+        await persistGoals();
+      });
+      await recordAutoFollow({
+        parentRunId: parent.id,
+        projectId: parent.projectId,
+        outcome: "created",
+        detail: `follow-up ${created.id}; ${items.length} item(s); maxCards=${snapshot.maxCards}; kinds=${snapshot.kinds.join(",") || "any"}; maxAttempts=${snapshot.maxAttempts}; maxMinutes=${snapshot.maxMinutes}`,
+        followUpRunId: created.id,
+      });
+      await spawnGoalPlanner(created.id, parent.projectId);
+    } catch (error) {
+      await recordAutoFollow({
+        parentRunId: parent.id,
+        projectId: parent.projectId,
+        outcome: "skipped",
+        reason: "create-failed",
+        detail: `create failed: ${errorText(error)}`,
+      });
+    }
+  }
+
+  async function maybeAutoApproveFollowUp(goal: GoalRecord): Promise<void> {
+    const meta = goal.autoFollow ?? null;
+    if (meta === null || (meta.approved ?? null) !== null) return;
+    if (goal.status !== "awaiting_approval" || goal.plan === null) return;
+    const snapshot: AutoFollowPolicySnapshot = normalizeAutoFollowSnapshot(meta.policy) ?? {
+      kinds: [],
+      maxCards: meta.maxCards,
+      maxPerRun: 1,
+      maxAttempts: 1,
+      maxMinutes: 30,
+    };
+    if (!autoFollowEnabledFor(autoFollowPolicy, goal.projectId)) {
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "awaiting-human",
+        reason: "policy-disabled",
+        detail: "auto-approve skipped: policy disabled or project removed",
+        followUpRunId: goal.id,
+      });
+      return;
+    }
+    if (autoFollowDeadlineExceeded(meta.deadlineAt)) {
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "awaiting-human",
+        reason: "time-budget",
+        detail: "auto-approve declined: time budget exhausted before plan submission",
+        followUpRunId: goal.id,
+      });
+      return;
+    }
+    const effectiveKinds = effectiveAutoFollowKinds(snapshot.kinds, autoFollowPolicy.kinds);
+    if (effectiveKinds === null) {
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "awaiting-human",
+        reason: "kinds",
+        detail: "auto-approve declined (kinds): policy and creation snapshot have no kind in common",
+        followUpRunId: goal.id,
+      });
+      return;
+    }
+    const parent = goalById(meta.parentRunId);
+    const plan = goal.plan;
+    const check = autoFollowPlanCheck({
+      policy: {
+        maxCards: Math.min(snapshot.maxCards, autoFollowPolicy.maxCards),
+        kinds: effectiveKinds,
+      },
+      tasks: plan.tasks.map((task) => ({ kind: task.kind })),
+      parentProtected: parent?.plan?.protectedPaths ?? [],
+      planProtected: plan.protectedPaths,
+    });
+    if (!check.ok) {
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "awaiting-human",
+        reason: check.reason,
+        detail: `auto-approve declined (${check.reason}); plan left for human approval`,
+        followUpRunId: goal.id,
+      });
+      return;
+    }
+    try {
+      const approved = await approveRunInternal(goal.id, {
+        source: "auto-follow-poc",
+        planVersion: goal.planVersion ?? planVersionOf(plan.tasks),
+        planGeneration: goal.planGeneration,
+      });
+      await enqueue(async () => {
+        const live = goalById(goal.id);
+        if (live === undefined || (live.autoFollow ?? null) === null) return;
+        const liveMeta = live.autoFollow as NonNullable<GoalRecord["autoFollow"]>;
+        liveMeta.approved = {
+          at: Date.now(),
+          cards: plan.tasks.length,
+          source: "auto-follow-poc",
+          policy: snapshot,
+        };
+        live.updatedAt = Date.now();
+        await persistGoals();
+      });
+      scheduleAutoFollowDeadline(goal.id, meta.deadlineAt);
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "approved",
+        detail: `${approved.cards.length} card(s) auto-approved (source auto-follow-poc; policy=${JSON.stringify(snapshot)})`,
+        followUpRunId: goal.id,
+      });
+    } catch (error) {
+      await recordAutoFollow({
+        parentRunId: meta.parentRunId,
+        projectId: goal.projectId,
+        outcome: "awaiting-human",
+        reason: "approve-failed",
+        detail: `auto-approve failed: ${errorText(error)}`,
+        followUpRunId: goal.id,
+      });
+    }
+  }
+
   // ---- startup: load state and reconcile once ---------------------------
   try {
     const rawRoles = await bb.storage.kv.get<unknown>(ROLES_KEY);
@@ -7619,6 +9487,15 @@ export default async function plugin(bb: BbPluginApi) {
         stages[stage] = reasoningLevel === "" ? { role } : { role, reasoningLevel };
       }
     }
+
+    const rawLedger = await bb.storage.kv.get<unknown>(CAPABILITY_LEDGER_KEY);
+    capabilityLedger = normalizeLedger(rawLedger);
+    projectDigest = normalizeDigest(await bb.storage.kv.get<unknown>(PROJECT_DIGEST_KEY));
+    projectDigestCleared = normalizeCleared(await bb.storage.kv.get<unknown>(PROJECT_DIGEST_CLEARED_KEY));
+    projectDigest = pruneClearedDigest(projectDigest, projectDigestCleared);
+    autoFollowPolicy = normalizeAutoFollowPolicy(await bb.storage.kv.get<unknown>(AUTO_FOLLOW_POLICY_KEY));
+    autoFollowLog = normalizeAutoFollowLog(await bb.storage.kv.get<unknown>(AUTO_FOLLOW_LOG_KEY));
+    coordinatorThreads = normalizeCoordinatorThreads(await bb.storage.kv.get<unknown>(COORDINATOR_THREADS_KEY));
 
     const rawWatched = await bb.storage.kv.get<unknown>(WATCHED_KEY);
     const parsedWatched = watchedSchema.safeParse(rawWatched);
@@ -7857,6 +9734,15 @@ export default async function plugin(bb: BbPluginApi) {
       await bb.storage.kv.set(RUNS_KEY, goals);
       bb.realtime.publish(CHANGED, { at: Date.now() });
     }
+    await recordGoalDigests();
+
+    for (const goal of Object.values(goals)) {
+      const meta = goal.autoFollow ?? null;
+      if (meta === null) continue;
+      if ((meta.approved?.source ?? "") !== "auto-follow-poc") continue;
+      if (goalIsTerminal(goal.status) || goal.status === "cancelled") continue;
+      scheduleAutoFollowDeadline(goal.id, meta.deadlineAt);
+    }
 
     let changed = false;
     // Reconcile once: dropped threads can't ever settle again.
@@ -7892,6 +9778,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.onDispose(() => {
+    for (const timer of autoFollowTimers.values()) clearTimeout(timer);
+    autoFollowTimers.clear();
     bb.log.info("disposed");
   });
 }

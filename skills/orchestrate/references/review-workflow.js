@@ -2,7 +2,7 @@ export const meta = {
   name: "orchestrate-review",
   description: "Fresh heterogeneous review lenses over a worker's change, batched adversarial verification of findings, and one batched observed-evidence check for all acceptance criteria",
   phases: [
-    { title: "Review", detail: "Fresh correctness, coding-standards and UI (when requested) reviewers" },
+    { title: "Review", detail: "Fresh requested-lens reviewers (correctness and standards baseline, plus UI or custom lenses)" },
     { title: "Verify", detail: "Refute each lens's findings in one batched verifier" },
     { title: "Acceptance", detail: "Check acceptance criteria and Definition of Done from runner evidence or observed commands" },
   ],
@@ -84,6 +84,9 @@ const uiPrompt = promptText(args.prompts?.reviewUi, "You did not write this chan
 const verifyPrompt = promptText(args.prompts?.reviewVerify, "Try to REFUTE every review finding below in the current checkout. Read the code and run what you need; do not edit files.\nReturn one verdict per finding index: isReal=true only when the defect survives your attempt to refute it; isReal=false when the evidence does not hold. Never drop an index.");
 const acceptancePrompt = promptText(args.prompts?.reviewAcceptance, "You did not write this change. Decide whether EACH acceptance criterion below is met with OBSERVED evidence; do not edit files.\nFor every criterion, run its verify command or method yourself in the current checkout and read the output. met is true only if you observed it passing; quote the observed output in evidence. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.\nIf a shared Definition of Done is given in the context, also judge it with observed evidence (run the relevant checks) and return definitionOfDone {met, evidence}.");
 
+const requested = Array.isArray(args.lenses) && args.lenses.length
+  ? new Set(args.lenses.map(String))
+  : null;
 const lenses = [
   {
     key: "correctness",
@@ -94,7 +97,7 @@ const lenses = [
     prompt: standardsPrompt + "\n\n" + taskBlock + digestBlock,
   },
 ];
-if (args.ui === true) {
+if (args.ui === true || (requested !== null && requested.has("ui"))) {
   const iface = args.interface && typeof args.interface === "object" ? args.interface : null;
   lenses.push({
     key: "ui",
@@ -106,10 +109,24 @@ if (args.ui === true) {
         : "") + digestBlock,
   });
 }
-
-const requested = Array.isArray(args.lenses) && args.lenses.length
-  ? new Set(args.lenses.map(String))
-  : null;
+for (const raw of Array.isArray(args.customLenses) ? args.customLenses : []) {
+  if (!raw || typeof raw !== "object") continue;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  const text = typeof raw.prompt === "string" ? raw.prompt.trim() : "";
+  if (!/^[a-z][a-z0-9-]{0,31}$/.test(name) || text === "" || lenses.some((lens) => lens.key === name)) continue;
+  lenses.push({
+    key: name,
+    prompt:
+      "You did not write this change. Apply the custom \"" + name + "\" review lens below; do not edit files.\n" +
+      text + "\n\n" + taskBlock + digestBlock,
+  });
+}
+if (requested !== null) {
+  const missing = [...requested].filter((key) => !lenses.some((lens) => lens.key === key));
+  if (missing.length > 0) {
+    throw new Error("orchestrate-review args.lenses names unknown lens(es): " + missing.join(", "));
+  }
+}
 const activeLenses = requested ? lenses.filter((lens) => requested.has(lens.key)) : lenses;
 if (activeLenses.length === 0) {
   throw new Error("orchestrate-review args.lenses selected no active lens");

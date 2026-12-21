@@ -1,6 +1,14 @@
 // Pure Kanvas board helpers shared by the server routes and the tests.
 
-export type KanvasTask = { id: string; title: string; state: string; group?: string; deps: string[] };
+export type KanvasTask = {
+  id: string;
+  title: string;
+  state: string;
+  group?: string;
+  kind?: string;
+  desc?: string;
+  deps: string[];
+};
 
 export const FILE_REF = /^kanvas-files\/[0-9a-f]{16}\.(png|jpg|gif|webp)$/;
 export const EXT_BY_TYPE: Record<string, string> = {
@@ -50,6 +58,8 @@ export function boardTasks(board: Record<string, unknown>): KanvasTask[] {
       title: task.title,
       state: typeof task.state === "string" ? task.state : "unknown",
       ...(typeof task.group === "string" ? { group: task.group } : {}),
+      ...(typeof task.kind === "string" && task.kind.trim() !== "" ? { kind: task.kind.trim() } : {}),
+      ...(typeof task.desc === "string" && task.desc !== "" ? { desc: task.desc } : {}),
       deps: Array.isArray(task.deps) ? task.deps.filter((dep): dep is string => typeof dep === "string") : [],
     });
   }
@@ -76,6 +86,7 @@ export type MaterializeCard = {
   title: string;
   desc: string;
   deps: string[];
+  kind?: string;
 };
 
 export type MaterializedCards = { prefix: string; ids: Record<string, string> };
@@ -109,6 +120,7 @@ export function materializeCards(
     now?: string;
     yoloLeaves?: boolean;
     state?: "todo" | "proposed";
+    by?: "agent" | "human";
   },
 ): MaterializedCards {
   if (!Array.isArray(board.groups)) board.groups = [];
@@ -147,9 +159,10 @@ export function materializeCards(
       deps: card.deps.map((dep) => ids[dep] as string),
       ...(args.yoloLeaves === true && leaf && state === "todo" ? { yolo: true } : {}),
       at: now,
-      by: "human",
+      by: args.by ?? "human",
       desc: card.desc,
       notes: [],
+      ...(card.kind !== undefined && card.kind.trim() !== "" ? { kind: card.kind.trim() } : {}),
     };
     tasks.push(task);
   }

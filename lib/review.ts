@@ -2,7 +2,7 @@
 // round caps, and configurable/adaptive reasoning levels.
 import { createHash, randomBytes } from "node:crypto";
 
-export type ReviewLens = "correctness" | "standards" | "ui";
+export type ReviewLens = string;
 export type ReviewMode = "digest" | "full";
 
 export type WorktreeSnapshot = {
@@ -204,15 +204,20 @@ function tailLines(text: string, limit: number): string {
   return text.length <= limit ? text : `…${text.slice(text.length - limit)}`;
 }
 
-export function requiredLenses(taskUi: boolean): ReviewLens[] {
+export function requiredLenses(taskUi: boolean, extraLenses: readonly string[] = []): ReviewLens[] {
   const lenses: ReviewLens[] = ["correctness", "standards"];
   if (taskUi) lenses.push("ui");
+  for (const extra of extraLenses) {
+    const lens = extra.trim();
+    if (lens !== "" && !lenses.includes(lens)) lenses.push(lens);
+  }
   return lenses;
 }
 
-export function affectedLenses(files: string[], taskUi: boolean): ReviewLens[] {
+export function affectedLenses(files: string[], taskUi: boolean, extraLenses: readonly string[] = []): ReviewLens[] {
+  const required = requiredLenses(taskUi, extraLenses);
   const changed = files.map((file) => file.trim().toLowerCase()).filter((file) => file !== "");
-  if (changed.length === 0) return requiredLenses(taskUi);
+  if (changed.length === 0) return required;
   const affected = new Set<ReviewLens>();
   for (const file of changed) {
     if (/\.(css|scss|sass|less|html|htm|svg|mdx)$/.test(file)) {
@@ -230,10 +235,15 @@ export function affectedLenses(files: string[], taskUi: boolean): ReviewLens[] {
     affected.add("standards");
   }
   if (affected.size === 0) {
-    if (taskUi) return ["ui"];
-    return ["standards"];
+    return taskUi ? ["ui"] : ["standards"];
   }
-  return (["correctness", "standards", "ui"] as ReviewLens[]).filter((lens) => affected.has(lens));
+  const codeAffected = affected.has("correctness") || affected.has("standards");
+  if (codeAffected) {
+    for (const lens of required) {
+      if (!["correctness", "standards", "ui"].includes(lens)) affected.add(lens);
+    }
+  }
+  return required.filter((lens) => affected.has(lens));
 }
 
 export type ReviewRoundPlan =
@@ -246,14 +256,16 @@ export function planReviewRound(args: {
   files: string[];
   priorRounds: number;
   lastReview: ReviewOutcomeSummary | null;
+  extraLenses?: readonly string[];
 }): ReviewRoundPlan {
   const cap = Math.max(1, Math.min(4, Math.floor(args.roundCap)));
   const round = Math.max(0, Math.floor(args.priorRounds)) + 1;
-  const required = requiredLenses(args.taskUi);
+  const extraLenses = args.extraLenses ?? [];
+  const required = requiredLenses(args.taskUi, extraLenses);
   if (round === 1) {
     return { ok: true, round, lenses: required, confirm: false };
   }
-  const affected = affectedLenses(args.files, args.taskUi);
+  const affected = affectedLenses(args.files, args.taskUi, extraLenses);
   const blockLenses = (args.lastReview?.lenses ?? [])
     .filter((lens) => (lens.blocking ?? 0) > 0)
     .map((lens) => lens.lens)
@@ -318,7 +330,7 @@ export function resolveReasoningPlan(args: {
 }): ReasoningPlan {
   const levels: Record<string, string> = {};
   const escalations: ReasoningPlan["escalations"] = [];
-  const lensDefaults: Record<ReviewLens, string> =
+  const lensDefaults: Record<string, string> =
     args.round === 1
       ? { correctness: "high", standards: "medium", ui: "medium" }
       : { correctness: "medium", standards: "low", ui: "low" };
@@ -332,7 +344,7 @@ export function resolveReasoningPlan(args: {
   const maxSteps = Math.max(0, Math.floor(args.maxSteps));
 
   for (const key of args.lensKeys) {
-    const base = stageDefault ?? lensDefaults[key as ReviewLens] ?? "medium";
+    const base = stageDefault ?? lensDefaults[key] ?? (args.round === 1 ? "medium" : "low");
     let steps = 0;
     const finding = args.lastReview?.lenses.find((lens) => lens.lens === key);
     const hasFinding = (finding?.findings ?? 0) > 0;

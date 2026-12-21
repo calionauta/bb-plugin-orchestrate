@@ -7,6 +7,15 @@ import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Textarea } from "@/components/ui/textarea";
 import { GoalLayer, type GoalState } from "@/components/goal-ui";
 
 const KANVAS_URL = "/api/v1/plugins/orchestrate/http/kanvas";
@@ -204,7 +213,68 @@ export function KanvasControls({ kanvas, goal }: { kanvas: KanvasState; goal: Go
     runCard,
   } = kanvas;
 
+  const [coordOpen, setCoordOpen] = useState(false);
+  const [coordMessage, setCoordMessage] = useState("");
+  const [coordBusy, setCoordBusy] = useState(false);
+  const [digestOpen, setDigestOpen] = useState(false);
+  const [digestLoading, setDigestLoading] = useState(false);
+  const [digestBusy, setDigestBusy] = useState(false);
+  const [digestConfirm, setDigestConfirm] = useState(false);
+  const [digestText, setDigestText] = useState("");
+  const [digestEntries, setDigestEntries] = useState(0);
+  const rpc = useRpc<typeof rpcContract>();
+  const loadDigest = async () => {
+    if (projectId === "") return;
+    setDigestLoading(true);
+    try {
+      const result = await rpc.call("digest_get", { projectId });
+      setDigestText(result.text);
+      setDigestEntries(result.entries);
+    } catch (cause) {
+      toast.error("Could not load the project digest", { description: errorMessage(cause) });
+    } finally {
+      setDigestLoading(false);
+    }
+  };
+  const openDigest = () => {
+    setDigestOpen(true);
+    setDigestConfirm(false);
+    void loadDigest();
+  };
+  const clearDigest = async () => {
+    if (projectId === "" || digestBusy) return;
+    setDigestBusy(true);
+    try {
+      const result = await rpc.call("digest_clear", { projectId });
+      toast.success("Project digest cleared", { description: `${result.cleared} entr${result.cleared === 1 ? "y" : "ies"} forgotten` });
+      setDigestConfirm(false);
+      await loadDigest();
+    } catch (cause) {
+      toast.error("Could not clear the project digest", { description: errorMessage(cause) });
+    } finally {
+      setDigestBusy(false);
+    }
+  };
+  const startCoordinator = async () => {
+    const message = coordMessage.trim();
+    if (projectId === "" || message === "" || coordBusy) return;
+    setCoordBusy(true);
+    try {
+      const result = await rpc.call("coordinator", { message, projectId });
+      toast.success(result.reused ? "Coordinator thread resumed" : "Coordinator thread started", {
+        description: result.threadId,
+      });
+      setCoordOpen(false);
+      setCoordMessage("");
+    } catch (cause) {
+      toast.error("Could not start the coordinator", { description: errorMessage(cause) });
+    } finally {
+      setCoordBusy(false);
+    }
+  };
+
   return (
+    <>
     <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
       <Select value={projectId} onValueChange={chooseProject} disabled={projects.length === 0}>
         <SelectTrigger aria-label="Project" className="h-8 w-[176px] gap-1.5 rounded-lg text-xs">
@@ -222,6 +292,26 @@ export function KanvasControls({ kanvas, goal }: { kanvas: KanvasState; goal: Go
 
       {projectId !== "" && loadError === null && initialized === true ? (
         <>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 rounded-lg px-3 text-xs"
+            onClick={openDigest}
+          >
+            <Icon name="Database" aria-hidden className="size-3.5" />
+            Digest
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 rounded-lg px-3 text-xs"
+            onClick={() => setCoordOpen(true)}
+          >
+            <Icon name="MessageSquare" aria-hidden className="size-3.5" />
+            Coordinator
+          </Button>
           {goal.loaded &&
           (goal.goal === null ||
             goal.goal.status === "complete" ||
@@ -293,6 +383,112 @@ export function KanvasControls({ kanvas, goal }: { kanvas: KanvasState; goal: Go
         <Icon name="RotateCcw" aria-hidden className="size-4" />
       </Button>
     </div>
+    <Dialog
+      open={coordOpen}
+      onOpenChange={(next) => {
+        if (!coordBusy) setCoordOpen(next);
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Start or resume project coordinator</DialogTitle>
+          <DialogDescription>
+            Resumes this project's coordinator thread with a fresh project digest, current state
+            and your direction (or starts one if none is active). It proposes work and reports;
+            plan approval and acceptance stay with you.
+          </DialogDescription>
+        </DialogHeader>
+        <Textarea
+          value={coordMessage}
+          onChange={(event) => setCoordMessage(event.target.value)}
+          placeholder="What should the coordinator do?"
+          aria-label="Coordinator message"
+          className="min-h-[96px] text-xs"
+        />
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={coordBusy}
+            onClick={() => setCoordOpen(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={coordBusy || coordMessage.trim() === ""}
+            onClick={() => void startCoordinator()}
+          >
+            {coordBusy ? "Starting…" : "Continue in coordinator"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    <Dialog
+      open={digestOpen}
+      onOpenChange={(next) => {
+        if (!digestBusy) {
+          setDigestOpen(next);
+          setDigestConfirm(false);
+        }
+      }}
+    >
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Project digest</DialogTitle>
+          <DialogDescription>
+            Compact record of this project's terminal Runs/Goals, injected into planners and the
+            coordinator. Stored by Orchestrate itself; independent of any memory plugin.
+          </DialogDescription>
+        </DialogHeader>
+        {digestLoading ? (
+          <p className="text-xs text-muted-foreground">Loading digest…</p>
+        ) : digestText === "" ? (
+          <p className="text-xs text-muted-foreground">
+            No digest entries yet. Entries appear after a Run or Goal reaches complete, blocked or
+            failed.
+          </p>
+        ) : (
+          <pre className="max-h-[280px] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 p-3 font-mono text-[11px] leading-relaxed">
+            {digestText}
+          </pre>
+        )}
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={digestLoading || digestBusy}
+            onClick={() => void loadDigest()}
+          >
+            Refresh
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
+            disabled={digestEntries === 0 || digestLoading || digestBusy}
+            onClick={() => (digestConfirm ? void clearDigest() : setDigestConfirm(true))}
+          >
+            {digestBusy ? "Clearing…" : digestConfirm ? "Click again to clear" : "Clear digest"}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={digestBusy}
+            onClick={() => {
+              setDigestOpen(false);
+              setDigestConfirm(false);
+            }}
+          >
+            Close
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
   );
 }
 

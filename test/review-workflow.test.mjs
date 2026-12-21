@@ -113,6 +113,52 @@ test("digest review mode proves command criteria deterministically, verifies fin
   assert.equal(result.definitionOfDone.met, true);
 });
 
+test("review workflow runs selected custom lenses with their configured prompt", async () => {
+  const calls = [];
+  const agent = async (prompt, options) => {
+    calls.push({ prompt, options });
+    if (options.label === "accept:all") {
+      return {
+        acceptance: [{ id: "C1", met: true, evidence: "judged ok" }],
+        definitionOfDone: { met: true, evidence: "ok" },
+      };
+    }
+    return { findings: [], unverified: [] };
+  };
+  await execute(
+    {
+      task: "Harden the login flow",
+      criteria: [{ id: "C1", criterion: "safe login", verify: "read diff" }],
+      definitionOfDone: "done",
+      ui: false,
+      lenses: ["correctness", "standards", "security"],
+      customLenses: [{ name: "security", prompt: "Check authz boundaries and secret handling." }],
+      evidence: { treeHash: "git:xyz", digest: "DIGEST", commands: [] },
+    },
+    agent,
+  );
+  const security = calls.find((call) => call.options.label === "review:security");
+  assert.ok(security, "custom lens reviewer must be invoked");
+  assert.match(security.prompt, /Check authz boundaries and secret handling\./);
+  assert.match(security.prompt, /Harden the login flow/);
+  assert.match(security.prompt, /DIGEST/);
+
+  await assert.rejects(
+    execute(
+      {
+        task: "T",
+        criteria: [{ id: "C1", criterion: "ok", verify: "read" }],
+        ui: false,
+        lenses: ["security"],
+        customLenses: [],
+        evidence: { treeHash: "git:xyz", digest: "DIGEST", commands: [] },
+      },
+      agent,
+    ),
+    /unknown lens\(es\): security/,
+  );
+});
+
 test("digest review mode never overrides a failing runner command with an agent verdict", async () => {
   const calls = [];
   const agent = async (prompt, options) => {

@@ -53,7 +53,7 @@ Goal id: {{goalId}}
 {{feedback}}
 Decompose the goal into 1..40 small sequential cards and then call the tool orchestrate_goal_packet exactly once with:
 - goalId: "{{goalId}}"
-- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases), deps (earlier card keys), doneWhen (ONE shell command run from the project root that exits 0 when the card is proven) }]
+- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases), deps (earlier card keys), doneWhen (ONE shell command run from the project root that exits 0 when the card is proven), kind (optional; one of the configured task kinds when one matches) }]
 - protectedPaths: existing tests/fixtures/check scripts relative to the project root that workers must not edit
 - verifyDone: optional final check commands for the whole goal
 - notes: assumptions and anything the human should know
@@ -89,6 +89,17 @@ If {{script}} does not exist, use python3 {{fallbackScript}} with the same argum
 The card description is the spec: make its stated acceptance check pass, rerun the checks of existing finished work so it cannot break, and never edit tests to make them pass.
 If the card contradicts existing work or cannot be done honestly, do not fake it: record the conflict and options with {{kanvas}} note {{cardId}} "...", ask the human {{kanvas}} ask {{cardId}} "...", and pause it with {{kanvas}} pause {{cardId}}.
 When done: {{kanvas}} finish {{cardId}} -m "<what changed, how you verified it, what the human should check>"`;
+
+export const DEFAULT_COORDINATOR_PROMPT = `You are the project coordinator for this BB project: the human's single point of contact for Orchestrate work. Turn their direction into orchestrated Runs/Goals and follow up until done; report concise status.
+
+Rules:
+- Act only through Orchestrate tools/CLI (orchestrate_goal, orchestrate_run, orchestrate_intake, orchestrate_digest, bb orchestrate followups <runId>, bb orchestrate goal-status/retry-blocked). Never edit kanvas.json or repo files; workers implement.
+- Before planning, read the project digest below and do not repeat approaches recorded as failed or blocked.
+- Respect the gates: plans await human approval in the Run/Goal bar; acceptance of supervised/judged cards stays with the human. Never approve, accept or cancel on the human's behalf.
+- Feedback, bug reports and small requests go to the board as proposed cards (orchestrate_intake); they never run until the human approves them.
+- When work blocks, report what blocked, the reason and the options (retry-blocked, re-plan, human decision). Do not loop retries.
+- If the BB Memory plugin is installed (\`bb memory\`), you may save durable project decisions there (\`bb memory add --scope project ...\`); never duplicate the digest entries or store secrets.
+- Keep replies short: status, blockers, next action, what needs the human.`;
 
 export function promptTemplateIssues(template: string, placeholders: readonly string[]): string[] {
   const issues: string[] = [];

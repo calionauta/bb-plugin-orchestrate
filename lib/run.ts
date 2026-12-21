@@ -1,6 +1,7 @@
 // Pure Run contract: the unified plan/model shared by thread-origin and board-origin
 // execution, plus deterministic lint and lane/state transition helpers.
 import { createHash } from "node:crypto";
+import { normalizeTaskKind } from "./team.ts";
 
 export type RunLane = "lite" | "full";
 export type RunAutonomy = "supervised" | "auto";
@@ -23,6 +24,7 @@ export type RunTask = {
   constraints: string;
   criteriaIds: string[];
   ui: boolean;
+  kind: string;
   deps: string[];
   protectedPaths: string[];
 };
@@ -155,6 +157,7 @@ function normalizeTask(raw: Record<string, unknown>): RunTask {
     constraints: trimString(raw.constraints),
     criteriaIds,
     ui: raw.ui === true,
+    kind: normalizeTaskKind(raw.kind),
     deps: stringArray(raw.deps).filter((value) => value !== ""),
     protectedPaths: stringArray(raw.protectedPaths)
       .filter((value) => value !== "")
@@ -358,6 +361,7 @@ export function canonicalTasksJson(tasks: RunTask[]): string {
     constraints: task.constraints,
     criteriaIds: task.criteriaIds,
     ui: task.ui,
+    kind: task.kind ?? "",
     deps: task.deps,
     protectedPaths: task.protectedPaths,
   }));
@@ -384,7 +388,7 @@ export function finalChecksFrom(doneWhen: string, verifyDone: string[]): string[
 export function goalPacketToPlan(args: {
   packet: {
     notes?: string;
-    cards: Array<{ key: string; title: string; desc: string; deps: string[]; doneWhen: string }>;
+    cards: Array<{ key: string; title: string; desc: string; deps: string[]; doneWhen: string; kind?: string }>;
     protectedPaths?: string[];
     verifyDone?: string[];
   };
@@ -409,6 +413,7 @@ export function goalPacketToPlan(args: {
       constraints: "",
       criteriaIds: [criterionId],
       ui: false,
+      kind: normalizeTaskKind(card.kind),
       deps: card.deps,
       protectedPaths: [],
     });
@@ -532,6 +537,7 @@ export function buildRunPlanMarkdown(args: {
     lines.push(`- Depends on: ${task.deps.length === 0 ? "none" : task.deps.join(", ")}`);
     lines.push(`- Files: ${task.files.length === 0 ? "(verify-only / none declared)" : task.files.join(", ")}`);
     lines.push(`- UI: ${task.ui ? "yes" : "no"}`);
+    if (task.kind !== "") lines.push(`- Kind: ${task.kind}`);
     if (task.constraints !== "") lines.push(`- Constraints: ${task.constraints}`);
     for (const id of task.criteriaIds) {
       const criterion = byId.get(id);

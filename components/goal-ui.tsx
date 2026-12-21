@@ -287,13 +287,39 @@ function cardHasJudgedCriteria(g: GoalView, cardKey: string, fallbackProof?: str
 }
 
 function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => void }) {
+  const rpc = useRpc<typeof rpcContract>();
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectComment, setRejectComment] = useState("");
   const [acceptOpen, setAcceptOpen] = useState(false);
   const [acceptComment, setAcceptComment] = useState("");
+  const [followUpsBusy, setFollowUpsBusy] = useState(false);
   const g = goal.goal;
   if (g === null) return null;
   const busy = goal.acting !== null;
+  const escalated = g.cards.reduce((total, card) => total + (card.teamEscalations?.length ?? 0), 0);
+  const proposeFollowUps = () => {
+    setFollowUpsBusy(true);
+    void rpc.call("run_followups", { runId: g.id }).then(
+      (result) => {
+        setFollowUpsBusy(false);
+        toast.success(
+          result.created.length === 0
+            ? "No new follow-ups to propose"
+            : `Proposed ${result.created.length} follow-up card${result.created.length === 1 ? "" : "s"} on Kanvas for your approval`,
+          {
+            description:
+              result.created.length === 0
+                ? undefined
+                : result.created.map((card) => `${card.id} ${card.title}`).join(" · "),
+          },
+        );
+      },
+      (cause: unknown) => {
+        setFollowUpsBusy(false);
+        toast.error("Could not propose follow-ups", { description: errorMessage(cause) });
+      },
+    );
+  };
   const blocked = g.cards.filter((card) => card.status === "blocked").length;
   const current = g.cards.find(
     (card) => card.status === "running" || card.status === "awaiting_review",
@@ -372,6 +398,15 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
         >
           {g.error}
         </span>
+      ) : null}
+      {escalated > 0 ? (
+        <Badge
+          variant="outline"
+          className="shrink-0 border-amber-500/50 font-normal text-amber-600 dark:text-amber-400"
+          title="Cards retried once with the escalation stage after a failed verification"
+        >
+          {escalated} escalated
+        </Badge>
       ) : null}
       {g.boardError != null ? (
         <span
@@ -479,6 +514,19 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
           >
             <Icon name="RotateCcw" aria-hidden className="size-3.5" />
             Retry blocked
+          </Button>
+        ) : null}
+        {g.status === "complete" || g.status === "blocked" || g.status === "failed" ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+            disabled={busy || followUpsBusy}
+            onClick={proposeFollowUps}
+          >
+            <Icon name={followUpsBusy ? "Loader" : "Plus"} aria-hidden className={`size-3.5 ${followUpsBusy ? "animate-spin" : ""}`} />
+            Propose follow-ups
           </Button>
         ) : null}
         {g.status === "complete" || g.status === "failed" || g.status === "cancelled" ? (

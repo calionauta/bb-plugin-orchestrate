@@ -32,6 +32,9 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate run <list\|get\|submit\|approve\|request-changes\|pause\|resume\|cancel\|retry-blocked\|clear\|lane\|replan\|accept\|reject> ... [--json]` | Operate a thread-origin Run: list/get status, submit a plan file with `--plan-file --generation --lane`, approve with `--planVersion --generation`, change lane/replan, accept/reject a card awaiting review (`accept --comment <citation>` for judged criteria), pause/resume/cancel/retry/clear. `get` with `--thread` or `--project` resolves the active Run. |
 | `bb orchestrate preflight-advice [--thread <id>] [--request <text>\|--request-file <path>] [--json]` | Read and consume the pending composer preflight advice (lane + autonomy + provenance) for that thread and project/request hash; a second read returns null (absent, expired or text-mismatched). |
 | `bb orchestrate decide-check [--json]` | Test the configured decision endpoint, model and API key. |
+| `bb orchestrate coordinator --message <text> [--title <t>] [--project <id>] [--json]` | Spawn a persistent project coordinator thread (bound to the `coordinator` stage) seeded with the project digest, current state, board path and your direction. |
+| `bb orchestrate intake --text <text> [--title <t>] [--kind <k>] [--project <id>] [--json]` | Record free-form feedback as one `proposed` `Intake` Kanvas card (idempotent marker; `kind` must match a configured route). |
+| `bb orchestrate digest [--clear] [--project <id>] [--json]` | Show or clear the plugin-owned project digest (newest 12 terminal Run/Goal outcomes, capped at 1400 chars, injected into planner prompts and the coordinator). |
 
 Agent tools (preferred inside a thread — they get the thread/project from context):
 `orchestrate_roles`, `orchestrate_spawn({role|stage, prompt, title?, projectId?})`,
@@ -43,7 +46,10 @@ Agent tools (preferred inside a thread — they get the thread/project from cont
 `orchestrate_run_plan({runId, planGeneration, lane, tasks, criteria, protectedPaths?, interface?, assumptions?, risks?, answers?, notes?, verifyDone?, finalChecks?})`,
 `orchestrate_run_review({runId, taskKey, verdict, summary, citations, lenses})` (current worker thread only),
 `orchestrate_goal({objective, doneWhen?, limits?, projectId?})`,
-`orchestrate_goal_packet({goalId, cards, protectedPaths?, verifyDone?, notes?})` (planner only).
+`orchestrate_goal_packet({goalId, cards, protectedPaths?, verifyDone?, notes?})` (planner only),
+`orchestrate_coordinator({message, title?, projectId?})`,
+`orchestrate_intake({text, title?, kind?, projectId?})`,
+`orchestrate_digest({projectId?})`.
 
 ## Watchdog
 
@@ -186,6 +192,13 @@ or with `bb orchestrate stage-set <stage> <role>` (role `none` unbinds).
 `bb orchestrate stages --json` returns the bound role per stage, with the
 resolved tuple (an `inherit` role resolves against the current thread context
 when one exists; a threadless CLI call prints empty values).
+
+Task-kind routes (`taskRoutes` in config) may also add extra review lenses
+(`lenses: ["ui", "security", ...]`) beyond the baseline `correctness` + `standards`.
+Custom lenses are defined in settings as `reviewLenses: [{ name, prompt }]`
+(lowercase slug names, not `correctness`/`standards`/`ui`), are exposed by
+`bb orchestrate lenses --json`, and the review workflow receives their selected
+definitions through `args.customLenses`; each runs as its own fresh reviewer.
 
 Consumption points:
 

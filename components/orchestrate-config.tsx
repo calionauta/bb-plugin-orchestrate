@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { useRpc } from "@get-bb/plugin-sdk/app";
+import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server";
 import {
   CONFIG_DEFAULTS,
@@ -7,6 +7,12 @@ import {
   type ConfigKey,
   type OrchestrateConfig,
 } from "@/lib/config";
+import {
+  BUILTIN_REVIEW_LENSES,
+  MAX_CUSTOM_LENSES,
+  MAX_ROUTE_LENSES,
+  REVIEW_LENS_NAME,
+} from "@/lib/team";
 import { DecisionStatus } from "@/components/decision-status";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -96,9 +102,15 @@ function Toggle({
   );
 }
 
+const withDefaults = (values: Partial<OrchestrateConfig>): OrchestrateConfig => ({ ...CONFIG_DEFAULTS, ...values });
+
 export function OrchestrateConfig() {
   const rpc = useRpc<typeof rpcContract>();
   const [draft, setDraft] = useState<OrchestrateConfig | null>(null);
+  const [stageNames, setStageNames] = useState<string[]>([]);
+  const [ledgerRows, setLedgerRows] = useState<
+    Array<{ stage: string; passes: number; failures: number; rejections: number; attempts?: number; avgMs?: number }>
+  >([]);
   const [saved, setSaved] = useState<OrchestrateConfig | null>(null);
   const [apiKeySet, setApiKeySet] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState<string | null>(null);
@@ -117,8 +129,9 @@ export function OrchestrateConfig() {
     setLoadError(null);
     void rpc.call("config_get", null).then(
       (next) => {
-        setDraft(next.values as OrchestrateConfig);
-        setSaved(next.values as OrchestrateConfig);
+        const values = withDefaults(next.values as Partial<OrchestrateConfig>);
+        setDraft(values);
+        setSaved(values);
         setApiKeySet(next.apiKeySet);
         setApiKeyDraft(null);
       },
@@ -130,6 +143,30 @@ export function OrchestrateConfig() {
     load();
   }, [load]);
 
+  const loadLedger = useCallback(() => {
+    void rpc.call("capability_ledger", null).then(
+      (result) => setLedgerRows(result.entries),
+      () => setLedgerRows([]),
+    );
+  }, [rpc]);
+
+  useEffect(() => {
+    void rpc.call("stages_list", null).then(
+      (result) =>
+        setStageNames(result.bindings.filter((binding) => binding.role !== "").map((binding) => binding.stage)),
+      () => setStageNames([]),
+    );
+    loadLedger();
+  }, [loadLedger, rpc]);
+  useRealtime("orchestrate-ledger", loadLedger);
+
+  const routeStageOptions = (current: string): string[] => {
+    const names = new Set(stageNames);
+    names.add("worker");
+    if (current !== "") names.add(current);
+    return [...names];
+  };
+
   const update = <K extends ConfigKey>(key: K, value: OrchestrateConfig[K]) => {
     setDraft((previous) => (previous === null ? previous : { ...previous, [key]: value }));
     setSavedNotice(false);
@@ -140,6 +177,42 @@ export function OrchestrateConfig() {
     saved !== null &&
     (JSON.stringify(draft) !== JSON.stringify(saved) || apiKeyDraft !== null);
 
+  const routeIssue = (() => {
+    if (draft === null) return null;
+    const seenLenses = new Set<string>();
+    for (const [index, lens] of draft.reviewLenses.entries()) {
+      const name = lens.name.trim();
+      if (!REVIEW_LENS_NAME.test(name)) {
+        return `Custom lens ${index + 1}: name must be a lowercase slug starting with a letter (max 32 characters).`;
+      }
+      if ((BUILTIN_REVIEW_LENSES as readonly string[]).includes(name)) {
+        return `Custom lens "${name}" is already built in; choose another name.`;
+      }
+      if (seenLenses.has(name)) return `Custom lens "${name}" is used more than once.`;
+      seenLenses.add(name);
+      if (lens.prompt.trim().length < 10) return `Custom lens "${name}": prompt must be at least 10 characters.`;
+      if (lens.prompt.trim().length > 6000) return `Custom lens "${name}": prompt must be at most 6000 characters.`;
+    }
+    const allowed = new Set<string>(["ui", ...seenLenses]);
+    const seen = new Set<string>();
+    for (const [index, route] of draft.taskRoutes.entries()) {
+      const kind = route.kind.trim();
+      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(kind)) {
+        return `Route ${index + 1}: kind must be a lowercase slug (letters, digits, dashes; max 32 characters).`;
+      }
+      if (seen.has(kind)) return `Route ${index + 1}: kind "${kind}" is used more than once.`;
+      seen.add(kind);
+      if (route.stage.trim() === "") return `Route "${kind}": pick a bound stage.`;
+      if (route.lenses.length > MAX_ROUTE_LENSES) return `Route "${kind}": max ${MAX_ROUTE_LENSES} extra review lenses.`;
+      for (const lens of route.lenses) {
+        if (!allowed.has(lens)) {
+          return `Route "${kind}": lens "${lens}" is unknown or its custom definition is incomplete.`;
+        }
+      }
+    }
+    return null;
+  })();
+
   const save = () => {
     if (draft === null) return;
     setBusy("save");
@@ -147,8 +220,9 @@ export function OrchestrateConfig() {
     const input = apiKeyDraft === null ? { values: draft } : { values: draft, apiKey: apiKeyDraft };
     void rpc.call("config_save", input as never).then(
       (next) => {
-        setDraft(next.values as OrchestrateConfig);
-        setSaved(next.values as OrchestrateConfig);
+        const values = withDefaults(next.values as Partial<OrchestrateConfig>);
+        setDraft(values);
+        setSaved(values);
         setApiKeySet(next.apiKeySet);
         setApiKeyDraft(null);
         setBusy(null);
@@ -166,7 +240,7 @@ export function OrchestrateConfig() {
     setActionError(null);
     void rpc.call("config_reset", { keys }).then(
       (next) => {
-        const values = next.values as OrchestrateConfig;
+        const values = withDefaults(next.values as Partial<OrchestrateConfig>);
         setSaved(values);
         setDraft((previous) => {
           if (previous === null) return values;
@@ -193,7 +267,7 @@ export function OrchestrateConfig() {
     setActionError(null);
     void rpc.call("config_reset", { all: true, clearApiKey: true }).then(
       (next) => {
-        const values = next.values as OrchestrateConfig;
+        const values = withDefaults(next.values as Partial<OrchestrateConfig>);
         setDraft(values);
         setSaved(values);
         setApiKeySet(next.apiKeySet);
@@ -271,7 +345,7 @@ export function OrchestrateConfig() {
             <Icon name="ArrowReloadHorizontal" className="size-3.5" />
             Reset all
           </Button>
-          <Button type="button" size="sm" onClick={save} disabled={!dirty || busy !== null}>
+          <Button type="button" size="sm" onClick={save} disabled={!dirty || busy !== null || routeIssue !== null}>
             {busy === "save" ? "Saving…" : "Save changes"}
           </Button>
         </div>
@@ -290,6 +364,7 @@ export function OrchestrateConfig() {
       <Tabs defaultValue="general">
         <TabsList className="h-auto flex-wrap justify-start">
           <TabsTrigger value="general">General</TabsTrigger>
+          <TabsTrigger value="team">Team</TabsTrigger>
           <TabsTrigger value="decision">Decision model</TabsTrigger>
           <TabsTrigger value="prompts">Prompts</TabsTrigger>
         </TabsList>
@@ -404,6 +479,404 @@ export function OrchestrateConfig() {
             checked={draft.freshWorkerContext}
             onCheckedChange={(checked) => update("freshWorkerContext", checked)}
           />
+        </TabsContent>
+
+        <TabsContent value="team" className="space-y-4">
+          {routeIssue === null ? null : (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-destructive"
+            >
+              <Icon name="AlertTriangle" aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+              <span>{routeIssue} Fix it before saving.</span>
+            </div>
+          )}
+          <Toggle
+            label="Propose follow-up cards when a Run blocks or completes"
+            description="After a Run finishes (or blocks), turn non-blocking review backlog items and blocked cards into proposed cards on the Kanvas board. Nothing is scheduled — the cards wait for your approval, and discovery is idempotent per Run."
+            checked={draft.discoverFollowUps}
+            onCheckedChange={(checked) => update("discoverFollowUps", checked)}
+          />
+          <section className="space-y-3 rounded-lg border border-border p-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <h3 className="text-sm font-medium text-foreground">Task-kind routing</h3>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  Plan tasks may carry a <code className="font-mono">kind</code> slug. A matching route
+                  spawns that card with the bound stage instead of the default <code className="font-mono">worker</code>{" "}
+                  stage — the stage binding supplies the role, provider, model and reasoning. The
+                  escalation stage (optional) is used for the retry after the first failed verification;
+                  the review stage (optional) replaces the <code className="font-mono">review</code>{" "}
+                  binding for that kind&apos;s review handoff; verify/acceptance stages (optional)
+                  replace the <code className="font-mono">verify</code> and{" "}
+                  <code className="font-mono">acceptance</code> bindings for its review workflow. Extra
+                  review lenses (the built-in <code className="font-mono">ui</code> lens or custom lenses
+                  defined below) run in addition to the baseline correctness + standards lenses.
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 shrink-0 gap-1.5 text-xs"
+                disabled={draft.taskRoutes.length >= 20 || busy !== null}
+                onClick={() =>
+                  update("taskRoutes", [
+                    ...draft.taskRoutes,
+                    { kind: "", stage: "worker", lenses: [], escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" },
+                  ])
+                }
+              >
+                <Icon name="Plus" className="size-3.5" />
+                Add route
+              </Button>
+            </div>
+            {draft.taskRoutes.length === 0 ? (
+              <p className="rounded-md border border-dashed border-border px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+                No routes yet — every task runs with the <code className="font-mono">worker</code>{" "}
+                stage binding. Example: kind <code className="font-mono">ui</code> → a stage bound to a
+                frontend role, extra lens <code className="font-mono">ui</code>, escalation to a stage bound
+                to a stronger role.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {draft.taskRoutes.map((route, index) => (
+                  <div key={index} className="grid gap-2 rounded-md border border-border p-2">
+                    <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
+                      <Field label="Kind" description="Lowercase slug the planner sets on tasks (e.g. ui, migration).">
+                        <Input
+                          aria-label={`Route ${index + 1} kind`}
+                          value={route.kind}
+                          placeholder="ui"
+                          maxLength={32}
+                          onChange={(event) =>
+                            update(
+                              "taskRoutes",
+                              draft.taskRoutes.map((item, itemIndex) =>
+                                itemIndex === index ? { ...item, kind: event.target.value } : item,
+                              ),
+                            )
+                          }
+                        />
+                      </Field>
+                      <Field label="Worker stage" description="Bound stage that spawns the card.">
+                        <Select
+                          value={route.stage}
+                          onValueChange={(value) =>
+                            update(
+                              "taskRoutes",
+                              draft.taskRoutes.map((item, itemIndex) =>
+                                itemIndex === index ? { ...item, stage: value } : item,
+                              ),
+                            )
+                          }
+                        >
+                          <SelectTrigger aria-label={`Route ${index + 1} worker stage`} className="h-9 text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {routeStageOptions(route.stage).map((stage) => (
+                              <SelectItem key={stage} value={stage} className="text-xs">
+                                {stage}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        aria-label={`Remove route ${index + 1}`}
+                        className="size-9 text-muted-foreground"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          update(
+                            "taskRoutes",
+                            draft.taskRoutes.filter((_, itemIndex) => itemIndex !== index),
+                          )
+                        }
+                      >
+                        <Icon name="Trash" className="size-3.5" />
+                      </Button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                      <span className="text-xs font-medium text-foreground">Extra review lenses</span>
+                      {(["ui", ...draft.reviewLenses.map((lens) => lens.name.trim())]
+                        .filter((name, lensIndex, all) => REVIEW_LENS_NAME.test(name) && !(BUILTIN_REVIEW_LENSES as readonly string[]).slice(0, 2).includes(name) && all.indexOf(name) === lensIndex))
+                        .map((lens) => (
+                          <label key={lens} className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <Checkbox
+                              aria-label={`Route ${index + 1} review lens ${lens}`}
+                              checked={route.lenses.includes(lens)}
+                              onCheckedChange={(value) =>
+                                update(
+                                  "taskRoutes",
+                                  draft.taskRoutes.map((item, itemIndex) =>
+                                    itemIndex === index
+                                      ? {
+                                          ...item,
+                                          lenses: value === true
+                                            ? [...item.lenses.filter((entry) => entry !== lens), lens]
+                                            : item.lenses.filter((entry) => entry !== lens),
+                                        }
+                                      : item,
+                                  ),
+                                )
+                              }
+                            />
+                            <span className="font-mono">{lens}</span>
+                          </label>
+                        ))}
+                      <span className="text-[11px] text-muted-foreground">
+                        baseline correctness + standards always run
+                      </span>
+                    </div>
+                    <Field label="Escalation stage" description="Used for the retry after the first failed verification. None keeps the worker stage.">
+                      <Select
+                        value={route.escalateStage === "" ? "__none__" : route.escalateStage}
+                        onValueChange={(value) =>
+                          update(
+                            "taskRoutes",
+                            draft.taskRoutes.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? { ...item, escalateStage: value === "__none__" ? "" : value }
+                                : item,
+                            ),
+                          )
+                        }
+                      >
+                        <SelectTrigger aria-label={`Route ${index + 1} escalation stage`} className="h-9 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none__" className="text-xs">
+                            None (same stage)
+                          </SelectItem>
+                          {routeStageOptions(route.escalateStage).map((stage) => (
+                            <SelectItem key={stage} value={stage} className="text-xs">
+                              {stage}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </Field>
+                    <Field label="Review stage" description="Runs the review handoff for this kind. None keeps the review binding.">
+                      <Select
+                        value={route.reviewStage === "" ? "__none__" : route.reviewStage}
+                        onValueChange={(value) =>
+                          update(
+                            "taskRoutes",
+                            draft.taskRoutes.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? { ...item, reviewStage: value === "__none__" ? "" : value }
+                                : item,
+                            ),
+                          )
+                        }
+                      >
+                        <SelectTrigger aria-label={`Route ${index + 1} review stage`} className="h-9 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none__" className="text-xs">
+                            None (review binding)
+                          </SelectItem>
+                          {routeStageOptions(route.reviewStage).map((stage) => (
+                            <SelectItem key={stage} value={stage} className="text-xs">
+                              {stage}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </Field>
+                    <Field label="Verify stage" description="Runs command verification checks for this kind. None keeps the verify binding.">
+                      <Select
+                        value={route.verifyStage === "" ? "__none__" : route.verifyStage}
+                        onValueChange={(value) =>
+                          update(
+                            "taskRoutes",
+                            draft.taskRoutes.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? { ...item, verifyStage: value === "__none__" ? "" : value }
+                                : item,
+                            ),
+                          )
+                        }
+                      >
+                        <SelectTrigger aria-label={`Route ${index + 1} verify stage`} className="h-9 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none__" className="text-xs">
+                            None (verify binding)
+                          </SelectItem>
+                          {routeStageOptions(route.verifyStage).map((stage) => (
+                            <SelectItem key={stage} value={stage} className="text-xs">
+                              {stage}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </Field>
+                    <Field label="Acceptance stage" description="Judges acceptance for this kind. None keeps the acceptance binding.">
+                      <Select
+                        value={route.acceptanceStage === "" ? "__none__" : route.acceptanceStage}
+                        onValueChange={(value) =>
+                          update(
+                            "taskRoutes",
+                            draft.taskRoutes.map((item, itemIndex) =>
+                              itemIndex === index
+                                ? { ...item, acceptanceStage: value === "__none__" ? "" : value }
+                                : item,
+                            ),
+                          )
+                        }
+                      >
+                        <SelectTrigger aria-label={`Route ${index + 1} acceptance stage`} className="h-9 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="__none__" className="text-xs">
+                            None (acceptance binding)
+                          </SelectItem>
+                          {routeStageOptions(route.acceptanceStage).map((stage) => (
+                            <SelectItem key={stage} value={stage} className="text-xs">
+                              {stage}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </Field>
+                    {(() => {
+                      const rows = ledgerRows.filter((row) => row.stage === route.stage);
+                      const attempts = rows.reduce((total, row) => total + row.passes + row.failures, 0);
+                      const rejections = rows.reduce((total, row) => total + row.rejections, 0);
+                      const passes = rows.reduce((total, row) => total + row.passes, 0);
+                      const avgMs =
+                        attempts === 0
+                          ? 0
+                          : Math.round(rows.reduce((total, row) => total + (row.avgMs ?? 0) * (row.attempts ?? 0), 0) / attempts);
+                      return (
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          Stage <code className="font-mono">{route.stage}</code>:{" "}
+                          {attempts === 0
+                            ? "no verified outcomes yet"
+                            : `${passes}/${attempts} verified (${Math.round((passes / attempts) * 100)}%), avg ${avgMs} ms`}
+                          {rejections === 0 ? "" : `, ${rejections} rejected at review`}
+                          {" — advisory only."}
+                        </p>
+                      );
+                    })()}
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              Stages must be bound to a role; add an extra stage in the Flow tab&apos;s Stages section
+              (or <code className="font-mono">bb orchestrate stage-set &lt;stage&gt; &lt;role&gt;</code>)
+              before routing to it. Observed pass/fail, rejections and duration feed the capability
+              ledger — it never changes routing automatically.
+            </p>
+          </section>
+
+          <section className="space-y-3 rounded-lg border border-border p-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <h3 className="text-sm font-medium text-foreground">Custom review lenses</h3>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  Define named review lenses with their own prompt. Each route can enable any of them as an
+                  extra lens beyond correctness + standards; the review workflow spawns a fresh reviewer per
+                  lens and verifies findings the same way. The built-in <code className="font-mono">ui</code>{" "}
+                  lens stays available without a definition.
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 shrink-0 gap-1.5 text-xs"
+                disabled={draft.reviewLenses.length >= MAX_CUSTOM_LENSES || busy !== null}
+                onClick={() =>
+                  update("reviewLenses", [...draft.reviewLenses, { name: "", prompt: "" }])
+                }
+              >
+                <Icon name="Plus" className="size-3.5" />
+                Add lens
+              </Button>
+            </div>
+            {draft.reviewLenses.length === 0 ? (
+              <p className="rounded-md border border-dashed border-border px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+                No custom lenses. Examples: <code className="font-mono">security</code>,{" "}
+                <code className="font-mono">data-migrations</code> or <code className="font-mono">api-contract</code>.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {draft.reviewLenses.map((lens, index) => (
+                  <div key={index} className="grid gap-2 rounded-md border border-border p-2 md:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_auto] md:items-start">
+                    <Field label="Name" description="Used in routes and report findings.">
+                      <Input
+                        aria-label={`Custom lens ${index + 1} name`}
+                        value={lens.name}
+                        placeholder="security"
+                        maxLength={32}
+                        onChange={(event) =>
+                          update(
+                            "reviewLenses",
+                            draft.reviewLenses.map((item, itemIndex) =>
+                              itemIndex === index ? { ...item, name: event.target.value } : item,
+                            ),
+                          )
+                        }
+                      />
+                    </Field>
+                    <Field label="Prompt" description="What this lens checks; do not include file-editing instructions.">
+                      <Textarea
+                        aria-label={`Custom lens ${index + 1} prompt`}
+                        value={lens.prompt}
+                        rows={3}
+                        placeholder="Review the change for injection, authz/authn gaps, unsafe input handling and secret exposure. Report only defects in the changed code with file and evidence."
+                        onChange={(event) =>
+                          update(
+                            "reviewLenses",
+                            draft.reviewLenses.map((item, itemIndex) =>
+                              itemIndex === index ? { ...item, prompt: event.target.value } : item,
+                            ),
+                          )
+                        }
+                      />
+                    </Field>
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      aria-label={`Remove custom lens ${index + 1}`}
+                      className="size-9 text-muted-foreground md:mt-6"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        const removed = lens.name.trim();
+                        setDraft((previous) =>
+                          previous === null
+                            ? previous
+                            : {
+                                ...previous,
+                                reviewLenses: previous.reviewLenses.filter((_, itemIndex) => itemIndex !== index),
+                                taskRoutes: previous.taskRoutes.map((route) => ({
+                                  ...route,
+                                  lenses: route.lenses.filter((entry) => entry !== removed),
+                                })),
+                              },
+                        );
+                        setSavedNotice(false);
+                      }}
+                    >
+                      <Icon name="Trash" className="size-3.5" />
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </TabsContent>
 
         <TabsContent value="decision" className="space-y-4">

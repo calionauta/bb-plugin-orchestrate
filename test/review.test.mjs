@@ -6,6 +6,7 @@ import {
   escalateReasoning,
   parseWorktreeSnapshot,
   planReviewRound,
+  requiredLenses,
   resolveReasoningPlan,
   worktreeSnapshotCommand,
 } from "../lib/review.ts";
@@ -104,6 +105,17 @@ test("review round plan caps rounds, localizes deltas and allows one confirmatio
     lenses: ["correctness", "standards", "ui"],
     confirm: false,
   });
+  assert.deepEqual(
+    planReviewRound({
+      roundCap: 2,
+      taskUi: false,
+      extraLenses: ["security"],
+      files: ["src/a.ts"],
+      priorRounds: 0,
+      lastReview: null,
+    }),
+    { ok: true, round: 1, lenses: ["correctness", "standards", "security"], confirm: false },
+  );
   const localized = planReviewRound({
     roundCap: 2,
     taskUi: true,

@@ -1,5 +1,6 @@
 // Pure goal helpers shared by the Orchestrate goal runner, RPCs, CLI and tests.
 
+import { createHash } from "node:crypto";
 import type { EscalationRecord } from "./review.ts";
 import {
   canReplan,
@@ -13,7 +14,7 @@ import {
 export { normalizeProtectedPath } from "./run.ts";
 
 export type ReviewPolicy = "lenses" | "commands-only";
-export type RunCardReviewLens = "correctness" | "standards" | "ui";
+export type RunCardReviewLens = string;
 export type ReviewBacklogItem = {
   lens: RunCardReviewLens;
   severity: "medium" | "low";
@@ -83,6 +84,24 @@ export type GoalCardSpec = {
   desc: string;
   deps: string[];
   doneWhen: string;
+  kind?: string;
+};
+
+export type CardAssignment = {
+  kind?: string;
+  stage: string;
+  role: string;
+  providerId: string;
+  model: string;
+  reasoningLevel: string;
+};
+
+export type TeamEscalation = {
+  at: number;
+  attempt: number;
+  fromStage: string;
+  toStage: string;
+  trigger: "failed-verification";
 };
 
 export type GoalPacket = {
@@ -90,6 +109,18 @@ export type GoalPacket = {
   cards: GoalCardSpec[];
   protectedPaths: string[];
   verifyDone: string[];
+};
+
+export type CardAttempt = {
+  attempt: number;
+  stage: string;
+  role: string;
+  providerId: string;
+  model: string;
+  reasoningLevel: string;
+  outcome: "passed" | "failed" | "rejected";
+  durationMs: number;
+  at: number;
 };
 
 export type GoalCardState = GoalCardSpec & {
@@ -109,6 +140,12 @@ export type GoalCardState = GoalCardSpec & {
   pendingReview?: CardPendingReview | null;
   verification?: CardVerification | null;
   reasoningEscalations?: ReasoningEscalation[];
+  kind?: string;
+  assignment?: CardAssignment | null;
+  teamEscalations?: TeamEscalation[];
+  startedAt?: number | null;
+  durationMs?: number | null;
+  attemptsLog?: CardAttempt[];
 };
 
 export type GoalProtectedFile = {
@@ -122,6 +159,34 @@ export type GoalLocation = {
   hostId: string | null;
   rootPath: string;
   path: string;
+};
+
+export type GoalAutoFollow = {
+  parentRunId: string;
+  maxCards: number;
+  items: string[];
+  /** Policy snapshot captured when the follow-up Goal was created (POC provenance). */
+  policy?: {
+    kinds: string[];
+    maxCards: number;
+    maxPerRun: number;
+    maxAttempts: number;
+    maxMinutes: number;
+  };
+  /** Creation-time wall-clock deadline derived from policy.maxMinutes. */
+  deadlineAt?: number | null;
+  approved?: {
+    at: number;
+    cards: number;
+    source: string;
+    policy?: {
+      kinds: string[];
+      maxCards: number;
+      maxPerRun: number;
+      maxAttempts: number;
+      maxMinutes: number;
+    };
+  } | null;
 };
 
 export type GoalRecord = {
@@ -157,6 +222,8 @@ export type GoalRecord = {
   approval: RunApproval | null;
   provenance: RunProvenance;
   boardError: string | null;
+  /** Present only on auto-follow POC Goals: parent run, cap and whether the plan was auto-approved. */
+  autoFollow?: GoalAutoFollow | null;
 };
 
 export type GoalCardView = {
@@ -174,6 +241,11 @@ export type GoalCardView = {
   reasoningEscalations?: EscalationRecord[];
   threadId?: string | null;
   evidence?: string | null;
+  kind?: string;
+  assignment?: CardAssignment | null;
+  teamEscalations?: TeamEscalation[];
+  durationMs?: number | null;
+  attemptsLog?: CardAttempt[];
 };
 
 export type GoalView = {
@@ -211,6 +283,7 @@ export type GoalView = {
   currentWorkerThreadId?: string | null;
   canReplan: boolean;
   replanLockedReason: string | null;
+  autoFollow?: GoalAutoFollow | null;
 };
 
 export const TRAILING_ISO = (date: Date): string => date.toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -284,6 +357,22 @@ export function goalView(goal: GoalRecord): GoalView {
       ...(card.reasoningEscalations !== undefined && card.reasoningEscalations.length > 0
         ? { reasoningEscalations: card.reasoningEscalations }
         : {}),
+      ...(card.kind !== undefined && card.kind !== "" ? { kind: card.kind } : {}),
+      ...(card.assignment !== undefined && card.assignment !== null
+        ? { assignment: card.assignment }
+        : {}),
+      ...(card.teamEscalations !== undefined && card.teamEscalations.length > 0
+        ? { teamEscalations: card.teamEscalations }
+        : {}),
+      ...(card.startedAt !== undefined && card.startedAt !== null
+        ? { startedAt: card.startedAt }
+        : {}),
+      ...(card.durationMs !== undefined && card.durationMs !== null
+        ? { durationMs: card.durationMs }
+        : {}),
+      ...(card.attemptsLog !== undefined && card.attemptsLog.length > 0
+        ? { attemptsLog: card.attemptsLog }
+        : {}),
       threadId: card.threadId ?? null,
       evidence: card.evidence ?? null,
     })),
@@ -308,6 +397,9 @@ export function goalView(goal: GoalRecord): GoalView {
         ? "goal_origin"
         : laneLockedReason(goal.status) ??
           (goal.currentWorkerThreadId !== null ? "lane_locked" : "replan_requires_new_run"),
+    ...(goal.autoFollow !== undefined && goal.autoFollow !== null
+      ? { autoFollow: goal.autoFollow }
+      : {}),
   };
 }
 
@@ -339,6 +431,85 @@ export function goalFollowUps(goal: GoalRecord): Array<ReviewBacklogItem & { car
     }
   }
   return out;
+}
+
+export type FollowUpSpec = { key: string; marker: string; title: string; desc: string };
+
+const followUpClip = (value: string, max: number): string => {
+  const flat = value.replace(/\s+/g, " ").trim();
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+};
+
+/**
+ * Follow-up cards derived from a Run: non-blocking review backlog items, blocked cards and a
+ * blocked/failed Run error without a blocked card (e.g. a failed final check).
+ * Each description carries a deterministic marker so re-running discovery never duplicates.
+ */
+function cardAttemptsTrail(log: CardAttempt[] | undefined): string {
+  if (log === undefined || log.length === 0) return "";
+  return log
+    .map(
+      (entry) =>
+        `- #${entry.attempt} ${entry.outcome} in ${entry.stage} (${entry.role}, ${entry.providerId}/${entry.model}, reasoning ${entry.reasoningLevel}) ${entry.durationMs} ms`,
+    )
+    .join("\n");
+}
+
+export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
+  const specs: FollowUpSpec[] = [];
+  const seen = new Set<string>();
+  const push = (source: string, title: string, body: string): void => {
+    const digest = createHash("sha256").update(`${goal.id}|${source}`).digest("hex").slice(0, 12);
+    const marker = `[orchestrate-followup:${digest}]`;
+    if (seen.has(marker)) return;
+    seen.add(marker);
+    specs.push({ key: `fu-${digest}`, marker, title: followUpClip(title, 140), desc: `${marker}\n${body}`.slice(0, 3800) });
+  };
+
+  const cardsByKey = new Map(goal.cards.map((card) => [card.key, card]));
+  for (const item of goalFollowUps(goal)) {
+    const card = cardsByKey.get(item.cardKey);
+    const where = [item.file, item.evidence].filter((part): part is string => part !== undefined && part !== "");
+    push(
+      `review|${item.cardKey}|${item.lens}|${(item.file ?? "").toLowerCase()}|${item.summary}`,
+      `Follow up (${item.severity} ${item.lens}): ${item.summary}`,
+      [
+        `Review backlog (${item.severity} ${item.lens}) from card ${card?.id ?? item.cardKey} in Run ${goal.id}.`,
+        ...where.map((part, index) => (index === 0 && item.file !== undefined ? `File: ${part}` : `Evidence: ${part}`)),
+        `Finding: ${item.summary}`,
+        "Non-blocking follow-up proposed for human triage. Nothing is scheduled until this card is approved.",
+      ].join("\n"),
+    );
+  }
+
+  const blocked = goal.cards.filter((card) => card.status === "blocked");
+  for (const card of blocked) {
+    const trail = cardAttemptsTrail(card.attemptsLog);
+    push(
+      `blocked|${card.key}`,
+      `Unblock ${card.id}: ${card.title}`,
+      [
+        `Blocked card ${card.id} in Run ${goal.id} (${card.attempts} attempt${card.attempts === 1 ? "" : "s"}).`,
+        ...(trail === "" ? [] : [`Attempt trail:\n${trail}`]),
+        ...(card.lastError !== null && card.lastError !== "" ? [`Last failure: ${followUpClip(card.lastError, 1200)}`] : []),
+        "Proposed follow-up so the blocker can be scoped as its own card. Nothing is scheduled until approved.",
+      ].join("\n"),
+    );
+  }
+
+  const error = typeof goal.error === "string" ? goal.error.trim() : "";
+  if (blocked.length === 0 && error !== "" && (goal.status === "blocked" || goal.status === "failed")) {
+    push(
+      `run-error|${error}`,
+      `Investigate ${goal.status} run: ${goal.objective}`,
+      [
+        `Run ${goal.id} ended ${goal.status} without a blocked card.`,
+        `Error: ${followUpClip(error, 1200)}`,
+        "Proposed follow-up so the failure can be scoped as its own card. Nothing is scheduled until approved.",
+      ].join("\n"),
+    );
+  }
+  return specs;
 }
 
 export function goalSummary(goal: GoalRecord): string {

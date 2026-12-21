@@ -78,6 +78,7 @@ const tasksSchema = {
       constraints: { type: "string" },
       criteriaIds: { type: "array", items: { type: "string" } },
       ui: { type: "boolean" },
+      kind: { type: "string" },
       deps: { type: "array", items: { type: "string" } },
       protectedPaths: { type: "array", items: { type: "string" } },
     },
@@ -88,7 +89,7 @@ const planPrompt =
   typeof args.prompts?.plan === "string" && args.prompts.plan.trim() !== ""
     ? args.prompts.plan
     : `You are the technical planner for a shaped request. Do not edit files.\nInspect the repository read-only at the current checkout. Return:
-- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, ui=true only when the task changes what a user sees or interacts with, optional deps (earlier task ids; required order when tasks share files or depend on output) and protectedPaths (existing checks/tests the worker must not edit). Every criterion id must be covered by at least one task;
+- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, ui=true only when the task changes what a user sees or interacts with, optional kind (a slug from the configured task kinds appended to this prompt when one matches; its route chooses the worker stage), optional deps (earlier task ids; required order when tasks share files or depend on output) and protectedPaths (existing checks/tests the worker must not edit). Every criterion id must be covered by at least one task;
 - assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
 - scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.`;
 const critiquePrompt =

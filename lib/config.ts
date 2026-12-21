@@ -1,12 +1,14 @@
 // Shared config defaults and metadata for Orchestrate's own tabbed settings UI.
 // Kept pure so server and frontend can import the same values.
 import {
+  DEFAULT_COORDINATOR_PROMPT,
   DEFAULT_DEFINITION_OF_DONE,
   DEFAULT_GOAL_PLANNER_PROMPT,
   DEFAULT_GOAL_RETRY_PROMPT,
   DEFAULT_GOAL_WORKER_PROMPT,
   DEFAULT_KANVAS_CARD_PROMPT,
 } from "./prompts.ts";
+import { normalizeReviewLenses, normalizeTaskRoutes, type ReviewLensDef, type TaskRoute } from "./team.ts";
 
 export const DEFAULT_RESUME_PROMPT =
   "Your last turn ended with no output (no text and no tool call). Continue the task from where you stopped; if it is finished, report the result and the evidence.";
@@ -24,7 +26,7 @@ Inspect the repository read-only at the current checkout. Return:
 
 export const DEFAULT_PLAN_PROMPT = `You are the technical planner for a shaped request. Do not edit files.
 Inspect the repository read-only at the current checkout. Return:
-- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, ui=true only when the task changes what a user sees or interacts with, and optional deps (earlier task ids) and protectedPaths (existing checks/tests the worker must not edit). Every criterion id must be covered by at least one task;
+- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, ui=true only when the task changes what a user sees or interacts with, optional kind (a slug from the configured task kinds appended to this prompt when one matches; its route chooses the worker stage), and optional deps (earlier task ids) and protectedPaths (existing checks/tests the worker must not edit). Every criterion id must be covered by at least one task;
 - assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
 - scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.`;
 
@@ -41,7 +43,7 @@ Return:
 - questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); the human gets at most one batched question round;
 - assumptions: explicit defaults for non-blocking ambiguities;
 - criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; return a shell \`command\` when it can exit 0 to prove it, omit only for judged criteria; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
-- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with, optional deps (earlier task ids) and protectedPaths. Keep the task map as small as possible;
+- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with, optional kind (a slug from the configured task kinds appended to this prompt when one matches; its route chooses the worker stage), optional deps (earlier task ids) and protectedPaths. Keep the task map as small as possible;
 - requiresInterfaceDecision: true ONLY when the work needs a new interface direction/comparison that is not an existing accepted pattern; do not pick a direction here;
 - existingPattern: the existing accepted pattern when UI follows one, else empty string;
 - interfaceReason: why requiresInterfaceDecision is true, else empty string;
@@ -150,6 +152,7 @@ export interface OrchestrateConfig {
   goalWorkerPrompt: string;
   goalRetryPrompt: string;
   kanvasCardPrompt: string;
+  coordinatorPrompt: string;
   shapePrompt: string;
   planPrompt: string;
   planCritiquePrompt: string;
@@ -178,6 +181,9 @@ export interface OrchestrateConfig {
   maxReasoningSteps: number;
   workerTurnBudget: number;
   workerTimeBudgetMinutes: number;
+  taskRoutes: TaskRoute[];
+  reviewLenses: ReviewLensDef[];
+  discoverFollowUps: boolean;
 }
 
 export type ConfigKey = keyof OrchestrateConfig;
@@ -193,6 +199,7 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   goalWorkerPrompt: DEFAULT_GOAL_WORKER_PROMPT,
   goalRetryPrompt: DEFAULT_GOAL_RETRY_PROMPT,
   kanvasCardPrompt: DEFAULT_KANVAS_CARD_PROMPT,
+  coordinatorPrompt: DEFAULT_COORDINATOR_PROMPT,
   shapePrompt: DEFAULT_SHAPE_PROMPT,
   planPrompt: DEFAULT_PLAN_PROMPT,
   planCritiquePrompt: DEFAULT_PLAN_CRITIQUE_PROMPT,
@@ -221,6 +228,9 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   maxReasoningSteps: 2,
   workerTurnBudget: 60,
   workerTimeBudgetMinutes: 45,
+  taskRoutes: [],
+  reviewLenses: [],
+  discoverFollowUps: false,
 };
 
 export const CONFIG_KEYS = Object.keys(CONFIG_DEFAULTS) as ConfigKey[];
@@ -256,6 +266,7 @@ export const PROMPT_FIELDS: Array<{
   { key: "goalRetryPrompt", label: "Worker retry (Run & Goal)", group: "Goal & Kanban", description: "Message after failed verification for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}." },
   { key: "kanvasCardPrompt", label: "Kanvas run card", group: "Goal & Kanban", description: "Kanvas card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{boardPath}}, {{kanvas}}, {{script}}, {{fallbackScript}}." },
   { key: "resumePrompt", label: "Watchdog resume", group: "Goal & Kanban", description: "Sent when a watched thread ends a turn with no output." },
+  { key: "coordinatorPrompt", label: "Project coordinator", group: "Goal & Kanban", description: "Coordinator thread instructions (orchestrate_coordinator). Project context, digest, current state and the human message are appended." },
   { key: "shapePrompt", label: "Shape", group: "Workflow", description: "Shape workflow agent; request, Definition of Done and challenge are appended by the workflow." },
   { key: "planPrompt", label: "Plan", group: "Workflow", description: "Plan workflow planner; context is appended before this prompt." },
   { key: "planCritiquePrompt", label: "Plan critique", group: "Workflow", description: "Plan workflow critic reviewing shaping and plan together." },
@@ -273,9 +284,12 @@ export const PROMPT_FIELDS: Array<{
 ];
 
 export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | undefined): OrchestrateConfig {
-  const out = { ...CONFIG_DEFAULTS };
+  const out = { ...CONFIG_DEFAULTS, taskRoutes: normalizeTaskRoutes(null), reviewLenses: normalizeReviewLenses(null) };
   if (!raw || typeof raw !== "object") return out;
+  out.taskRoutes = normalizeTaskRoutes((raw as Record<string, unknown>).taskRoutes);
+  out.reviewLenses = normalizeReviewLenses((raw as Record<string, unknown>).reviewLenses);
   for (const key of CONFIG_KEYS) {
+    if (key === "taskRoutes" || key === "reviewLenses") continue;
     const value = (raw as Record<string, unknown>)[key];
     if (value === undefined || value === null) continue;
     if (typeof CONFIG_DEFAULTS[key] === "boolean") {
