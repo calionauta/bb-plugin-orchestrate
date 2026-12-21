@@ -1,10 +1,14 @@
 // Team composition helpers: task-kind routing, optional review lenses and review/verify/acceptance stages.
 
+export type UiLensPolicy = "auto" | "always" | "never";
+
 export type TaskRoute = {
   kind: string;
   stage: string;
-  /** Extra review lenses beyond the baseline correctness+standards (e.g. "ui" or a configured custom lens). */
+  /** Extra custom review lenses beyond the baseline correctness+standards and the built-in ui lens. */
   lenses: string[];
+  /** When the built-in ui lens runs: auto follows the task's ui flag, always/never override it. */
+  uiLens: UiLensPolicy;
   escalateStage: string;
   reviewStage: string;
   verifyStage: string;
@@ -23,20 +27,30 @@ export const MAX_CUSTOM_LENSES = 8;
 const routeStage = (value: unknown): string =>
   typeof value === "string" ? value.trim().slice(0, 64) : "";
 
-const routeLenses = (item: Record<string, unknown>): string[] => {
+const routeLenses = (item: Record<string, unknown>): { lenses: string[]; hadUi: boolean } => {
   const out: string[] = [];
   const seen = new Set<string>();
+  let hadUi = false;
   const raw = Array.isArray(item.lenses) ? item.lenses : [];
   for (const value of raw) {
     if (out.length >= MAX_ROUTE_LENSES) break;
     const lens = normalizeTaskKind(value);
-    if (lens === "" || !REVIEW_LENS_NAME.test(lens) || seen.has(lens)) continue;
+    if (lens === "") continue;
+    // Legacy shapes: "ui" in lenses, or ui:true before generic lenses, forced the built-in UI lens.
+    if (lens === "ui") {
+      hadUi = true;
+      continue;
+    }
+    if (!REVIEW_LENS_NAME.test(lens) || seen.has(lens)) continue;
     seen.add(lens);
     out.push(lens);
   }
-  // Legacy route shape from before generic lenses: ui:true selected the UI lens.
-  if (item.ui === true && !seen.has("ui") && out.length < MAX_ROUTE_LENSES) out.push("ui");
-  return out;
+  return { lenses: out, hadUi: hadUi || item.ui === true };
+};
+
+const normalizeUiLens = (value: unknown, legacyForced: boolean): UiLensPolicy => {
+  if (value === "auto" || value === "always" || value === "never") return value;
+  return legacyForced ? "always" : "auto";
 };
 
 /** Normalize custom review lens definitions; validation reports duplicates/reserved names/prompts. */
@@ -79,10 +93,12 @@ export function normalizeTaskRoutes(value: unknown): TaskRoute[] {
     const stage = routeStage(item.stage);
     // Keep duplicate kinds so config validation can reject them instead of silently dropping one.
     if (kind === "" || stage === "") continue;
+    const { lenses, hadUi } = routeLenses(item);
     out.push({
       kind,
       stage,
-      lenses: routeLenses(item),
+      lenses,
+      uiLens: normalizeUiLens(item.uiLens, hadUi),
       escalateStage: routeStage(item.escalateStage),
       reviewStage: routeStage(item.reviewStage),
       verifyStage: routeStage(item.verifyStage),
@@ -96,6 +112,30 @@ export function taskRouteFor(routes: readonly TaskRoute[], kind: string | undefi
   const wanted = normalizeTaskKind(kind);
   if (wanted === "") return undefined;
   return routes.find((route) => route.kind === wanted);
+}
+
+/** Does the built-in ui lens run for this task? Auto follows the planner's task.ui flag. */
+export function taskUsesUiLens(
+  task: { ui?: boolean; kind?: string } | undefined,
+  route: TaskRoute | undefined,
+): boolean {
+  if (route?.uiLens === "always") return true;
+  if (route?.uiLens === "never") return false;
+  return task?.ui === true;
+}
+
+/** Role instructions of the bound stage shape the workflow step that stage runs. */
+export function withStageInstructions(prompt: string, instructions: string): string {
+  const extra = instructions.trim();
+  return extra === "" ? prompt : `${prompt}\n\nStage role instructions (apply to this step):\n${extra}`;
+}
+
+/** Plan/CLI summary suffix for a route's review lens settings; empty when defaults apply. */
+export function routeLensSummary(route: TaskRoute): string {
+  const parts: string[] = [];
+  if (route.lenses.length > 0) parts.push(`+ review lenses: ${route.lenses.join(", ")}`);
+  if (route.uiLens !== "auto") parts.push(`ui lens: ${route.uiLens}`);
+  return parts.length === 0 ? "" : ` (${parts.join("; ")})`;
 }
 
 const ROUTE_STAGE_FIELDS = [

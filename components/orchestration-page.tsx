@@ -397,7 +397,8 @@ function RolesEditor() {
       >
         Each role is a reusable provider/model/reasoning profile. It becomes active when a stage
         binding points to it; <code className="font-mono">inherit</code> follows the orchestrating
-        thread instead. Roles can also be called directly for ad-hoc spawns.
+        thread instead. Roles can also be called directly for ad-hoc spawns. Role instructions shape
+        the worker spawn and the review/verify/acceptance workflow step of the bound stage.
       </SectionHeading>
 
       {error === null ? null : <ErrorNote>{error}</ErrorNote>}
@@ -518,11 +519,11 @@ function RolesEditor() {
                         rows={2}
                         className="min-h-14 bg-background text-xs"
                         value={role.instructions}
-                        placeholder="Prepended to the role prompt, e.g. Run tests before reporting; do not touch vendor/."
+                        placeholder="Prepended to the stage or spawn prompt, and appended to the bound review/verify/acceptance workflow prompt."
                         onChange={(event) => update(index, { instructions: event.target.value })}
                       />
                       <p className="text-xs leading-relaxed text-muted-foreground">
-                        Optional. Added before the stage or spawn prompt whenever this role runs.
+                        Optional. Prepended to the stage or spawn prompt whenever this role runs; for review/verify/acceptance stages it is appended to that workflow step's prompt.
                       </p>
                     </div>
                   </div>

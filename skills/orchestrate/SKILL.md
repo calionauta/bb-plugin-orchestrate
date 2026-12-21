@@ -75,7 +75,7 @@ Provider/model/reasoning for each stage comes from the **Orchestrate plugin stag
 - **Keep large payloads in files, not prompts:** the plan packet lives at `$BB_THREAD_STORAGE/orchestrate-plan.json`; pass its path/hash to the plan reviewer and only the task's own slice to each worker.
 - **Interface work names its pattern** and self-audits design smells before generating (`~/.agents/workflow-ui.md`); layout follows the work pattern. The decision-maker's **first reaction is recorded before any synthesis is shown**; a settled pick lives in a selection receipt and is overturned only by a written challenge — never quietly rewritten in place.
 - **Coding standards are a review lens of their own** (KISS, DRY, SOLID, SoC for backend, Locality of Behavior for frontend, Convention over Configuration, Fail Fast — `references/coding-standards.md`), never the same reviewer as UI.
-- **UI is a review lens of its own** when a change reaches what a user sees or interacts with (`references/ui-review.md`). A principle/smell/state with no pointable location is not a finding.
+- **UI is a review lens of its own** when a change reaches what a user sees or interacts with (`references/ui-review.md`), unless the task's route sets `uiLens: "never"`; `uiLens: "always"` forces it. A principle/smell/state with no pointable location is not a finding.
 
 These are a working digest of `~/.agents/workflow.md` and `~/.agents/workflow-ui.md` — do not depend on reading them; `references/` carries the obligations and review rules to the workers and reviewers. The one host file a reviewer still reads is `~/.agents/workflow-ui.md` (the UI vocabulary); where it is absent, the UI lens reports the vocabulary gap in `unverified` instead of guessing.
 
@@ -498,9 +498,13 @@ IFACE
 # for ui=true, replace "null" above with the chosen direction object:
 # {"id":"<id>","title":"<title>","wireframe":"<ASCII>","flowKind":"<kind>","flow":"<mermaid or empty>","breadboard":"<places and affordances>","states":[...],"smellAudit":[...],"scopeCoverage":{...}}
 if [ "$ui" = true ]; then lenses='["correctness","standards","ui"]'; else lenses='["correctness","standards"]'; fi
-# route-selected extra/custom lenses: append the route's `lenses` from
-# `bb orchestrate routes --json` to $lenses; custom prompt definitions come from
+# route-selected lenses: resolve the task kind's route from `bb orchestrate routes --json`;
+# uiLens always -> ui=true, never -> ui=false, auto -> the task's ui flag; then append the
+# route's custom `lenses` (never "ui") to $lenses; custom prompt definitions come from
 # `bb orchestrate lenses --json` (filtered to the selected custom names below).
+# Routed review/verify/acceptance stages bound to roles with instructions: append those
+# instructions to prompts.reviewCorrectness/reviewStandards/reviewUi, prompts.reviewVerify
+# and prompts.reviewAcceptance (the runner-owned digest path already does this).
 customLenses=$(bb orchestrate lenses --json 2>/dev/null | jq --argjson lenses "$lenses" '[.[] | select(.name as $n | $lenses | index($n))]' 2>/dev/null || echo '[]')
 dod="$(bb orchestrate dod)"
 pf=$(mktemp); bb orchestrate prompts --json > "$pf" 2>/dev/null || echo '{}' > "$pf"

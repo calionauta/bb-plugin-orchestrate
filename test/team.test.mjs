@@ -8,8 +8,11 @@ import {
   resolveReviewStage,
   resolveVerifyStage,
   resolveWorkerStage,
+  routeLensSummary,
   routeStageProblem,
   taskRouteFor,
+  taskUsesUiLens,
+  withStageInstructions,
 } from "../lib/team.ts";
 import { followUpSpecs } from "../lib/goal.ts";
 import { ledgerRecord, ledgerReject, ledgerSummaries, normalizeLedger } from "../lib/ledger.ts";
@@ -30,7 +33,8 @@ test("task kinds normalize to routed slugs and generic lenses are preserved", ()
   assert.deepEqual(routes[0], {
     kind: "ui",
     stage: "worker-ui",
-    lenses: ["ui", "security"],
+    lenses: ["security"],
+    uiLens: "always",
     escalateStage: "worker-escalated",
     reviewStage: "",
     verifyStage: "",
@@ -38,8 +42,22 @@ test("task kinds normalize to routed slugs and generic lenses are preserved", ()
   });
   assert.equal(routes[1].kind, "ui");
   assert.equal(routes[1].stage, "ignored");
-  assert.deepEqual(routes[2], { kind: "docs", stage: "worker-docs", lenses: ["ui"], escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" });
+  assert.equal(routes[1].uiLens, "auto");
+  assert.deepEqual(routes[2], { kind: "docs", stage: "worker-docs", lenses: [], uiLens: "always", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" });
   assert.deepEqual(routes[3].lenses, []);
+  assert.equal(routes[3].uiLens, "auto");
+  assert.equal(taskUsesUiLens({ ui: true, kind: "ui" }, routes[1]), true, "auto follows task.ui");
+  assert.equal(taskUsesUiLens({ ui: false, kind: "ui" }, routes[0]), true, "legacy ui lens forces the ui lens");
+  assert.equal(taskUsesUiLens({ ui: true, kind: "ui" }, { ...routes[0], uiLens: "never" }), false, "never suppresses the ui lens");
+  assert.equal(taskUsesUiLens({ ui: false }, undefined), false);
+  assert.equal(routeLensSummary(routes[0]), " (+ review lenses: security; ui lens: always)");
+  assert.equal(routeLensSummary(routes[3]), "");
+  assert.equal(withStageInstructions("base prompt", "  "), "base prompt");
+  assert.equal(
+    withStageInstructions("base prompt", " Focus on authz. "),
+    "base prompt\n\nStage role instructions (apply to this step):\nFocus on authz.",
+  );
+  assert.equal(normalizeTaskRoutes([{ kind: "x", stage: "worker", uiLens: "never" }])[0].uiLens, "never");
   assert.equal(taskRouteFor(routes, "UI")?.stage, "worker-ui");
   assert.equal(taskRouteFor(routes, "missing"), undefined);
   assert.equal(normalizeTaskKind(42), "");

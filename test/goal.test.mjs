@@ -1800,21 +1800,21 @@ test("task routes are injected into plan prompts and exposed through routes/ledg
   const { harness } = env;
   await patchConfig(harness, {
     reviewLenses: [{ name: "security", prompt: "Review changed code for security defects and report each with file and evidence." }],
-    taskRoutes: [{ kind: "ui", stage: "worker", lenses: ["ui", "security"], escalateStage: "", reviewStage: "" }],
+    taskRoutes: [{ kind: "ui", stage: "worker", lenses: ["security"], uiLens: "always", escalateStage: "", reviewStage: "" }],
   });
 
   const prompts = await harness.behavior.runCli(["prompts", "--json"], {});
   assert.equal(prompts.exitCode, 0, prompts.stderr);
   const parsed = JSON.parse(prompts.stdout);
   assert.match(parsed.plan, /Configured task kinds/);
-  assert.match(parsed.plan, /ui -> stage worker \(\+ review lenses: ui, security\)/);
-  assert.match(parsed.litePlan, /ui -> stage worker \(\+ review lenses: ui, security\)/);
+  assert.match(parsed.plan, /ui -> stage worker \(\+ review lenses: security; ui lens: always\)/);
+  assert.match(parsed.litePlan, /ui -> stage worker \(\+ review lenses: security; ui lens: always\)/);
 
   const routes = await harness.behavior.runCli(["routes", "--json"], {});
   assert.equal(routes.exitCode, 0, routes.stderr);
   const parsedRoutes = JSON.parse(routes.stdout);
   assert.deepEqual(parsedRoutes, [
-    { kind: "ui", stage: "worker", lenses: ["ui", "security"], escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" },
+    { kind: "ui", stage: "worker", lenses: ["security"], uiLens: "always", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" },
   ]);
 
   const lenses = await harness.behavior.runCli(["lenses", "--json"], {});
@@ -2655,6 +2655,8 @@ test("stage reasoning override and adaptive toggle control Run review workflow a
       ],
     },
   });
+  assert.deepEqual(savedConfig.values.taskRoutes[0].lenses, [], "legacy ui lens migrates out of lenses");
+  assert.equal(savedConfig.values.taskRoutes[0].uiLens, "always");
   assert.equal(savedConfig.values.adaptiveReasoning, false);
   assert.equal(savedConfig.values.reviewRoundCap, 2);
   assert.equal(savedConfig.values.reviewMode, "digest");
@@ -2722,6 +2724,11 @@ test("stage reasoning override and adaptive toggle control Run review workflow a
   assert.deepEqual(args.models.review, { providerId: "pi", model: "review-special-model" });
   assert.deepEqual(args.models.verify, { providerId: "pi", model: "verify-special-model" });
   assert.deepEqual(args.models.acceptance, { providerId: "pi", model: "acceptance-special-model" });
+  assert.match(args.prompts.reviewCorrectness, /Special review\./);
+  assert.match(args.prompts.reviewStandards, /Special review\./);
+  assert.match(args.prompts.reviewUi, /Special review\./);
+  assert.match(args.prompts.reviewVerify, /Special verify\./);
+  assert.match(args.prompts.reviewAcceptance, /Special acceptance\./);
   assert.match(
     sendCalls.map((call) => call.input[0].text).join("\n"),
     /s\|__REASONING__\|high\|g/,

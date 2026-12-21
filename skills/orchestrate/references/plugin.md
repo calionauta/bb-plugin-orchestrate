@@ -193,12 +193,16 @@ or with `bb orchestrate stage-set <stage> <role>` (role `none` unbinds).
 resolved tuple (an `inherit` role resolves against the current thread context
 when one exists; a threadless CLI call prints empty values).
 
-Task-kind routes (`taskRoutes` in config) may also add extra review lenses
-(`lenses: ["ui", "security", ...]`) beyond the baseline `correctness` + `standards`.
-Custom lenses are defined in settings as `reviewLenses: [{ name, prompt }]`
-(lowercase slug names, not `correctness`/`standards`/`ui`), are exposed by
-`bb orchestrate lenses --json`, and the review workflow receives their selected
-definitions through `args.customLenses`; each runs as its own fresh reviewer.
+Task-kind routes (`taskRoutes` in config) choose the built-in `ui` lens policy
+(`uiLens: auto|always|never`; `auto` follows the task's `ui` flag), and may add
+custom review lenses (`lenses: ["security", ...]`) beyond the baseline
+`correctness` + `standards`. Custom lenses are defined in settings as
+`reviewLenses: [{ name, prompt }]` (lowercase slug names, not
+`correctness`/`standards`/`ui`), are exposed by `bb orchestrate lenses --json`,
+and the review workflow receives their selected definitions through
+`args.customLenses`; each runs as its own fresh reviewer. A stage's bound role
+instructions are prepended to worker spawns and appended to the review,
+verify and acceptance workflow prompts when that stage is routed.
 
 Consumption points:
 

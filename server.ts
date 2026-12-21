@@ -158,7 +158,10 @@ import {
   resolveVerifyStage,
   resolveWorkerStage,
   routeStageProblem,
+  routeLensSummary,
   taskRouteFor,
+  taskUsesUiLens as routeTaskUsesUiLens,
+  withStageInstructions,
   type TaskRoute,
 } from "./lib/team.ts";
 import { ledgerRecord, ledgerReject, ledgerSummaries, normalizeLedger, type LedgerEntry } from "./lib/ledger.ts";
@@ -285,6 +288,7 @@ const taskRouteSchema = z.object({
     .array(z.string().trim().regex(REVIEW_LENS_NAME, "Use a lowercase lens slug (letters, digits, dashes; max 32 chars)"))
     .max(MAX_ROUTE_LENSES)
     .default([]),
+  uiLens: z.enum(["auto", "always", "never"]).optional(),
   escalateStage: z.string().trim().max(64).default(""),
   reviewStage: z.string().trim().max(64).default(""),
   verifyStage: z.string().trim().max(64).default(""),
@@ -1517,7 +1521,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (lens.prompt.length < 10) return `Review lens "${lens.name}": prompt must be at least 10 characters.`;
       customLensNames.add(lens.name);
     }
-    const allowedLenses = new Set<string>(["ui", ...customLensNames]);
+    const allowedLenses = new Set<string>(customLensNames);
     const seenKinds = new Set<string>();
     for (const route of values.taskRoutes) {
       if (seenKinds.has(route.kind)) return `Duplicate task route kind "${route.kind}".`;
@@ -1546,7 +1550,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function saveConfig(values: OrchestrateConfig, apiKey?: string | null) {
     return enqueue(async () => {
-      const normalized = configWithDefaults(values);
+      const normalized = configWithDefaults(values as unknown as Partial<OrchestrateConfig>);
       const problem = validateConfigValues(normalized);
       if (problem !== null) throw new Error(problem);
       const overrides = Object.fromEntries(
@@ -1692,8 +1696,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function taskUsesUiLens(task: { ui?: boolean; kind?: string } | undefined): boolean {
-    if (task === undefined) return false;
-    return task.ui === true || routeLensesForTask(task).includes("ui");
+    return routeTaskUsesUiLens(task, routeForTask(task));
   }
 
   function customLensesFor(selected: readonly string[]): Array<{ name: string; prompt: string }> {
@@ -1891,7 +1894,7 @@ export default async function plugin(bb: BbPluginApi) {
       routes.length === 0
         ? "\n\nConfigured task kinds: none (omit kind)."
         : `\n\nConfigured task kinds (set a task's kind when one matches; its route chooses the worker stage and review lenses):\n${routes
-            .map((route) => `- ${route.kind} -> stage ${route.stage}${route.lenses.length === 0 ? "" : ` (+ review lenses: ${route.lenses.join(", ")})`}`)
+            .map((route) => `- ${route.kind} -> stage ${route.stage}${routeLensSummary(route)}`)
             .join("\n")}`;
     const digest = projectId === undefined ? "" : projectDigestBlock(projectId);
     const suffix = kindNote + (digest === "" ? "" : `\n\n${digest}`);
@@ -3658,6 +3661,7 @@ export default async function plugin(bb: BbPluginApi) {
     providerId: string;
     model: string;
     reasoningLevel: string;
+    instructions: string;
     explicitReasoning?: string;
   };
 
@@ -3677,6 +3681,7 @@ export default async function plugin(bb: BbPluginApi) {
           stage: stageName,
           roleName: role.name,
           ...tuple,
+          instructions: role.instructions.trim(),
           explicitReasoning:
             role.inherit === true ? undefined : role.reasoningLevel.trim() || undefined,
         };
@@ -3692,6 +3697,7 @@ export default async function plugin(bb: BbPluginApi) {
       stage: null,
       roleName: null,
       ...fallback,
+      instructions: "",
       explicitReasoning: undefined,
     };
   }
@@ -3814,7 +3820,10 @@ export default async function plugin(bb: BbPluginApi) {
       ui: taskUsesUiLens(task),
       interface: plan.interface ?? null,
       lenses: roundPlan.lenses,
-      customLenses: customLensesFor(roundPlan.lenses),
+      customLenses: customLensesFor(roundPlan.lenses).map((lens) => ({
+        ...lens,
+        prompt: withStageInstructions(lens.prompt, reviewHarness.instructions),
+      })),
       definitionOfDone: goal.definitionOfDone,
       round: roundPlan.round,
       evidence: {
@@ -3826,11 +3835,11 @@ export default async function plugin(bb: BbPluginApi) {
       models,
       reasoningLevels: reasoning.levels,
       prompts: {
-        reviewCorrectness: cfg.reviewCorrectnessPrompt,
-        reviewStandards: cfg.reviewStandardsPrompt,
-        reviewUi: cfg.reviewUiPrompt,
-        reviewVerify: cfg.reviewVerifyPrompt,
-        reviewAcceptance: cfg.reviewAcceptancePrompt,
+        reviewCorrectness: withStageInstructions(cfg.reviewCorrectnessPrompt, reviewHarness.instructions),
+        reviewStandards: withStageInstructions(cfg.reviewStandardsPrompt, reviewHarness.instructions),
+        reviewUi: withStageInstructions(cfg.reviewUiPrompt, reviewHarness.instructions),
+        reviewVerify: withStageInstructions(cfg.reviewVerifyPrompt, verifyHarness.instructions),
+        reviewAcceptance: withStageInstructions(cfg.reviewAcceptancePrompt, acceptanceHarness.instructions),
       },
     };
     const argsPath = reviewArgsPath(goal, card.key, roundPlan.round);
@@ -4210,7 +4219,7 @@ export default async function plugin(bb: BbPluginApi) {
         : `\n\nConfigured task kinds (set a card's kind when it matches; the stage bound to that route spawns the card's worker):\n${routes
             .map(
               (route) =>
-                `- ${route.kind} -> stage ${route.stage}${route.lenses.length === 0 ? "" : ` (+ review lenses: ${route.lenses.join(", ")})`}${route.escalateStage === "" ? "" : `, on failed verification -> stage ${route.escalateStage}`}`,
+                `- ${route.kind} -> stage ${route.stage}${routeLensSummary(route)}${route.escalateStage === "" ? "" : `, on failed verification -> stage ${route.escalateStage}`}`,
             )
             .join("\n")}`;
     const digest = projectDigestBlock(goal.projectId);
@@ -4266,20 +4275,19 @@ export default async function plugin(bb: BbPluginApi) {
         ? []
         : criteriaForTask(prepared.plan, task.id).map(({ id, criterion, verify }) => ({ id, criterion, verify }));
     let tupleLine = "Resolve the review stage tuple with `bb orchestrate stage review --json`.";
-    if (prepared.originThreadId !== null) {
-      try {
-        const role = roleForSpawn(undefined, reviewStageForTask(task));
-        const tuple = await resolveRoleTuple(role, prepared.originThreadId);
-        tupleLine = `Review tuple (substitute into the script placeholders): __PROVIDER__=${tuple.providerId} __MODEL__=${tuple.model} __REASONING__=${tuple.reasoningLevel}.`;
-      } catch (error) {
-        tupleLine = `Could not resolve the review stage tuple (${errorText(error)}); run \`bb orchestrate stage review --json\` and use its provider/model/reasoning, or report the review unavailable.`;
-      }
+    try {
+      const role = roleForSpawn(undefined, reviewStageForTask(task));
+      const tuple = await resolveRoleTuple(role, prepared.originThreadId);
+      tupleLine = `Review tuple (substitute into the script placeholders): __PROVIDER__=${tuple.providerId} __MODEL__=${tuple.model} __REASONING__=${tuple.reasoningLevel}.`;
+    } catch (error) {
+      tupleLine = `Could not resolve the review stage tuple (${errorText(error)}); run \`bb orchestrate stage review --json\` and use its provider/model/reasoning, or report the review unavailable.`;
     }
     const ui = taskUsesUiLens(task);
     const lenses = requiredLenses(ui, routeLensesForTask(task));
-    const customLenses = customLensesFor(lenses);
+    let customLenses = customLensesFor(lenses);
+    let stagePrompts: Record<string, string> | null = null;
     let modelArgs = "";
-    if (prepared.originThreadId !== null) {
+    {
       const originThreadId = prepared.originThreadId;
       try {
         const reviewHarness = await resolveStageHarness([reviewStageForTask(task), "review"], originThreadId);
@@ -4288,6 +4296,17 @@ export default async function plugin(bb: BbPluginApi) {
           [acceptanceStageForTask(task), "acceptance", "verify", "review"],
           originThreadId,
         );
+        customLenses = customLenses.map((lens) => ({
+          ...lens,
+          prompt: withStageInstructions(lens.prompt, reviewHarness.instructions),
+        }));
+        stagePrompts = {
+          reviewCorrectness: withStageInstructions(effectivePrompt("reviewCorrectnessPrompt"), reviewHarness.instructions),
+          reviewStandards: withStageInstructions(effectivePrompt("reviewStandardsPrompt"), reviewHarness.instructions),
+          reviewUi: withStageInstructions(effectivePrompt("reviewUiPrompt"), reviewHarness.instructions),
+          reviewVerify: withStageInstructions(effectivePrompt("reviewVerifyPrompt"), verifyHarness.instructions),
+          reviewAcceptance: withStageInstructions(effectivePrompt("reviewAcceptancePrompt"), acceptanceHarness.instructions),
+        };
         const reasoning = resolveReasoningPlan({
           round: 1,
           lensKeys: lenses,
@@ -4316,7 +4335,7 @@ export default async function plugin(bb: BbPluginApi) {
       `This ${label} has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through \`orchestrate_run_review\`.`,
       "1. Resolve the orchestrate plugin skill directory: `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name==\"orchestrate\" and .scope==\"plugin\") | .filePath) // empty)'); SKILL_DIR=$(dirname \"$f\")`. Copy `$SKILL_DIR/references/review-workflow.js` to a temp script, substituting `__PROVIDER__`, `__MODEL__`, `__REASONING__`, `__SKILL_DIR__`.",
       tupleLine,
-      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; customLenses=${JSON.stringify(customLenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=\`bb orchestrate prompts --json\`${modelArgs}. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
+      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; customLenses=${JSON.stringify(customLenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=${stagePrompts === null ? "`bb orchestrate prompts --json`" : JSON.stringify(stagePrompts)}${modelArgs}. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
       "3. End your turn after starting the workflow; when BB wakes you with the result, fix ONLY blocking findings (critical/high verified findings), copy medium/low verified findings as backlog follow-ups without fixing them, and re-run only the affected lens(es) (at most 2 full rounds).",
       `4. Before finishing, call \`orchestrate_run_review\` for runId \`${prepared.runId}\`, taskKey \`${prepared.card.key}\`, with verdict (\`passed\` only when blocking findings are zero, else \`fixed\` after resolving them), summary, non-empty cites (file:line or observed command output), one entry per tried lens with \`findings\` (blocking count), \`blocking\`, and \`unverified\` items, plus \`backlog\` copied from the workflow for human follow-up.`,
       "If the review workflow cannot run in this environment, do not invent evidence: report that and end; the runner will block the card.",
@@ -7184,7 +7203,7 @@ export default async function plugin(bb: BbPluginApi) {
       defaults: { ...CONFIG_DEFAULTS },
       apiKeySet: apiKeySet(),
     }),
-    config_save: async ({ values, apiKey }) => saveConfig(values, apiKey),
+    config_save: async ({ values, apiKey }) => saveConfig(values as unknown as OrchestrateConfig, apiKey),
     config_reset: async (args) => resetConfig(args),
     roles_list: async () => ({ roles: await readRoles() }),
     roles_save: async ({ roles: next }) => ({ roles: await saveRoles(next) }),
@@ -7709,7 +7728,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: "orchestrate_run_review",
     description:
-      "Record the active Run or Goal task's final fresh-review evidence (reviewPolicy=lenses). Only the task's current worker thread may call it while the task is running. It requires correctness+standards lenses (plus ui when the task changes UI), unique lens entries, non-empty citations, findings=0 for verdict passed or findings>0 for verdict fixed. The runner will not accept the task without this evidence.",
+      "Record the active Run or Goal task's final fresh-review evidence (reviewPolicy=lenses). Only the task's current worker thread may call it while the task is running. It requires correctness+standards lenses plus ui per the task kind's route uiLens policy (auto: planner ui flag; always/never override), unique lens entries, non-empty citations, findings=0 for verdict passed or findings>0 for verdict fixed. The runner will not accept the task without this evidence.",
     presentation: {
       label: { pending: "Recording review evidence", completed: "Recorded review evidence" },
     },
@@ -7962,7 +7981,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         routes: cliCommand({
-          summary: "Show configured task-kind routes (kind -> worker stage, extra review lenses, escalation, review, verify and acceptance stages)",
+          summary: "Show configured task-kind routes (kind -> worker stage, UI lens policy, extra custom review lenses, escalation, review, verify and acceptance stages)",
           options: { ...jsonOption },
           async run(input) {
             const routes = configCache.taskRoutes;
@@ -7972,7 +7991,7 @@ export default async function plugin(bb: BbPluginApi) {
                 : routes
                     .map(
                       (route) =>
-                        `${route.kind} -> ${route.stage}${route.lenses.length === 0 ? "" : ` + lenses: ${route.lenses.join(",")}`}${route.escalateStage === "" ? "" : ` (on failure -> ${route.escalateStage})`}${route.reviewStage === "" ? "" : ` (review -> ${route.reviewStage})`}${route.verifyStage === "" ? "" : ` (verify -> ${route.verifyStage})`}${route.acceptanceStage === "" ? "" : ` (acceptance -> ${route.acceptanceStage})`}`,
+                        `${route.kind} -> ${route.stage}${route.lenses.length === 0 ? "" : ` + lenses: ${route.lenses.join(",")}`}${route.uiLens === "auto" ? "" : ` (ui lens: ${route.uiLens})`}${route.escalateStage === "" ? "" : ` (on failure -> ${route.escalateStage})`}${route.reviewStage === "" ? "" : ` (review -> ${route.reviewStage})`}${route.verifyStage === "" ? "" : ` (verify -> ${route.verifyStage})`}${route.acceptanceStage === "" ? "" : ` (acceptance -> ${route.acceptanceStage})`}`,
                     )
                     .join("\n");
             return { exitCode: 0, stdout: input.options.json ? JSON.stringify(routes) : text };
@@ -8113,7 +8132,7 @@ export default async function plugin(bb: BbPluginApi) {
             },
             instructions: {
               type: "string",
-              description: "Extra instructions prepended to every prompt for this role",
+              description: "Extra instructions prepended to the stage/spawn prompt and appended to the bound review/verify/acceptance workflow prompts",
             },
             ...jsonOption,
           },

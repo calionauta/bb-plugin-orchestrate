@@ -115,6 +115,7 @@ export function OrchestrateConfig() {
   const rpc = useRpc<typeof rpcContract>();
   const [draft, setDraft] = useState<OrchestrateConfig | null>(null);
   const [stageNames, setStageNames] = useState<string[]>([]);
+  const [stageRoles, setStageRoles] = useState<Record<string, string>>({});
   const [ledgerRows, setLedgerRows] = useState<
     Array<{ stage: string; passes: number; failures: number; rejections: number; attempts?: number; avgMs?: number }>
   >([]);
@@ -169,9 +170,15 @@ export function OrchestrateConfig() {
 
   useEffect(() => {
     void rpc.call("stages_list", null).then(
-      (result) =>
-        setStageNames(result.bindings.filter((binding) => binding.role !== "").map((binding) => binding.stage)),
-      () => setStageNames([]),
+      (result) => {
+        const bound = result.bindings.filter((binding) => binding.role !== "");
+        setStageNames(bound.map((binding) => binding.stage));
+        setStageRoles(Object.fromEntries(bound.map((binding) => [binding.stage, binding.role])));
+      },
+      () => {
+        setStageNames([]);
+        setStageRoles({});
+      },
     );
     loadLedger();
   }, [loadLedger, rpc]);
@@ -183,6 +190,9 @@ export function OrchestrateConfig() {
     if (current !== "") names.add(current);
     return [...names];
   };
+
+  const stageLabel = (stage: string): string =>
+    stageRoles[stage] === undefined ? stage : `${stage} · ${stageRoles[stage]}`;
 
   const update = <K extends ConfigKey>(key: K, value: OrchestrateConfig[K]) => {
     setDraft((previous) => (previous === null ? previous : { ...previous, [key]: value }));
@@ -230,10 +240,13 @@ export function OrchestrateConfig() {
         issues.push({ area: "lens", index, field: "prompt", message: "Prompt must be at least 10 characters." });
       }
     }
-    const allowed = new Set<string>([
-      "ui",
-      ...draft.reviewLenses.map((lens) => lens.name.trim()).filter((name) => REVIEW_LENS_NAME.test(name)),
-    ]);
+    const allowed = new Set<string>(
+      draft.reviewLenses
+        .map((lens) => lens.name.trim())
+        .filter(
+          (name) => REVIEW_LENS_NAME.test(name) && !(BUILTIN_REVIEW_LENSES as readonly string[]).includes(name),
+        ),
+    );
     const seenKinds = new Set<string>();
     for (const [index, route] of draft.taskRoutes.entries()) {
       const kind = route.kind.trim();
@@ -596,9 +609,11 @@ export function OrchestrateConfig() {
                   the review stage (optional) replaces the <code className="font-mono">review</code>{" "}
                   binding for that kind&apos;s review handoff; verify/acceptance stages (optional)
                   replace the <code className="font-mono">verify</code> and{" "}
-                  <code className="font-mono">acceptance</code> bindings for its review workflow. Extra
-                  review lenses (the built-in <code className="font-mono">ui</code> lens or custom lenses
-                  defined below) run in addition to the baseline correctness + standards lenses.
+                  <code className="font-mono">acceptance</code> bindings for its review workflow. The
+                  built-in <code className="font-mono">ui</code> lens runs automatically when the task
+                  carries the planner&apos;s <code className="font-mono">ui</code> flag (override per route
+                  with Auto/Always/Never); custom lenses run in addition to the baseline correctness +
+                  standards lenses.
                 </p>
               </div>
               <Button
@@ -610,7 +625,7 @@ export function OrchestrateConfig() {
                 onClick={() =>
                   update("taskRoutes", [
                     ...draft.taskRoutes,
-                    { kind: "", stage: "worker", lenses: [], escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" },
+                    { kind: "", stage: "worker", lenses: [], uiLens: "auto", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" },
                   ])
                 }
               >
@@ -622,8 +637,7 @@ export function OrchestrateConfig() {
               <p className="rounded-md border border-dashed border-border px-3 py-2 text-xs leading-relaxed text-muted-foreground">
                 No routes yet — every task runs with the <code className="font-mono">worker</code>{" "}
                 stage binding. Example: kind <code className="font-mono">ui</code> → a stage bound to a
-                frontend role, extra lens <code className="font-mono">ui</code>, escalation to a stage bound
-                to a stronger role.
+                frontend role, UI lens Auto (or Always), escalation to a stage bound to a stronger role.
               </p>
             ) : (
               <div className="space-y-2">
@@ -638,7 +652,7 @@ export function OrchestrateConfig() {
                         <Input
                           aria-label={`Route ${index + 1} kind`}
                           value={route.kind}
-                          placeholder="ui"
+                          placeholder="migration"
                           maxLength={32}
                           autoFocus={index === draft.taskRoutes.length - 1 && route.kind === ""}
                           onChange={(event) => {
@@ -654,7 +668,7 @@ export function OrchestrateConfig() {
                       </Field>
                       <Field
                         label="Worker stage"
-                        description="Bound stage that spawns the card."
+                        description="Bound stage that spawns the card. Role shown after ·."
                         error={visibleIssue("route", index, "stage")}
                       >
                         <Select
@@ -675,7 +689,7 @@ export function OrchestrateConfig() {
                           <SelectContent>
                             {routeStageOptions(route.stage).map((stage) => (
                               <SelectItem key={stage} value={stage} className="text-xs">
-                                {stage}
+                                {stageLabel(stage)}
                               </SelectItem>
                             ))}
                           </SelectContent>
@@ -699,43 +713,89 @@ export function OrchestrateConfig() {
                         <Icon name="Trash" className="size-3.5" />
                       </Button>
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-                      <span className="text-xs font-medium text-foreground">Extra review lenses</span>
-                      {(["ui", ...draft.reviewLenses.map((lens) => lens.name.trim())]
-                        .filter((name, lensIndex, all) => REVIEW_LENS_NAME.test(name) && !(BUILTIN_REVIEW_LENSES as readonly string[]).slice(0, 2).includes(name) && all.indexOf(name) === lensIndex))
-                        .map((lens) => (
-                          <label key={lens} className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                            <Checkbox
-                              aria-label={`Route ${index + 1} review lens ${lens}`}
-                              checked={route.lenses.includes(lens)}
-                              onCheckedChange={(value) =>
-                                update(
-                                  "taskRoutes",
-                                  draft.taskRoutes.map((item, itemIndex) =>
-                                    itemIndex === index
-                                      ? {
-                                          ...item,
-                                          lenses: value === true
-                                            ? [...item.lenses.filter((entry) => entry !== lens), lens]
-                                            : item.lenses.filter((entry) => entry !== lens),
-                                        }
-                                      : item,
-                                  ),
-                                )
-                              }
-                            />
-                            <span className="font-mono">{lens}</span>
-                          </label>
-                        ))}
-                      <span className="text-[11px] text-muted-foreground">
-                        baseline correctness + standards always run
-                      </span>
+                    <div className="grid gap-2 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)] md:items-start">
+                      <Field
+                        label="UI review lens"
+                        description="Auto follows the planner's ui flag (set when the task changes user-facing surfaces). Always/ Never override it for this kind."
+                      >
+                        <Select
+                          value={route.uiLens}
+                          onValueChange={(value) => {
+                            update(
+                              "taskRoutes",
+                              draft.taskRoutes.map((item, itemIndex) =>
+                                itemIndex === index
+                                  ? { ...item, uiLens: value as typeof route.uiLens }
+                                  : item,
+                              ),
+                            );
+                          }}
+                        >
+                          <SelectTrigger aria-label={`Route ${index + 1} UI lens`} className="h-9 text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="auto" className="text-xs">
+                              Auto (planner ui flag)
+                            </SelectItem>
+                            <SelectItem value="always" className="text-xs">
+                              Always
+                            </SelectItem>
+                            <SelectItem value="never" className="text-xs">
+                              Never
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                      <div className="grid gap-1.5">
+                        <span className="text-xs font-medium text-foreground">Extra custom review lenses</span>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                          {draft.reviewLenses
+                            .map((lens) => lens.name.trim())
+                            .filter(
+                              (name, lensIndex, all) =>
+                                REVIEW_LENS_NAME.test(name) &&
+                                !(BUILTIN_REVIEW_LENSES as readonly string[]).includes(name) &&
+                                all.indexOf(name) === lensIndex,
+                            )
+                            .map((lens) => (
+                              <label key={lens} className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                                <Checkbox
+                                  aria-label={`Route ${index + 1} review lens ${lens}`}
+                                  checked={route.lenses.includes(lens)}
+                                  onCheckedChange={(value) =>
+                                    update(
+                                      "taskRoutes",
+                                      draft.taskRoutes.map((item, itemIndex) =>
+                                        itemIndex === index
+                                          ? {
+                                              ...item,
+                                              lenses: value === true
+                                                ? [...item.lenses.filter((entry) => entry !== lens), lens]
+                                                : item.lenses.filter((entry) => entry !== lens),
+                                            }
+                                          : item,
+                                      ),
+                                    )
+                                  }
+                                />
+                                <span className="font-mono">{lens}</span>
+                              </label>
+                            ))}
+                          <span className="text-[11px] text-muted-foreground">
+                            {draft.reviewLenses.length === 0
+                              ? "No custom lenses defined — add them under Review lenses below."
+                              : "Baseline correctness + standards always run."}
+                          </span>
+                        </div>
+                        {visibleIssue("route", index, "lenses") === undefined ? null : (
+                          <p role="alert" className="text-xs text-destructive">
+                            {visibleIssue("route", index, "lenses")}
+                          </p>
+                        )}
+                      </div>
                     </div>
-                    {visibleIssue("route", index, "lenses") === undefined ? null : (
-                      <p role="alert" className="text-xs text-destructive">
-                        {visibleIssue("route", index, "lenses")}
-                      </p>
-                    )}
+                    <div className="grid gap-2 md:grid-cols-2">
                     <Field label="Escalation stage" description="Used for the retry after the first failed verification. None keeps the worker stage.">
                       <Select
                         value={route.escalateStage === "" ? "__none__" : route.escalateStage}
@@ -759,7 +819,7 @@ export function OrchestrateConfig() {
                           </SelectItem>
                           {routeStageOptions(route.escalateStage).map((stage) => (
                             <SelectItem key={stage} value={stage} className="text-xs">
-                              {stage}
+                              {stageLabel(stage)}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -788,7 +848,7 @@ export function OrchestrateConfig() {
                           </SelectItem>
                           {routeStageOptions(route.reviewStage).map((stage) => (
                             <SelectItem key={stage} value={stage} className="text-xs">
-                              {stage}
+                              {stageLabel(stage)}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -817,7 +877,7 @@ export function OrchestrateConfig() {
                           </SelectItem>
                           {routeStageOptions(route.verifyStage).map((stage) => (
                             <SelectItem key={stage} value={stage} className="text-xs">
-                              {stage}
+                              {stageLabel(stage)}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -846,12 +906,13 @@ export function OrchestrateConfig() {
                           </SelectItem>
                           {routeStageOptions(route.acceptanceStage).map((stage) => (
                             <SelectItem key={stage} value={stage} className="text-xs">
-                              {stage}
+                              {stageLabel(stage)}
                             </SelectItem>
                           ))}
                         </SelectContent>
                       </Select>
                     </Field>
+                    </div>
                     {(() => {
                       const rows = ledgerRows.filter((row) => row.stage === route.stage);
                       const attempts = rows.reduce((total, row) => total + row.passes + row.failures, 0);
@@ -887,14 +948,28 @@ export function OrchestrateConfig() {
           <section className="space-y-3 rounded-lg border border-border p-3">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="min-w-0 space-y-0.5">
-                <h3 className="text-sm font-medium text-foreground">Custom review lenses</h3>
+                <h3 className="text-sm font-medium text-foreground">Review lenses</h3>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Define named review lenses with their own prompt. Each route can enable any of them as an
-                  extra lens beyond correctness + standards; the review workflow spawns a fresh reviewer per
-                  lens and verifies findings the same way. The built-in <code className="font-mono">ui</code>{" "}
-                  lens stays available without a definition.
+                  Built-in lenses ship installed: <code className="font-mono">correctness</code> and{" "}
+                  <code className="font-mono">standards</code> always run, and{" "}
+                  <code className="font-mono">ui</code> runs according to each route&apos;s UI lens policy
+                  (Auto follows the planner&apos;s ui flag). Their prompts are editable in the Prompts tab →
+                  Review. Define custom lenses below; each route can enable any of them as an extra lens,
+                  and the review workflow spawns a fresh reviewer per lens and verifies findings the same
+                  way.
                 </p>
               </div>
+            </div>
+            <div className="grid gap-1 rounded-md border border-border bg-muted/30 p-2 text-xs leading-relaxed text-muted-foreground">
+              <span className="font-medium text-foreground">Built-in lenses</span>
+              <span>
+                <code className="font-mono">correctness</code> and{" "}
+                <code className="font-mono">standards</code> always run;{" "}
+                <code className="font-mono">ui</code> runs when the route&apos;s UI lens policy selects it.
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-foreground">Custom lenses</span>
               <Button
                 type="button"
                 size="sm"
