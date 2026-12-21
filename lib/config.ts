@@ -20,18 +20,24 @@ Inspect the repository read-only at the current checkout. Return:
 - interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy).
   * required=true when it does. surfaces: the concrete screens/components/flows touched. workPattern: one of Monitor / Operate / Compare / Configure / Learn / Decide / Explore. decisionQuestion: the one interface-direction decision the human owns, stated as a question. comparisonRequired=false when the work follows an existing accepted interface pattern and no new direction is at stake (name that pattern in existingPattern); otherwise true. constraints: everything fixed before alternatives are generated (platform, existing design system, non-negotiables). missingEvidence: what nobody has checked yet that could change the choice. reactionPrompt: a question asking the decision-maker for their FIRST REACTION to the current interface or the approach so far — it is asked BEFORE any proposal is shown, so it must not mention options that do not exist yet. When comparisonRequired=false the reactionPrompt and decisionQuestion may be empty strings.
   * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why and the other fields are empty strings / empty arrays.
-- risks: what is most likely to break or be missed.`;
+- risks: what is most likely to break or be missed.
+
+Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example \`node --test test/area.test.js\` or \`npm test\`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must exercise every criterion it covers; use distinct commands only for genuinely independent suites.`;
 
 export const DEFAULT_PLAN_PROMPT = `You are the technical planner for a shaped request. Do not edit files.
 Inspect the repository read-only at the current checkout. Return:
 - tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies, ui=true only when the task changes what a user sees or interacts with, and optional deps (earlier task ids) and protectedPaths (existing checks/tests the worker must not edit). Every criterion id must be covered by at least one task;
 - assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
-- scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.`;
+- scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.
+
+Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, or work too large for one worker budget. A small single-module feature belongs in one task.
+
+Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example \`node --test test/area.test.js\` or \`npm test\`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must exercise every criterion it covers; use distinct commands only for genuinely independent suites.`;
 
 export const DEFAULT_PLAN_CRITIQUE_PROMPT = `One independent critic reviews BOTH the shaping draft and the delivery plan adversarially; do not edit files.
 Shaping checks: look for ambiguity, criteria that cannot be verified or miss behaviour in the request, scope creep, wrong assumptions about the code, and non-blocking ambiguities left as questions instead of explicit assumptions (a blocking decision hidden in assumptions without a safe default is also an issue; move it to questions).
 Interface brief checks: required=false while the request changes anything a user sees or interacts with is an issue; required=true with no concrete surfaces is an issue; comparisonRequired=true with no decisionQuestion or no reactionPrompt is an issue; comparisonRequired=false without a named existingPattern is an issue; a user-facing criterion without an observable verify is an issue; interface work missing an observable accessibility criterion where it reaches it is an issue; a reactionPrompt that names or implies generated options is an issue (reaction comes first).
-Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, wrong assumptions, missing doc/test/fixture updates, missing coverage of the shared Definition of Done baseline, unique task ids, ui=true exactly when the task changes what a user sees or interacts with.
+Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, wrong assumptions, missing doc/test/fixture updates, missing coverage of the shared Definition of Done baseline, unique task ids, ui=true exactly when the task changes what a user sees or interacts with. A separate task whose main purpose is adding tests for another task is an issue — combine it with the implementation task (split only disjoint/independent work or work too large for one worker). Criteria proven by the same test file/suite with separate inline or --test-name-pattern commands are an issue — assign them one shared table-driven test command whose test exercises every criterion it covers.
 Do not add tasks or widen scope silently. Return the corrected shaping (scope, questions, assumptions, criteria, interface, risks) and the corrected plan; every criterion stays verifiable by a stranger and covered by at least one task. If a criterion cannot be met inside the approved scope, say what is missing in scopeChallenge.
 Return the issues, the corrected shaping and the corrected plan (keep scopeChallenge honest; never widen the scope silently).`;
 
@@ -46,13 +52,17 @@ Return:
 - existingPattern: the existing accepted pattern when UI follows one, else empty string;
 - interfaceReason: why requiresInterfaceDecision is true, else empty string;
 - risks: what is most likely to break or be missed.
-If a criterion cannot be met inside the request, say what is missing in scopeChallenge.`;
+If a criterion cannot be met inside the request, say what is missing in scopeChallenge.
+
+Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, or work too large for one worker budget. A small single-module feature belongs in one task.
+
+Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example \`node --test test/area.test.js\` or \`npm test\`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must exercise every criterion it covers; use distinct commands only for genuinely independent suites.`;
 
 export const DEFAULT_PLAN_REVIEW_PROMPT = `Review this plan BEFORE implementation. Do not edit files or spawn workers; read the repository read-only to check feasibility.
 Read the plan-review packet in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion, definitionOfDone).
 Check that the plan respects the packet's shared Definition of Done baseline in addition to its task-specific criteria.
-Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, assumptions are explicit and safe, and every criterion has a runnable verify.
-A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, or leave a criterion unverifiable.
+Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, assumptions are explicit and safe, and every criterion has a runnable verify. Tasks keep implementation and its tests together (separate tasks only for disjoint/independent work or work too large for one worker), and criteria proven by one test file/suite use one shared table-driven test command whose test exercises every criterion it covers.
+A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, leave a criterion unverifiable, or create a test-only task / duplicate verification command for one suite.
 Return JSON with verdict 'approved' or 'blocked'; blocking items each need id, summary, evidence (file/line or missing check) and suggestedFix; non-blocking notes go in notes. Empty blocking list when approved.`;
 
 const INTERFACE_RULES = `You are generating an interface proposal, not code. Do not edit files.
