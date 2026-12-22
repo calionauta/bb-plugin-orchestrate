@@ -6,11 +6,27 @@ const source = await readFile(
   new URL("../skills/orchestrate/references/review-workflow.js", import.meta.url),
   "utf8",
 );
-const body = source.slice(source.indexOf("const criteria"));
+const rawBody = source.slice(source.indexOf("const criteria"));
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-const runWorkflow = new AsyncFunction("args", "agent", "pipeline", body);
+const defaultBindings = {
+  "__PROVIDER__": "pi",
+  "__MODEL__": "review-model",
+  "__REASONING__": "medium",
+  "__REASONING_CORRECTNESS__": "high",
+  "__REASONING_STANDARDS__": "medium",
+  "__REASONING_UI__": "medium",
+  "__VERIFY_PROVIDER__": "pi",
+  "__VERIFY_MODEL__": "verify-model",
+  "__VERIFY_REASONING__": "low",
+  "__ACCEPTANCE_PROVIDER__": "pi",
+  "__ACCEPTANCE_MODEL__": "accept-model",
+  "__ACCEPTANCE_REASONING__": "low",
+};
+const substitute = (bindings) =>
+  Object.entries(bindings).reduce((text, [token, value]) => text.replaceAll(token, value), rawBody);
 
 async function execute(args, agent, pipeline) {
+  const runWorkflow = new AsyncFunction("args", "agent", "pipeline", substitute(defaultBindings));
   return runWorkflow(args, agent, pipeline ?? (async (items, first, second) => {
     const out = [];
     for (const item of items) {
@@ -60,17 +76,6 @@ test("digest review mode proves command criteria deterministically, verifies fin
         treeHash: "git:abc",
         digest: "DIGEST-EVIDENCE",
         commands: [{ criterionId: "C1", command: "check-a", exitCode: 0, outputTail: "ok" }],
-      },
-      models: {
-        review: { providerId: "pi", model: "review-model" },
-        verify: { providerId: "pi", model: "verify-model" },
-        acceptance: { providerId: "pi", model: "accept-model" },
-      },
-      reasoningLevels: {
-        correctness: "high",
-        standards: "medium",
-        verify: "low",
-        acceptance: "low",
       },
     },
     agent,
@@ -185,7 +190,6 @@ test("digest review mode never overrides a failing runner command with an agent 
         digest: "D",
         commands: [{ command: "check-a", exitCode: 1, outputTail: "failed" }],
       },
-      reasoningLevels: { correctness: "high", standards: "medium", acceptance: "low" },
     },
     agent,
   );
@@ -372,4 +376,10 @@ test("verified high findings stay blocking and are not counted as backlog", asyn
   assert.equal(result.findings.length, 1);
   assert.equal(result.backlog.length, 0);
   assert.equal(result.allMet, false);
+});
+
+test("review workflow options are literal placeholders with no args-driven model selection", () => {
+  assert.equal(/\.provider\b/.test(rawBody), false);
+  assert.equal(/reasoningLevels|args\.models/.test(rawBody), false);
+  for (const token of Object.keys(defaultBindings)) assert.ok(rawBody.includes(token), token);
 });

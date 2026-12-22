@@ -9,6 +9,7 @@ import {
   percent,
   stripOrchestrateInvocation,
   suggestionDelayMs,
+  withOrchestrateCommandMention,
 } from "@/lib/decision-copy";
 import {
   useDecisionConfig,
@@ -243,6 +244,15 @@ export function OrchestrateDecisionBanner() {
   const approvedInvocation = gateMode && approvedText === trimmed;
   const latestText = useRef(trimmed);
   latestText.current = trimmed;
+
+  // A typed `/orchestrate` without the skill pill is raw text on providers with
+  // deferred skills (Pi); attach the command mention so they expand the skill.
+  useEffect(() => {
+    if (!supported) return;
+    const next = withOrchestrateCommandMention(composer.draft.text, composer.draft.mentions);
+    if (next === null) return;
+    composer.replace({ text: next.text, mentions: next.mentions });
+  }, [supported, composer, composer.draft]);
 
   const request = useCallback(
     (text: string, mode: "gate" | "suggest") => {
@@ -608,7 +618,11 @@ export function OrchestrateDecisionBanner() {
 
   const useOrchestrateAnyway = () => {
     if (visibleGate !== null) saveAdvice(trimmed, visibleGate, true);
-    submitWith(() => setOverrideText(trimmed));
+    const next = withOrchestrateCommandMention(composer.draft.text, composer.draft.mentions);
+    submitWith(() => {
+      if (next !== null) composer.replace({ text: next.text, mentions: next.mentions });
+      setOverrideText(trimmed);
+    });
   };
 
   const skipCheck = () => {
@@ -619,7 +633,8 @@ export function OrchestrateDecisionBanner() {
   };
 
   const useOrchestrateFromSuggestion = () => {
-    const next = addOrchestrateInvocation(composer.draft.text, composer.draft.mentions);
+    const added = addOrchestrateInvocation(composer.draft.text, composer.draft.mentions);
+    const next = withOrchestrateCommandMention(added.text, added.mentions) ?? added;
     if (visibleSuggestion !== null) saveAdvice(next.text.trim(), visibleSuggestion);
     submitWith(() => {
       setApprovedText(next.text.trim());

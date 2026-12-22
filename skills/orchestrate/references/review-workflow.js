@@ -26,23 +26,6 @@ const digestBlock =
       "Runner evidence digest (authoritative for this exact tree): use it first; review only the changed files/diff in it; do NOT rerun runner verification commands, do NOT scan unrelated files, and run at most 2 commands only when a concrete defect cannot be decided from it.\n\n" +
       digest +
       "\n";
-const levels =
-  args.reasoningLevels && typeof args.reasoningLevels === "object" ? args.reasoningLevels : {};
-const models = args.models && typeof args.models === "object" ? args.models : {};
-const modelFor = (scope, fallbackReasoning) => {
-  const entry = models[scope] && typeof models[scope] === "object" ? models[scope] : null;
-  return {
-    provider: entry && typeof entry.providerId === "string" && entry.providerId !== "" ? entry.providerId : "__PROVIDER__",
-    model: entry && typeof entry.model === "string" && entry.model !== "" ? entry.model : "__MODEL__",
-    reasoningLevel:
-      entry && typeof entry.reasoningLevel === "string" && entry.reasoningLevel !== ""
-        ? entry.reasoningLevel
-        : fallbackReasoning,
-  };
-};
-const levelFor = (key, fallback) =>
-  typeof levels[key] === "string" && levels[key] !== "" ? levels[key] : fallback;
-
 const findingsSchema = {
   type: "object",
   required: ["findings"],
@@ -132,19 +115,50 @@ if (activeLenses.length === 0) {
   throw new Error("orchestrate-review args.lenses selected no active lens");
 }
 
-const results = await pipeline(
-  activeLenses,
-  (lens) => {
-    const reviewModel = modelFor("review", levelFor(lens.key, levelFor("review", "__REASONING__")));
+const runReviewAgent = (lens) => {
+  if (lens.key === "correctness") {
     return agent(lens.prompt, {
-      label: "review:" + lens.key,
+      label: "review:correctness",
       phase: "Review",
-      provider: reviewModel.provider,
-      model: reviewModel.model,
-      reasoningLevel: levelFor(lens.key, reviewModel.reasoningLevel),
+      provider: "__PROVIDER__",
+      model: "__MODEL__",
+      reasoningLevel: "__REASONING_CORRECTNESS__",
       schema: findingsSchema,
     });
-  },
+  }
+  if (lens.key === "standards") {
+    return agent(lens.prompt, {
+      label: "review:standards",
+      phase: "Review",
+      provider: "__PROVIDER__",
+      model: "__MODEL__",
+      reasoningLevel: "__REASONING_STANDARDS__",
+      schema: findingsSchema,
+    });
+  }
+  if (lens.key === "ui") {
+    return agent(lens.prompt, {
+      label: "review:ui",
+      phase: "Review",
+      provider: "__PROVIDER__",
+      model: "__MODEL__",
+      reasoningLevel: "__REASONING_UI__",
+      schema: findingsSchema,
+    });
+  }
+  return agent(lens.prompt, {
+    label: "review:" + lens.key,
+    phase: "Review",
+    provider: "__PROVIDER__",
+    model: "__MODEL__",
+    reasoningLevel: "__REASONING__",
+    schema: findingsSchema,
+  });
+};
+
+const results = await pipeline(
+  activeLenses,
+  (lens) => runReviewAgent(lens),
   (review, lens) => {
     if (!review) return null;
     const list = Array.isArray(review.findings) ? review.findings : [];
@@ -161,7 +175,6 @@ const results = await pipeline(
     });
     if (list.length === 0) return Promise.resolve(finish([], []));
     const numbered = list.map((f, index) => ({ index, ...f }));
-    const verifyModel = modelFor("verify", levelFor("verify", "__REASONING__"));
     return agent(
       "Lens: " + lens.key + "\n" +
       "Findings (JSON, each with an index):\n" + JSON.stringify(numbered) + "\n\n" +
@@ -169,9 +182,9 @@ const results = await pipeline(
       {
         label: "verify:" + lens.key,
         phase: "Verify",
-        provider: verifyModel.provider,
-        model: verifyModel.model,
-        reasoningLevel: levelFor("verify", verifyModel.reasoningLevel),
+        provider: "__VERIFY_PROVIDER__",
+        model: "__VERIFY_MODEL__",
+        reasoningLevel: "__VERIFY_REASONING__",
         schema: {
           type: "object",
           required: ["verdicts"],
@@ -292,7 +305,6 @@ if (dod) {
 
 let acceptanceOut = null;
 if (judgedCriteria.length > 0 || dod !== "") {
-  const acceptanceModel = modelFor("acceptance", levelFor("acceptance", "__REASONING__"));
   const provenBlock =
     digestProofMode && deterministicAcceptance.length > 0
       ? "Command-backed criteria already proven by the runner (authoritative, do not re-judge):\n" +
@@ -316,9 +328,9 @@ if (judgedCriteria.length > 0 || dod !== "") {
     {
       label: "accept:all",
       phase: "Acceptance",
-      provider: acceptanceModel.provider,
-      model: acceptanceModel.model,
-      reasoningLevel: levelFor("acceptance", acceptanceModel.reasoningLevel),
+      provider: "__ACCEPTANCE_PROVIDER__",
+      model: "__ACCEPTANCE_MODEL__",
+      reasoningLevel: "__ACCEPTANCE_REASONING__",
       schema: {
         type: "object",
         required: [

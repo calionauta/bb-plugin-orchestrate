@@ -2,6 +2,36 @@
 import { findExactRange, type PlanAnchor } from "./plan-anchor.ts";
 
 export type PlanReviewAnnotation = PlanAnchor & { id: string; note: string };
+export type WirePlanAnnotation = {
+  quote: string;
+  note: string;
+  occurrence?: number | undefined;
+  prefix?: string | undefined;
+  suffix?: string | undefined;
+};
+
+/** Strip client-only ids/ranges before sending annotations over RPC or into prompts. */
+export function wirePlanAnnotations(annotations: readonly PlanReviewAnnotation[]): WirePlanAnnotation[] {
+  return annotations.map((annotation) => ({
+    quote: annotation.quote,
+    note: annotation.note,
+    ...(annotation.occurrence === undefined ? {} : { occurrence: annotation.occurrence }),
+    ...(annotation.prefix === undefined ? {} : { prefix: annotation.prefix }),
+    ...(annotation.suffix === undefined ? {} : { suffix: annotation.suffix }),
+  }));
+}
+
+/** The feedback fields shared by plan-review request-changes calls (annotations + trimmed comment). */
+export function planReviewFeedbackPayload(
+  annotations: readonly PlanReviewAnnotation[],
+  comment: string,
+): { annotations?: WirePlanAnnotation[]; comment?: string } {
+  const trimmed = comment.trim();
+  return {
+    ...(annotations.length === 0 ? {} : { annotations: wirePlanAnnotations(annotations) }),
+    ...(trimmed === "" ? {} : { comment: trimmed }),
+  };
+}
 
 export type SaveAnnotationResult =
   | { kind: "empty"; annotations: readonly PlanReviewAnnotation[] }

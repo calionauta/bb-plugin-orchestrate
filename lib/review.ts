@@ -9,6 +9,8 @@ export type WorktreeSnapshot = {
   available: boolean;
   head: string;
   files: string[];
+  fileHashes: Record<string, string>;
+  fileHashesKnown: boolean;
   diffStat: string;
   diff: string;
   untracked: string;
@@ -55,10 +57,12 @@ export type EscalationRecord = {
 const SNAPSHOT_NONCE = randomBytes(8).toString("hex");
 const SNAPSHOT_BEGIN = "ORCH_SNAPSHOT_BEGIN";
 const SNAPSHOT_END = "ORCH_SNAPSHOT_END";
-const SECTION_NAMES = ["HEAD", "HASH", "FILES", "DIFFSTAT", "DIFF", "UNTRACKED"] as const;
+const SECTION_NAMES = ["HEAD", "HASH", "FILEHASH", "FILES", "DIFFSTAT", "DIFF", "UNTRACKED"] as const;
 type SnapshotSection = (typeof SECTION_NAMES)[number];
 
 const REASONING_LADDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const SNAPSHOT_FILES_LIMIT = 80;
+const SNAPSHOT_FILEHASH_LIMIT = 200;
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
@@ -71,8 +75,10 @@ export function worktreeSnapshotCommand(): string {
     `git rev-parse HEAD 2>/dev/null || true`,
     `printf '%s\\n' '${marker("HASH")}'`,
     `{ git rev-parse HEAD 2>/dev/null || true; git diff --binary HEAD 2>/dev/null || true; git ls-files --others --exclude-standard 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do printf '%s\\0' "$f"; git hash-object -- "$f" 2>/dev/null || printf 'unreadable'; printf '\\n'; done; } | git hash-object --stdin 2>/dev/null || true`,
+    `printf '%s\\n' '${marker("FILEHASH")}'`,
+    `{ git diff --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; } | LC_ALL=C sort -u | while IFS= read -r f; do [ -n "$f" ] || continue; h=$(git hash-object -- "$f" 2>/dev/null) || h=deleted; printf '%s\\t%s\\n' "$h" "$f"; done | head -${SNAPSHOT_FILEHASH_LIMIT}`,
     `printf '%s\\n' '${marker("FILES")}'`,
-    `(git diff --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null) | sort -u | head -80 | cut -c1-200`,
+    `(git diff --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null) | sort -u | head -${SNAPSHOT_FILES_LIMIT} | cut -c1-200`,
     `printf '%s\\n' '${marker("DIFFSTAT")}'`,
     `git diff --stat HEAD 2>/dev/null | tail -30 | cut -c1-240 || true`,
     `printf '%s\\n' '${marker("DIFF")}'`,
@@ -96,6 +102,8 @@ export function parseWorktreeSnapshot(output: string): WorktreeSnapshot {
       available: false,
       head: "",
       files: [],
+      fileHashes: {},
+      fileHashesKnown: false,
       diffStat: "",
       diff: "",
       untracked: "",
@@ -106,17 +114,20 @@ export function parseWorktreeSnapshot(output: string): WorktreeSnapshot {
   const parts: Record<SnapshotSection, string[]> = {
     HEAD: [],
     HASH: [],
+    FILEHASH: [],
     FILES: [],
     DIFFSTAT: [],
     DIFF: [],
     UNTRACKED: [],
   };
+  const seenSections = new Set<SnapshotSection>();
   const markers = SECTION_NAMES.map((name) => ({ name, marker: marker(name) }));
   let current: SnapshotSection | null = null;
   for (const raw of body.split(/\r?\n/)) {
     const found = markers.find((candidate) => raw.trim() === candidate.marker);
     if (found !== undefined) {
       current = found.name;
+      seenSections.add(found.name);
       continue;
     }
     if (current !== null) parts[current].push(raw);
@@ -130,6 +141,14 @@ export function parseWorktreeSnapshot(output: string): WorktreeSnapshot {
         .filter((line) => line !== ""),
     ),
   ].sort();
+  const fileHashes: Record<string, string> = {};
+  for (const raw of parts.FILEHASH) {
+    const tab = raw.indexOf("\t");
+    if (tab <= 0) continue;
+    const hash = raw.slice(0, tab).trim();
+    const file = raw.slice(tab + 1).trim();
+    if (hash !== "" && file !== "") fileHashes[file] = hash;
+  }
   const diffStat = parts.DIFFSTAT.join("\n").trim();
   const diff = parts.DIFF.join("\n").trim();
   const untracked = parts.UNTRACKED.join("\n").trim();
@@ -138,6 +157,8 @@ export function parseWorktreeSnapshot(output: string): WorktreeSnapshot {
     available: head !== "" || fullHash !== "" || files.length > 0 || diff !== "",
     head,
     files,
+    fileHashes,
+    fileHashesKnown: seenSections.has("FILEHASH"),
     diffStat,
     diff,
     untracked,
@@ -162,10 +183,14 @@ export function buildReviewDigest(args: {
   commands: DigestCommandEvidence[];
   criteria: DigestCriterion[];
   maxChars?: number;
+  scopeLabel?: string;
 }): string {
   const maxChars = args.maxChars ?? 16000;
   const lines: string[] = [];
   lines.push(`Tree: ${args.snapshot.treeHash}${args.snapshot.head === "" ? "" : ` (head ${args.snapshot.head.slice(0, 12)})`}`);
+  if (args.scopeLabel !== undefined && args.scopeLabel.trim() !== "") {
+    lines.push(`Review scope: ${args.scopeLabel.trim()}`);
+  }
   lines.push(
     `Changed files (${args.snapshot.files.length}): ${args.snapshot.files.length === 0 ? "(none or unavailable)" : args.snapshot.files.slice(0, 60).join(", ")}${args.snapshot.files.length > 60 ? ` …(+${args.snapshot.files.length - 60})` : ""}`,
   );
@@ -327,6 +352,7 @@ export function resolveReasoningPlan(args: {
   maxSteps: number;
   lastReview: ReviewOutcomeSummary | null;
   escalations?: EscalationRecord[];
+  confirm?: boolean;
 }): ReasoningPlan {
   const levels: Record<string, string> = {};
   const escalations: ReasoningPlan["escalations"] = [];
@@ -355,7 +381,14 @@ export function resolveReasoningPlan(args: {
       ).length;
       steps = Math.min(maxSteps, priorSteps + 1);
     }
-    const level = steps > 0 ? escalateReasoning(base, steps) : base;
+    let level = steps > 0 ? escalateReasoning(base, steps) : base;
+    if (args.confirm === true && steps > 0) {
+      const baseRank = (REASONING_LADDER as readonly string[]).indexOf(base.trim().toLowerCase());
+      const levelRank = (REASONING_LADDER as readonly string[]).indexOf(level.trim().toLowerCase());
+      if (baseRank >= 0 && levelRank > baseRank) {
+        level = REASONING_LADDER[Math.max(baseRank, levelRank - 1)];
+      }
+    }
     levels[key] = level;
     if (level !== base) {
       escalations.push({
@@ -398,4 +431,276 @@ export function resolveReasoningPlan(args: {
   }
   levels.acceptance = acceptanceLevel;
   return { levels, escalations };
+}
+
+// ---- Review scope, drift reuse, retry budget and worker feedback helpers ----
+
+export type ReviewScopeMeta = {
+  verdict?: string;
+  treeHash?: string | null;
+  head?: string;
+  scopeFiles?: string[];
+  scopeHashes?: Record<string, string>;
+  changedFiles?: string[];
+  citations?: string[];
+  backlog?: Array<{ file?: string; summary?: string; evidence?: string }>;
+  lenses?: Array<{ lens: string; findings: number; blocking?: number }>;
+};
+
+function normalizeReviewPath(value: string): string {
+  return value.trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
+}
+
+function citationPaths(text: string, snapshotFiles: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const file of snapshotFiles) {
+    if (file !== "" && text.includes(file)) out.push(normalizeReviewPath(file));
+  }
+  const re = /(?:^|[^A-Za-z0-9_.-])((?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9_-]{1,12})(?::\d+(?::\d+)?)?/g;
+  for (const match of text.matchAll(re)) {
+    const candidate = normalizeReviewPath(match[1]);
+    if (candidate.includes("/") || snapshotFiles.includes(candidate)) out.push(candidate);
+  }
+  return out;
+}
+
+/** Files relevant to a review round: declared task files, cited/backlog files, and related new files. */
+export function reviewFocusFiles(args: {
+  taskFiles: readonly string[];
+  snapshot: WorktreeSnapshot;
+  lastReview?: ReviewScopeMeta | null;
+}): string[] {
+  const focus = new Set<string>();
+  const taskFiles = args.taskFiles.map(normalizeReviewPath).filter((file) => file !== "");
+  if (taskFiles.length === 0) {
+    return [...new Set(args.snapshot.files.map(normalizeReviewPath).filter((file) => file !== ""))].sort();
+  }
+  const last = args.lastReview ?? null;
+  const priorHashes = last?.scopeHashes ?? {};
+  const hasPriorHashes = Object.keys(priorHashes).length > 0;
+  if (hasPriorHashes) {
+    // Delta/confirmation only needs files whose content changed since the last reviewed tree.
+    for (const [file, oldHash] of Object.entries(priorHashes)) {
+      const normalized = normalizeReviewPath(file);
+      if (normalized === "") continue;
+      const currentHash = args.snapshot.fileHashes[normalized] ?? "HEAD";
+      if (currentHash !== oldHash) focus.add(normalized);
+    }
+  } else {
+    for (const file of taskFiles) focus.add(file);
+    for (const file of last?.scopeFiles ?? []) {
+      const normalized = normalizeReviewPath(file);
+      if (normalized !== "") focus.add(normalized);
+    }
+  }
+  if (last?.changedFiles !== undefined) {
+    const previous = new Set(last.changedFiles.map(normalizeReviewPath));
+    for (const file of args.snapshot.files) {
+      const normalized = normalizeReviewPath(file);
+      if (normalized !== "" && !previous.has(normalized)) focus.add(normalized);
+    }
+  }
+  if (!hasPriorHashes) {
+    for (const item of args.lastReview?.backlog ?? []) {
+      if (item.file !== undefined && item.file.trim() !== "") focus.add(normalizeReviewPath(item.file));
+    }
+    for (const citation of args.lastReview?.citations ?? []) {
+      for (const file of citationPaths(citation, args.snapshot.files)) focus.add(file);
+    }
+  }
+  const taskDirs = taskFiles
+    .map((file) => (file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : ""))
+    .filter((dir) => dir !== "");
+  for (const match of args.snapshot.untracked.matchAll(/^--- (.+?)(?: \(binary skipped\))?$/gm)) {
+    const file = normalizeReviewPath(match[1]);
+    const changedSincePrior =
+      !hasPriorHashes ||
+      priorHashes[file] === undefined ||
+      (args.snapshot.fileHashes[file] ?? "HEAD") !== priorHashes[file];
+    if (
+      changedSincePrior &&
+      (taskFiles.length === 0 ||
+        taskFiles.includes(file) ||
+        taskDirs.some((dir) => file.startsWith(`${dir}/`)))
+    ) {
+      focus.add(file);
+    }
+  }
+  if (focus.size === 0 && !hasPriorHashes) {
+    for (const file of args.snapshot.files) focus.add(normalizeReviewPath(file));
+  }
+  return [...focus].filter((file) => file !== "").sort();
+}
+
+export function reviewScopeFiles(args: {
+  taskFiles: readonly string[];
+  snapshot: WorktreeSnapshot;
+  lastReview?: ReviewScopeMeta | null;
+  focusFiles?: readonly string[];
+}): string[] {
+  const files = new Set<string>();
+  for (const file of args.taskFiles) {
+    const normalized = normalizeReviewPath(file);
+    if (normalized !== "") files.add(normalized);
+  }
+  for (const file of args.lastReview?.scopeFiles ?? []) {
+    const normalized = normalizeReviewPath(file);
+    if (normalized !== "") files.add(normalized);
+  }
+  for (const file of args.focusFiles ?? []) {
+    const normalized = normalizeReviewPath(file);
+    if (normalized !== "") files.add(normalized);
+  }
+  if (files.size === 0) {
+    for (const file of args.snapshot.files) {
+      const normalized = normalizeReviewPath(file);
+      if (normalized !== "") files.add(normalized);
+    }
+  }
+  return [...files].sort();
+}
+
+function filterUnifiedDiffByFiles(diff: string, focus: Set<string>): string {
+  if (!/^diff --git /m.test(diff)) return diff;
+  const chunks: string[][] = [];
+  let chunk: string[] | null = null;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      if (chunk !== null) chunks.push(chunk);
+      chunk = [line];
+    } else if (chunk !== null) {
+      chunk.push(line);
+    }
+  }
+  if (chunk !== null) chunks.push(chunk);
+  const kept: string[] = [];
+  for (const lines of chunks) {
+    const header = lines[0] ?? "";
+    const bMatch = header.match(/^diff --git a\/(.*?) b\/(.+)$/);
+    const plus = lines.find((line) => line.startsWith("+++ b/"));
+    const minus = lines.find((line) => line.startsWith("--- a/"));
+    const candidates = [
+      bMatch?.[2],
+      plus?.slice("+++ b/".length),
+      minus?.slice("--- a/".length),
+    ]
+      .filter((value): value is string => value !== undefined && value !== "" && value !== "/dev/null")
+      .map(normalizeReviewPath);
+    if (candidates.some((file) => focus.has(file))) kept.push(lines.join("\n"));
+  }
+  return kept.join("\n");
+}
+
+function filterUntrackedByFiles(untracked: string, focus: Set<string>): string {
+  if (!/^--- /m.test(untracked)) return untracked;
+  const chunks: string[][] = [];
+  let chunk: string[] | null = null;
+  for (const line of untracked.split("\n")) {
+    if (line.startsWith("--- ")) {
+      if (chunk !== null) chunks.push(chunk);
+      chunk = [line];
+    } else if (chunk !== null) {
+      chunk.push(line);
+    }
+  }
+  if (chunk !== null) chunks.push(chunk);
+  const kept: string[] = [];
+  for (const lines of chunks) {
+    const header = (lines[0] ?? "").replace(/^--- /, "").replace(/ \(binary skipped\)$/, "");
+    if (focus.has(normalizeReviewPath(header))) kept.push(lines.join("\n"));
+  }
+  return kept.join("\n");
+}
+
+/** Narrow a snapshot to the review focus files so delta/confirmation rounds read less context. */
+export function scopeWorktreeSnapshot(snapshot: WorktreeSnapshot, focusFiles: readonly string[]): WorktreeSnapshot {
+  const focus = new Set(focusFiles.map(normalizeReviewPath).filter((file) => file !== ""));
+  if (!snapshot.available || focus.size === 0) return snapshot;
+  const matches = (file: string): boolean => focus.has(normalizeReviewPath(file));
+  const files = snapshot.files.filter(matches);
+  const diff = filterUnifiedDiffByFiles(snapshot.diff, focus);
+  const untracked = filterUntrackedByFiles(snapshot.untracked, focus);
+  const fileHashes: Record<string, string> = {};
+  for (const [file, hash] of Object.entries(snapshot.fileHashes)) {
+    if (matches(file)) fileHashes[file] = hash;
+  }
+  return { ...snapshot, files, diff, untracked, fileHashes };
+}
+
+/** Stable per-file hashes for the paths a review is responsible for. */
+export function snapshotScopeHashes(snapshot: WorktreeSnapshot, scopeFiles: readonly string[]): Record<string, string> {
+  const hashes: Record<string, string> = {};
+  for (const raw of scopeFiles) {
+    const file = normalizeReviewPath(raw);
+    if (file === "") continue;
+    hashes[file] = snapshot.fileHashesKnown ? (snapshot.fileHashes[file] ?? "HEAD") : "unknown";
+  }
+  return hashes;
+}
+
+/**
+ * Reuse a passed review when the tree drifted only outside the reviewed scope:
+ * same HEAD, same scope-file content hashes, and no newly appearing changed paths.
+ */
+export function canReusePassedReview(review: ReviewScopeMeta | null | undefined, snapshot: WorktreeSnapshot): boolean {
+  if (review === null || review === undefined || review.verdict !== "passed") return false;
+  if (!snapshot.available || !snapshot.fileHashesKnown || snapshot.head === "") return false;
+  if (snapshot.files.length >= SNAPSHOT_FILES_LIMIT || Object.keys(snapshot.fileHashes).length >= SNAPSHOT_FILEHASH_LIMIT) {
+    return false;
+  }
+  if (review.head === undefined || review.head === "" || review.head !== snapshot.head) return false;
+  if ((review.scopeFiles ?? []).length === 0 || review.scopeHashes === undefined) return false;
+  if (Object.values(review.scopeHashes).some((hash) => hash === "unknown")) return false;
+  if (review.changedFiles === undefined) return false;
+  const oldFiles = new Set(review.changedFiles.map(normalizeReviewPath));
+  if (snapshot.files.some((file) => !oldFiles.has(normalizeReviewPath(file)))) return false;
+  for (const raw of review.scopeFiles ?? []) {
+    const file = normalizeReviewPath(raw);
+    const stored = review.scopeHashes[raw] ?? review.scopeHashes[file];
+    const current = snapshot.fileHashes[file] ?? "HEAD";
+    if (stored === undefined || stored !== current) return false;
+  }
+  return true;
+}
+
+/** Fresh retry starts with a clean review context; localized cap retry resumes at the confirmation round. */
+export function lastReviewForPlanning<T>(
+  priorRounds: number,
+  current: T | null | undefined,
+  history: readonly T[] | undefined,
+): T | null {
+  if ((priorRounds ?? 0) <= 0) return null;
+  if (current !== null && current !== undefined) return current;
+  const list = history ?? [];
+  return list.length > 0 ? list[list.length - 1] : null;
+}
+
+export function retryReviewBudget(args: {
+  lastError: string | null | undefined;
+  priorRounds: number;
+  roundCap: number;
+  lastReview: ReviewScopeMeta | null | undefined;
+}): { localized: boolean; reviewRounds: number } {
+  const cap = Math.max(1, Math.min(4, Math.floor(args.roundCap)));
+  const capError = /^Review round cap reached\b/i.test((args.lastError ?? "").trim());
+  const last = args.lastReview;
+  const blocking = last?.verdict === "fixed" && (last.lenses ?? []).some((lens) => (lens.blocking ?? 0) > 0);
+  if (!capError || !blocking || args.priorRounds < cap) {
+    return { localized: false, reviewRounds: 0 };
+  }
+  return { localized: true, reviewRounds: cap };
+}
+
+/** Runner/infrastructure messages that a worker cannot fix; keep them on the board, not in worker feedback. */
+export function isRunnerInfraFailure(error: string | null | undefined): boolean {
+  const text = (error ?? "").trim();
+  if (text === "") return false;
+  return /^(?:Review round cap reached|Review handoff restarted too many times|Autonomy auto requires a command for every criterion|Could not (?:prepare|send|spawn|resume) (?:the review handoff|a fresh review worker|worker thread|the retry prompt))\b/i.test(
+    text,
+  );
+}
+
+export function workerFeedbackError(error: string | null | undefined): string | null {
+  if (error === null || error === undefined || error.trim() === "") return null;
+  return isRunnerInfraFailure(error) ? null : error;
 }

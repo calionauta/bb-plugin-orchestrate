@@ -2,6 +2,7 @@
 
 import { createHash } from "node:crypto";
 import type { EscalationRecord } from "./review.ts";
+import type { GoalAttachment } from "./goal-inputs.ts";
 import {
   canReplan,
   laneLockedReason,
@@ -34,6 +35,10 @@ export type RunCardReview = {
   acceptanceFailed?: boolean;
   backlog?: ReviewBacklogItem[];
   via?: "handoff" | "direct";
+  scopeFiles?: string[];
+  scopeHashes?: Record<string, string>;
+  changedFiles?: string[];
+  head?: string;
 };
 
 export type CardPendingReview = {
@@ -44,6 +49,10 @@ export type CardPendingReview = {
   at: number;
   awaitingSettles: number;
   restarts: number;
+  scopeFiles?: string[];
+  scopeHashes?: Record<string, string>;
+  changedFiles?: string[];
+  head?: string;
 };
 
 export type CardVerification = {
@@ -198,6 +207,8 @@ export type GoalRecord = {
   objective: string;
   doneWhen: string;
   limits: string;
+  planInput: string;
+  attachments: GoalAttachment[];
   definitionOfDone: string;
   status: GoalStatus;
   error: string | null;
@@ -258,10 +269,14 @@ export type GoalView = {
   objective: string;
   doneWhen: string;
   limits: string;
+  planInput: string;
+  attachments: GoalAttachment[];
   definitionOfDone: string;
   status: GoalStatus;
   error: string | null;
   planMarkdown: string | null;
+  plannerFeedback: string | null;
+  previousPlanMarkdown: string | null;
   progress: {
     total: number;
     pending: number;
@@ -332,10 +347,14 @@ export function goalView(goal: GoalRecord): GoalView {
     objective: goal.objective,
     doneWhen: goal.doneWhen,
     limits: goal.limits,
+    planInput: goal.planInput ?? "",
+    attachments: goal.attachments ?? [],
     definitionOfDone: goal.definitionOfDone,
     status: goal.status,
     error: goal.error,
     planMarkdown: goal.planMarkdown,
+    plannerFeedback: goal.plannerFeedback ?? null,
+    previousPlanMarkdown: goal.previousPlanMarkdown ?? null,
     progress,
     cards: goal.cards.map((card) => ({
       key: card.key,

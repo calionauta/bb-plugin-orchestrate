@@ -3,11 +3,19 @@ import assert from "node:assert/strict";
 import {
   affectedLenses,
   buildReviewDigest,
+  canReusePassedReview,
   escalateReasoning,
+  lastReviewForPlanning,
   parseWorktreeSnapshot,
   planReviewRound,
   requiredLenses,
   resolveReasoningPlan,
+  retryReviewBudget,
+  reviewFocusFiles,
+  reviewScopeFiles,
+  scopeWorktreeSnapshot,
+  snapshotScopeHashes,
+  workerFeedbackError,
   worktreeSnapshotCommand,
 } from "../lib/review.ts";
 
@@ -331,4 +339,292 @@ test("snapshot uses the host full-tree hash and ignores marker-like diff content
   assert.equal(parsed.treeHash, "git:full-tree-sha");
   assert.deepEqual(parsed.files, ["src/a.ts"], "marker-like diff line must stay inside the diff section");
   assert.match(parsed.diff, /@@FILES@@/);
+});
+
+
+test("snapshot parser records per-file hashes and task-scoped review ignores unrelated WIP", () => {
+  const snapshot = parseWorktreeSnapshot(
+    [
+      "@@ORCH_SNAPSHOT_BEGIN@@",
+      "@@HEAD@@",
+      "head1",
+      "@@HASH@@",
+      "git-hash-1",
+      "@@FILEHASH@@",
+      "hashA\tsrc/a.ts",
+      "hashDocs\tdocs/huge.md",
+      "@@FILES@@",
+      "docs/huge.md",
+      "src/a.ts",
+      "@@DIFFSTAT@@",
+      " 2 files changed",
+      "@@DIFF@@",
+      "diff --git a/docs/huge.md b/docs/huge.md",
+      "--- a/docs/huge.md",
+      "+++ b/docs/huge.md",
+      "+" + "unrelated ".repeat(400),
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "+const a = 2;",
+      "@@UNTRACKED@@",
+      "--- docs/huge.md",
+      "huge untracked body",
+      "--- src/a.ts",
+      "small untracked body",
+      "@@ORCH_SNAPSHOT_END@@",
+    ].join("\n"),
+  );
+  assert.equal(snapshot.fileHashesKnown, true);
+  assert.equal(snapshot.fileHashes["src/a.ts"], "hashA");
+  const focus = reviewFocusFiles({ taskFiles: ["src/a.ts"], snapshot, lastReview: null });
+  assert.deepEqual(focus, ["src/a.ts"]);
+  const scoped = scopeWorktreeSnapshot(snapshot, focus);
+  const fullDigest = buildReviewDigest({ snapshot, commands: [], criteria: [], maxChars: 16000 });
+  const scopedDigest = buildReviewDigest({
+    snapshot: scoped,
+    commands: [],
+    criteria: [],
+    maxChars: 16000,
+    scopeLabel: "delta",
+  });
+  assert.match(scopedDigest, /src\/a\.ts/);
+  assert.doesNotMatch(scopedDigest, /docs\/huge\.md|unrelated unrelated/);
+  assert.ok(scopedDigest.length < fullDigest.length / 2, `${scopedDigest.length} vs ${fullDigest.length}`);
+  assert.deepEqual(Object.keys(snapshotScopeHashes(snapshot, focus)), ["src/a.ts"]);
+});
+
+test("review focus carries prior scope and adds files changed since the last review", () => {
+  const snapshot = {
+    available: true,
+    head: "h1",
+    files: ["styles.css", "src/a.ts", "src/new.ts"],
+    fileHashes: { styles: "h", src: "a" },
+    fileHashesKnown: true,
+    diffStat: "",
+    diff: "",
+    untracked: "",
+    treeHash: "git:t1",
+  };
+  const focus = reviewFocusFiles({
+    taskFiles: ["src/a.ts"],
+    snapshot,
+    lastReview: {
+      verdict: "fixed",
+      lenses: [],
+      scopeFiles: ["styles.css", "src/old.ts"],
+      changedFiles: ["src/a.ts", "styles.css"],
+      citations: ["src/a.ts:3"],
+      backlog: [{ file: "src/a.ts" }],
+    },
+  });
+  assert.deepEqual(focus, ["src/a.ts", "src/new.ts", "src/old.ts", "styles.css"]);
+});
+
+test("delta focus with prior hashes keeps only files whose content changed since the last review", () => {
+  const snapshot = {
+    available: true,
+    head: "h1",
+    files: ["app.js", "timeline.js", "styles.css"],
+    fileHashes: { "app.js": "newApp", "timeline.js": "sameTimeline", "styles.css": "newCss" },
+    fileHashesKnown: true,
+    diffStat: "",
+    diff: "",
+    untracked: "",
+    treeHash: "git:t2",
+  };
+  const focus = reviewFocusFiles({
+    taskFiles: ["app.js", "timeline.js"],
+    snapshot,
+    lastReview: {
+      verdict: "fixed",
+      lenses: [{ lens: "standards", findings: 1, blocking: 1 }],
+      scopeFiles: ["app.js", "timeline.js"],
+      scopeHashes: { "app.js": "oldApp", "timeline.js": "sameTimeline" },
+      changedFiles: ["app.js", "timeline.js", "styles.css"],
+    },
+  });
+  assert.deepEqual(focus, ["app.js"]);
+});
+
+test("passed review can be reused across unrelated tree drift when scope hashes stay identical", () => {
+  const review = {
+    verdict: "passed",
+    treeHash: "git:old",
+    head: "h1",
+    scopeFiles: ["src/a.ts"],
+    scopeHashes: { "src/a.ts": "hashA" },
+    changedFiles: ["src/a.ts", "styles.css"],
+  };
+  const base = {
+    available: true,
+    head: "h1",
+    files: ["src/a.ts", "styles.css"],
+    fileHashes: { "src/a.ts": "hashA", "styles.css": "newCss" },
+    fileHashesKnown: true,
+    diffStat: "",
+    diff: "",
+    untracked: "",
+    treeHash: "git:new",
+  };
+  assert.equal(canReusePassedReview(review, base), true);
+  assert.equal(
+    canReusePassedReview(review, { ...base, fileHashes: { "src/a.ts": "changed", "styles.css": "newCss" } }),
+    false,
+  );
+  assert.equal(canReusePassedReview(review, { ...base, files: [...base.files, "docs/new.md"] }), false);
+  assert.equal(canReusePassedReview(review, { ...base, head: "h2" }), false);
+  assert.equal(canReusePassedReview(review, { ...base, fileHashesKnown: false, fileHashes: {} }), false);
+});
+
+test("fresh retry ignores old history and cap retry gets one localized confirmation budget", () => {
+  const fixedWithBlocker = {
+    verdict: "fixed",
+    lenses: [{ lens: "standards", findings: 1, blocking: 1 }],
+    citations: [],
+  };
+  assert.equal(lastReviewForPlanning(0, null, [fixedWithBlocker]), null);
+  assert.equal(lastReviewForPlanning(2, null, [fixedWithBlocker]), fixedWithBlocker);
+  assert.deepEqual(
+    retryReviewBudget({
+      lastError: "Review round cap reached (2 round(s) configured; requested round 4).",
+      priorRounds: 3,
+      roundCap: 2,
+      lastReview: fixedWithBlocker,
+    }),
+    { localized: true, reviewRounds: 2 },
+  );
+  assert.deepEqual(
+    retryReviewBudget({
+      lastError: "assertion failed: C",
+      priorRounds: 3,
+      roundCap: 2,
+      lastReview: fixedWithBlocker,
+    }),
+    { localized: false, reviewRounds: 0 },
+  );
+  assert.deepEqual(
+    retryReviewBudget({
+      lastError: "Review round cap reached (2 round(s) configured; requested round 4).",
+      priorRounds: 3,
+      roundCap: 2,
+      lastReview: { verdict: "passed", lenses: [] },
+    }),
+    { localized: false, reviewRounds: 0 },
+  );
+});
+
+test("confirmation rounds lower escalated reasoning one rung without dropping below the delta base", () => {
+  const lastReview = {
+    verdict: "fixed",
+    lenses: [{ lens: "ui", findings: 1, blocking: 1 }],
+  };
+  const escalations = [{ stage: "review", lens: "ui", from: "low", to: "medium", trigger: "verified_finding" }];
+  const withoutConfirm = resolveReasoningPlan({
+    round: 3,
+    lensKeys: ["ui"],
+    adaptive: true,
+    maxSteps: 2,
+    lastReview,
+    escalations,
+  });
+  const withConfirm = resolveReasoningPlan({
+    round: 3,
+    lensKeys: ["ui"],
+    adaptive: true,
+    maxSteps: 2,
+    lastReview,
+    escalations,
+    confirm: true,
+  });
+  assert.equal(withoutConfirm.levels.ui, "high");
+  assert.equal(withConfirm.levels.ui, "medium");
+});
+
+test("runner infrastructure errors are kept off worker feedback while code failures remain", () => {
+  assert.equal(workerFeedbackError("Review round cap reached (2 round(s) configured; requested round 4)."), null);
+  assert.equal(workerFeedbackError("Could not prepare the review handoff: HTTP 400"), null);
+  assert.equal(workerFeedbackError("assertion failed: C"), "assertion failed: C");
+  assert.equal(workerFeedbackError("Review evidence missing for round 2"), "Review evidence missing for round 2");
+});
+
+
+test("round-2 review scope stays cumulative so later drift in a round-1 file rejects reuse", () => {
+  const round1Scope = ["app.js", "timeline.js"];
+  const snapAfterFix = {
+    available: true,
+    head: "h1",
+    files: ["app.js", "styles.css", "timeline.js"],
+    fileHashes: { "app.js": "app2", "styles.css": "css1", "timeline.js": "tl1" },
+    fileHashesKnown: true,
+    diffStat: "",
+    diff: "",
+    untracked: "",
+    treeHash: "git:t2",
+  };
+  const prior = {
+    verdict: "fixed",
+    lenses: [{ lens: "standards", findings: 1, blocking: 1 }],
+    scopeFiles: round1Scope,
+    scopeHashes: { "app.js": "app1", "timeline.js": "tl1" },
+    changedFiles: ["app.js", "styles.css", "timeline.js"],
+  };
+  const focus = reviewFocusFiles({ taskFiles: round1Scope, snapshot: snapAfterFix, lastReview: prior });
+  assert.deepEqual(focus, ["app.js"]);
+  const scope = reviewScopeFiles({ taskFiles: round1Scope, snapshot: snapAfterFix, lastReview: prior, focusFiles: focus });
+  assert.deepEqual(scope, round1Scope);
+  const round2Review = {
+    verdict: "passed",
+    treeHash: "git:t2",
+    head: "h1",
+    scopeFiles: scope,
+    scopeHashes: snapshotScopeHashes(snapAfterFix, scope),
+    changedFiles: snapAfterFix.files,
+  };
+  const laterDrift = {
+    ...snapAfterFix,
+    treeHash: "git:t3",
+    fileHashes: { "app.js": "app2", "timeline.js": "tl2" },
+    files: ["app.js", "styles.css", "timeline.js"],
+  };
+  assert.equal(canReusePassedReview(round2Review, laterDrift), false);
+  assert.equal(
+    canReusePassedReview(round2Review, {
+      ...snapAfterFix,
+      treeHash: "git:t3",
+      fileHashes: { "app.js": "app2", "styles.css": "css2", "timeline.js": "tl1" },
+      files: ["app.js", "styles.css", "timeline.js"],
+    }),
+    true,
+  );
+});
+
+test("review reuse is refused when snapshot listings could be truncated", () => {
+  const review = {
+    verdict: "passed",
+    head: "h1",
+    scopeFiles: ["a.js"],
+    scopeHashes: { "a.js": "h" },
+    changedFiles: ["a.js"],
+  };
+  const snapshot = {
+    available: true,
+    head: "h1",
+    files: Array.from({ length: 80 }, (_, index) => `f${index}.js`),
+    fileHashes: { "a.js": "h" },
+    fileHashesKnown: true,
+    diffStat: "",
+    diff: "",
+    untracked: "",
+    treeHash: "git:t",
+  };
+  assert.equal(canReusePassedReview(review, snapshot), false);
+  assert.equal(
+    canReusePassedReview(review, {
+      ...snapshot,
+      files: ["a.js"],
+      fileHashes: Object.fromEntries(Array.from({ length: 200 }, (_, index) => [`f${index}.js`, "h"])),
+    }),
+    false,
+  );
 });

@@ -36,11 +36,19 @@ import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanva
 import {
   affectedLenses,
   buildReviewDigest,
+  canReusePassedReview,
   escalateReasoning,
+  lastReviewForPlanning,
   parseWorktreeSnapshot,
   planReviewRound,
   requiredLenses,
   resolveReasoningPlan,
+  retryReviewBudget,
+  reviewFocusFiles,
+  reviewScopeFiles,
+  scopeWorktreeSnapshot,
+  snapshotScopeHashes,
+  workerFeedbackError,
   worktreeSnapshotCommand,
   type DigestCommandEvidence,
   type EscalationRecord,
@@ -127,6 +135,27 @@ import {
   promptTemplateIssues,
   renderPromptTemplate,
 } from "./lib/prompts.ts";
+import {
+  GOAL_ATTACHMENT_MAX_BYTES,
+  GOAL_ATTACHMENT_MAX_COUNT,
+  GOAL_ATTACHMENTS_TOTAL_MAX_BYTES,
+  GOAL_DONE_WHEN_MAX,
+  GOAL_LIMITS_MAX,
+  GOAL_OBJECTIVE_MAX,
+  GOAL_OBJECTIVE_MIN,
+  GOAL_PLAN_INPUT_MAX,
+  diffGoalInputs,
+  goalInputsFromView,
+  mergeGoalInputs,
+  normalizeGoalInputs,
+  sanitizeGoalAttachmentName,
+  startingMaterialPromptBlock,
+  validateGoalAttachment,
+  validateGoalInputs,
+  type GoalAttachment,
+  type GoalInputPatch,
+  type GoalInputValues,
+} from "./lib/goal-inputs.ts";
 import {
   TRAILING_ISO,
   goalCardIsLeaf,
@@ -400,6 +429,10 @@ const runCardReviewSchema = z.object({
   acceptanceFailed: z.boolean().optional(),
   backlog: z.array(reviewBacklogItemSchema).max(30).optional(),
   via: z.enum(["handoff", "direct"]).optional(),
+  scopeFiles: z.array(z.string().max(500)).max(200).optional(),
+  scopeHashes: z.record(z.string(), z.string().max(160)).optional(),
+  changedFiles: z.array(z.string().max(500)).max(200).optional(),
+  head: z.string().max(128).optional(),
 });
 const runReviewInputSchema = z.object({
   runId: z.string().trim().min(1).max(128),
@@ -422,6 +455,10 @@ const pendingReviewSchema = z.object({
   at: z.number(),
   awaitingSettles: z.number().int().min(0).max(20).default(0),
   restarts: z.number().int().min(0).max(10).default(0),
+  scopeFiles: z.array(z.string().max(500)).max(200).optional(),
+  scopeHashes: z.record(z.string(), z.string().max(160)).optional(),
+  changedFiles: z.array(z.string().max(500)).max(200).optional(),
+  head: z.string().max(128).optional(),
 });
 const cardVerificationSchema = z.object({
   treeHash: z.string().max(128),
@@ -537,11 +574,70 @@ const runPlanPayloadSchema = z.object({
   verifyDone: z.array(z.string().max(2000)).max(20).default([]),
   finalChecks: z.array(z.string().max(2000)).max(40).default([]),
 });
+const annotationSchema = z.object({
+  quote: z.string().trim().min(1).max(ANCHOR_MAX_QUOTE_LENGTH),
+  note: z.string().trim().min(1).max(ANCHOR_MAX_NOTE_LENGTH),
+  // Optional additive locator; zod strips undeclared keys, so declare each bound.
+  occurrence: z.number().int().min(0).optional(),
+  prefix: z.string().max(ANCHOR_CONTEXT_MAX).optional(),
+  suffix: z.string().max(ANCHOR_CONTEXT_MAX).optional(),
+});
+
+const goalAttachmentSchema = z.object({
+  name: z.string().max(200),
+  content: z.string().max(GOAL_ATTACHMENT_MAX_BYTES),
+});
+
+const goalInputsPatchSchema = z.object({
+  objective: z.string().trim().min(GOAL_OBJECTIVE_MIN).max(GOAL_OBJECTIVE_MAX).optional(),
+  doneWhen: z.string().trim().max(GOAL_DONE_WHEN_MAX).optional(),
+  limits: z.string().trim().max(GOAL_LIMITS_MAX).optional(),
+  planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
+  attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
+});
+
+const requestChangesPayloadShape = {
+  comment: z.string().max(4000).optional(),
+  annotations: z.array(annotationSchema).max(ANNOTATION_SERVER_LIMIT).default([]),
+  inputs: goalInputsPatchSchema.optional(),
+};
+const refineRequestChanges = (
+  value: {
+    comment?: string;
+    annotations: z.infer<typeof annotationSchema>[];
+    inputs?: z.infer<typeof goalInputsPatchSchema>;
+  },
+  ctx: z.RefinementCtx,
+) => {
+  const hasComment = typeof value.comment === "string" && value.comment.trim() !== "";
+  if (value.annotations.length === 0 && !hasComment && value.inputs === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["comment"],
+      message: "Request changes needs annotations, a general comment, or edited inputs.",
+    });
+  }
+};
+const goalRequestChangesInputSchema = z
+  .object({
+    projectId: z.string().trim().min(1).max(128),
+    ...requestChangesPayloadShape,
+  })
+  .superRefine(refineRequestChanges);
+const runRequestChangesInputSchema = z
+  .object({
+    runId: z.string().trim().min(1).max(128),
+    ...requestChangesPayloadShape,
+  })
+  .superRefine(refineRequestChanges);
+
 const runCreateInputSchema = z.object({
   projectId: z.string().trim().min(1).max(128),
   objective: z.string().trim().min(3).max(600),
   doneWhen: z.string().trim().max(1000).optional(),
   limits: z.string().trim().max(1000).optional(),
+  planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
+  attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
   lane: runLaneSchema.default("full"),
   autonomy: runAutonomySchema.default("supervised"),
   provenance: runConfigAdviceSchema.optional(),
@@ -621,6 +717,8 @@ const goalRecordSchema = z.object({
   objective: z.string(),
   doneWhen: z.string(),
   limits: z.string(),
+  planInput: z.string().max(GOAL_PLAN_INPUT_MAX).default(""),
+  attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).default([]),
   definitionOfDone: z.string().default(DEFAULT_DEFINITION_OF_DONE),
   status: goalStatusSchema,
   error: z.string().nullable(),
@@ -676,10 +774,14 @@ const goalViewSchema = z.object({
   objective: z.string(),
   doneWhen: z.string(),
   limits: z.string(),
+  planInput: z.string().default(""),
+  attachments: z.array(goalAttachmentSchema).default([]),
   definitionOfDone: z.string(),
   status: goalStatusSchema,
   error: z.string().nullable(),
   planMarkdown: z.string().nullable(),
+  plannerFeedback: z.string().nullable(),
+  previousPlanMarkdown: z.string().nullable(),
   progress: z.object({
     total: z.number(),
     pending: z.number(),
@@ -1025,6 +1127,8 @@ export const rpcContract = defineRpcContract({
       objective: z.string().trim().min(3).max(600),
       doneWhen: z.string().trim().max(1000).optional(),
       limits: z.string().trim().max(1000).optional(),
+      planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
+      attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
     }),
     output: z.object({ goal: goalViewSchema }),
   },
@@ -1037,10 +1141,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ goal: goalViewSchema }),
   },
   goal_request_changes: {
-    input: z.object({
-      projectId: z.string().trim().min(1).max(128),
-      comment: z.string().trim().min(1).max(2000),
-    }),
+    input: goalRequestChangesInputSchema,
     output: z.object({ goal: goalViewSchema }),
   },
   goal_pause: {
@@ -1096,10 +1197,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ run: goalViewSchema }),
   },
   run_request_changes: {
-    input: z.object({
-      runId: z.string().trim().min(1).max(128),
-      comment: z.string().trim().min(1).max(2000),
-    }),
+    input: runRequestChangesInputSchema,
     output: z.object({ run: goalViewSchema }),
   },
   run_pause: {
@@ -1296,15 +1394,6 @@ export const rpcContract = defineRpcContract({
 });
 
 // ---- plan review ---------------------------------------------------------
-const annotationSchema = z.object({
-  quote: z.string().trim().min(1).max(ANCHOR_MAX_QUOTE_LENGTH),
-  note: z.string().trim().min(1).max(ANCHOR_MAX_NOTE_LENGTH),
-  // Optional additive locator; zod strips undeclared keys, so declare each bound.
-  occurrence: z.number().int().min(0).optional(),
-  prefix: z.string().max(ANCHOR_CONTEXT_MAX).optional(),
-  suffix: z.string().max(ANCHOR_CONTEXT_MAX).optional(),
-});
-
 const reviewSchema = z
   .object({
     verdict: z.enum(["approved", "changes_requested"]),
@@ -3497,6 +3586,7 @@ export default async function plugin(bb: BbPluginApi) {
   const reviewHandoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const REVIEW_HANDOFF_TIMEOUT_MS = 90 * 60 * 1000;
   const REVIEW_DIGEST_MAX_CHARS = 16000;
+const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   function notifyGoalOrigin(
     goal: GoalRecord,
@@ -3731,29 +3821,65 @@ export default async function plugin(bb: BbPluginApi) {
     return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\|/g, "\\|").replace(/&/g, "\\&");
   }
 
+  function reviewWorkflowSed(args: {
+    providerId: string;
+    model: string;
+    reasoningLevel: string;
+    levels: Record<string, string>;
+    verifyProviderId: string;
+    verifyModel: string;
+    verifyReasoningLevel: string;
+    acceptanceProviderId: string;
+    acceptanceModel: string;
+    acceptanceReasoningLevel: string;
+  }): string {
+    const replace = (token: string, value: string): string =>
+      `-e "s|${token}|${shellDoubleQuote(value)}|g"`;
+    return [
+      replace("__PROVIDER__", args.providerId),
+      replace("__MODEL__", args.model),
+      replace("__REASONING__", args.reasoningLevel),
+      replace("__REASONING_CORRECTNESS__", args.levels.correctness ?? args.reasoningLevel),
+      replace("__REASONING_STANDARDS__", args.levels.standards ?? args.reasoningLevel),
+      replace("__REASONING_UI__", args.levels.ui ?? args.reasoningLevel),
+      replace("__VERIFY_PROVIDER__", args.verifyProviderId),
+      replace("__VERIFY_MODEL__", args.verifyModel),
+      replace("__VERIFY_REASONING__", args.verifyReasoningLevel),
+      replace("__ACCEPTANCE_PROVIDER__", args.acceptanceProviderId),
+      replace("__ACCEPTANCE_MODEL__", args.acceptanceModel),
+      replace("__ACCEPTANCE_REASONING__", args.acceptanceReasoningLevel),
+    ].join(" ");
+  }
+
   function reviewArgsPath(goal: GoalRecord, cardKey: string, round: number): string {
     const clean = `${goal.id}-${cardKey}-r${round}`.replace(/[^A-Za-z0-9_-]/g, "_");
     return `/tmp/orchestrate-review-${clean}.json`;
   }
 
   async function writeReviewArgsFile(goal: GoalRecord, path: string, args: unknown): Promise<void> {
-    const base64 = Buffer.from(JSON.stringify(args), "utf8").toString("base64");
-    const location = { ...goal.location, hostId: goal.location.hostId ?? undefined };
-    const result = await runHostCommand(
-      location,
-      `printf %s '${base64}' | base64 -d > '${path}'`,
-      15_000,
-    );
-    if (result.exitCode !== 0) {
-      throw new Error(`could not write review args file: ${tailText(result.output, 400)}`);
+    let hostId = goal.location.hostId ?? undefined;
+    if (hostId === undefined) {
+      const cfg = await bb.sdk.system.config();
+      if (cfg.primaryHostId === null || cfg.primaryHostId === undefined || cfg.primaryHostId === "") {
+        throw new Error("No primary host is available to write the review args file.");
+      }
+      hostId = cfg.primaryHostId;
     }
+    await bb.sdk.files.write({
+      hostId,
+      path,
+      content: JSON.stringify(args),
+      contentEncoding: "utf8",
+      createParents: true,
+      mode: 0o600,
+    });
   }
 
   async function prepareReviewHandoff(args: {
     goal: GoalRecord;
     card: GoalCardState;
     threadId: string;
-    task: { id: string; title: string; description: string; ui?: boolean; kind?: string };
+    task: { id: string; title: string; description: string; files?: string[]; ui?: boolean; kind?: string };
     plan: RunPlan;
     criteria: Array<{ id: string; criterion: string; verify: string; command?: string }>;
     snapshot: WorktreeSnapshot;
@@ -3766,8 +3892,11 @@ export default async function plugin(bb: BbPluginApi) {
     argsPath: string;
     prompt: string;
     escalations: EscalationRecord[];
-    models: Record<string, { providerId: string; model: string }>;
     levels: Record<string, string>;
+    scopeFiles: string[];
+    scopeHashes: Record<string, string>;
+    changedFiles: string[];
+    head: string;
   }> {
     const { goal, card, task, plan, criteria, snapshot, verification, cfg, roundPlan, lastReview } = args;
     const originThreadId = originThreadOf(goal);
@@ -3816,15 +3945,19 @@ export default async function plugin(bb: BbPluginApi) {
               acceptanceFailed: lastReview.acceptanceFailed === true,
             },
       escalations: card.reasoningEscalations ?? [],
+      confirm: roundPlan.confirm,
     });
-    const models = {
-      review: { providerId: reviewHarness.providerId, model: reviewHarness.model },
-      verify: { providerId: verifyHarness.providerId, model: verifyHarness.model },
-      acceptance: { providerId: acceptanceHarness.providerId, model: acceptanceHarness.model },
-    };
     const commands = digestCommands(verification.results, criteria);
-    const digest = buildReviewDigest({
+    const focusFiles = reviewFocusFiles({
+      taskFiles: task.files ?? [],
       snapshot,
+      lastReview,
+    });
+    const scopeFiles = reviewScopeFiles({ taskFiles: task.files ?? [], snapshot, lastReview, focusFiles });
+    const narrowDelta = roundPlan.round > 1 && focusFiles.length > 0;
+    const reviewSnapshot = narrowDelta ? scopeWorktreeSnapshot(snapshot, focusFiles) : snapshot;
+    const digest = buildReviewDigest({
+      snapshot: reviewSnapshot,
       commands,
       criteria: criteria.map(({ id, criterion, verify, command }) => ({
         id,
@@ -3832,10 +3965,15 @@ export default async function plugin(bb: BbPluginApi) {
         verify,
         command: command?.trim() ?? undefined,
       })),
-      maxChars: REVIEW_DIGEST_MAX_CHARS,
+      maxChars: narrowDelta ? Math.min(REVIEW_DIGEST_MAX_CHARS, REVIEW_DELTA_DIGEST_MAX_CHARS) : REVIEW_DIGEST_MAX_CHARS,
+      ...(narrowDelta
+        ? {
+            scopeLabel: `delta/confirmation scoped to task/cited files (${focusFiles.slice(0, 30).join(", ")}${focusFiles.length > 30 ? ", …" : ""})`,
+          }
+        : {}),
     });
     const workflowArgs = {
-      task: task.description,
+      task: roundPlan.round > 1 ? task.description.slice(0, 1200) : task.description,
       criteria: criteria.map(({ id, criterion, verify, command }) => ({
         id,
         criterion,
@@ -3857,8 +3995,6 @@ export default async function plugin(bb: BbPluginApi) {
         digest,
         commands,
       },
-      models,
-      reasoningLevels: reasoning.levels,
       prompts: {
         reviewCorrectness: withStageInstructions(cfg.reviewCorrectnessPrompt, reviewHarness.instructions),
         reviewStandards: withStageInstructions(cfg.reviewStandardsPrompt, reviewHarness.instructions),
@@ -3877,7 +4013,19 @@ export default async function plugin(bb: BbPluginApi) {
     }));
     const roundCap = Math.max(1, Math.min(4, Math.floor(cfg.reviewRoundCap ?? 2)));
     const baseReasoning = reasoning.levels[roundPlan.lenses[0] ?? "correctness"] ?? reviewHarness.reasoningLevel;
-    const commandLine = `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty)'); SKILL_DIR=$(dirname "$f"); src=$(mktemp); sed -e "s|__PROVIDER__|${shellDoubleQuote(reviewHarness.providerId)}|g" -e "s|__MODEL__|${shellDoubleQuote(reviewHarness.model)}|g" -e "s|__REASONING__|${shellDoubleQuote(baseReasoning)}|g" "$SKILL_DIR/references/review-workflow.js" > "$src"; bb workflows validate --script "$(cat "$src")" && bb workflows run --script "$(cat "$src")" --args "$(cat "${argsPath}")" --json`;
+    const sedArgs = reviewWorkflowSed({
+      providerId: reviewHarness.providerId,
+      model: reviewHarness.model,
+      reasoningLevel: baseReasoning,
+      levels: reasoning.levels,
+      verifyProviderId: verifyHarness.providerId,
+      verifyModel: verifyHarness.model,
+      verifyReasoningLevel: reasoning.levels.verify ?? verifyHarness.reasoningLevel,
+      acceptanceProviderId: acceptanceHarness.providerId,
+      acceptanceModel: acceptanceHarness.model,
+      acceptanceReasoningLevel: reasoning.levels.acceptance ?? acceptanceHarness.reasoningLevel,
+    });
+    const commandLine = `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty'); SKILL_DIR=$(dirname "$f"); src=$(mktemp); sed ${sedArgs} -e "s|__SKILL_DIR__|$SKILL_DIR|g" "$SKILL_DIR/references/review-workflow.js" > "$src"; bb workflows validate --script "$(cat "$src")" && bb workflows run --script "$(cat "$src")" --args "$(cat "${argsPath}")" --json`;
     const lensLine = roundPlan.lenses.join(", ");
     const confirmNote = roundPlan.confirm
       ? ` This is the single confirmation round for blocking findings (pass confirm: true).`
@@ -3895,7 +4043,16 @@ export default async function plugin(bb: BbPluginApi) {
       `If there are no findings but a judged criterion / DoD failed (acceptanceFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed true, summary/citations explaining the failed acceptance item.`,
       "Never start another review round yourself; wait for the runner's next digest. If the review cannot run, report that and end.",
     ].join("\n");
-    return { argsPath, prompt, escalations, models, levels: reasoning.levels };
+    return {
+      argsPath,
+      prompt,
+      escalations,
+      levels: reasoning.levels,
+      scopeFiles,
+      scopeHashes: snapshotScopeHashes(snapshot, scopeFiles),
+      changedFiles: snapshot.files,
+      head: snapshot.head,
+    };
   }
 
   async function dispatchGoalReviewHandoff(args: {
@@ -3916,8 +4073,7 @@ export default async function plugin(bb: BbPluginApi) {
     const task = plan.tasks.find((item) => item.id === card.key);
     if (task === undefined) return;
     const cfg = await getConfig();
-    const lastReview =
-      card.review ?? ((card.reviewHistory ?? []).length > 0 ? (card.reviewHistory ?? [])[(card.reviewHistory ?? []).length - 1] : null);
+    const lastReview = lastReviewForPlanning(args.priorRounds, card.review, card.reviewHistory);
     let prepared: Awaited<ReturnType<typeof prepareReviewHandoff>>;
     try {
       prepared = await prepareReviewHandoff({
@@ -3985,6 +4141,14 @@ export default async function plugin(bb: BbPluginApi) {
           at: pendingAt,
           awaitingSettles: 0,
           restarts,
+          ...(prepared.scopeFiles.length > 0
+            ? {
+                scopeFiles: prepared.scopeFiles,
+                scopeHashes: prepared.scopeHashes,
+                changedFiles: prepared.changedFiles,
+                head: prepared.head,
+              }
+            : {}),
         };
         if (prepared.escalations.length > 0) {
           currentCard.reasoningEscalations = [
@@ -4083,6 +4247,7 @@ export default async function plugin(bb: BbPluginApi) {
         extraMetadata: { orchestrateGoalId: args.runId, orchestrateGoalCard: args.cardKey },
         watchdog: false,
         allowInheritFallback: true,
+        location: boardLocationOfGoal(active),
       });
       threadId = thread.threadId;
       const accepted = await enqueue(async () => {
@@ -4265,6 +4430,10 @@ export default async function plugin(bb: BbPluginApi) {
       autoFollow === null
         ? ""
         : `\n\n## Auto-follow source (POC policy cap: ${autoFollowCap} card(s))\nFix ONLY these follow-up items from ${autoFollow.parentRunId}; do not add unrelated work${autoFollowKindsNote}${autoFollowBudgetNote}:\n${autoFollow.items.map((item) => `- ${item}`).join("\n")}`;
+    const startingMaterial = startingMaterialPromptBlock({
+      planInput: goal.planInput ?? "",
+      attachments: goal.attachments ?? [],
+    });
     return appendDefinitionOfDone(
       renderPromptTemplate(
         cfg.goalPlannerPrompt === "" ? DEFAULT_GOAL_PLANNER_PROMPT : cfg.goalPlannerPrompt,
@@ -4278,6 +4447,7 @@ export default async function plugin(bb: BbPluginApi) {
         },
         GOAL_PLANNER_PLACEHOLDERS,
       ) +
+        (startingMaterial === "" ? "" : `\n\n${startingMaterial}`) +
         kindNote +
         (digest === "" ? "" : `\n\n${digest}`) +
         autoFollowNote,
@@ -4311,7 +4481,7 @@ export default async function plugin(bb: BbPluginApi) {
     const lenses = requiredLenses(ui, routeLensesForTask(task));
     let customLenses = customLensesFor(lenses);
     let stagePrompts: Record<string, string> | null = null;
-    let modelArgs = "";
+    let scriptBuild = "Copy `$SKILL_DIR/references/review-workflow.js` to a temp script, substituting `__PROVIDER__`, `__MODEL__`, `__REASONING__`, `__REASONING_CORRECTNESS__`, `__REASONING_STANDARDS__`, `__REASONING_UI__`, `__VERIFY_PROVIDER__`, `__VERIFY_MODEL__`, `__VERIFY_REASONING__`, `__ACCEPTANCE_PROVIDER__`, `__ACCEPTANCE_MODEL__`, `__ACCEPTANCE_REASONING__`, `__SKILL_DIR__`.";
     {
       const originThreadId = prepared.originThreadId;
       try {
@@ -4345,11 +4515,20 @@ export default async function plugin(bb: BbPluginApi) {
           maxSteps: 0,
           lastReview: null,
         });
-        modelArgs = `; models=${JSON.stringify({
-          review: { providerId: reviewHarness.providerId, model: reviewHarness.model },
-          verify: { providerId: verifyHarness.providerId, model: verifyHarness.model },
-          acceptance: { providerId: acceptanceHarness.providerId, model: acceptanceHarness.model },
-        })}; reasoningLevels=${JSON.stringify(reasoning.levels)}`;
+        const baseReasoning = reasoning.levels[lenses[0] ?? "correctness"] ?? reviewHarness.reasoningLevel;
+        const sedArgs = reviewWorkflowSed({
+          providerId: reviewHarness.providerId,
+          model: reviewHarness.model,
+          reasoningLevel: baseReasoning,
+          levels: reasoning.levels,
+          verifyProviderId: verifyHarness.providerId,
+          verifyModel: verifyHarness.model,
+          verifyReasoningLevel: reasoning.levels.verify ?? verifyHarness.reasoningLevel,
+          acceptanceProviderId: acceptanceHarness.providerId,
+          acceptanceModel: acceptanceHarness.model,
+          acceptanceReasoningLevel: reasoning.levels.acceptance ?? acceptanceHarness.reasoningLevel,
+        });
+        scriptBuild = `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty'); [ -n "$f" ] && SKILL_DIR=$(dirname "$f") || { echo "orchestrate plugin skill not found" >&2; exit 1; }; src=$(mktemp); sed ${sedArgs} -e "s|__SKILL_DIR__|$SKILL_DIR|g" "$SKILL_DIR/references/review-workflow.js" > "$src"`;
       } catch (error) {
         bb.log.warn(`review obligation full-mode tuples: ${errorText(error)}`);
       }
@@ -4358,9 +4537,9 @@ export default async function plugin(bb: BbPluginApi) {
     return [
       "## Review lens obligation (required before you finish)",
       `This ${label} has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through \`orchestrate_run_review\`.`,
-      "1. Resolve the orchestrate plugin skill directory: `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name==\"orchestrate\" and .scope==\"plugin\") | .filePath) // empty)'); SKILL_DIR=$(dirname \"$f\")`. Copy `$SKILL_DIR/references/review-workflow.js` to a temp script, substituting `__PROVIDER__`, `__MODEL__`, `__REASONING__`, `__SKILL_DIR__`.",
+      `1. Build the temp workflow script: ${scriptBuild}.`,
       tupleLine,
-      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; customLenses=${JSON.stringify(customLenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=${stagePrompts === null ? "`bb orchestrate prompts --json`" : JSON.stringify(stagePrompts)}${modelArgs}. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
+      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; customLenses=${JSON.stringify(customLenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=${stagePrompts === null ? "`bb orchestrate prompts --json`" : JSON.stringify(stagePrompts)}. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
       "3. End your turn after starting the workflow; when BB wakes you with the result, fix ONLY blocking findings (critical/high verified findings), copy medium/low verified findings as backlog follow-ups without fixing them, and re-run only the affected lens(es) (at most 2 full rounds).",
       `4. Before finishing, call \`orchestrate_run_review\` for runId \`${prepared.runId}\`, taskKey \`${prepared.card.key}\`, with verdict (\`passed\` only when blocking findings are zero, else \`fixed\` after resolving them), summary, non-empty cites (file:line or observed command output), one entry per tried lens with \`findings\` (blocking count), \`blocking\`, and \`unverified\` items, plus \`backlog\` copied from the workflow for human follow-up.`,
       "If the review workflow cannot run in this environment, do not invent evidence: report that and end; the runner will block the card.",
@@ -4405,6 +4584,7 @@ export default async function plugin(bb: BbPluginApi) {
       "## Execution budget (runner policy)",
       `- Aim to finish within ${cfg.workerTimeBudgetMinutes} minutes or ${cfg.workerTurnBudget} assistant turns, whichever comes first. Work only in this task's declared files and stop when the acceptance checks pass.`,
       "- If the same command/check fails twice with the same error, stop and report the blocker and the observed output; do not loop.",
+      "- Run targeted tests/checks for the files you change; the runner owns the full verification commands. If a full-suite command fails, run only the failing test once and report its exact output instead of rerunning the whole suite to chase a flake; the runner will re-verify after you end.",
       "- Run expensive build/test/render checks at most once after your last code change; reuse the runner's verification evidence and the last review digest. Do not re-render screenshots when UI files did not change; write long outputs under `$BB_THREAD_STORAGE` and cite the path instead of pasting them.",
       "- At most one budget extension, and only when a check shows real progress; otherwise stop and report `blocked` with the partial evidence and next step.",
       "- Do not run review or acceptance workflows unless the runner's handoff message asks you to; implementation output is verified by the runner.",
@@ -4439,7 +4619,7 @@ export default async function plugin(bb: BbPluginApi) {
       },
       GOAL_RETRY_PLACEHOLDERS,
     );
-    return `${rendered}\n\nBudget: ${cfg.workerTimeBudgetMinutes} minutes / ${cfg.workerTurnBudget} turns; if the same check fails twice with the same output, stop and report the blocker instead of looping.`;
+    return `${rendered}\n\nBudget: ${cfg.workerTimeBudgetMinutes} minutes / ${cfg.workerTurnBudget} turns; if the same check fails twice with the same output, stop and report the blocker instead of looping. Run only the failing/affected checks once; leave full-suite reruns to the runner.`;
   }
 
   async function kanvasCardPrompt(args: {
@@ -4666,8 +4846,9 @@ export default async function plugin(bb: BbPluginApi) {
     if (taskUsesUiLens(task) && plan.interface !== null) {
       lines.push("Chosen interface direction (do not substitute another):", JSON.stringify(plan.interface).slice(0, 4000));
     }
-    if (card.lastError !== null && card.lastError.trim() !== "") {
-      lines.push(`Previous attempt/review feedback to address:\n${card.lastError}`);
+    const feedback = workerFeedbackError(card.lastError);
+    if (feedback !== null) {
+      lines.push(`Previous attempt/review feedback to address:\n${feedback}`);
     }
     lines.push(
       "Test value + red proof: add only tests/checks that prove an observable behaviour or a real regression risk; no mock-only or implementation-only tests, and no duplicate proof. Red means the expected assertion fails, not setup/import/syntax; do not add tests with no value.",
@@ -4766,6 +4947,7 @@ export default async function plugin(bb: BbPluginApi) {
         extraMetadata: { orchestrateGoalId: prepared.goalId, orchestrateGoalCard: prepared.card.key },
         watchdog: false,
         allowInheritFallback: true,
+        location: prepared.location,
       });
       const accepted = await enqueue(async () => {
         const goal = activeGoal(projectId);
@@ -5054,6 +5236,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       let effectiveFailure = failure;
       let roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean } | null = null;
+      let reusedReviewDrift = false;
       const taskDef = current.plan?.tasks.find((item) => item.id === currentCard.key);
       const taskUi = taskUsesUiLens(taskDef);
       const taskFiles =
@@ -5086,8 +5269,7 @@ export default async function plugin(bb: BbPluginApi) {
         ].slice(-24);
       }
       const history = currentCard.reviewHistory ?? [];
-      const latestHistoryReview = history.length > 0 ? history[history.length - 1] : null;
-      const lastReview = currentCard.review ?? latestHistoryReview;
+      const lastReview = lastReviewForPlanning(currentCard.reviewRounds ?? 0, currentCard.review, history);
       const filesForLocalization =
         snapshot !== null && snapshot.files.length > 0 ? snapshot.files : taskFiles;
       const startReviewHandoff = (): { kind: "review"; roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean }; priorRounds: number } => {
@@ -5158,8 +5340,11 @@ export default async function plugin(bb: BbPluginApi) {
                 recorded.treeHash === null ||
                 recorded.treeHash === undefined ||
                 recorded.treeHash === snapshot.treeHash;
-              if (recorded.verdict === "passed" && matchesTree) {
-                // accepted review evidence for the current tree; proceed to completion checks
+              const reusableDrift =
+                recorded.verdict === "passed" && !matchesTree && canReusePassedReview(recorded, snapshot);
+              if (recorded.verdict === "passed" && (matchesTree || reusableDrift)) {
+                reusedReviewDrift = reusableDrift;
+                // accepted review evidence for the current tree (or unrelated drift outside reviewed scope)
               } else if (recorded.verdict === "failed") {
                 effectiveFailure = `Review/acceptance failed for task ${currentCard.key} (round ${recorded.round ?? 1}): ${recorded.summary.slice(0, 1200)}`;
                 currentCard.review = null;
@@ -5199,10 +5384,12 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
       if (roundPlan !== null) {
+        currentCard.lastError = null;
+        await persistGoals();
         return { kind: "review" as const, roundPlan, priorRounds: currentCard.reviewRounds ?? 0 };
       }
       if (effectiveFailure === null) {
-        const evidence = verification.evidence ?? "";
+        const evidence = `${verification.evidence ?? ""}${reusedReviewDrift ? "\nReview evidence reused: task-scope file hashes stayed identical across unrelated tree drift." : ""}`;
         const cardReview = currentCard.review ?? null;
         const reviewBacklog = cardReview?.backlog ?? [];
         const followUpNote =
@@ -5662,6 +5849,7 @@ export default async function plugin(bb: BbPluginApi) {
         extraMetadata: { orchestrateGoalId: goal.id },
         watchdog: false,
         allowInheritFallback: true,
+        location: boardLocationOfGoal(goal),
       });
       const accepted = await enqueue(async () => {
         const current = activeGoal(projectId);
@@ -5725,6 +5913,8 @@ export default async function plugin(bb: BbPluginApi) {
     objective: string;
     doneWhen?: string;
     limits?: string;
+    planInput?: string;
+    attachments?: GoalAttachment[];
     origin: { kind: "board" } | { kind: "thread"; threadId: string };
     lane: RunLane;
     autonomy: RunAutonomy;
@@ -5742,18 +5932,18 @@ export default async function plugin(bb: BbPluginApi) {
       maxPerRun: number;
     };
   }): Promise<GoalRecord> {
-    const objective = args.objective.trim();
-    const doneWhen = (args.doneWhen ?? "").trim();
-    const limits = (args.limits ?? "").trim();
-    if (objective.length < 3 || objective.length > 600) {
-      throw new PluginCliError("Goal objective must be 3..600 characters.", { code: "goal_invalid_argument" });
+    const inputs = normalizeGoalInputs({
+      objective: args.objective,
+      doneWhen: args.doneWhen,
+      limits: args.limits,
+      planInput: args.planInput,
+      attachments: args.attachments,
+    });
+    const invalid = validateGoalInputs(inputs);
+    if (invalid !== null) {
+      throw new PluginCliError(invalid, { code: "goal_invalid_argument" });
     }
-    if (doneWhen.length > 1000) {
-      throw new PluginCliError("Goal done-when must be at most 1000 characters.", { code: "goal_invalid_argument" });
-    }
-    if (limits.length > 1000) {
-      throw new PluginCliError("Goal constraints must be at most 1000 characters.", { code: "goal_invalid_argument" });
-    }
+    const { objective, doneWhen, limits, planInput, attachments } = inputs;
     const definitionOfDone = (await sharedDefinitionOfDone()).text;
     const activeCode = args.origin.kind === "thread" ? "run_active" : "goal_active";
     const label = args.origin.kind === "thread" ? "Run" : "goal";
@@ -5803,6 +5993,8 @@ export default async function plugin(bb: BbPluginApi) {
         objective,
         doneWhen,
         limits,
+        planInput,
+        attachments,
         definitionOfDone,
         status: "planning",
         error: null,
@@ -5854,6 +6046,8 @@ export default async function plugin(bb: BbPluginApi) {
     objective: string;
     doneWhen?: string;
     limits?: string;
+    planInput?: string;
+    attachments?: GoalAttachment[];
     originThreadId?: string | null;
   }): Promise<GoalRecord> {
     const goal = await createRunRecord({
@@ -5872,6 +6066,8 @@ export default async function plugin(bb: BbPluginApi) {
     objective: string;
     doneWhen?: string;
     limits?: string;
+    planInput?: string;
+    attachments?: GoalAttachment[];
     originThreadId: string;
     lane?: RunLane;
     autonomy?: RunAutonomy;
@@ -5900,6 +6096,8 @@ export default async function plugin(bb: BbPluginApi) {
       objective: args.objective,
       doneWhen: args.doneWhen,
       limits: args.limits,
+      ...(args.planInput === undefined ? {} : { planInput: args.planInput }),
+      ...(args.attachments === undefined ? {} : { attachments: args.attachments }),
       origin: { kind: "thread", threadId: args.originThreadId },
       originThreadId: args.originThreadId,
       lane,
@@ -6284,10 +6482,31 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  async function requestGoalChanges(projectId: string, comment: string, expectedRunId?: string): Promise<GoalRecord> {
-    const trimmed = comment.trim();
-    if (trimmed.length === 0 || trimmed.length > 2000) {
-      throw new PluginCliError("Request changes needs a comment of 1..2000 characters.", {
+  async function requestGoalChanges(
+    projectId: string,
+    change: {
+      comment?: string | undefined;
+      annotations?: PlanReview["annotations"] | undefined;
+      inputs?: GoalInputPatch | undefined;
+    },
+    expectedRunId?: string,
+  ): Promise<GoalRecord> {
+    const trimmed = (change.comment ?? "").trim();
+    const annotations = change.annotations ?? [];
+    if (trimmed.length > 4000) {
+      throw new PluginCliError("General comment must be at most 4000 characters.", {
+        code: "goal_invalid_argument",
+      });
+    }
+    if (annotations.length > ANNOTATION_SERVER_LIMIT) {
+      throw new PluginCliError(`At most ${ANNOTATION_SERVER_LIMIT} annotations are allowed.`, {
+        code: "goal_invalid_argument",
+      });
+    }
+    const hasFeedback = annotations.length > 0 || trimmed !== "";
+    const hasInputsPatch = change.inputs !== undefined && Object.keys(change.inputs).length > 0;
+    if (!hasFeedback && !hasInputsPatch) {
+      throw new PluginCliError("Request changes needs annotations, a general comment, or edited inputs.", {
         code: "goal_invalid_argument",
       });
     }
@@ -6298,12 +6517,47 @@ export default async function plugin(bb: BbPluginApi) {
           code: "goal_not_awaiting_approval",
         });
       }
+      const beforeInputs = goalInputsFromView(current);
+      let changedFields: string[] = [];
+      if (hasInputsPatch) {
+        const merged = mergeGoalInputs(beforeInputs, change.inputs ?? {});
+        const invalid = validateGoalInputs(merged);
+        if (invalid !== null) {
+          throw new PluginCliError(invalid, { code: "goal_invalid_argument" });
+        }
+        const patch = diffGoalInputs(beforeInputs, merged);
+        if (patch === null) {
+          if (!hasFeedback) {
+            throw new PluginCliError("No input changes were provided.", {
+              code: "goal_invalid_argument",
+            });
+          }
+        } else {
+          changedFields = Object.keys(patch);
+          current.objective = merged.objective;
+          current.doneWhen = merged.doneWhen;
+          current.limits = merged.limits;
+          current.planInput = merged.planInput;
+          current.attachments = merged.attachments;
+        }
+      }
+      const feedbackParts: string[] = [];
+      if (annotations.length > 0) {
+        feedbackParts.push(`Annotations (quoted text -> requested change):\n${formatAnnotations(annotations)}`);
+      }
+      if (trimmed !== "") feedbackParts.push(trimmed);
+      if (changedFields.length > 0) {
+        feedbackParts.push(
+          `The human updated the ${runLabel(current)} inputs (${changedFields.join(", ")}). Use the updated inputs and revise the previous plan accordingly instead of starting from scratch; do not drop requirements that are still stated.`,
+        );
+      }
+      const feedback = feedbackParts.join("\n\n");
       const oldPlanner = current.plannerThreadId;
       await discardDraftPreview(current, "the plan was sent back for changes before approval.");
       current.previousPlanMarkdown = current.planMarkdown ?? current.previousPlanMarkdown ?? null;
       current.status = "planning";
       current.plannerThreadId = null;
-      current.plannerFeedback = trimmed;
+      current.plannerFeedback = feedback;
       current.packet = null;
       current.planGeneration += 1;
       current.plan = null;
@@ -6319,6 +6573,8 @@ export default async function plugin(bb: BbPluginApi) {
         oldPlanner,
         threadOrigin: current.origin.kind === "thread",
         planGeneration: current.planGeneration,
+        feedback,
+        inputsChanged: changedFields.length > 0,
       };
     });
     if (result.oldPlanner !== null) {
@@ -6329,10 +6585,16 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (result.threadOrigin) {
       const changed = requireRunById(result.goalId);
-      notifyGoalOrigin(
-        changed,
-        `Run ${changed.id}: the human requested changes: ${trimmed}\nRe-plan and resubmit with planGeneration ${changed.planGeneration} via orchestrate_run_plan.`,
-      );
+      const summary =
+        result.feedback.length > 420 ? `${result.feedback.slice(0, 420)}…` : result.feedback;
+      const notice = [
+        `Run ${changed.id}: the human requested changes${result.inputsChanged ? " and updated the Run inputs" : ""}.`,
+        `Full feedback is in plannerFeedback, the previous plan in previousPlanMarkdown${result.inputsChanged ? ", and the updated inputs in planInput/attachments" : ""} from \`bb orchestrate run get ${changed.id} --json\`.`,
+        `Re-plan and resubmit with planGeneration ${changed.planGeneration} via orchestrate_run_plan.`,
+        "",
+        `Feedback summary: ${summary}`,
+      ].join("\n");
+      notifyGoalOrigin(changed, notice);
       return changed;
     }
     await spawnGoalPlanner(result.goalId, result.projectId);
@@ -6363,6 +6625,8 @@ export default async function plugin(bb: BbPluginApi) {
         if (card.threadId !== null) threadToStop.threadId = card.threadId;
         card.status = "pending";
         card.threadId = null;
+        card.pendingReview = null;
+        clearReviewHandoffTimer(current.id, card.key);
         await resetGoalCardBoard(current, card.id);
       }
       current.currentWorkerThreadId = null;
@@ -6391,6 +6655,12 @@ export default async function plugin(bb: BbPluginApi) {
         throw new PluginCliError(`${runLabel(current)} is ${current.status}, not paused.`, {
           code: "goal_not_paused",
         });
+      }
+      for (const card of current.cards) {
+        if (card.status === "pending" && card.pendingReview !== null && card.pendingReview !== undefined) {
+          card.pendingReview = null;
+          clearReviewHandoffTimer(current.id, card.key);
+        }
       }
       current.status = "running";
       current.error = null;
@@ -6447,6 +6717,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function retryBlockedGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {
+    const cfg = await getConfig();
     const retried = await enqueue(async () => {
       const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status !== "blocked") {
@@ -6460,8 +6731,24 @@ export default async function plugin(bb: BbPluginApi) {
         card.attempts = 0;
         card.threadId = null;
         card.evidence = null;
-        card.review = null;
-        // A human retry starts a fresh attempt cycle: clear the per-card trail so new attempts do not collide.
+        const history = card.reviewHistory ?? [];
+        const lastReview = card.review ?? (history.length > 0 ? history[history.length - 1] : null);
+        const budget = retryReviewBudget({
+          lastError: card.lastError,
+          priorRounds: card.reviewRounds ?? 0,
+          roundCap: cfg.reviewRoundCap ?? 2,
+          lastReview,
+        });
+        if (budget.localized) {
+          // Resume at the localized confirmation round instead of paying for a fresh full review.
+          card.review = lastReview;
+          card.reviewRounds = budget.reviewRounds;
+        } else {
+          // A human retry after a normal failure starts a fresh review-round budget.
+          card.review = null;
+          card.reviewRounds = 0;
+          card.reasoningEscalations = [];
+        }
         card.attemptsLog = [];
         card.teamEscalations = [];
         card.assignment = null;
@@ -6916,6 +7203,14 @@ export default async function plugin(bb: BbPluginApi) {
         ...(input.acceptanceFailed === undefined ? {} : { acceptanceFailed: input.acceptanceFailed }),
         ...(mergedBacklog.length === 0 ? {} : { backlog: mergedBacklog }),
         via: pending === null ? ("direct" as const) : ("handoff" as const),
+        ...(pending?.scopeFiles !== undefined && pending.scopeFiles.length > 0
+          ? {
+              scopeFiles: pending.scopeFiles,
+              scopeHashes: pending.scopeHashes ?? {},
+              changedFiles: pending.changedFiles ?? [],
+              ...(pending.head === undefined ? {} : { head: pending.head }),
+            }
+          : {}),
       };
       card.review = review;
       card.reviewHistory = [...(card.reviewHistory ?? []), review].slice(-4);
@@ -7161,8 +7456,25 @@ export default async function plugin(bb: BbPluginApi) {
     extraMetadata?: Record<string, string>;
     watchdog?: boolean;
     allowInheritFallback?: boolean;
+    location?: BoardLocation;
   }): Promise<SpawnResult> {
     const role = roleForSpawn(args.roleName, args.stage);
+    const location = args.location ?? (await boardLocation(args.projectId));
+    let hostId = location.hostId;
+    if (hostId === undefined) {
+      const cfg = await bb.sdk.system.config();
+      if (cfg.primaryHostId !== null && cfg.primaryHostId !== undefined && cfg.primaryHostId !== "") {
+        hostId = cfg.primaryHostId;
+      }
+    }
+    const environment =
+      hostId === undefined
+        ? ({ type: "project-default" } as const)
+        : ({
+            type: "host",
+            hostId,
+            workspace: { type: "unmanaged", path: location.rootPath },
+          } as const);
     const prompt =
       role.instructions !== "" ? `${role.instructions}\n\n${args.prompt}` : args.prompt;
     let tuple: Awaited<ReturnType<typeof resolveRoleTuple>>;
@@ -7188,7 +7500,7 @@ export default async function plugin(bb: BbPluginApi) {
     const { providerId, model, reasoningLevel } = tuple;
     const thread = await bb.sdk.threads.spawn({
       projectId: args.projectId,
-      environment: { type: "project-default" },
+      environment,
       providerId,
       model,
       reasoningLevel,
@@ -7440,6 +7752,7 @@ export default async function plugin(bb: BbPluginApi) {
         prompt,
         title,
         extraMetadata: { kanvasCardId: task.id },
+        location,
       });
       spawnedCards.set(key, thread.threadId);
       return { threadId: thread.threadId, title };
@@ -7448,13 +7761,15 @@ export default async function plugin(bb: BbPluginApi) {
       const goal = latestGoal(projectId);
       return { goal: goal === undefined ? null : goalView(goal) };
     },
-    goal_create: async ({ projectId, objective, doneWhen, limits }) => ({
+    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments }) => ({
       goal: goalView(
         await createGoal({
           projectId,
           objective,
           ...(doneWhen === undefined ? {} : { doneWhen }),
           ...(limits === undefined ? {} : { limits }),
+          ...(planInput === undefined ? {} : { planInput }),
+          ...(attachments === undefined ? {} : { attachments }),
           originThreadId: null,
         }),
       ),
@@ -7462,8 +7777,8 @@ export default async function plugin(bb: BbPluginApi) {
     goal_approve: async ({ projectId, planVersion, planGeneration }) => ({
       goal: goalView(await approveGoal(projectId, planVersion, planGeneration)),
     }),
-    goal_request_changes: async ({ projectId, comment }) => ({
-      goal: goalView(await requestGoalChanges(projectId, comment)),
+    goal_request_changes: async ({ projectId, comment, annotations, inputs }) => ({
+      goal: goalView(await requestGoalChanges(projectId, { comment, annotations, inputs })),
     }),
     goal_pause: async ({ projectId }) => ({ goal: goalView(await pauseGoal(projectId)) }),
     goal_resume: async ({ projectId }) => ({ goal: goalView(await resumeGoal(projectId)) }),
@@ -7481,6 +7796,8 @@ export default async function plugin(bb: BbPluginApi) {
         objective: args.objective,
         ...(args.doneWhen === undefined ? {} : { doneWhen: args.doneWhen }),
         ...(args.limits === undefined ? {} : { limits: args.limits }),
+        ...(args.planInput === undefined ? {} : { planInput: args.planInput }),
+        ...(args.attachments === undefined ? {} : { attachments: args.attachments }),
         originThreadId: args.originThreadId,
         lane: args.lane,
         autonomy: args.autonomy,
@@ -7518,9 +7835,9 @@ export default async function plugin(bb: BbPluginApi) {
         }),
       ),
     }),
-    run_request_changes: async ({ runId, comment }) => {
+    run_request_changes: async ({ runId, comment, annotations, inputs }) => {
       const run = requireRunById(runId);
-      return { run: goalView(await requestGoalChanges(run.projectId, comment, runId)) };
+      return { run: goalView(await requestGoalChanges(run.projectId, { comment, annotations, inputs }, runId)) };
     },
     run_pause: async ({ runId }) => {
       const run = requireRunById(runId);
@@ -7734,14 +8051,18 @@ export default async function plugin(bb: BbPluginApi) {
       objective: z.string().trim().min(3).max(600),
       doneWhen: z.string().trim().max(1000).optional(),
       limits: z.string().trim().max(1000).optional(),
+      planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
+      attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, projectId }, context) {
       const goal = await createGoal({
         projectId: projectId ?? context.projectId,
         objective,
         ...(doneWhen === undefined ? {} : { doneWhen }),
         ...(limits === undefined ? {} : { limits }),
+        ...(planInput === undefined ? {} : { planInput }),
+        ...(attachments === undefined ? {} : { attachments }),
         originThreadId: context.threadId ?? null,
       });
       return JSON.stringify({ goal: goalView(goal) });
@@ -7759,12 +8080,14 @@ export default async function plugin(bb: BbPluginApi) {
       objective: z.string().trim().min(3).max(600),
       doneWhen: z.string().trim().max(1000).optional(),
       limits: z.string().trim().max(1000).optional(),
+      planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
+      attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
       lane: runLaneSchema.default("full"),
       autonomy: runAutonomySchema.default("supervised"),
       provenance: runConfigAdviceSchema.optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, lane, autonomy, provenance, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, lane, autonomy, provenance, projectId }, context) {
       if (context.threadId === undefined) {
         throw new Error("orchestrate_run must run inside a thread.");
       }
@@ -7773,6 +8096,8 @@ export default async function plugin(bb: BbPluginApi) {
         objective,
         ...(doneWhen === undefined ? {} : { doneWhen }),
         ...(limits === undefined ? {} : { limits }),
+        ...(planInput === undefined ? {} : { planInput }),
+        ...(attachments === undefined ? {} : { attachments }),
         originThreadId: context.threadId,
         lane,
         autonomy,
@@ -7999,6 +8324,20 @@ export default async function plugin(bb: BbPluginApi) {
   // ---- CLI --------------------------------------------------------------
   const jsonOption = {
     json: { type: "boolean" as const, description: "Emit machine-readable JSON" },
+  };
+  const readAttachmentFiles = async (raw: unknown): Promise<GoalAttachment[]> => {
+    const paths = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw.map(String) : [];
+    const attachments: GoalAttachment[] = [];
+    for (const filePath of paths) {
+      const content = await readFile(resolve(filePath), "utf8");
+      const attachment: GoalAttachment = { name: basename(filePath), content };
+      const issue = validateGoalAttachment(attachment);
+      if (issue !== null) {
+        throw new PluginCliError(issue, { code: "attachment_invalid" });
+      }
+      attachments.push(attachment);
+    }
+    return attachments;
   };
   bb.cli.register(
     defineCli({
@@ -8415,6 +8754,15 @@ export default async function plugin(bb: BbPluginApi) {
               description: "Shell command that proves the whole goal (run from the project root)",
             },
             limits: { type: "string", description: "Constraints / non-goals for the planner (advisory)" },
+            planInput: {
+              type: "string",
+              description: "Optional starting plan/spec text (planner refines it; never approved as-is)",
+            },
+            attachment: {
+              type: "string",
+              repeatable: true,
+              description: "Path to a text plan/spec file to attach (repeatable; max 5 files, 64 KB each, 128 KB total)",
+            },
             ...jsonOption,
           },
           async run(input, context) {
@@ -8425,11 +8773,14 @@ export default async function plugin(bb: BbPluginApi) {
                 hint: "Run from a project thread or pass --project <id>.",
               });
             }
+            const attachments = await readAttachmentFiles(input.options.attachment);
             const goal = await createGoal({
               projectId,
               objective: input.positionals.objective ?? "",
               doneWhen: input.options.doneWhen,
               limits: input.options.limits,
+              ...(typeof input.options.planInput === "string" ? { planInput: input.options.planInput } : {}),
+              ...(attachments.length === 0 ? {} : { attachments }),
               originThreadId: context.threadId ?? null,
             });
             return {
@@ -8510,7 +8861,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", { code: "project_required" });
             }
-            const goal = await requestGoalChanges(projectId, input.positionals.comment ?? "");
+            const goal = await requestGoalChanges(projectId, { comment: input.positionals.comment ?? "" });
             return {
               exitCode: 0,
               stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
@@ -8749,21 +9100,34 @@ export default async function plugin(bb: BbPluginApi) {
         }),
         run: cliCommand({
           summary:
-            "Operate a thread-origin Run (get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept, reject)",
+            "Operate a thread-origin Run (create, get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept, reject)",
           positionals: [
             {
               name: "action",
               description:
-                "get | list | submit | approve | request-changes | pause | resume | cancel | retry-blocked | clear | lane | replan | accept | reject",
+                "create | get | list | submit | approve | request-changes | pause | resume | cancel | retry-blocked | clear | lane | replan | accept | reject",
               required: true,
             },
-            { name: "target", description: "Run id (or project id for list)", required: false },
+            { name: "target", description: "Run id (project id for list, objective for create)", required: false },
             { name: "extra", description: "Comment, reason or lane when the action takes one", required: false },
           ],
           options: {
             project: { type: "string", description: "Project id" },
-            thread: { type: "string", description: "Origin thread id (get)" },
-            lane: { type: "string", description: "lite, full or direct (lane/replan/submit)" },
+            thread: { type: "string", description: "Origin thread id (get, create)" },
+            lane: { type: "string", description: "lite or full (create/submit/replan); lite, full or direct (lane)" },
+            autonomy: { type: "string", description: "supervised or auto for create (default supervised)" },
+            doneWhen: { type: "string", description: "Shell command that proves the whole Run (create)" },
+            limits: { type: "string", description: "Constraints / non-goals for create (advisory)" },
+            planInput: {
+              type: "string",
+              description: "Optional starting plan/spec text recorded for planning (create)",
+            },
+            attachment: {
+              type: "string",
+              repeatable: true,
+              description: "Path to a text plan/spec file to attach to the Run (create; repeatable, max 5)",
+            },
+            "provenance-file": { type: "string", description: "JSON decision-advice file for create provenance" },
             planVersion: { type: "string", description: "Expected planVersion for approve" },
             comment: { type: "string", description: "Comment for request-changes or reject" },
             "plan-file": { type: "string", description: "Plan JSON file for submit" },
@@ -8789,6 +9153,66 @@ export default async function plugin(bb: BbPluginApi) {
               exitCode: 0,
               stdout: json ? JSON.stringify(value) : text,
             });
+            if (action === "create") {
+              const originThreadId = context.threadId ?? threadOption;
+              if (originThreadId === undefined) {
+                throw new PluginCliError(
+                  "Run create belongs to an origin thread; run it inside a thread or pass --thread <id>.",
+                  { code: "thread_required" },
+                );
+              }
+              if (projectOption === undefined) {
+                throw new PluginCliError("No project id available", { code: "project_required" });
+              }
+              if (target === "") {
+                throw new PluginCliError(
+                  'Pass the objective as the target: bb orchestrate run create "<objective>" ...',
+                  { code: "objective_required" },
+                );
+              }
+              const laneInput = String(input.options.lane ?? "full").trim();
+              const parsedLane = runLaneSchema.safeParse(laneInput);
+              if (!parsedLane.success) {
+                throw new PluginCliError(`Unknown lane "${laneInput}"`, {
+                  code: "invalid_lane",
+                  hint: "Use lite or full.",
+                });
+              }
+              const autonomyInput = String(input.options.autonomy ?? "supervised").trim();
+              const parsedAutonomy = runAutonomySchema.safeParse(autonomyInput);
+              if (!parsedAutonomy.success) {
+                throw new PluginCliError(`Unknown autonomy "${autonomyInput}"`, {
+                  code: "invalid_autonomy",
+                  hint: "Use supervised or auto.",
+                });
+              }
+              let provenance: z.infer<typeof runConfigAdviceSchema> | undefined;
+              const provenanceFile = input.options["provenance-file"];
+              if (provenanceFile !== undefined) {
+                const rawProvenance = JSON.parse(
+                  await readFile(String(provenanceFile), "utf8"),
+                ) as unknown;
+                provenance = runConfigAdviceSchema.parse(rawProvenance);
+              }
+              const attachments = await readAttachmentFiles(input.options.attachment);
+              const run = await createThreadRun({
+                projectId: projectOption,
+                objective: target,
+                originThreadId,
+                lane: parsedLane.data,
+                autonomy: parsedAutonomy.data,
+                ...(input.options.doneWhen === undefined
+                  ? {}
+                  : { doneWhen: String(input.options.doneWhen) }),
+                ...(input.options.limits === undefined
+                  ? {}
+                  : { limits: String(input.options.limits) }),
+                ...(typeof input.options.planInput === "string" ? { planInput: input.options.planInput } : {}),
+                ...(attachments.length === 0 ? {} : { attachments }),
+                ...(provenance === undefined ? {} : { provenance }),
+              });
+              return emit({ run: goalView(run) }, goalSummary(run));
+            }
             if (action === "list") {
               if (projectOption === undefined) {
                 throw new PluginCliError("No project id available", { code: "project_required" });
@@ -8869,7 +9293,7 @@ export default async function plugin(bb: BbPluginApi) {
                   throw new PluginCliError("Pass a comment for request-changes", { code: "comment_required" });
                 }
                 const current = requireRunById(runId);
-                run = await requestGoalChanges(current.projectId, comment, runId);
+                run = await requestGoalChanges(current.projectId, { comment }, runId);
                 break;
               }
               case "pause": {
@@ -8941,7 +9365,7 @@ export default async function plugin(bb: BbPluginApi) {
               default:
                 throw new PluginCliError(`Unknown run action "${action}"`, {
                   code: "invalid_run_action",
-                  hint: "Use get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept or reject.",
+                  hint: "Use create, get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept or reject.",
                 });
             }
             return emit({ run: goalView(run) }, goalSummary(run));
@@ -10018,6 +10442,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (card !== undefined) {
           card.status = "pending";
           card.threadId = null;
+          card.pendingReview = null;
           await resetGoalCardBoard(goal, card.id);
         }
         goal.currentWorkerThreadId = null;

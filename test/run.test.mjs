@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ProtectedFileError, guardProtectedFiles, snapshotProtectedFiles } from "../lib/verify.ts";
+import { ProtectedFileError, guardProtectedFiles, snapshotProtectedFiles, tailText } from "../lib/verify.ts";
 import {
   buildRunPlanMarkdown,
   canonicalTasksJson,
@@ -315,4 +315,17 @@ test("plan-lint.sh accepts verify-only tasks and rejects unknown dependencies an
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("tailText drops npm spinner rewrites and keeps the real failure output", () => {
+  const raw = [
+    "not ok 1 - E2E smoke",
+    "Error: limite mínimo do Bastidor inválido",
+    "\u001b[1G\u001b[0K⠋\u001b[1G\u001b[0K⠙\u001b[1G\u001b[0K⠹",
+    "progress 10%\r\u001b[1G\u001b[0K⠸\r\u001b[1G\u001b[0K⠙",
+  ].join("\n");
+  const tail = tailText(raw, 1400);
+  assert.match(tail, /limite mínimo do Bastidor inválido/);
+  assert.match(tail, /not ok 1 - E2E smoke/);
+  assert.doesNotMatch(tail, /⠙|\u001b\[/);
 });

@@ -15,3 +15,12 @@ test("orchestrate skill requires test value and a real red failure", async () =>
   assert.match(skill, /expected assertion \(red — not import\/setup\/syntax error\)/);
   assert.match(skill, /skip tests that only restate implementation details, assert mocks, or duplicate an existing proof/);
 });
+test("orchestrate skill explains deferred tool loading and the CLI Run fallback", async () => {
+  const skill = await readFile(new URL("../skills/orchestrate/SKILL.md", import.meta.url), "utf8");
+  assert.match(skill, /bb_search_tools/);
+  assert.match(skill, /never `tool_search`/);
+  assert.match(skill, /bb orchestrate run create/);
+  assert.match(skill, /An inconclusive `run-config` answer/);
+  assert.match(skill, /fails with `run_active`/);
+  assert.match(skill, /never cancel or clear the active Run/);
+});

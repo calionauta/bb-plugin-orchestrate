@@ -4,6 +4,7 @@ import {
   EDITOR_GAP,
   VIEWPORT_MARGIN,
   placeEditorNear,
+  planReviewFeedbackPayload,
   removePlanAnnotation,
   savePlanAnnotation,
 } from "../lib/plan-editor.ts";
@@ -152,4 +153,14 @@ test("empty notes are ignored", () => {
   const result = savePlanAnnotation([], { anchor: anchor(10, 20), editId: null, note: "   " }, "a1", 20);
   assert.equal(result.kind, "empty");
   assert.equal(result.annotations.length, 0);
+});
+
+test("plan review feedback payload trims comments and omits empty fields", () => {
+  const annotations = [{ ...anchor(0, 10, "quoted line"), id: "a1", note: "split this" }];
+  assert.deepEqual(planReviewFeedbackPayload(annotations, "  keep the API  "), {
+    annotations: [{ quote: "quoted line", note: "split this", occurrence: 0, prefix: "", suffix: "" }],
+    comment: "keep the API",
+  });
+  assert.deepEqual(planReviewFeedbackPayload([], "   "), {});
+  assert.deepEqual(planReviewFeedbackPayload([], "just a comment"), { comment: "just a comment" });
 });

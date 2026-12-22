@@ -12,6 +12,7 @@ import {
   percent,
   stripOrchestrateInvocation,
   suggestionDelayMs,
+  withOrchestrateCommandMention,
 } from "../lib/decision-copy.ts";
 import { DECISION_OPTIONS, decisionFromAnswer } from "../lib/decision.ts";
 
@@ -108,6 +109,33 @@ test("invocation detection and stripping are conservative and preserve mentions"
   assert.equal(added.text.slice(added.mentions[0].from, added.mentions[0].to), "@file");
   assert.equal(added.mentions[0].target, "file");
   assert.equal(addOrchestrateInvocation("  fix bug", []).text, "/orchestrate fix bug");
+});
+
+test("typed /orchestrate gets the skill command mention so deferred-skill providers expand it", () => {
+  assert.equal(withOrchestrateCommandMention("fix /orchestrate bug", []), null);
+  assert.equal(withOrchestrateCommandMention("/orchestratex fix bug", []), null);
+  const mentioned = withOrchestrateCommandMention("/orchestrate fix bug", []);
+  assert.deepEqual(mentioned, {
+    text: "/orchestrate fix bug",
+    mentions: [
+      {
+        kind: "command",
+        trigger: "/",
+        name: "orchestrate",
+        source: "skill",
+        origin: "user",
+        label: "orchestrate",
+        argumentHint: null,
+        from: 0,
+        to: 12,
+      },
+    ],
+  });
+  assert.equal(withOrchestrateCommandMention("/orchestrate fix bug", mentioned.mentions), null);
+  assert.equal(
+    withOrchestrateCommandMention("/orchestrate fix bug", [{ from: 0, to: 5, kind: "thread" }]),
+    null,
+  );
 });
 
 test("decision parsing validates the choice and computes confidence", () => {

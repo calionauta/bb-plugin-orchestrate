@@ -15,6 +15,13 @@ async function setup(settings = {}) {
   const { bb, harness } = createFakePluginHost({
     pluginId: "orchestrate",
     sdk: {
+      projects: {
+        get: async ({ projectId }) => ({
+          id: projectId,
+          name: "Repo",
+          sources: [{ hostId: "h1", path: "/repo", isDefault: true }],
+        }),
+      },
       threads: {
         spawn: async (args) => {
           spawnCalls.push(args);
@@ -91,6 +98,11 @@ test("orchestrate_spawn uses the role's tuple explicitly and registers a watcher
   assert.equal(spawn.projectId, "p1");
   assert.equal(spawn.parentThreadId, "th_parent");
   assert.equal(spawn.prompt, "Be brief.\n\nDo the task");
+  assert.deepEqual(spawn.environment, {
+    type: "host",
+    hostId: "h1",
+    workspace: { type: "unmanaged", path: "/repo" },
+  });
 
   const watch = await harness.behavior.callRpc("watch_list", null);
   assert.equal(watch.watched.length, 1);

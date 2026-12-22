@@ -13,8 +13,25 @@ export type VerificationOutcome = {
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+const ANSI_ESCAPE = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g;
+const SPINNER_FRAME = /^[\u2801-\u28ff|/\\-]+$/;
+
+/** Drop terminal cursor/progress rewrites so failure evidence keeps the actual output. */
+export function cleanTerminalText(text: string): string {
+  const lines: string[] = [];
+  for (const rawLine of text.split("\n")) {
+    const segments = rawLine
+      .split("\r")
+      .map((segment) => segment.replace(ANSI_ESCAPE, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trimEnd())
+      .filter((segment) => segment.trim() !== "");
+    const useful = [...segments].reverse().find((segment) => !SPINNER_FRAME.test(segment.trim()));
+    if (useful !== undefined) lines.push(useful);
+  }
+  return lines.join("\n").trim();
+}
+
 export function tailText(text: string, limit = 1200): string {
-  const trimmed = text.trim();
+  const trimmed = cleanTerminalText(text);
   return trimmed.length <= limit ? trimmed : `…${trimmed.slice(trimmed.length - limit)}`;
 }
 

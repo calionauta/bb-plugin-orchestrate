@@ -10,7 +10,9 @@ import {
   useDecisionConfig,
   type DecisionResult,
 } from "@/components/decision-ui";
-import { PlanBody } from "@/components/plan-review-form";
+import { AnnotatedPlan } from "@/components/plan-annotations";
+import { PlanReviewResponse } from "@/components/plan-review-response";
+import { GoalInputsFields } from "@/components/goal-inputs";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -22,8 +24,18 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Icon } from "@/components/ui/icon";
-import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  emptyGoalInputs,
+  diffGoalInputs,
+  goalInputsFromView,
+  normalizeGoalInputs,
+  validateGoalInputs,
+  type GoalInputPatch,
+  type GoalInputValues,
+} from "@/lib/goal-inputs";
+import { planReviewFeedbackPayload } from "@/lib/plan-editor";
+import type { PlanReviewAnnotation, WirePlanAnnotation } from "@/lib/plan-editor";
 
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 
@@ -71,14 +83,19 @@ export function useGoal(projectId: string) {
   useRealtime("orchestrate-changed", onRealtime);
 
   const create = useCallback(
-    async (input: { objective: string; doneWhen: string; limits: string }): GoalActionResult => {
+    async (input: GoalInputValues): GoalActionResult => {
+      const inputs = normalizeGoalInputs(input);
+      const invalid = validateGoalInputs(inputs);
+      if (invalid !== null) return invalid;
       setActing("create");
       try {
         const result = await rpc.call("goal_create", {
           projectId: projectRef.current,
-          objective: input.objective,
-          ...(input.doneWhen.trim() === "" ? {} : { doneWhen: input.doneWhen }),
-          ...(input.limits.trim() === "" ? {} : { limits: input.limits }),
+          objective: inputs.objective,
+          ...(inputs.doneWhen === "" ? {} : { doneWhen: inputs.doneWhen }),
+          ...(inputs.limits === "" ? {} : { limits: inputs.limits }),
+          ...(inputs.planInput === "" ? {} : { planInput: inputs.planInput }),
+          ...(inputs.attachments.length === 0 ? {} : { attachments: inputs.attachments }),
         });
         setGoal(result.goal);
         return null;
@@ -116,12 +133,31 @@ export function useGoal(projectId: string) {
   }, [rpc]);
 
   const requestChanges = useCallback(
-    async (comment: string): GoalActionResult => {
+    async (change: {
+      comment?: string;
+      annotations?: WirePlanAnnotation[];
+      inputs?: GoalInputPatch;
+    }): GoalActionResult => {
       const runId = goalRef.current?.id;
       if (runId === undefined) return "No active run";
+      const comment = (change.comment ?? "").trim();
+      const annotations = change.annotations !== undefined && change.annotations.length > 0
+        ? change.annotations
+        : undefined;
+      const inputs = change.inputs !== undefined && Object.keys(change.inputs).length > 0
+        ? change.inputs
+        : undefined;
+      if (comment === "" && annotations === undefined && inputs === undefined) {
+        return "Add an annotation, a comment, or edit the inputs before requesting changes.";
+      }
       setActing("changes");
       try {
-        const result = await rpc.call("run_request_changes", { runId, comment });
+        const result = await rpc.call("run_request_changes", {
+          runId,
+          ...(comment === "" ? {} : { comment }),
+          ...(annotations === undefined ? {} : { annotations }),
+          ...(inputs === undefined ? {} : { inputs }),
+        });
         setGoal(result.run);
         return null;
       } catch (cause) {
@@ -810,38 +846,45 @@ function DoneDefinitionCard({ dod, isDefault }: { dod: string; isDefault?: boole
 }
 
 export function GoalCreateDialog({ goal }: { goal: GoalState }) {
-  const [objective, setObjective] = useState("");
-  const [doneWhen, setDoneWhen] = useState("");
-  const [limits, setLimits] = useState("");
+  const [inputs, setInputs] = useState<GoalInputValues>(() => emptyGoalInputs());
   const [error, setError] = useState<string | null>(null);
   const busy = goal.acting === "create";
   const rpc = useRpc<typeof rpcContract>();
   const { config } = useDecisionConfig();
   const sharedDod = useSharedDod(goal.createOpen);
-  const adviceKey = JSON.stringify([objective.trim(), doneWhen.trim(), limits.trim()]);
+  const invalid = validateGoalInputs(inputs);
+  const validationHint = invalid !== null && inputs.objective.trim() !== "" ? invalid : null;
+  const normalized = normalizeGoalInputs(inputs);
+  const adviceKey = JSON.stringify([
+    normalized.objective,
+    normalized.doneWhen,
+    normalized.limits,
+    normalized.planInput !== "",
+  ]);
   const advice = useDecisionAdvice({
-    enabled: goal.createOpen && config?.configured === true && objective.trim().length >= 3,
+    enabled: goal.createOpen && config?.configured === true && normalized.objective.length >= 3,
     key: adviceKey,
     delay: config?.debounceMs ?? 300,
     run: () =>
       rpc.call("decision_goal", {
-        objective: objective.trim(),
-        ...(doneWhen.trim() === "" ? {} : { doneWhen: doneWhen.trim() }),
-        ...(limits.trim() === "" ? {} : { limits: limits.trim() }),
+        objective: normalized.objective,
+        ...(normalized.doneWhen === "" ? {} : { doneWhen: normalized.doneWhen }),
+        ...(normalized.limits === "" ? {} : { limits: normalized.limits }),
       }),
   });
 
   const submit = async (): Promise<void> => {
-    if (objective.trim().length < 3) return;
+    if (invalid !== null) {
+      setError(invalid);
+      return;
+    }
     setError(null);
-    const failure = await goal.create({ objective, doneWhen, limits });
+    const failure = await goal.create(inputs);
     if (failure !== null) {
       setError(failure);
       return;
     }
-    setObjective("");
-    setDoneWhen("");
-    setLimits("");
+    setInputs(emptyGoalInputs());
     goal.setCreateOpen(false);
   };
 
@@ -852,13 +895,13 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
         if (!busy) goal.setCreateOpen(open);
       }}
     >
-      <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
+      <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>New goal</DialogTitle>
           <DialogDescription>
-            Uses your configured plan and worker stages and the shared Definition of Done. The
-            planner drafts acceptance criteria and protected paths; approve them once, then the
-            runner executes the cards on Kanvas with verified checks.
+            Start from an objective and, optionally, paste a detailed plan/spec or attach text files.
+            The planner verifies that starting material against the repo, proposes cards and
+            Definition of Done for your review, and the runner executes them only after you approve.
           </DialogDescription>
         </DialogHeader>
         <form
@@ -869,62 +912,17 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
           }}
         >
           <DoneDefinitionCard dod={sharedDod?.text ?? ""} isDefault={sharedDod?.isDefault} />
-          <div className="grid gap-1.5">
-            <label htmlFor="goal-objective" className="text-xs font-medium text-foreground">
-              Goal
-            </label>
-            <Textarea
-              id="goal-objective"
-              rows={3}
-              required
-              maxLength={600}
-              placeholder="What should exist when this is done?"
-              value={objective}
-              onChange={(event) => setObjective(event.target.value)}
-              className="text-xs"
-            />
-          </div>
-          <div className="grid gap-1.5">
-            <label htmlFor="goal-done-when" className="text-xs font-medium text-foreground">
-              Final verification command (optional)
-            </label>
-            <Input
-              id="goal-done-when"
-              maxLength={1000}
-              placeholder="e.g. npm test"
-              value={doneWhen}
-              onChange={(event) => setDoneWhen(event.target.value)}
-              className="h-8 font-mono text-xs"
-            />
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              One shell command run from the project root; exit 0 proves the whole goal after every
-              card is green. Per-card acceptance checks are drafted by the planner.
-            </p>
-          </div>
-          <div className="grid gap-1.5">
-            <label htmlFor="goal-limits" className="text-xs font-medium text-foreground">
-              Constraints / non-goals (optional)
-            </label>
-            <Textarea
-              id="goal-limits"
-              rows={2}
-              maxLength={1000}
-              placeholder="Scope boundaries, design constraints, things not to change…"
-              value={limits}
-              onChange={(event) => setLimits(event.target.value)}
-              className="text-xs"
-            />
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              Advisory guidance for the planner. Protected files are proposed in the plan and
-              enforced by the runner.
-            </p>
-          </div>
+          <GoalInputsFields
+            value={inputs}
+            disabled={busy}
+            onChange={(patch) => setInputs((previous) => ({ ...previous, ...patch }))}
+          />
           {config?.configured === true && goal.createOpen ? (
             <DecisionAdviceRow advice={advice} currentKey={adviceKey} mapOk={goalAdviceText} />
           ) : null}
-          {error !== null ? (
+          {error !== null || validationHint !== null ? (
             <p role="alert" className="text-xs leading-relaxed text-destructive">
-              {error}
+              {error ?? validationHint}
             </p>
           ) : null}
           <DialogFooter>
@@ -942,7 +940,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
               type="submit"
               size="sm"
               className="h-8 gap-1.5 rounded-lg text-xs"
-              disabled={busy || objective.trim().length < 3}
+              disabled={busy || invalid !== null}
             >
               <Icon
                 name={busy ? "Loader" : "Target"}
@@ -986,12 +984,16 @@ function GoalPlanDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const [annotations, setAnnotations] = useState<PlanReviewAnnotation[]>([]);
   const [comment, setComment] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [editingInputs, setEditingInputs] = useState(false);
+  const [inputDraft, setInputDraft] = useState<GoalInputValues>(() => emptyGoalInputs());
   const g = goal.goal;
   const busy = goal.acting !== null;
   const awaiting = g !== null && g.status === "awaiting_approval";
   const threadRun = g?.origin?.kind === "thread";
+  const runWord = threadRun ? "Run" : "goal";
   const rpc = useRpc<typeof rpcContract>();
   const { config } = useDecisionConfig();
   const planKey = open && awaiting ? (g?.planMarkdown ?? "") : "";
@@ -1001,13 +1003,21 @@ function GoalPlanDialog({
     delay: 0,
     run: () => rpc.call("decision_goal_plan", { plan: planKey.slice(0, 28000) }),
   });
+  const currentInputs = g === null ? emptyGoalInputs() : goalInputsFromView(g);
+  const inputPatch = editingInputs ? diffGoalInputs(currentInputs, inputDraft) : null;
+  const editInvalid = validateGoalInputs(inputDraft);
+  const canSaveInputs = inputPatch !== null && editInvalid === null;
+  const goalKey =
+    g === null ? "" : `${g.id}:${g.planVersion ?? ""}:${g.planGeneration ?? ""}`;
 
   useEffect(() => {
-    if (open) {
-      setComment("");
-      setError(null);
-    }
-  }, [open, g?.id, g?.updatedAt]);
+    if (!open) return;
+    setAnnotations([]);
+    setComment("");
+    setError(null);
+    setEditingInputs(false);
+    setInputDraft(g === null ? emptyGoalInputs() : goalInputsFromView(g));
+  }, [open, goalKey]);
 
   const approve = async (): Promise<void> => {
     setError(null);
@@ -1019,88 +1029,156 @@ function GoalPlanDialog({
     onOpenChange(false);
   };
 
+  const canRequestChanges = annotations.length > 0 || comment.trim() !== "";
+  const carriedReview = [
+    annotations.length === 0 ? "" : `${annotations.length} annotation${annotations.length === 1 ? "" : "s"}`,
+    comment.trim() === "" ? "" : "general comment",
+  ]
+    .filter(Boolean)
+    .join(" and ");
+
   const requestChanges = async (): Promise<void> => {
-    if (comment.trim() === "") return;
+    if (!canRequestChanges) return;
     setError(null);
-    const failure = await goal.requestChanges(comment);
+    const failure = await goal.requestChanges(planReviewFeedbackPayload(annotations, comment));
     if (failure !== null) {
       setError(failure);
       return;
     }
-    setComment("");
+    onOpenChange(false);
+  };
+
+  const startEditingInputs = () => {
+    setInputDraft(currentInputs);
+    setError(null);
+    setEditingInputs(true);
+  };
+
+  const saveInputs = async (): Promise<void> => {
+    if (inputPatch === null) return;
+    setError(null);
+    const failure = await goal.requestChanges({
+      ...planReviewFeedbackPayload(annotations, comment),
+      inputs: inputPatch,
+    });
+    if (failure !== null) {
+      setError(failure);
+      return;
+    }
     onOpenChange(false);
   };
 
   return (
-    <Dialog open={open && awaiting} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open && awaiting}
+      onOpenChange={(next) => {
+        if (!next && busy) return;
+        onOpenChange(next);
+      }}
+    >
       <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{threadRun ? "Review Run plan" : "Review goal plan"}</DialogTitle>
           <DialogDescription>
-            Approving promotes the proposed draft cards on the Kanvas board and starts the runner. Comment to
-            send the plan back {threadRun ? "to this thread to re-plan" : "to a fresh planner"}.
+            Approving promotes the proposed draft cards on the Kanvas board and starts the runner.
+            Annotate specific passages or leave a general comment to send the plan back{" "}
+            {threadRun ? "to this thread to re-plan" : "to a fresh planner"}.
             {g?.planVersion ? ` Plan version ${g.planVersion} · generation ${g.planGeneration ?? 1}.` : ""}
           </DialogDescription>
         </DialogHeader>
         <DoneDefinitionCard dod={g?.definitionOfDone ?? ""} />
-        {config?.configured === true && open && awaiting ? (
-          <DecisionAdviceRow advice={advice} currentKey={planKey} mapOk={goalPlanAdviceText} />
-        ) : null}
-        <div className="max-h-[55vh] overflow-y-auto rounded-lg border border-border bg-background px-4 py-3 text-sm">
-          <PlanBody plan={g?.planMarkdown ?? ""} />
-        </div>
-        <div className="grid gap-1.5">
-          <label htmlFor="goal-change-comment" className="text-xs font-medium text-foreground">
-            Request changes
-          </label>
-          <Textarea
-            id="goal-change-comment"
-            rows={2}
-            maxLength={2000}
-            placeholder="What should the plan change?"
-            value={comment}
-            onChange={(event) => setComment(event.target.value)}
-            className="text-xs"
-          />
-        </div>
-        {error !== null ? (
-          <p role="alert" className="text-xs leading-relaxed text-destructive">
-            {error}
-          </p>
-        ) : null}
-        <DialogFooter>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="h-8 rounded-lg text-xs"
-            disabled={busy}
-            onClick={() => onOpenChange(false)}
-          >
-            Close
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 gap-1.5 rounded-lg text-xs"
-            disabled={busy || comment.trim() === ""}
-            onClick={() => void requestChanges()}
-          >
-            <Icon name="MessageSquare" aria-hidden className="size-3.5" />
-            Request changes
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            className="h-8 gap-1.5 rounded-lg text-xs"
-            disabled={busy}
-            onClick={() => void approve()}
-          >
-            <Icon name="Check" aria-hidden className="size-3.5" />
-            Approve &amp; run
-          </Button>
-        </DialogFooter>
+        {editingInputs ? (
+          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <div>
+              <p className="text-sm font-medium">Edit {runWord} inputs and re-plan</p>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                Saving updates the {runWord} inputs, clears the pending approval, and sends the previous
+                plan back {threadRun ? "to this thread" : "to a fresh planner"} with your edits. You
+                will review the new plan before anything runs.
+              </p>
+              {carriedReview === "" ? null : (
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  Your {carriedReview} from this review will be sent with the new inputs too.
+                </p>
+              )}
+            </div>
+            <GoalInputsFields
+              value={inputDraft}
+              disabled={busy}
+              onChange={(patch) => setInputDraft((previous) => ({ ...previous, ...patch }))}
+            />
+            {error !== null || (editInvalid !== null && inputDraft.objective.trim() !== "") ? (
+              <p role="alert" className="text-xs leading-relaxed text-destructive">
+                {error ?? editInvalid}
+              </p>
+            ) : null}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-8 rounded-lg text-xs"
+                disabled={busy}
+                onClick={() => {
+                  setEditingInputs(false);
+                  setError(null);
+                }}
+              >
+                Back to plan
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="h-8 gap-1.5 rounded-lg text-xs"
+                disabled={busy || !canSaveInputs}
+                onClick={() => void saveInputs()}
+              >
+                <Icon name={busy ? "Loader" : "RotateCcw"} aria-hidden className={`size-3.5 ${busy ? "animate-spin" : ""}`} />
+                {busy ? "Saving…" : "Save & re-plan"}
+              </Button>
+            </div>
+            {!canSaveInputs && inputPatch === null ? (
+              <p className="text-right text-xs text-muted-foreground">No input changes yet.</p>
+            ) : null}
+          </div>
+        ) : (
+          <>
+            {config?.configured === true && open && awaiting ? (
+              <DecisionAdviceRow advice={advice} currentKey={planKey} mapOk={goalPlanAdviceText} />
+            ) : null}
+            <AnnotatedPlan
+              plan={g?.planMarkdown ?? ""}
+              annotations={annotations}
+              onAnnotationsChange={setAnnotations}
+              disabled={busy}
+              className="h-[min(52vh,34rem)]"
+            />
+            <PlanReviewResponse
+              comment={comment}
+              onCommentChange={setComment}
+              busy={busy}
+              error={error}
+              cancelLabel="Close"
+              onCancel={() => onOpenChange(false)}
+              extraActions={
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={startEditingInputs}
+                >
+                  <Icon name="Pencil" aria-hidden className="size-3.5" />
+                  Edit inputs
+                </Button>
+              }
+              onRequestChanges={requestChanges}
+              requestDisabled={!canRequestChanges}
+              onApprove={approve}
+              approveLabel="Approve & run"
+            />
+          </>
+        )}
       </DialogContent>
     </Dialog>
   );

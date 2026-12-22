@@ -211,6 +211,67 @@ export function stripOrchestrateInvocation<T extends RangeMention>(
   return { text: nextText, mentions: nextMentions };
 }
 
+export const ORCHESTRATE_COMMAND = "/orchestrate";
+
+export type OrchestrateCommandMention = {
+  kind: "command";
+  trigger: "/";
+  name: "orchestrate";
+  source: "skill";
+  origin: "user";
+  label: "orchestrate";
+  argumentHint: null;
+  from: number;
+  to: number;
+};
+
+type CommandMentionLike = { from: number; to: number; kind?: string; name?: string };
+
+/** Span of a leading `/orchestrate` command word in composer text, if any. */
+export function orchestrateCommandSpan(text: string): { from: number; to: number } | null {
+  if (!text.startsWith(ORCHESTRATE_COMMAND)) return null;
+  const next = text[ORCHESTRATE_COMMAND.length];
+  if (next !== undefined && !/\s/.test(next)) return null;
+  return { from: 0, to: ORCHESTRATE_COMMAND.length };
+}
+
+/**
+ * Ensure a leading `/orchestrate` draft carries the skill command pill, so
+ * providers with deferred skills (Pi turns a single mention into `/skill:<name>`)
+ * expand it instead of receiving raw text. Returns null when the draft already
+ * has the pill, has an overlapping mention, or does not start with the command.
+ */
+export function withOrchestrateCommandMention<T extends CommandMentionLike>(
+  text: string,
+  mentions: readonly T[],
+): { text: string; mentions: readonly (T | OrchestrateCommandMention)[] } | null {
+  const span = orchestrateCommandSpan(text);
+  if (span === null) return null;
+  if (
+    mentions.some(
+      (mention) =>
+        mention.kind === "command" &&
+        mention.name === "orchestrate" &&
+        mention.from === span.from &&
+        mention.to === span.to,
+    )
+  ) {
+    return null;
+  }
+  if (mentions.some((mention) => mention.from < span.to && mention.to > span.from)) return null;
+  const mention: OrchestrateCommandMention = {
+    kind: "command",
+    trigger: "/",
+    name: "orchestrate",
+    source: "skill",
+    origin: "user",
+    label: "orchestrate",
+    argumentHint: null,
+    ...span,
+  };
+  return { text, mentions: [mention, ...mentions] };
+}
+
 /** Add `/orchestrate ` to a draft while shifting mention offsets. */
 export function addOrchestrateInvocation<T extends RangeMention>(
   text: string,
