@@ -2719,9 +2719,10 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.http.route("PUT", "/board", async (c) => {
     try {
-      const location = await boardLocation(projectIdFrom(c));
+      const projectId = projectIdFrom(c);
+      const location = await boardLocation(projectId);
       const text = await c.req.text();
-      parseBoard(text);
+      const board = parseBoard(text);
       const expectedSha256 = c.req.header("if-match");
       const saved = await bb.sdk.files.write({
         ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
@@ -2737,7 +2738,8 @@ export default async function plugin(bb: BbPluginApi) {
       const feed = feedFor(location);
       feed.sha256 = saved.sha256;
       wake(feed);
-      return jsonResponse({ board: JSON.parse(text), sha256: saved.sha256 });
+      await reconcileBoardDoneCards(projectId, location, board);
+      return jsonResponse({ board, sha256: saved.sha256 });
     } catch (error) {
       return jsonResponse({ error: errorText(error) }, 400);
     }
@@ -6714,6 +6716,46 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     if (newlyStopped) notifyGoalOrigin(stopped, goalSummary(stopped), { kind: "progress" });
     return stopped;
+  }
+
+  // A human marking a blocked Run card Done on the Kanvas board accepts the fix: unblock that card
+  // and let the runner resume. Final checks still decide whether the Run completes.
+  async function reconcileBoardDoneCards(
+    projectId: string,
+    location: BoardLocation,
+    board: Record<string, unknown>,
+  ): Promise<void> {
+    let kick = false;
+    await enqueue(async () => {
+      const current = latestGoal(projectId);
+      if (current === undefined) return;
+      if (current.location.rootPath !== location.rootPath || current.location.path !== location.path) return;
+      if (goalIsTerminal(current.status)) return;
+      let touched = false;
+      for (const card of current.cards) {
+        if (card.status !== "blocked") continue;
+        const task = boardTaskObject(board, card.id);
+        if (task === undefined || task.state !== "done") continue;
+        card.status = "green";
+        card.threadId = null;
+        card.lastError = null;
+        const evidence = "Accepted by human: marked Done on the Kanvas board.";
+        card.evidence = card.evidence === null ? evidence : `${card.evidence}\n${evidence}`;
+        touched = true;
+      }
+      if (!touched) return;
+      const stillBlocked = current.cards.some((card) => card.status === "blocked");
+      if (!stillBlocked && current.status === "blocked") {
+        current.status = "running";
+        current.error = null;
+        kick = true;
+      } else if (current.status === "running") {
+        kick = true;
+      }
+      current.updatedAt = Date.now();
+      await persistGoals();
+    });
+    if (kick) requestKick(projectId);
   }
 
   async function retryBlockedGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {

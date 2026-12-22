@@ -22,6 +22,7 @@ import {
 import {
   goalCardIsLeaf,
   goalReadyCard,
+  goalSummary,
   goalView,
   mergeReviewBacklog,
   normalizeProtectedPath,
@@ -237,6 +238,43 @@ test("goal packets project into the unified RunPlan and validate like Runs", () 
   assert.equal(goalCardIsLeaf(goal, "b"), true);
   assert.equal(goalReadyCard(goal).key, "a");
   assert.deepEqual(goalView(goal).progress, { total: 2, pending: 2, running: 0, green: 0, blocked: 0 });
+});
+
+test("goalSummary reports blocked cards only while the run is actionable", () => {
+  const base = {
+    id: "goal-1",
+    projectId: "p1",
+    objective: "Ship",
+    doneWhen: "",
+    limits: "",
+    definitionOfDone: "d",
+    status: "blocked",
+    error: null,
+    plannerThreadId: null,
+    planMarkdown: null,
+    plan: null,
+    origin: { kind: "board" },
+    createdAt: 1,
+    updatedAt: 1,
+    cards: [
+      {
+        key: "a",
+        title: "Card A",
+        desc: "Do A",
+        deps: [],
+        doneWhen: "check-a",
+        id: "S-01",
+        status: "blocked",
+        attempts: 2,
+        threadId: null,
+        lastError: "check-a failed",
+        evidence: null,
+      },
+    ],
+  };
+  assert.match(goalSummary(base), /1 blocked/);
+  assert.doesNotMatch(goalSummary({ ...base, status: "cancelled" }), /blocked/);
+  assert.doesNotMatch(goalSummary({ ...base, status: "complete" }), /blocked/);
 });
 
 test("serializeBoard follows the canonical Kanvas format", () => {
@@ -749,6 +787,53 @@ test("goal protects files, retries twice, blocks, continues independent cards, a
   assert.equal(retryCard.attemptsLog?.[0]?.outcome, "passed");
   assert.equal(boardTasks().find((task) => task.id === cardC.id).state, "review");
   assert.ok(commands.some((entry) => entry.command === "check-d"));
+  await harness.lifecycle.dispose();
+});
+
+test("human marking a blocked Run card Done on Kanvas unblocks it and resumes the Run", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, sendCalls, queueCommand, settle, boardTasks, files } = env;
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Fix it" });
+  const goalId = created.goal.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  const approved = await approveGoalRpc(harness, "p1");
+  const cardId = approved.goal.cards[0].id;
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  const worker = "th_2";
+  queueCommand("check-a", { exitCode: 1, output: "fail 1" });
+  await settle(worker, "completed", { lastAssistantText: "attempt 1" });
+  await waitFor(() => sendCalls.some((call) => call.threadId === worker), "retry prompt");
+  queueCommand("check-a", { exitCode: 1, output: "fail 2" });
+  await settle(worker, "completed", { lastAssistantText: "attempt 2" });
+  const blocked = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "blocked" ? res.goal : null;
+  }, "run blocked");
+  assert.equal(blocked.cards[0].status, "blocked");
+
+  const before = files.get("/repo/kanvas.json");
+  const board = JSON.parse(before);
+  const task = board.tasks.find((item) => item.id === cardId);
+  assert.equal(task.state, "todo");
+  task.state = "done";
+  const response = await harness.fetchHttp("PUT", "/board?projectId=p1", {
+    headers: { "content-type": "application/json", "if-match": sha(before) },
+    body: JSON.stringify(board, null, 2) + "\n",
+  });
+  assert.equal(response.status, 200);
+
+  const complete = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "run complete after board Done");
+  assert.equal(complete.cards[0].status, "green");
+  assert.equal(complete.progress.green, 1);
+  assert.match(complete.cards[0].evidence ?? "", /Kanvas board/);
+  assert.equal(boardTasks().find((item) => item.id === cardId).state, "done");
   await harness.lifecycle.dispose();
 });
 

@@ -356,7 +356,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
       },
     );
   };
-  const blocked = g.cards.filter((card) => card.status === "blocked").length;
+  const blocked = g.status === "blocked" ? g.cards.filter((card) => card.status === "blocked").length : 0;
   const current = g.cards.find(
     (card) => card.status === "running" || card.status === "awaiting_review",
   );

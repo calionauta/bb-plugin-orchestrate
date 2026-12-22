@@ -537,7 +537,7 @@ export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
 
 export function goalSummary(goal: GoalRecord): string {
   const view = goalView(goal);
-  const blocked = view.progress.blocked > 0 ? `, ${view.progress.blocked} blocked` : "";
+  const blocked = view.status === "blocked" && view.progress.blocked > 0 ? `, ${view.progress.blocked} blocked` : "";
   const label = runLabel(goal);
   const followUps = goalFollowUps(goal);
   const followUpNote =
