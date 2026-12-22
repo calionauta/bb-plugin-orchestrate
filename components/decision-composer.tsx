@@ -28,9 +28,6 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 
-const SUBMIT_SELECTOR = 'button[type="submit"][data-promptbox-submit-action]';
-const EDITOR_SELECTOR = "[data-promptbox-editor-content]";
-const TYPEAHEAD_SELECTOR = "[data-promptbox-typeahead-menu]";
 const SUGGEST_FAILURE_COOLDOWN_MS = 60_000;
 
 function messageOf(cause: unknown): string {
@@ -200,8 +197,6 @@ export function OrchestrateDecisionBanner() {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const { config } = useDecisionConfig();
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const holdRef = useRef(false);
   const seqRef = useRef(0);
   const suggestFailedAtRef = useRef(0);
   const suggestInFlightRef = useRef(false);
@@ -451,19 +446,6 @@ export function OrchestrateDecisionBanner() {
   const visibleGate = result?.mode === "gate" && result.text === trimmed ? result : null;
   const visibleSuggestion =
     result?.mode === "suggest" && result.text === trimmed ? result : null;
-  const gatePending =
-    gateMode &&
-    !approvedInvocation &&
-    overrideText !== trimmed &&
-    visibleGate === null;
-  const needsConfirm =
-    gateMode &&
-    !approvedInvocation &&
-    overrideText !== trimmed &&
-    visibleGate?.outcome.status === "ok" &&
-    visibleGate.outcome.decision.choice === "direct" &&
-    visibleGate.outcome.decision.confident;
-  const holding = gateMode && !approvedInvocation && !submitting && (gatePending || needsConfirm);
   const requestingGate = phase?.kind === "requesting" && phase.mode === "gate";
   const requestingSuggestion = phase?.kind === "requesting" && phase.mode === "suggest";
   const suggestionDecision =
@@ -528,71 +510,6 @@ export function OrchestrateDecisionBanner() {
     saveAdvice(trimmed, visibleGate);
   }, [inferRunConfig, visibleGate, trimmed, saveAdvice]);
 
-  // The SDK cannot hold a composer's send; block Enter/clicks while our check or ask is unresolved.
-  // shortcut: bb's composer DOM selectors, time to upgrade when the SDK grows a send guard
-  holdRef.current = holding;
-  useEffect(() => {
-    if (!supported) return;
-    const root = rootRef.current?.closest<HTMLElement>("[data-app-composer]") ?? null;
-    if (root === null) return;
-    const block = (event: Event) => {
-      if (!holdRef.current) return;
-      event.preventDefault();
-      event.stopPropagation();
-    };
-    const onSubmitKey = (event: KeyboardEvent) => {
-      if (event.key !== "Enter" || event.shiftKey) return;
-      if (event.isComposing || event.keyCode === 229) return;
-      if (!(event.target instanceof Element) || event.target.closest(EDITOR_SELECTOR) === null) return;
-      if (document.querySelector(TYPEAHEAD_SELECTOR) !== null) return;
-      if (window.matchMedia("(pointer: coarse)").matches) return;
-      block(event);
-    };
-    const onButton = (event: Event) => {
-      if (event.target instanceof Element && event.target.closest(SUBMIT_SELECTOR) !== null) block(event);
-    };
-    const onPointerUp = (event: PointerEvent) => {
-      if (event.pointerType === "touch") onButton(event);
-    };
-    root.addEventListener("keydown", onSubmitKey, true);
-    root.addEventListener("submit", block, true);
-    root.addEventListener("click", onButton, true);
-    root.addEventListener("pointerup", onPointerUp, true);
-    return () => {
-      root.removeEventListener("keydown", onSubmitKey, true);
-      root.removeEventListener("submit", block, true);
-      root.removeEventListener("click", onButton, true);
-      root.removeEventListener("pointerup", onPointerUp, true);
-    };
-  }, [supported]);
-
-  // Dim the send button while the draft is waiting on a gate check or confirmation.
-  useEffect(() => {
-    const root = rootRef.current?.closest<HTMLElement>("[data-app-composer]") ?? null;
-    const button = root?.querySelector<HTMLElement>(SUBMIT_SELECTOR) ?? null;
-    if (button === null) return;
-    const previousTitle = button.title;
-    const previousCursor = button.style.cursor;
-    if (holding) {
-      button.setAttribute("aria-disabled", "true");
-      button.setAttribute("disabled", "");
-      button.style.opacity = "0.45";
-      button.style.cursor = "not-allowed";
-      button.title = needsConfirm
-        ? "Sending waits for your choice in the Orchestrate banner"
-        : phase?.kind === "waiting"
-          ? "Waiting for a typing pause before the Orchestrate decision model is asked — send without checking from the banner to skip"
-          : "Waiting for the Orchestrate decision model's answer — send without checking from the banner to skip";
-    }
-    return () => {
-      button.removeAttribute("aria-disabled");
-      button.removeAttribute("disabled");
-      button.style.opacity = "";
-      button.style.cursor = previousCursor;
-      button.title = previousTitle;
-    };
-  }, [holding, needsConfirm, phase?.kind]);
-
   useEffect(() => () => clearComposerDetectorPhase(composer.key), [composer.key]);
 
   const submitWith = (prepare?: () => void) => {
@@ -600,7 +517,6 @@ export function OrchestrateDecisionBanner() {
     prepare?.();
     setSubmitting(true);
     setSubmitError(null);
-    holdRef.current = false;
     void composer.submit().then(
       () => setSubmitting(false),
       (cause: unknown) => {
@@ -659,7 +575,7 @@ export function OrchestrateDecisionBanner() {
     setResult((previous) => (previous === null ? null : { ...previous, ...patch }));
   };
 
-  if (!supported) return <div ref={rootRef} />;
+  if (!supported) return <div />;
 
   const errorCard =
     submitError === null ? null : (
@@ -713,8 +629,8 @@ export function OrchestrateDecisionBanner() {
           title={requestingGate ? "Asking the Orchestrate decision model…" : "Waiting for a typing pause…"}
           subtitle={
             requestingGate
-              ? "Waiting for the answer — send is disabled, or send without checking"
-              : `Checks ${debounceSeconds} after you stop typing — send is disabled, or send without checking`
+              ? "Waiting for the answer — you can send now without waiting"
+              : `Checks ${debounceSeconds} after you stop typing — you can send now without waiting`
           }
         >
           <Button
@@ -777,8 +693,9 @@ export function OrchestrateDecisionBanner() {
             subtitle={`${percent(decision.confidence)} confident Orchestrate may be more than this needs`}
           >
             <p className="text-xs text-muted-foreground">
-              Sending is disabled until you choose. The decision model is advisory: run Orchestrate,
-              or strip the invocation and send this as a normal message.
+              Sending is never blocked. The decision model is advisory: run Orchestrate anyway,
+              strip the invocation and send this as a normal message, or just press send to keep
+              Orchestrate as typed.
             </p>
             {inferRunConfig && visibleGate.runConfig?.status === "ok" ? (
               <RunConfigControls
@@ -921,5 +838,5 @@ export function OrchestrateDecisionBanner() {
     );
   }
 
-  return <div ref={rootRef}>{content}</div>;
+  return <div>{content}</div>;
 }

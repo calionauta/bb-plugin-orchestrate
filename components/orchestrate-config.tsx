@@ -1176,7 +1176,7 @@ export function OrchestrateConfig() {
           </div>
           <Toggle
             label="Enable Orchestrate detector in the composer"
-            description="Checks explicit /orchestrate prompts before sending and suggests Orchestrate when another draft looks like a good fit. Checks run after you stop typing; suggestions are advisory and never block sending."
+            description="Checks explicit /orchestrate prompts as you type and suggests Orchestrate when another draft looks like a good fit. Checks run after you stop typing; checks and suggestions are advisory and never block sending."
             checked={draft.decisionDetectorEnabled}
             onCheckedChange={(checked) => update("decisionDetectorEnabled", checked)}
           />
