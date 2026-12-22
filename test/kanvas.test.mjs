@@ -52,21 +52,26 @@ test("parseBoard validates the board shape and boardTasks normalizes tasks", () 
   ]);
 });
 
-async function setup(board, extraFiles = {}) {
+async function setup(board, extraFiles = {}, projectDefs) {
   const spawnCalls = [];
   const files = new Map(Object.entries(extraFiles));
   if (board !== null) files.set("/repo/kanvas.json", JSON.stringify(board));
+  const defs = projectDefs ?? [{ id: "p1", name: "Repo", path: "/repo" }];
   const { bb, harness } = createFakePluginHost({
     pluginId: "orchestrate",
     settings: { watchdogEnabled: true, maxResumeAttempts: 2, resumePrompt: "Continue." },
     sdk: {
       projects: {
-        list: async () => [{ id: "p1", name: "Repo" }],
-        get: async () => ({
-          id: "p1",
-          name: "Repo",
-          sources: [{ hostId: "h1", path: "/repo", isDefault: true }],
-        }),
+        list: async () => defs.map(({ id, name }) => ({ id, name })),
+        get: async ({ projectId }) => {
+          const def = defs.find((item) => item.id === projectId);
+          if (def === undefined) throw new Error(`Unknown project ${projectId}`);
+          return {
+            id: def.id,
+            name: def.name,
+            sources: [{ hostId: "h1", path: def.path, isDefault: true }],
+          };
+        },
       },
       files: {
         read: async ({ path }) => {
@@ -208,6 +213,61 @@ test("kanvas_todo reports an uninitialized project instead of failing", async ()
   const { harness } = await setup(null);
   const result = await harness.behavior.callRpc("kanvas_todo", { projectId: "p1" });
   assert.deepEqual(result, { initialized: false, boardPath: "/repo/kanvas.json", tasks: [] });
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_overview aggregates active tasks across projects without failing on missing or bad boards", async () => {
+  const defs = [
+    { id: "p1", name: "Alpha", path: "/alpha" },
+    { id: "p2", name: "Beta", path: "/beta" },
+    { id: "p3", name: "Missing", path: "/missing" },
+    { id: "p4", name: "Broken", path: "/broken" },
+  ];
+  const alpha = {
+    kanvas: 1,
+    title: "Alpha",
+    groups: [],
+    tasks: [
+      { id: "A-01", title: "Ready", state: "todo" },
+      { id: "A-02", title: "Blocked", state: "todo", deps: ["A-03"] },
+      { id: "A-03", title: "Working", state: "doing" },
+      { id: "A-04", title: "Proposed", state: "proposed" },
+      { id: "A-07", title: "Blocked state", state: "blocked" },
+      { id: "A-05", title: "Done", state: "done" },
+      { id: "A-06", title: "Cancelled", state: "cancelled" },
+    ],
+  };
+  const beta = {
+    kanvas: 1,
+    title: "Beta",
+    groups: [{ id: "B", name: "Beta" }],
+    tasks: [{ id: "B-01", title: "Needs review", state: "review", group: "B", kind: "bug" }],
+  };
+  const { harness } = await setup(null, {
+    "/alpha/kanvas.json": JSON.stringify(alpha),
+    "/beta/kanvas.json": JSON.stringify(beta),
+    "/broken/kanvas.json": "{not json",
+  }, defs);
+  const result = await harness.behavior.callRpc("kanvas_overview", null);
+  assert.equal(result.projects.length, 4);
+  const byId = Object.fromEntries(result.projects.map((project) => [project.id, project]));
+  assert.equal(byId.p1.initialized, true);
+  assert.equal(byId.p1.error, null);
+  assert.deepEqual(byId.p1.tasks.map((task) => [task.id, task.state, task.ready, task.blocked]), [
+    ["A-01", "todo", true, false],
+    ["A-02", "todo", false, true],
+    ["A-03", "doing", false, false],
+    ["A-04", "proposed", false, false],
+    ["A-07", "blocked", false, true],
+  ]);
+  assert.equal(byId.p2.initialized, true);
+  assert.equal(byId.p2.tasks[0].kind, "bug");
+  assert.equal(byId.p3.initialized, false);
+  assert.equal(byId.p3.error, null);
+  assert.equal(byId.p3.boardPath, "/missing/kanvas.json");
+  assert.equal(byId.p4.initialized, true);
+  assert.match(byId.p4.error, /not valid JSON/);
+  assert.deepEqual(byId.p4.tasks, []);
   await harness.lifecycle.dispose();
 });
 

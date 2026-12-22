@@ -963,6 +963,31 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: z.object({ projects: z.array(z.object({ id: z.string(), name: z.string() })) }),
   },
+  kanvas_overview: {
+    input: z.null(),
+    output: z.object({
+      projects: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          initialized: z.boolean(),
+          boardPath: z.string(),
+          error: z.string().nullable(),
+          tasks: z.array(
+            z.object({
+              id: z.string(),
+              title: z.string(),
+              state: z.string(),
+              group: z.string().optional(),
+              kind: z.string().optional(),
+              ready: z.boolean(),
+              blocked: z.boolean(),
+            }),
+          ),
+        }),
+      ),
+    }),
+  },
   kanvas_todo: {
     input: z.object({ projectId: z.string().trim().min(1).max(128) }),
     output: z.object({
@@ -7295,6 +7320,59 @@ export default async function plugin(bb: BbPluginApi) {
         name,
       })),
     }),
+    kanvas_overview: async () => {
+      const projects = await bb.sdk.projects.list({ includePersonal: false });
+      return {
+        projects: await Promise.all(
+          projects.map(async ({ id, name }) => {
+            let location: BoardLocation;
+            try {
+              location = await boardLocation(id);
+            } catch (error) {
+              return { id, name, initialized: false, boardPath: "", error: errorText(error), tasks: [] };
+            }
+            try {
+              const { board } = await readBoardAt(location);
+              return {
+                id,
+                name,
+                initialized: true,
+                boardPath: location.path,
+                error: null,
+                tasks: boardTasks(board)
+                  .filter((task) => task.state !== "done" && task.state !== "cancelled")
+                  .map((task) => {
+                    const unmet = kanvasUnmetDeps(board, task);
+                    const blocked =
+                      task.state === "blocked" || (task.state === "todo" && unmet.length > 0);
+                    return {
+                      id: task.id,
+                      title: task.title,
+                      state: task.state,
+                      ...(task.group === undefined ? {} : { group: task.group }),
+                      ...(task.kind === undefined ? {} : { kind: task.kind }),
+                      ready: task.state === "todo" && unmet.length === 0,
+                      blocked,
+                    };
+                  }),
+              };
+            } catch (error) {
+              if (errorText(error).startsWith("No kanvas.json at ")) {
+                return { id, name, initialized: false, boardPath: location.path, error: null, tasks: [] };
+              }
+              return {
+                id,
+                name,
+                initialized: true,
+                boardPath: location.path,
+                error: errorText(error),
+                tasks: [],
+              };
+            }
+          }),
+        ),
+      };
+    },
     kanvas_todo: async ({ projectId }) => {
       const location = await boardLocation(projectId);
       let board: ReturnType<typeof parseBoard>;

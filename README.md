@@ -151,6 +151,21 @@ The **Kanvas** tab serves the selected project's `kanvas.json` (or the folder se
 
 When the project has no board, **Create Kanvas board** writes the standard template and installs `.agents/skills/kanvas/{kanvas.py,kanvas.html,SKILL.md}` plus `.claude/skills/kanvas/SKILL.md`; it creates `AGENTS.md` only when missing and never overwrites existing files. Commit `kanvas.json` and `.agents/` as [Kanvas](https://github.com/XMihura/Kanvas) recommends.
 
+**Project scope:** the project selector also offers **All projects**, a read-only overview across every project's active Kanvas cards (Needs you, Ready, Running, Blocked). From there, **Run** spawns a ready card in its own project; clicking a project/task or **Open board** switches back to single-project editing. Project-scoped toolbar actions (Digest, Coordinator, New goal/active status, Run card) appear only in single-project mode; Flow configuration is global and labeled as such.
+
+### Coordinator schedules
+
+Orchestrate has no built-in timer or scheduler of its own; coordinator runs are on demand. Recurring check-ins use BB Automations (the single scheduler/CRUD UI), calling the existing CLI from a script automation:
+
+```sh
+bb automation create --project <project-id> --name "Coordinator check-in" \
+  --cron "0 9 * * 1-5" --timezone America/Sao_Paulo \
+  --script 'bb orchestrate coordinator --project "$BB_PROJECT_ID" --message "Review project status and propose next steps."' \
+  --interpreter bash --working-directory project --json
+```
+
+Each tick seeds the fresh digest/current state into the project coordinator thread (reusing it when available) and prints the thread id. Bind a role to the `coordinator` stage first; the Kanvas toolbar shows **Set up coordinator** and links to Flow when it is unbound. An agent automation can alternatively re-prompt the stored coordinator thread directly, but the CLI path refreshes the project state and digest on every run.
+
 ## Team routing, escalation and follow-ups
 
 - **Plan-time composition:** the plan prompts list the configured task kinds (and `bb orchestrate routes --json` exposes them), and the planner may set a task's `kind`; a kind with no configured route is rejected at plan submission. The runner spawns the card in the stage bound to that kind's route, so role, provider, model and reasoning come from the stage binding; the built-in `ui` lens runs per the route's `uiLens` policy (`auto` follows the task's `ui` flag, `always`/`never` override it; it also adds the UI interface brief), the route's `lenses` add custom review lenses beyond the baseline correctness + standards lenses, and optional `reviewStage`/`verifyStage`/`acceptanceStage` replace the `review`, `verify` and `acceptance` bindings for that kind's review workflow. A bound stage's role instructions are appended to the workflow prompts for review, verification and acceptance as well as worker spawns, so a custom stage can carry its own extra prompt guidance. Routes may point only at bound stages; unbinding a stage referenced by a route is rejected, and a route whose stage is missing at runtime blocks the card instead of silently spawning another role.

@@ -15,7 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { KanvasBoard, KanvasControls, useKanvas } from "@/components/kanvas-page";
+import { KanvasActionBar, KanvasBoard, KanvasScope, useKanvas } from "@/components/kanvas-page";
 import { useGoal } from "@/components/goal-ui";
 import { cn } from "@/lib/utils";
 
@@ -233,7 +233,7 @@ function SectionHeading({
 }
 
 function stageRoleSummary(role: Role | undefined): string {
-  if (role === undefined) return "No role bound — this stage does not run.";
+  if (role === undefined) return "No role bound — choose a role above, then save bindings.";
   if (role.inherit === true) return "Inherits the orchestrating thread's provider, model and reasoning.";
   return `${role.providerId} / ${role.model} / ${role.reasoningLevel}`;
 }
@@ -1574,18 +1574,29 @@ export function OrchestrationPage() {
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex h-full min-h-0 flex-1 flex-col">
-      <header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-3 py-1.5 md:px-4">
-        <TabsList className="h-8">
-          <TabsTrigger value="kanvas" className="h-6 gap-1.5 px-2.5 text-xs">
-            <Icon name="Columns" aria-hidden className="size-3.5" />
-            Kanvas
-          </TabsTrigger>
-          <TabsTrigger value="flow" className="h-6 gap-1.5 px-2.5 text-xs">
-            <Icon name="Workflow" aria-hidden className="size-3.5" />
-            Flow
-          </TabsTrigger>
-        </TabsList>
-        {tab === "kanvas" ? <KanvasControls kanvas={kanvas} goal={goal} /> : null}
+      <header className="shrink-0 border-b border-border px-3 py-1.5 md:px-4">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <TabsList className="h-8">
+            <TabsTrigger value="kanvas" className="h-6 gap-1.5 px-2.5 text-xs">
+              <Icon name="Columns" aria-hidden className="size-3.5" />
+              Kanvas
+            </TabsTrigger>
+            <TabsTrigger value="flow" className="h-6 gap-1.5 px-2.5 text-xs">
+              <Icon name="Workflow" aria-hidden className="size-3.5" />
+              Flow
+            </TabsTrigger>
+          </TabsList>
+          {tab === "kanvas" ? (
+            <KanvasScope kanvas={kanvas} />
+          ) : (
+            <span className="ml-auto text-xs text-muted-foreground">
+              Plugin settings · applies to all projects
+            </span>
+          )}
+        </div>
+        {tab === "kanvas" ? (
+          <KanvasActionBar kanvas={kanvas} goal={goal} onOpenFlow={() => setTab("flow")} />
+        ) : null}
       </header>
       <TabsContent value="kanvas" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
         <KanvasBoard kanvas={kanvas} goal={goal} />

@@ -32,7 +32,7 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate run <list\|get\|submit\|approve\|request-changes\|pause\|resume\|cancel\|retry-blocked\|clear\|lane\|replan\|accept\|reject> ... [--json]` | Operate a thread-origin Run: list/get status, submit a plan file with `--plan-file --generation --lane`, approve with `--planVersion --generation`, change lane/replan, accept/reject a card awaiting review (`accept --comment <citation>` for judged criteria), pause/resume/cancel/retry/clear. `get` with `--thread` or `--project` resolves the active Run. |
 | `bb orchestrate preflight-advice [--thread <id>] [--request <text>\|--request-file <path>] [--json]` | Read and consume the pending composer preflight advice (lane + autonomy + provenance) for that thread and project/request hash; a second read returns null (absent, expired or text-mismatched). |
 | `bb orchestrate decide-check [--json]` | Test the configured decision endpoint, model and API key. |
-| `bb orchestrate coordinator --message <text> [--title <t>] [--project <id>] [--json]` | Spawn a persistent project coordinator thread (bound to the `coordinator` stage) seeded with the project digest, current state, board path and your direction. |
+| `bb orchestrate coordinator --message <text> [--title <t>] [--project <id>] [--json]` | Spawn or resume a persistent project coordinator thread (bound to the `coordinator` stage) seeded with the project digest, current state, board path and your direction. Automation-ready: a BB script automation can run it on a cron schedule (for example `bb orchestrate coordinator --project "$BB_PROJECT_ID" --message "..."`); there is no separate Orchestrate scheduler. |
 | `bb orchestrate intake --text <text> [--title <t>] [--kind <k>] [--project <id>] [--json]` | Record free-form feedback as one `proposed` `Intake` Kanvas card (idempotent marker; `kind` must match a configured route). |
 | `bb orchestrate digest [--clear] [--project <id>] [--json]` | Show or clear the plugin-owned project digest (newest 12 terminal Run/Goal outcomes, capped at 1400 chars, injected into planner prompts and the coordinator). |
 
@@ -50,6 +50,10 @@ Agent tools (preferred inside a thread — they get the thread/project from cont
 `orchestrate_coordinator({message, title?, projectId?})`,
 `orchestrate_intake({text, title?, kind?, projectId?})`,
 `orchestrate_digest({projectId?})`.
+
+### Scheduling the coordinator
+
+Orchestrate does not schedule itself. Create a BB script automation that invokes the CLI; each run reuses or spawns the project coordinator thread with fresh digest/state. See README **Coordinator schedules** for the full `bb automation create` example. The `coordinator` stage must be bound to a role first.
 
 ## Watchdog
 

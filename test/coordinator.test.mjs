@@ -457,6 +457,33 @@ test("coordinator resumes the stored project thread with refreshed context and r
   await harness.lifecycle.dispose();
 });
 
+test("coordinator CLI can be called by a BB script automation without a parent thread", async () => {
+  const { harness, spawnCalls, sendCalls } = await setup();
+  const first = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Morning check-in", "--json"],
+    {},
+  );
+  assert.equal(first.exitCode, 0);
+  const firstResult = JSON.parse(first.stdout);
+  assert.equal(firstResult.reused, false);
+  assert.equal(firstResult.threadId, "th_1");
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].parentThreadId ?? null, null);
+  assert.match(spawnCalls[0].prompt, /Morning check-in/);
+  const second = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Next check-in", "--json"],
+    {},
+  );
+  assert.equal(second.exitCode, 0);
+  const secondResult = JSON.parse(second.stdout);
+  assert.equal(secondResult.reused, true);
+  assert.equal(secondResult.threadId, "th_1");
+  assert.equal(spawnCalls.length, 1, "automation runs reuse the stored coordinator thread");
+  assert.equal(sendCalls.length, 1);
+  assert.match(sendCalls[0].input[0].text, /Next check-in/);
+  await harness.lifecycle.dispose();
+});
+
 test("coordinator bound to an inherit role spawns from RPC with the default tuple", async () => {
   const { harness, spawnCalls } = await setup();
   await harness.behavior.callRpc("roles_save", {

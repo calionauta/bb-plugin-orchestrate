@@ -340,9 +340,11 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
   return (
     <>
     <div
+      id="orchestrate-goal-bar"
       role="status"
       aria-live="polite"
-      className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-xs md:px-4"
+      tabIndex={-1}
+      className="flex shrink-0 flex-wrap items-center gap-2 scroll-mt-2 border-b border-border bg-card px-3 py-1.5 text-xs focus:outline-none md:px-4"
     >
       <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-muted text-muted-foreground">
         <Icon name="Target" aria-hidden className="size-3.5" />
