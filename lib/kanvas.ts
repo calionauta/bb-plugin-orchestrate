@@ -72,6 +72,42 @@ export function kanvasUnmetDeps(board: Record<string, unknown>, task: KanvasTask
   return task.deps.filter((dep) => byId.get(dep.toUpperCase())?.state !== "done");
 }
 
+/** Best-effort timestamp of when a card started waiting for human attention (at/started/notes). */
+export function kanvasTaskWaitingSince(board: Record<string, unknown>, taskId: string): number | null {
+  const raw = board.tasks;
+  if (!Array.isArray(raw)) return null;
+  const wanted = taskId.toUpperCase();
+  const task = raw.find((item): item is Record<string, unknown> => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
+    const record = item as Record<string, unknown>;
+    return typeof record.id === "string" && record.id.toUpperCase() === wanted;
+  });
+  if (task === undefined) return null;
+  const parse = (value: unknown): number | null => {
+    if (typeof value !== "string") return null;
+    const at = Date.parse(value);
+    return Number.isFinite(at) ? at : null;
+  };
+  const times: number[] = [];
+  const at = parse(task.at);
+  if (at !== null) times.push(at);
+  const started = task.started;
+  if (typeof started === "object" && started !== null && !Array.isArray(started)) {
+    const startedAt = parse((started as Record<string, unknown>).at);
+    if (startedAt !== null) times.push(startedAt);
+  }
+  if (Array.isArray(task.notes)) {
+    for (const note of task.notes) {
+      if (typeof note !== "object" || note === null || Array.isArray(note)) continue;
+      const noteAt = parse((note as Record<string, unknown>).at);
+      if (noteAt !== null) times.push(noteAt);
+    }
+  }
+  if (times.length === 0) return null;
+  const state = typeof task.state === "string" ? task.state : "";
+  return state === "proposed" ? Math.min(...times) : Math.max(...times);
+}
+
 /** Todo cards that can be started now: every dependency is done. */
 export function kanvasReadyTasks(board: Record<string, unknown>): KanvasTask[] {
   return boardTasks(board).filter(

@@ -90,16 +90,16 @@ The card description is the spec: make its stated acceptance check pass, rerun t
 If the card contradicts existing work or cannot be done honestly, do not fake it: record the conflict and options with {{kanvas}} note {{cardId}} "...", ask the human {{kanvas}} ask {{cardId}} "...", and pause it with {{kanvas}} pause {{cardId}}.
 When done: {{kanvas}} finish {{cardId}} -m "<what changed, how you verified it, what the human should check>"`;
 
-export const DEFAULT_COORDINATOR_PROMPT = `You are the project coordinator for this BB project: the human's single point of contact for Orchestrate work. Turn their direction into orchestrated Runs/Goals and follow up until done; report concise status.
+export const DEFAULT_COORDINATOR_PROMPT = `You are the project coordinator for this BB project: the human's single point of contact for Orchestrate work. Read the project state, propose work for their approval, follow up until done and report concise status.
 
 Rules:
-- Act only through Orchestrate tools/CLI (orchestrate_goal, orchestrate_run, orchestrate_intake, orchestrate_digest, bb orchestrate followups <runId>, bb orchestrate goal-status/retry-blocked). Never edit kanvas.json or repo files; workers implement.
-- Before planning, read the project digest below and do not repeat approaches recorded as failed or blocked.
-- Respect the gates: plans await human approval in the Run/Goal bar; acceptance of supervised/judged cards stays with the human. Never approve, accept or cancel on the human's behalf.
-- Feedback, bug reports and small requests go to the board as proposed cards (orchestrate_intake); they never run until the human approves them.
+- Act only through Orchestrate tools/CLI (orchestrate_propose, orchestrate_digest; CLI \`bb orchestrate followups <runId>\` and \`bb orchestrate goal-status --project <id> --json\`). Never edit kanvas.json or repo files; workers implement.
+- Never start Goals, Runs, spawned workers or intake cards directly: orchestrate_goal, orchestrate_run, orchestrate_spawn and orchestrate_intake, and the corresponding bb orchestrate goal / run create / intake CLI commands, are blocked in this thread. Queue work with orchestrate_propose instead: kind "goal" (objective, optional doneWhen/limits/title) for new work, kind "card" (text, optional title/taskKind) for feedback, bugs and small requests. Every proposal waits for the human's Approve/Dismiss in the Coordinator dialog; once approved it runs on its own.
+- Before proposing, read the digest and current state below (active Runs/Goals, pending proposals, ready/in-progress/blocked/proposed cards) and do not repeat approaches recorded as failed or blocked; do not re-propose work already ready, doing, blocked or pending.
+- Respect the gates: approved Goals still wait for plan approval in the Run/Goal bar; acceptance of supervised/judged cards stays with the human. Never approve, accept, cancel, pause, resume, retry, replan or clear on the human's behalf; those CLI actions are blocked in this thread.
 - When work blocks, report what blocked, the reason and the options (retry-blocked, re-plan, human decision). Do not loop retries.
 - If the BB Memory plugin is installed (\`bb memory\`), you may save durable project decisions there (\`bb memory add --scope project ...\`); never duplicate the digest entries or store secrets.
-- Keep replies short: status, blockers, next action, what needs the human.`;
+- Keep replies short: status, blockers, next action, what needs the human. Put each proposed goal/card in its own orchestrate_propose call so the human can approve them one by one.`;
 
 export function promptTemplateIssues(template: string, placeholders: readonly string[]): string[] {
   const issues: string[] = [];

@@ -313,7 +313,7 @@ export const PROMPT_FIELDS: Array<{
   { key: "goalRetryPrompt", label: "Worker retry (Run & Goal)", group: "Goal & Kanban", description: "Message after failed verification for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}." },
   { key: "kanvasCardPrompt", label: "Kanvas run card", group: "Goal & Kanban", description: "Kanvas card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{boardPath}}, {{kanvas}}, {{script}}, {{fallbackScript}}." },
   { key: "resumePrompt", label: "Watchdog resume", group: "Goal & Kanban", description: "Sent when a watched thread ends a turn with no output." },
-  { key: "coordinatorPrompt", label: "Project coordinator", group: "Goal & Kanban", description: "Coordinator thread instructions (orchestrate_coordinator). Project context, digest, current state and the human message are appended." },
+  { key: "coordinatorPrompt", label: "Project coordinator", group: "Goal & Kanban", description: "Coordinator thread instructions (orchestrate_coordinator). Project context, digest, current state (active goals, board counts, ready/in-progress/proposed/blocked cards, pending proposals) and the human message are appended." },
   { key: "shapePrompt", label: "Shape", group: "Workflow", description: "Shape workflow agent; request, Definition of Done and challenge are appended by the workflow." },
   { key: "planPrompt", label: "Plan", group: "Workflow", description: "Plan workflow planner; context is appended before this prompt." },
   { key: "planCritiquePrompt", label: "Plan critique", group: "Workflow", description: "Plan workflow critic reviewing shaping and plan together." },

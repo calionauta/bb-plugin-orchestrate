@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import { buildKanvasHtml } from "../lib/kanvas-html.ts";
-import { boardTasks, parseBoard } from "../lib/kanvas.ts";
+import { boardTasks, kanvasTaskWaitingSince, parseBoard } from "../lib/kanvas.ts";
 
 const upstream = readFileSync(fileURLToPath(new URL("../assets/kanvas.html", import.meta.url)), "utf8");
 
@@ -322,4 +322,34 @@ test("kanvas_init stays quiet when AGENTS.md already points at the skill", async
   assert.equal(result.agentsCreated, false);
   assert.equal(result.agentsHint, null);
   await harness.lifecycle.dispose();
+});
+
+test("kanvasTaskWaitingSince picks proposal creation time and last review activity", () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [
+      {
+        id: "NV-1",
+        title: "Proposed",
+        state: "proposed",
+        at: "2026-01-02T00:00:00.000Z",
+        notes: [{ at: "2026-01-03T00:00:00.000Z", text: "later note" }],
+      },
+      {
+        id: "NV-2",
+        title: "Review",
+        state: "review",
+        at: "2026-01-01T00:00:00.000Z",
+        started: { at: "2026-01-04T00:00:00.000Z" },
+        notes: [{ at: "not-a-date", text: "bad" }, { at: "2026-01-05T00:00:00.000Z", text: "ok" }],
+      },
+      { id: "NV-3", title: "No dates", state: "review" },
+    ],
+  };
+  assert.equal(kanvasTaskWaitingSince(board, "nv-1"), Date.parse("2026-01-02T00:00:00.000Z"));
+  assert.equal(kanvasTaskWaitingSince(board, "NV-2"), Date.parse("2026-01-05T00:00:00.000Z"));
+  assert.equal(kanvasTaskWaitingSince(board, "NV-3"), null);
+  assert.equal(kanvasTaskWaitingSince(board, "missing"), null);
 });

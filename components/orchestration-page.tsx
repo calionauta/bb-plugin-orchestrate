@@ -52,7 +52,7 @@ const STAGE_META: Record<string, StageMeta> = {
     title: "Coordinator",
     lane: "plan",
     summary:
-      "Optional long-lived project manager thread: turns the human's direction into Runs/Goals, records intake and reports status. Outside the Run pipeline — it proposes and never approves plans or accepts work.",
+      "Optional long-lived project manager thread: turns the human's direction into proposed Goals and cards awaiting Approve/Dismiss in the Coordinator dialog, then reports status. Outside the Run pipeline — it proposes and never starts work, approves plans or accepts work.",
   },
   shape: {
     order: 1,
@@ -811,7 +811,8 @@ function PipelineSection() {
         Roles are reusable provider/model/reasoning profiles; each numbered stage runs the role
         bound to it. Steps 1–4 judge the plan before implementation; steps 5–9 judge the
         worker&apos;s output. The coordinator stage runs a project conversation outside a Run and
-        can be started from the Kanvas tab.
+        can be started from the Kanvas tab; it proposes Goals and cards that you approve or
+        dismiss in the Coordinator dialog, and starts nothing on its own.
       </SectionHeading>
 
       {error === null ? null : <ErrorNote>{error}</ErrorNote>}

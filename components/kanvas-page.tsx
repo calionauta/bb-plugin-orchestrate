@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useBbContext, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { useBbContext, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
 import { Badge } from "@/components/ui/badge";
@@ -23,6 +23,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
+import { Input } from "@/components/ui/input";
 import { GoalLayer, type GoalState } from "@/components/goal-ui";
 
 const KANVAS_URL = "/api/v1/plugins/orchestrate/http/kanvas";
@@ -54,6 +55,18 @@ type KanvasOverviewProject = {
   tasks: KanvasOverviewTask[];
 };
 
+type KanvasOverviewNeed = {
+  key: string;
+  source: "card" | "goal" | "proposal";
+  id: string;
+  projectId: string;
+  projectName: string;
+  title: string;
+  label: string;
+  taskId: string | null;
+  waitingSince: number | null;
+};
+
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 
 function storedProject(): string {
@@ -79,6 +92,7 @@ export function useKanvas() {
   const [running, setRunning] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [overview, setOverview] = useState<KanvasOverviewProject[]>([]);
+  const [overviewNeeds, setOverviewNeeds] = useState<KanvasOverviewNeed[]>([]);
   const [overviewLoaded, setOverviewLoaded] = useState(false);
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [runningOverview, setRunningOverview] = useState<string | null>(null);
@@ -90,10 +104,12 @@ export function useKanvas() {
       const result = await rpc.call("kanvas_overview", null);
       if (projectRef.current !== ALL_PROJECTS) return;
       setOverview(result.projects);
+      setOverviewNeeds(result.needs);
       setOverviewError(null);
     } catch (cause) {
       if (projectRef.current !== ALL_PROJECTS) return;
       setOverview([]);
+      setOverviewNeeds([]);
       setOverviewError(errorMessage(cause));
     } finally {
       if (projectRef.current === ALL_PROJECTS) setOverviewLoaded(true);
@@ -281,6 +297,7 @@ export function useKanvas() {
     running,
     loadError,
     overview,
+    overviewNeeds,
     overviewLoaded,
     overviewError,
     runningOverview,
@@ -333,9 +350,127 @@ const COORDINATOR_HINTS = [
   },
   {
     label: "Blocked work",
-    message: "Check what is blocked and propose how to unblock it.",
+    message: "Review what is blocked and propose how to unblock it.",
   },
 ] as const;
+
+type CoordinatorStateView = {
+  thread: {
+    threadId: string;
+    role: string;
+    providerId: string;
+    model: string;
+    reasoningLevel: string;
+    updatedAt: number;
+    lastMessage: string;
+    usable: boolean;
+  } | null;
+  proposals: {
+    id: string;
+    kind: "goal" | "card";
+    title: string;
+    objective: string | null;
+    doneWhen: string | null;
+    limits: string | null;
+    planInput: string | null;
+    text: string | null;
+    taskKind: string | null;
+    threadId: string | null;
+    createdAt: number;
+  }[];
+  checkins: {
+    automationId: string;
+    name: string;
+    cron: string;
+    timezone: string;
+    message: string;
+    createdAt: number;
+    autoCreateGoals: boolean;
+    autoApprovePlan: boolean;
+    autonomy: CoordinatorRunAutonomy;
+  }[];
+  setup: {
+    coordinatorBound: boolean;
+    planBound: boolean;
+    taskKinds: string[];
+    unboundTaskKinds: string[];
+  };
+};
+
+type CoordinatorRunAutonomy = "auto" | "supervised";
+
+type CheckinDraft = {
+  automationId: string | null;
+  name: string;
+  cron: string;
+  timezone: string;
+  message: string;
+  autoCreateGoals: boolean;
+  autoApprovePlan: boolean;
+  autonomy: CoordinatorRunAutonomy;
+};
+
+const CHECKIN_DAILY_CRON = "0 9 * * *";
+const CHECKIN_DEFAULT_NAME = "Coordinator check-in";
+const CHECKIN_DEFAULT_MESSAGE = "Review the project status and propose the next steps.";
+const CHECKIN_MAX_COUNT = 10;
+
+function checkinScript(
+  projectId: string,
+  message: string,
+  policy: { autoCreateGoals: boolean; autoApprovePlan: boolean; autonomy: CoordinatorRunAutonomy },
+): string {
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const base = `bb orchestrate coordinator --project ${quote(projectId)} --message ${quote(message)}`;
+  if (!policy.autoCreateGoals) return base;
+  const flags = [
+    "--autoCreateGoals",
+    ...(policy.autoApprovePlan ? ["--autoApprovePlan"] : []),
+    "--autonomy",
+    policy.autonomy,
+  ];
+  return `${base} ${flags.join(" ")}`;
+}
+
+function browserTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+function describeCron(cron: string): string {
+  const fields = cron.trim().split(/\s+/);
+  if (fields.length !== 5) return cron;
+  const [minute, hour, day, month, weekday] = fields;
+  if (minute === "0" && /^\d+$/.test(hour) && day === "*" && month === "*") {
+    const time = `${hour.padStart(2, "0")}:00`;
+    if (weekday === "*") return `daily at ${time}`;
+    if (weekday === "1-5") return `weekdays at ${time}`;
+  }
+  return cron;
+}
+
+function cronIssue(cron: string): string | null {
+  const text = cron.trim().replace(/\s+/g, " ");
+  if (text === "" || text.length > 100) return "Cron expression must be 1..100 characters.";
+  if (text.split(" ").length !== 5) {
+    return "Cron expression must have 5 fields (minute hour day month weekday).";
+  }
+  return null;
+}
+
+function timezoneIsValid(value: string): boolean {
+  const timezone = value.trim();
+  if (timezone === "" || timezone.length > 100) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function RefreshBoardButton({ kanvas }: { kanvas: KanvasState }) {
   const { projectId, refresh } = kanvas;
@@ -404,6 +539,8 @@ export function KanvasActionBar({
   const {
     projects,
     projectId,
+    projectRef,
+    refresh,
     cards,
     cardsLoaded,
     selected,
@@ -413,6 +550,7 @@ export function KanvasActionBar({
     loadError,
     runCard,
   } = kanvas;
+  const navigate = useBbNavigate();
   const all = projectId === ALL_PROJECTS;
   const [coordOpen, setCoordOpen] = useState(false);
   const [coordSetupOpen, setCoordSetupOpen] = useState(false);
@@ -420,13 +558,34 @@ export function KanvasActionBar({
   const [coordBusy, setCoordBusy] = useState(false);
   const [coordChecking, setCoordChecking] = useState(false);
   const [coordStatus, setCoordStatus] = useState<"unknown" | "ready" | "unbound">("unknown");
+  const [coordState, setCoordState] = useState<CoordinatorStateView | null>(null);
+  const [proposalBusy, setProposalBusy] = useState<string | null>(null);
+  const [proposalAutonomy, setProposalAutonomy] = useState<Record<string, CoordinatorRunAutonomy>>({});
+  const [checkinBusy, setCheckinBusy] = useState(false);
+  const [checkinDraft, setCheckinDraft] = useState<CheckinDraft | null>(null);
+  const [checkinRemoveId, setCheckinRemoveId] = useState<string | null>(null);
+  const timezone = browserTimezone();
+  const rpc = useRpc<typeof rpcContract>();
+
+  const loadCoordinator = useCallback(
+    async (forProject: string) => {
+      if (forProject === "" || forProject === ALL_PROJECTS) return;
+      try {
+        const state = await rpc.call("coordinator_state", { projectId: forProject });
+        if (projectRef.current !== forProject) return;
+        setCoordState(state);
+      } catch {
+        if (projectRef.current === forProject) setCoordState(null);
+      }
+    },
+    [projectRef, rpc],
+  );
   const [digestOpen, setDigestOpen] = useState(false);
   const [digestLoading, setDigestLoading] = useState(false);
   const [digestBusy, setDigestBusy] = useState(false);
   const [digestConfirm, setDigestConfirm] = useState(false);
   const [digestText, setDigestText] = useState("");
   const [digestEntries, setDigestEntries] = useState(0);
-  const rpc = useRpc<typeof rpcContract>();
 
   const coordinatorReady = useCallback(async () => {
     const [stageResult, roleResult] = await Promise.all([
@@ -461,16 +620,32 @@ export function KanvasActionBar({
     setCoordSetupOpen(false);
     setDigestOpen(false);
     setDigestConfirm(false);
-  }, [projectId]);
+    setCoordState(null);
+    setCoordMessage("");
+    setProposalAutonomy({});
+    setCheckinDraft(null);
+    setCheckinRemoveId(null);
+    if (projectId !== "" && projectId !== ALL_PROJECTS) void loadCoordinator(projectId);
+  }, [loadCoordinator, projectId]);
+
+  useRealtime(
+    "orchestrate-changed",
+    useCallback(() => {
+      if (projectId !== "" && projectId !== ALL_PROJECTS) void loadCoordinator(projectId);
+    }, [loadCoordinator, projectId]),
+  );
 
   const openCoordinator = async () => {
     if (projectId === "" || all || coordChecking) return;
     setCoordChecking(true);
     try {
       const ready = await coordinatorReady();
+      if (projectRef.current !== projectId) return;
       setCoordStatus(ready ? "ready" : "unbound");
-      if (ready) setCoordOpen(true);
-      else setCoordSetupOpen(true);
+      void loadCoordinator(projectId);
+      if (ready) {
+        setCoordOpen(true);
+      } else setCoordSetupOpen(true);
     } catch (cause) {
       toast.error("Could not check coordinator setup", { description: errorMessage(cause) });
     } finally {
@@ -512,17 +687,34 @@ export function KanvasActionBar({
       setDigestBusy(false);
     }
   };
+  const coordThread = coordState?.thread ?? null;
+  const coordProposals = coordState?.proposals ?? [];
+  const coordCheckins = coordState?.checkins ?? [];
+
   const startCoordinator = async () => {
     const message = coordMessage.trim();
     if (projectId === "" || all || message === "" || coordBusy) return;
     setCoordBusy(true);
     try {
       const result = await rpc.call("coordinator", { message, projectId });
-      toast.success(result.reused ? "Coordinator thread resumed" : "Coordinator thread started", {
-        description: result.threadId,
-      });
+      toast.success(
+        result.reused
+          ? "Coordinator thread resumed"
+          : result.replacedStale
+            ? "New coordinator thread started"
+            : "Coordinator thread started",
+        {
+          description: result.reused
+            ? undefined
+            : result.replacedStale
+              ? "The previous thread was archived or gone."
+              : "It will propose work for your approval.",
+        },
+      );
       setCoordOpen(false);
       setCoordMessage("");
+      void loadCoordinator(projectId);
+      navigate.toThread(result.threadId, { split: true });
     } catch (cause) {
       toast.error("Could not start the coordinator", { description: errorMessage(cause) });
     } finally {
@@ -530,6 +722,136 @@ export function KanvasActionBar({
     }
   };
 
+  const decideProposal = async (
+    id: string,
+    action: "approve" | "dismiss",
+    autonomy?: CoordinatorRunAutonomy,
+  ) => {
+    if (projectId === "" || all || proposalBusy !== null) return;
+    setProposalBusy(id);
+    try {
+      const result = await rpc.call("coordinator_proposal_decide", {
+        projectId,
+        id,
+        action,
+        ...(autonomy === undefined ? {} : { autonomy }),
+      });
+      if (action === "dismiss") {
+        toast.success("Proposal dismissed");
+      } else if (result.goalId !== null) {
+        toast.success("Goal created", {
+          description: "The planner is drafting a plan; approve it in the Goal bar to start work.",
+        });
+      } else if (result.card !== null) {
+        toast.success(`Card ${result.card.id} proposed`, {
+          description: `${result.card.title} · accept it on the board to make it runnable.`,
+        });
+      } else {
+        toast.success("Proposal approved", { description: "That card was already on the board." });
+      }
+      await loadCoordinator(projectId);
+      await refresh(projectId);
+    } catch (cause) {
+      toast.error("Could not update the proposal", { description: errorMessage(cause) });
+    } finally {
+      setProposalBusy(null);
+    }
+  };
+
+  const openNewCheckin = () => {
+    if (coordCheckins.length >= CHECKIN_MAX_COUNT) return;
+    setCheckinRemoveId(null);
+    const used = new Set(coordCheckins.map((item) => item.name.toLowerCase()));
+    let name = CHECKIN_DEFAULT_NAME;
+    for (let n = 2; used.has(name.toLowerCase()); n += 1) {
+      name = `${CHECKIN_DEFAULT_NAME} ${n}`;
+    }
+    setCheckinDraft({
+      automationId: null,
+      name,
+      cron: CHECKIN_DAILY_CRON,
+      timezone,
+      message: CHECKIN_DEFAULT_MESSAGE,
+      autoCreateGoals: false,
+      autoApprovePlan: false,
+      autonomy: "auto",
+    });
+  };
+
+  const editCheckin = (checkin: CoordinatorStateView["checkins"][number]) => {
+    setCheckinRemoveId(null);
+    setCheckinDraft({
+      automationId: checkin.automationId,
+      name: checkin.name,
+      cron: checkin.cron,
+      timezone: checkin.timezone,
+      message: checkin.message,
+      autoCreateGoals: checkin.autoCreateGoals,
+      autoApprovePlan: checkin.autoApprovePlan,
+      autonomy: checkin.autonomy,
+    });
+  };
+
+  const saveCheckin = async () => {
+    const draft = checkinDraft;
+    if (projectId === "" || all || checkinBusy || draft === null) return;
+    setCheckinBusy(true);
+    try {
+      const payload = {
+        projectId,
+        name: draft.name,
+        cron: draft.cron,
+        timezone: draft.timezone,
+        message: draft.message,
+        autoCreateGoals: draft.autoCreateGoals,
+        autoApprovePlan: draft.autoApprovePlan,
+        autonomy: draft.autonomy,
+      };
+      if (draft.automationId !== null) {
+        await rpc.call("coordinator_checkin_update", {
+          ...payload,
+          automationId: draft.automationId,
+        });
+        toast.success("Check-in updated", {
+          description: `${draft.name} · ${describeCron(draft.cron)} (${draft.timezone})`,
+        });
+      } else {
+        await rpc.call("coordinator_checkin_create", payload);
+        toast.success("Check-in scheduled", {
+          description: `${draft.name} · ${describeCron(draft.cron)} (${draft.timezone})`,
+        });
+      }
+      setCheckinDraft(null);
+      await loadCoordinator(projectId);
+    } catch (cause) {
+      toast.error("Could not save the check-in", { description: errorMessage(cause) });
+      await loadCoordinator(projectId);
+    } finally {
+      setCheckinBusy(false);
+    }
+  };
+
+  const removeCheckin = async (automationId: string) => {
+    if (projectId === "" || all || checkinBusy) return;
+    setCheckinBusy(true);
+    setCheckinRemoveId(null);
+    try {
+      await rpc.call("coordinator_checkin_delete", { projectId, automationId });
+      toast.success("Check-in automation removed");
+      setCheckinDraft((current) =>
+        current !== null && current.automationId === automationId ? null : current,
+      );
+      await loadCoordinator(projectId);
+    } catch (cause) {
+      toast.error("Could not remove the check-in", { description: errorMessage(cause) });
+      await loadCoordinator(projectId);
+    } finally {
+      setCheckinBusy(false);
+    }
+  };
+
+  const checkinCronIssue = checkinDraft === null ? null : cronIssue(checkinDraft.cron);
+  const checkinTimezoneOk = checkinDraft === null || timezoneIsValid(checkinDraft.timezone);
   const activeGoal =
     goal.loaded && goal.goal !== null && !GOAL_TERMINAL_STATUSES.has(goal.goal.status)
       ? goal.goal
@@ -573,7 +895,11 @@ export function KanvasActionBar({
               onClick={() => void openCoordinator()}
             >
               <Icon name="MessageSquare" aria-hidden className="size-3.5" />
-              {coordStatus === "unbound" ? "Set up coordinator" : "Coordinator"}
+              {coordStatus === "unbound"
+                ? "Set up coordinator"
+                : coordState !== null && coordProposals.length > 0
+                  ? `Coordinator · ${coordProposals.length}`
+                  : "Coordinator"}
             </Button>
             {activeGoal !== null ? (
               <Button
@@ -656,18 +982,139 @@ export function KanvasActionBar({
       <Dialog
         open={coordOpen}
         onOpenChange={(next) => {
-          if (!coordBusy) setCoordOpen(next);
+          if (!coordBusy) {
+            setCoordOpen(next);
+            if (!next) {
+              setCheckinDraft(null);
+              setCheckinRemoveId(null);
+            }
+          }
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-h-[85vh] max-w-md overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Project coordinator</DialogTitle>
             <DialogDescription>
-              A long-lived assistant for this project. It resumes its thread with a fresh digest and
-              current state (or starts one), then proposes goals and cards and reports status. You
-              still approve plans and accept work.
+              One coordinator thread per project. Each message reuses it while available and seeds
+              a fresh digest, current state and your direction; if it is archived or gone, a new
+              thread starts. The coordinator only proposes work: Goals and cards wait for your
+              approval here. By default plans and card acceptance stay with you; a check-in
+              automation policy can opt into auto-creating Goals and auto-approving their first plan.
             </DialogDescription>
           </DialogHeader>
+          {coordThread !== null ? (
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2">
+              <div className="min-w-0">
+                <p className="line-clamp-2 break-words text-[11px] text-muted-foreground">
+                  {coordThread.lastMessage !== ""
+                    ? `Last sent: ${coordThread.lastMessage}`
+                    : "No message sent to this thread yet."}
+                </p>
+                {!coordThread.usable ? (
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    The stored thread is archived or gone; sending starts a new one.
+                  </p>
+                ) : null}
+              </div>
+              {coordThread.usable ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 shrink-0 px-2 text-[11px]"
+                  onClick={() => {
+                    setCoordOpen(false);
+                    setCheckinDraft(null);
+                    setCheckinRemoveId(null);
+                    navigate.toThread(coordThread.threadId, { split: true });
+                  }}
+                >
+                  Open thread
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {coordState?.setup.planBound === false ? (
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11px] text-foreground">
+              <p className="min-w-0 break-words">
+                <span className="font-medium">Plan stage is not bound.</span> Approving a Goal here
+                will fail to start its planner. Bind the plan stage to a role in Flow.
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0 px-2 text-[11px]"
+                onClick={() => {
+                  setCoordOpen(false);
+                  onOpenFlow();
+                }}
+              >
+                Open Flow
+              </Button>
+            </div>
+          ) : null}
+          {coordState !== null && coordState.setup.unboundTaskKinds.length > 0 ? (
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11px] text-foreground">
+              <p className="min-w-0 break-words">
+                <span className="font-medium">Some task routes are unbound:</span>{" "}
+                {coordState.setup.unboundTaskKinds.join(", ")}. Cards proposed with those kinds
+                cannot run until their stages are bound in Flow.
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0 px-2 text-[11px]"
+                onClick={() => {
+                  setCoordOpen(false);
+                  onOpenFlow();
+                }}
+              >
+                Open Flow
+              </Button>
+            </div>
+          ) : null}
+          <details className="rounded-lg border border-border bg-muted/20 px-2.5 py-2 text-[11px] text-muted-foreground">
+            <summary className="cursor-pointer select-none">Setup &amp; help</summary>
+            <div className="mt-1.5 grid gap-1">
+              <p>
+                <span className="text-foreground">Coordinator stage:</span>{" "}
+                {coordState === null
+                  ? "loading…"
+                  : coordState.setup.coordinatorBound
+                    ? "role bound"
+                    : "not bound — bind it in Flow → Coordination"}
+              </p>
+              <p>
+                <span className="text-foreground">Plan stage:</span>{" "}
+                {coordState === null
+                  ? "loading…"
+                  : coordState.setup.planBound
+                    ? "role bound"
+                    : "not bound — approving a Goal proposal cannot start its planner"}
+              </p>
+              <p>
+                <span className="text-foreground">Task kinds with routes:</span>{" "}
+                {coordState === null
+                  ? "loading…"
+                  : coordState.setup.taskKinds.length === 0
+                    ? "none — cards proposed with taskKind need a route in Team settings"
+                    : coordState.setup.taskKinds.join(", ")}
+                {coordState !== null && coordState.setup.unboundTaskKinds.length > 0 ? (
+                  <span className="text-destructive">
+                    {" "}
+                    (unbound stages: {coordState.setup.unboundTaskKinds.join(", ")})
+                  </span>
+                ) : null}
+              </p>
+              <p>
+                Check-in policies under <span className="text-foreground">Automation policy</span>{" "}
+                can opt into auto-created Goals (and optionally auto-approved plans) only for that
+                schedule; cards and plans without the policy still wait for you.
+              </p>
+            </div>
+          </details>
           <div className="grid gap-2">
             <Textarea
               value={coordMessage}
@@ -689,20 +1136,418 @@ export function KanvasActionBar({
               ))}
             </div>
           </div>
-          <p className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
-            Runs on demand. For recurring check-ins, use a BB script automation calling{" "}
-            <code className="break-all font-mono text-foreground">
-              bb orchestrate coordinator --project {projectId} --message &quot;…&quot;
-            </code>
-            .
-          </p>
+          {coordState !== null && coordProposals.length > 0 ? (
+            <div className="grid gap-1.5">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                Awaiting your approval ({coordProposals.length})
+              </p>
+              {coordProposals.map((proposal) => (
+                <div
+                  key={proposal.id}
+                  className="rounded-lg border border-border bg-muted/20 px-2.5 py-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase text-muted-foreground">
+                          {proposal.kind === "goal" ? "Goal" : "Card"}
+                        </span>
+                        {proposal.taskKind !== null ? (
+                          <span className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                            {proposal.taskKind}
+                          </span>
+                        ) : null}
+                        <span className="break-words">{proposal.title}</span>
+                      </p>
+                      {proposal.kind === "goal" &&
+                      proposal.objective !== null &&
+                      proposal.objective !== proposal.title ? (
+                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
+                          {proposal.objective}
+                        </p>
+                      ) : null}
+                      {proposal.kind === "goal" && proposal.doneWhen !== null ? (
+                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-foreground">
+                          <span className="text-muted-foreground">Done when:</span>{" "}
+                          {proposal.doneWhen}
+                        </p>
+                      ) : null}
+                      {proposal.kind === "goal" && proposal.limits !== null ? (
+                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-foreground">
+                          <span className="text-muted-foreground">Limits:</span> {proposal.limits}
+                        </p>
+                      ) : null}
+                      {proposal.kind === "goal" &&
+                      proposal.planInput !== null &&
+                      proposal.planInput !== "" ? (
+                        <details className="mt-1 text-[11px]">
+                          <summary className="cursor-pointer select-none text-muted-foreground">
+                            Starting material ({proposal.planInput.length} chars)
+                          </summary>
+                          <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-background/70 p-1.5 font-mono text-[10px] text-foreground">
+                            {proposal.planInput}
+                          </pre>
+                        </details>
+                      ) : null}
+                      {proposal.kind === "card" && proposal.text !== null ? (
+                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
+                          {proposal.text}
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="grid shrink-0 justify-items-end gap-1">
+                      {proposal.kind === "goal" ? (
+                        <select
+                          value={proposalAutonomy[proposal.id] ?? "auto"}
+                          onChange={(event) =>
+                            setProposalAutonomy((current) => ({
+                              ...current,
+                              [proposal.id]: event.target.value as CoordinatorRunAutonomy,
+                            }))
+                          }
+                          aria-label={`Autonomy for ${proposal.title}`}
+                          className="h-7 rounded-md border border-input bg-background px-1.5 text-[10px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          disabled={proposalBusy !== null}
+                        >
+                          <option value="auto">Auto (accept when checks pass)</option>
+                          <option value="supervised">Supervised (you accept)</option>
+                        </select>
+                      ) : null}
+                      <div className="flex gap-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-2 text-[11px]"
+                          disabled={proposalBusy !== null}
+                          onClick={() => void decideProposal(proposal.id, "dismiss")}
+                        >
+                          Dismiss
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-7 px-2 text-[11px]"
+                          disabled={proposalBusy !== null}
+                          onClick={() =>
+                            void decideProposal(
+                              proposal.id,
+                              "approve",
+                              proposal.kind === "goal"
+                                ? (proposalAutonomy[proposal.id] ?? "auto")
+                                : undefined,
+                            )
+                          }
+                        >
+                          Approve
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          <div className="grid gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-medium text-foreground">
+                Check-ins ({coordCheckins.length}/{CHECKIN_MAX_COUNT})
+              </p>
+              {checkinDraft === null ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 gap-1.5 px-2 text-[11px]"
+                  disabled={
+                    checkinBusy ||
+                    coordState === null ||
+                    coordCheckins.length >= CHECKIN_MAX_COUNT
+                  }
+                  onClick={openNewCheckin}
+                >
+                  <Icon name="Clock" aria-hidden className="size-3.5" />
+                  Add check-in
+                </Button>
+              ) : null}
+            </div>
+            {coordCheckins.length >= CHECKIN_MAX_COUNT && checkinDraft === null ? (
+              <p className="text-[11px] text-muted-foreground">
+                Maximum {CHECKIN_MAX_COUNT} check-ins reached. Remove one to add another.
+              </p>
+            ) : null}
+            {coordCheckins.length === 0 && checkinDraft === null ? (
+              <p>
+                No check-ins scheduled. A check-in is a BB automation that messages the coordinator
+                with a fresh digest and current state on a schedule.
+              </p>
+            ) : null}
+            {coordCheckins.map((checkin) => (
+              <div
+                key={checkin.automationId}
+                className="rounded-md border border-border/70 bg-background/60 px-2.5 py-2"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="break-words text-xs font-medium text-foreground">{checkin.name}</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {describeCron(checkin.cron)} ({checkin.timezone}) ·{" "}
+                      <span className="font-mono">{checkin.cron}</span>
+                    </p>
+                    <p className="mt-1 break-words text-[11px] text-foreground">
+                      <span className="text-muted-foreground">Prompt:</span> {checkin.message}
+                    </p>
+                    <p className="mt-0.5 break-words text-[10px] text-muted-foreground">
+                      Policy:{" "}
+                      {checkin.autoCreateGoals
+                        ? `auto-creates Goals (autonomy ${checkin.autonomy}${checkin.autoApprovePlan ? "; auto-approves the planner's first plan" : "; plan still waits for you"})`
+                        : "proposals wait for your approval"}
+                      . Cards always wait for approval.
+                    </p>
+                    <details className="mt-1 text-[11px]">
+                      <summary className="cursor-pointer select-none text-muted-foreground">
+                        Exact script
+                      </summary>
+                      <code className="mt-1 block break-all font-mono text-[10px] text-foreground">
+                        {checkinScript(projectId, checkin.message, checkin)}
+                      </code>
+                    </details>
+                  </div>
+                  <div className="flex shrink-0 flex-col gap-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-[11px]"
+                      disabled={checkinBusy}
+                      onClick={() => editCheckin(checkin)}
+                    >
+                      Edit
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={
+                        checkinRemoveId === checkin.automationId ? "destructive" : "ghost"
+                      }
+                      className="h-7 px-2 text-[11px]"
+                      disabled={checkinBusy}
+                      onClick={() => {
+                        if (checkinRemoveId === checkin.automationId) {
+                          void removeCheckin(checkin.automationId);
+                        } else {
+                          setCheckinRemoveId(checkin.automationId);
+                        }
+                      }}
+                    >
+                      {checkinRemoveId === checkin.automationId ? "Confirm" : "Remove"}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            ))}
+            {checkinDraft !== null ? (
+              <div className="grid gap-2 rounded-md border border-border bg-background/60 p-2.5 text-[11px]">
+                <p className="font-medium text-foreground">
+                  {checkinDraft.automationId !== null ? "Edit check-in" : "New check-in"}
+                </p>
+                <label className="grid gap-1 text-muted-foreground">
+                  Name
+                  <Input
+                    value={checkinDraft.name}
+                    onChange={(event) =>
+                      setCheckinDraft({ ...checkinDraft, name: event.target.value })
+                    }
+                    aria-label="Check-in name"
+                    maxLength={120}
+                    className="h-8 text-xs"
+                  />
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="grid gap-1 text-muted-foreground">
+                    Schedule (cron)
+                    <Input
+                      value={checkinDraft.cron}
+                      onChange={(event) =>
+                        setCheckinDraft({ ...checkinDraft, cron: event.target.value })
+                      }
+                      aria-label="Check-in cron expression"
+                      aria-invalid={checkinCronIssue !== null}
+                      placeholder="0 9 * * *"
+                      className="h-8 font-mono text-xs"
+                    />
+                  </label>
+                  <label className="grid gap-1 text-muted-foreground">
+                    Timezone
+                    <Input
+                      value={checkinDraft.timezone}
+                      onChange={(event) =>
+                        setCheckinDraft({ ...checkinDraft, timezone: event.target.value })
+                      }
+                      aria-label="Check-in timezone"
+                      aria-invalid={!checkinTimezoneOk}
+                      placeholder="Europe/Lisbon"
+                      className="h-8 text-xs"
+                    />
+                  </label>
+                </div>
+                {checkinCronIssue !== null ? (
+                  <p role="alert" className="text-[10px] text-destructive">
+                    {checkinCronIssue}
+                  </p>
+                ) : (
+                  <p className="text-[10px] text-muted-foreground">
+                    Cron fields: minute hour day month weekday. Preview:{" "}
+                    <span className="font-medium text-foreground">
+                      {describeCron(checkinDraft.cron)}
+                    </span>
+                    . Common: <code className="font-mono">0 9 * * *</code> daily 09:00,{" "}
+                    <code className="font-mono">0 9 * * 1-5</code> weekdays 09:00.
+                  </p>
+                )}
+                {!checkinTimezoneOk ? (
+                  <p role="alert" className="text-[10px] text-destructive">
+                    Unknown timezone — use an IANA name such as Europe/Lisbon.
+                  </p>
+                ) : null}
+                <label className="grid gap-1 text-muted-foreground">
+                  Prompt (message sent to the coordinator)
+                  <Textarea
+                    value={checkinDraft.message}
+                    onChange={(event) =>
+                      setCheckinDraft({ ...checkinDraft, message: event.target.value })
+                    }
+                    aria-label="Check-in prompt"
+                    maxLength={500}
+                    className="min-h-[60px] text-xs"
+                  />
+                </label>
+                <details className="rounded-md border border-border/70 bg-muted/20 px-2 py-1.5 text-[11px] text-muted-foreground">
+                  <summary className="cursor-pointer select-none">
+                    Automation policy (optional):{" "}
+                    <span className="text-foreground">
+                      {checkinDraft.autoCreateGoals
+                        ? `auto-creates Goals${checkinDraft.autoApprovePlan ? ", auto-approves first plan" : ""}`
+                        : "waits for your approval"}
+                    </span>
+                  </summary>
+                  <label className="mt-1.5 flex items-start gap-2 text-foreground">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 size-3.5 accent-foreground"
+                      checked={checkinDraft.autoCreateGoals}
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setCheckinDraft({
+                          ...checkinDraft,
+                          autoCreateGoals: checked,
+                          autoApprovePlan: checked ? checkinDraft.autoApprovePlan : false,
+                        });
+                      }}
+                    />
+                    <span>
+                      Auto-create proposed Goals
+                      <span className="block text-[10px] text-muted-foreground">
+                        Goals proposed in this check-in run start their planner without waiting in
+                        the approval queue. Cards always wait for you.
+                      </span>
+                    </span>
+                  </label>
+                  <label
+                    className={`mt-1.5 flex items-start gap-2 text-foreground ${
+                      checkinDraft.autoCreateGoals ? "" : "opacity-50"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 size-3.5 accent-foreground"
+                      checked={checkinDraft.autoApprovePlan}
+                      disabled={!checkinDraft.autoCreateGoals}
+                      onChange={(event) =>
+                        setCheckinDraft({ ...checkinDraft, autoApprovePlan: event.target.checked })
+                      }
+                    />
+                    <span>
+                      Auto-approve the planner&apos;s first plan
+                      <span className="block text-[10px] text-muted-foreground">
+                        Workers start as soon as the auto-created Goal&apos;s plan is saved (requires
+                        auto-create Goals). Acceptance still follows the Goal autonomy.
+                      </span>
+                    </span>
+                  </label>
+                  <label className="mt-1.5 flex items-center justify-between gap-2 text-foreground">
+                    <span>Autonomy for auto-created Goals</span>
+                    <select
+                      value={checkinDraft.autonomy}
+                      disabled={!checkinDraft.autoCreateGoals}
+                      onChange={(event) =>
+                        setCheckinDraft({
+                          ...checkinDraft,
+                          autonomy: event.target.value as CoordinatorRunAutonomy,
+                        })
+                      }
+                      className="h-7 rounded-md border border-input bg-background px-1.5 text-[10px] text-foreground disabled:opacity-50"
+                    >
+                      <option value="auto">Auto (accept when checks pass)</option>
+                      <option value="supervised">Supervised (you accept)</option>
+                    </select>
+                  </label>
+                </details>
+                <div>
+                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                    Exact automation script
+                  </p>
+                  <code className="mt-1 block break-all rounded bg-muted/50 p-1.5 font-mono text-[10px] text-foreground">
+                    {checkinScript(projectId, checkinDraft.message, checkinDraft)}
+                  </code>
+                </div>
+                <div className="flex justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-[11px]"
+                    disabled={checkinBusy}
+                    onClick={() => setCheckinDraft(null)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-7 px-2 text-[11px]"
+                    disabled={
+                      checkinBusy ||
+                      checkinCronIssue !== null ||
+                      !checkinTimezoneOk ||
+                      checkinDraft.message.trim() === ""
+                    }
+                    onClick={() => void saveCheckin()}
+                  >
+                    {checkinBusy
+                      ? "Saving…"
+                      : checkinDraft.automationId !== null
+                        ? "Save check-in"
+                        : "Schedule check-in"}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+            <p className="text-[10px] text-muted-foreground">
+              All check-ins message this project&apos;s single coordinator thread. Manage, pause or
+              inspect runs of the underlying BB automations in Automations.
+            </p>
+          </div>
           <DialogFooter>
             <Button
               type="button"
               variant="ghost"
               size="sm"
               disabled={coordBusy}
-              onClick={() => setCoordOpen(false)}
+              onClick={() => {
+                setCoordOpen(false);
+                setCheckinDraft(null);
+              }}
             >
               Cancel
             </Button>
@@ -728,10 +1573,53 @@ export function KanvasActionBar({
           <DialogHeader>
             <DialogTitle>Coordinator needs setup</DialogTitle>
             <DialogDescription>
-              No role is bound to the coordinator stage yet. Bind a role in Flow → Coordination,
-              save the bindings, then come back to start the project coordinator.
+              Bind the coordinator stage to a role in Flow → Coordination, save, then come back to
+              start the project coordinator.
             </DialogDescription>
           </DialogHeader>
+          <div className="grid gap-1.5 rounded-lg border border-border bg-muted/20 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+            {coordState === null ? (
+              <p>Loading setup status…</p>
+            ) : (
+              <>
+                <p>
+                  <span className="font-medium text-foreground">Coordinator role:</span>{" "}
+                  {coordState.setup.coordinatorBound
+                    ? "bound"
+                    : "not bound (required — bind it in Flow → Coordination)"}
+                </p>
+                <p>
+                  <span className="font-medium text-foreground">Plan role:</span>{" "}
+                  {coordState.setup.planBound
+                    ? "bound"
+                    : "not bound (recommended — approved Goal proposals spawn the planner)"}
+                </p>
+                <p>
+                  <span className="font-medium text-foreground">Task kinds with routes:</span>{" "}
+                  {coordState.setup.taskKinds.length === 0
+                    ? "none (optional — cards proposed with taskKind need a route in Team settings)"
+                    : coordState.setup.taskKinds.join(", ")}
+                  {coordState.setup.unboundTaskKinds.length > 0
+                    ? ` (unbound stages: ${coordState.setup.unboundTaskKinds.join(", ")} — bind them in Flow)`
+                    : ""}
+                </p>
+              </>
+            )}
+          </div>
+          <details className="rounded-lg border border-border bg-muted/20 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+            <summary className="cursor-pointer select-none">How the coordinator works</summary>
+            <div className="mt-1.5 grid gap-1">
+              <p>
+                Each check-in or message reuses one project coordinator thread with a fresh digest,
+                current state and your direction.
+              </p>
+              <p>
+                It only proposes: Goals and cards wait in the dialog for your approval; approved
+                Goals still need human plan approval unless a check-in policy opts into
+                auto-approval.
+              </p>
+            </div>
+          </details>
           <DialogFooter>
             <Button
               type="button"
@@ -861,9 +1749,25 @@ function projectUrgency(project: KanvasOverviewProject): number {
   return 4;
 }
 
+function waitingAge(since: number | null): string {
+  if (since === null) return "waiting time unknown";
+  const minutes = Math.max(0, Math.floor((Date.now() - since) / 60000));
+  if (minutes < 60) return `${Math.max(1, minutes)}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+function overviewNeedIcon(need: KanvasOverviewNeed): string {
+  if (need.source === "goal") return "Target";
+  if (need.source === "proposal") return "MessageSquare";
+  return need.label === "Needs approval" ? "CircleQuestion" : "CircleCheck";
+}
+
 function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
   const {
     overview,
+    overviewNeeds,
     overviewLoaded,
     overviewError,
     runningOverview,
@@ -909,9 +1813,10 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
   }
 
   const allTasks = overview.flatMap((project) => project.tasks);
+  const cardNeeds = allTasks.filter((task) => overviewCategory(task) === "needs").length;
   const counts = {
-    all: allTasks.length,
-    needs: allTasks.filter((task) => overviewCategory(task) === "needs").length,
+    all: allTasks.length + (overviewNeeds.length - cardNeeds),
+    needs: overviewNeeds.length,
     ready: allTasks.filter((task) => overviewCategory(task) === "ready").length,
     running: allTasks.filter((task) => overviewCategory(task) === "running").length,
     blocked: allTasks.filter((task) => overviewCategory(task) === "blocked").length,
@@ -923,7 +1828,21 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
     { value: "running", label: "Running", count: counts.running },
     { value: "blocked", label: "Blocked", count: counts.blocked },
   ];
+  const oldestNeed = (projectId: string): number => {
+    let oldest = Number.POSITIVE_INFINITY;
+    for (const need of overviewNeeds) {
+      if (need.projectId !== projectId) continue;
+      oldest = Math.min(oldest, need.waitingSince ?? Number.POSITIVE_INFINITY);
+    }
+    return oldest;
+  };
   const sorted = [...overview].sort((a, b) => {
+    const aOldest = oldestNeed(a.id);
+    const bOldest = oldestNeed(b.id);
+    const aHas = aOldest !== Number.POSITIVE_INFINITY;
+    const bHas = bOldest !== Number.POSITIVE_INFINITY;
+    if (aHas && bHas && aOldest !== bOldest) return aOldest - bOldest;
+    if (aHas !== bHas) return aHas ? -1 : 1;
     const diff = projectUrgency(a) - projectUrgency(b);
     return diff !== 0 ? diff : a.name.localeCompare(b.name);
   });
@@ -932,10 +1851,75 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
       project,
       tasks:
         filter === "all"
-          ? project.tasks
-          : project.tasks.filter((task) => overviewCategory(task) === filter),
+          ? project.tasks.filter((task) => overviewCategory(task) !== "needs")
+          : filter === "needs"
+            ? []
+            : project.tasks.filter((task) => overviewCategory(task) === filter),
     }))
-    .filter(({ project, tasks }) => filter === "all" || tasks.length > 0);
+    .filter(({ tasks }) =>
+      filter === "all" ? true : filter === "needs" ? false : tasks.length > 0,
+    );
+
+  const needsSection =
+    overviewNeeds.length === 0 ? null : (
+      <section
+        className="overflow-hidden rounded-xl border border-border bg-card"
+        aria-label="Needs you"
+      >
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2.5">
+          <span aria-hidden className="size-2 shrink-0 rounded-full bg-destructive" />
+          <h3 className="min-w-0 text-sm font-semibold text-foreground">Needs you</h3>
+          <span className="text-xs text-muted-foreground">
+            {overviewNeeds.length} waiting across projects · oldest first
+          </span>
+        </div>
+        <div className="border-t border-border">
+          {overviewNeeds.map((need) => (
+            <div
+              key={need.key}
+              className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-3 py-2 last:border-b-0"
+            >
+              <Icon
+                name={overviewNeedIcon(need)}
+                aria-hidden
+                className="size-3.5 shrink-0 text-muted-foreground"
+              />
+              {need.source === "card" ? (
+                <code className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                  {need.id}
+                </code>
+              ) : null}
+              <button
+                type="button"
+                className="min-w-0 flex-1 truncate text-left text-xs font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                title={`Open ${need.title} in ${need.projectName}`}
+                onClick={() => chooseProject(need.projectId, need.taskId ?? undefined)}
+              >
+                {need.title}
+              </button>
+              <span className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                {need.label}
+              </span>
+              <span className="shrink-0 truncate text-[11px] text-muted-foreground">
+                {need.projectName}
+              </span>
+              <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                waiting {waitingAge(need.waitingSince)}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 shrink-0 rounded-md px-2.5 text-xs"
+                onClick={() => chooseProject(need.projectId, need.taskId ?? undefined)}
+              >
+                Open
+              </Button>
+            </div>
+          ))}
+        </div>
+      </section>
+    );
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 md:px-4">
@@ -970,22 +1954,31 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
               className="justify-center"
             />
           </div>
-        ) : visible.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-border px-4 py-10">
-            <EmptyState
-              icon="CircleCheck"
-              message={
-                filter === "all"
-                  ? "No active cards across projects."
-                  : "No cards match this filter across projects."
-              }
-              className="justify-center"
-            />
-          </div>
+        ) : filter === "needs" ? (
+          needsSection ?? (
+            <div className="rounded-xl border border-dashed border-border px-4 py-10">
+              <EmptyState
+                icon="CircleCheck"
+                message="Nothing is waiting on you across projects."
+                className="justify-center"
+              />
+            </div>
+          )
         ) : (
-          visible.map(({ project, tasks }) => {
+          <>
+            {filter === "all" ? needsSection : null}
+            {visible.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-border px-4 py-10">
+                <EmptyState
+                  icon="CircleCheck"
+                  message="No cards match this filter across projects."
+                  className="justify-center"
+                />
+              </div>
+            ) : (
+              visible.map(({ project, tasks }) => {
             const summary: string[] = [];
-            const needs = project.tasks.filter((task) => overviewCategory(task) === "needs").length;
+            const needs = overviewNeeds.filter((need) => need.projectId === project.id).length;
             const ready = project.tasks.filter((task) => overviewCategory(task) === "ready").length;
             const running = project.tasks.filter((task) => overviewCategory(task) === "running").length;
             const blocked = project.tasks.filter((task) => overviewCategory(task) === "blocked").length;
@@ -1051,7 +2044,9 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
                   </div>
                 ) : tasks.length === 0 ? (
                   <div className="border-t border-border px-3 py-2.5 text-xs text-muted-foreground">
-                    No active cards.
+                    {filter === "all" && needs > 0
+                      ? "Only Needs you items — shown in the queue above."
+                      : "No active cards."}
                   </div>
                 ) : (
                   <div className="border-t border-border">
@@ -1115,6 +2110,8 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
               </section>
             );
           })
+            )}
+          </>
         )}
       </div>
     </div>

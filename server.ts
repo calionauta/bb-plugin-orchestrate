@@ -8,7 +8,7 @@
 // map that is loaded from kv at startup and persisted on change. With no
 // watched threads it does nothing — no timers, no background service, nothing
 // left running once the last watched thread settles.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
@@ -32,7 +32,7 @@ import {
   type ConfigKey,
   type OrchestrateConfig,
 } from "./lib/config.ts";
-import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
+import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasTaskWaitingSince, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
 import {
   affectedLenses,
   buildReviewDigest,
@@ -194,6 +194,36 @@ import {
   type TaskRoute,
 } from "./lib/team.ts";
 import { ledgerRecord, ledgerReject, ledgerSummaries, normalizeLedger, type LedgerEntry } from "./lib/ledger.ts";
+import {
+  COORDINATOR_CHECKIN_MAX_COUNT,
+  COORDINATOR_GOAL_OBJECTIVE_MAX,
+  COORDINATOR_PROPOSAL_MAX_STORED,
+  COORDINATOR_GOAL_TEXT_MAX,
+  COORDINATOR_MESSAGE_MAX,
+  addProposal,
+  buildProposal,
+  automationCreateArgs,
+  automationDeleteArgs,
+  automationIdFromCli,
+  automationUpdateArgs,
+  coordinatorCheckinScript,
+  normalizeCheckinMessage,
+  normalizeCheckinName,
+  normalizeCheckins,
+  normalizeCoordinatorPolicy,
+  normalizeCron,
+  normalizeProposals,
+  normalizeTimezone,
+  parseCliJson,
+  proposalView,
+  type CoordinatorCheckin,
+  type CoordinatorCheckinStore,
+  type CoordinatorProposal,
+  type CoordinatorProposalStore,
+  type CoordinatorRunAutonomy,
+  type CoordinatorRunPolicy,
+} from "./lib/coordinator.ts";
+import { runBbCli } from "./lib/bb-cli.ts";
 import {
   addDigestEntry,
   digestEntryForGoal,
@@ -766,6 +796,7 @@ const goalRecordSchema = z.object({
     .nullable()
     .optional(),
   autoFollowChildren: z.array(z.string()).max(12).optional(),
+  autoApprovePlan: z.boolean().optional(),
 });
 const goalsSchema = z.record(z.string(), goalRecordSchema);
 const goalViewSchema = z.object({
@@ -1088,6 +1119,19 @@ export const rpcContract = defineRpcContract({
           ),
         }),
       ),
+      needs: z.array(
+        z.object({
+          key: z.string(),
+          source: z.enum(["card", "goal", "proposal"]),
+          id: z.string(),
+          projectId: z.string(),
+          projectName: z.string(),
+          title: z.string(),
+          label: z.string(),
+          taskId: z.string().nullable(),
+          waitingSince: z.number().nullable(),
+        }),
+      ),
     }),
   },
   kanvas_todo: {
@@ -1290,7 +1334,137 @@ export const rpcContract = defineRpcContract({
       reasoningLevel: z.string(),
       parentThreadId: z.string().nullable(),
       reused: z.boolean(),
+      replacedStale: z.boolean(),
     }),
+  },
+  coordinator_state: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({
+      thread: z
+        .object({
+          threadId: z.string(),
+          role: z.string(),
+          providerId: z.string(),
+          model: z.string(),
+          reasoningLevel: z.string(),
+          updatedAt: z.number(),
+          lastMessage: z.string(),
+          usable: z.boolean(),
+        })
+        .nullable(),
+      proposals: z.array(
+        z.object({
+          id: z.string(),
+          kind: z.enum(["goal", "card"]),
+          title: z.string(),
+          objective: z.string().nullable(),
+          doneWhen: z.string().nullable(),
+          limits: z.string().nullable(),
+          planInput: z.string().nullable(),
+          text: z.string().nullable(),
+          taskKind: z.string().nullable(),
+          threadId: z.string().nullable(),
+          createdAt: z.number(),
+        }),
+      ),
+      checkins: z.array(
+        z.object({
+          automationId: z.string(),
+          name: z.string(),
+          cron: z.string(),
+          timezone: z.string(),
+          message: z.string(),
+          createdAt: z.number(),
+          autoCreateGoals: z.boolean(),
+          autoApprovePlan: z.boolean(),
+          autonomy: z.enum(["auto", "supervised"]),
+        }),
+      ),
+      setup: z.object({
+        coordinatorBound: z.boolean(),
+        planBound: z.boolean(),
+        taskKinds: z.array(z.string()),
+        unboundTaskKinds: z.array(z.string()),
+      }),
+    }),
+  },
+  coordinator_proposal_decide: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      id: z.string().trim().min(1).max(128),
+      action: z.enum(["approve", "dismiss"]),
+      autonomy: z.enum(["auto", "supervised"]).optional(),
+    }),
+    output: z.object({
+      proposal: z.object({
+        id: z.string(),
+        kind: z.enum(["goal", "card"]),
+        title: z.string(),
+        status: z.enum(["approved", "dismissed"]),
+        decidedAt: z.number(),
+        resultId: z.string().nullable(),
+      }),
+      goalId: z.string().nullable(),
+      card: z.object({ id: z.string(), title: z.string() }).nullable(),
+    }),
+  },
+  coordinator_checkin_create: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      name: z.string().trim().max(120).optional(),
+      cron: z.string().trim().min(1).max(100),
+      timezone: z.string().trim().min(1).max(100),
+      message: z.string().trim().max(500).optional(),
+      autoCreateGoals: z.boolean(),
+      autoApprovePlan: z.boolean(),
+      autonomy: z.enum(["auto", "supervised"]),
+    }),
+    output: z.object({
+      checkin: z.object({
+        automationId: z.string(),
+        name: z.string(),
+        cron: z.string(),
+        timezone: z.string(),
+        message: z.string(),
+        createdAt: z.number(),
+        autoCreateGoals: z.boolean(),
+        autoApprovePlan: z.boolean(),
+        autonomy: z.enum(["auto", "supervised"]),
+      }),
+    }),
+  },
+  coordinator_checkin_update: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      automationId: z.string().trim().min(1).max(128),
+      name: z.string().trim().max(120).optional(),
+      cron: z.string().trim().min(1).max(100),
+      timezone: z.string().trim().min(1).max(100),
+      message: z.string().trim().max(500).optional(),
+      autoCreateGoals: z.boolean(),
+      autoApprovePlan: z.boolean(),
+      autonomy: z.enum(["auto", "supervised"]),
+    }),
+    output: z.object({
+      checkin: z.object({
+        automationId: z.string(),
+        name: z.string(),
+        cron: z.string(),
+        timezone: z.string(),
+        message: z.string(),
+        createdAt: z.number(),
+        autoCreateGoals: z.boolean(),
+        autoApprovePlan: z.boolean(),
+        autonomy: z.enum(["auto", "supervised"]),
+      }),
+    }),
+  },
+  coordinator_checkin_delete: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      automationId: z.string().trim().min(1).max(128),
+    }),
+    output: z.object({ deleted: z.boolean() }),
   },
   digest_get: {
     input: z.object({ projectId: z.string().trim().min(1).max(128) }),
@@ -1708,6 +1882,8 @@ export default async function plugin(bb: BbPluginApi) {
   const AUTO_FOLLOW_POLICY_KEY = "auto-follow-policy:v1";
   const AUTO_FOLLOW_LOG_KEY = "auto-follow-log:v1";
   const COORDINATOR_THREADS_KEY = "coordinator-threads:v1";
+  const COORDINATOR_PROPOSALS_KEY = "coordinator-proposals:v1";
+  const COORDINATOR_CHECKINS_KEY = "coordinator-checkins:v1";
   type CoordinatorThreadRecord = {
     threadId: string;
     updatedAt: number;
@@ -1716,8 +1892,17 @@ export default async function plugin(bb: BbPluginApi) {
     model: string;
     reasoningLevel: string;
     parentThreadId: string | null;
+    lastMessage: string;
   };
   let coordinatorThreads: Record<string, CoordinatorThreadRecord> = {};
+  const coordinatorThreadIds = new Set<string>();
+  let coordinatorProposals: CoordinatorProposalStore = {};
+  let coordinatorCheckins: CoordinatorCheckinStore = {};
+  const coordinatorRunPolicies = new Map<
+    string,
+    { projectId: string; threadId: string | null; policy: CoordinatorRunPolicy; expiresAt: number }
+  >();
+  const COORDINATOR_RUN_POLICY_TTL_MS = 10 * 60 * 1000;
   type AutoFollowLogEntry = {
     at: number;
     parentRunId: string;
@@ -3166,6 +3351,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- settle handler ---------------------------------------------------
   async function handleSettled(event: PluginThreadSettledEvent): Promise<void> {
+    clearCoordinatorRunPoliciesForThread(event.thread.id);
     if (await handleGoalSettled(event)) return;
     const cfg = await getConfig();
     const maxAttempts = maxAttemptsOf(cfg.maxResumeAttempts);
@@ -5922,6 +6108,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     autonomy: RunAutonomy;
     provenance: RunProvenance;
     originThreadId?: string | null;
+    /** Coordinator check-in policy: approve the planner's first plan automatically. */
+    autoApprovePlan?: boolean;
     /** POC auto-follow only: replace a blocked parent goal with this follow-up. */
     supersedeBlockedParent?: string;
     /** POC auto-follow only: atomically link this child to its parent and verify maxPerRun. */
@@ -6002,6 +6190,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         error: null,
         createdAt: now,
         updatedAt: now,
+        ...(args.autoApprovePlan === true ? { autoApprovePlan: true } : {}),
         originThreadId: args.originThreadId ?? null,
         plannerThreadId: null,
         plannerFeedback: null,
@@ -6051,12 +6240,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     planInput?: string;
     attachments?: GoalAttachment[];
     originThreadId?: string | null;
+    autonomy?: RunAutonomy;
+    autoApprovePlan?: boolean;
   }): Promise<GoalRecord> {
     const goal = await createRunRecord({
-      ...args,
+      projectId: args.projectId,
+      objective: args.objective,
+      ...(args.doneWhen === undefined ? {} : { doneWhen: args.doneWhen }),
+      ...(args.limits === undefined ? {} : { limits: args.limits }),
+      ...(args.planInput === undefined ? {} : { planInput: args.planInput }),
+      ...(args.attachments === undefined ? {} : { attachments: args.attachments }),
+      ...(args.originThreadId === undefined ? {} : { originThreadId: args.originThreadId }),
+      ...(args.autoApprovePlan === true ? { autoApprovePlan: true } : {}),
       origin: { kind: "board" },
       lane: "full",
-      autonomy: "auto",
+      autonomy: args.autonomy ?? "auto",
       provenance: { config: { source: "default" } },
     });
     await spawnGoalPlanner(goal.id, goal.projectId);
@@ -7425,6 +7623,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
+    if (saved.autoApprovePlan === true) {
+      const approved = await maybeAutoApproveCheckinGoal(saved.id);
+      if (approved !== null) return approved;
+    }
     if ((saved.autoFollow ?? null) !== null) {
       // POC: a follow-up plan inside the policy is auto-approved; anything else stays for the human.
       await maybeAutoApproveFollowUp(saved);
@@ -7676,56 +7878,167 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }),
     kanvas_overview: async () => {
       const projects = await bb.sdk.projects.list({ includePersonal: false });
-      return {
-        projects: await Promise.all(
-          projects.map(async ({ id, name }) => {
-            let location: BoardLocation;
-            try {
-              location = await boardLocation(id);
-            } catch (error) {
-              return { id, name, initialized: false, boardPath: "", error: errorText(error), tasks: [] };
-            }
-            try {
-              const { board } = await readBoardAt(location);
-              return {
-                id,
-                name,
-                initialized: true,
-                boardPath: location.path,
-                error: null,
-                tasks: boardTasks(board)
-                  .filter((task) => task.state !== "done" && task.state !== "cancelled")
-                  .map((task) => {
-                    const unmet = kanvasUnmetDeps(board, task);
-                    const blocked =
-                      task.state === "blocked" || (task.state === "todo" && unmet.length > 0);
-                    return {
-                      id: task.id,
-                      title: task.title,
-                      state: task.state,
-                      ...(task.group === undefined ? {} : { group: task.group }),
-                      ...(task.kind === undefined ? {} : { kind: task.kind }),
-                      ready: task.state === "todo" && unmet.length === 0,
-                      blocked,
-                    };
-                  }),
-              };
-            } catch (error) {
-              if (errorText(error).startsWith("No kanvas.json at ")) {
-                return { id, name, initialized: false, boardPath: location.path, error: null, tasks: [] };
+      const cardNeeds: Array<{
+        projectId: string;
+        projectName: string;
+        taskId: string;
+        title: string;
+        label: string;
+        waitingSince: number | null;
+      }> = [];
+      const rows = await Promise.all(
+        projects.map(async ({ id, name }) => {
+          let location: BoardLocation;
+          try {
+            location = await boardLocation(id);
+          } catch (error) {
+            return { id, name, initialized: false, boardPath: "", error: errorText(error), tasks: [] };
+          }
+          try {
+            const { board } = await readBoardAt(location);
+            const goalManagedCards = new Map<string, "approval" | "review">();
+            for (const goal of Object.values(goals)) {
+              if (goal.projectId !== id) continue;
+              if (goal.status === "awaiting_approval") {
+                for (const card of goal.cards) goalManagedCards.set(card.id.toUpperCase(), "approval");
+              } else if (goal.status === "awaiting_review") {
+                for (const card of goal.cards) {
+                  if (card.status === "awaiting_review") {
+                    goalManagedCards.set(card.id.toUpperCase(), "review");
+                  }
+                }
               }
-              return {
-                id,
-                name,
-                initialized: true,
-                boardPath: location.path,
-                error: errorText(error),
-                tasks: [],
-              };
             }
-          }),
-        ),
+            const tasks = boardTasks(board)
+              .filter((task) => task.state !== "done" && task.state !== "cancelled")
+              .flatMap((task) => {
+                const managed = goalManagedCards.get(task.id.toUpperCase());
+                if (
+                  (managed === "approval" && task.state === "proposed") ||
+                  (managed === "review" && task.state === "review")
+                ) {
+                  // The active Goal already represents this human gate in `needs`; avoid duplicate rows.
+                  return [];
+                }
+                const unmet = kanvasUnmetDeps(board, task);
+                const blocked =
+                  task.state === "blocked" || (task.state === "todo" && unmet.length > 0);
+                if (task.state === "proposed" || task.state === "review") {
+                  cardNeeds.push({
+                    projectId: id,
+                    projectName: name,
+                    taskId: task.id,
+                    title: task.title,
+                    label: task.state === "proposed" ? "Needs approval" : "Needs review",
+                    waitingSince: kanvasTaskWaitingSince(board, task.id),
+                  });
+                }
+                return [
+                  {
+                    id: task.id,
+                    title: task.title,
+                    state: task.state,
+                    ...(task.group === undefined ? {} : { group: task.group }),
+                    ...(task.kind === undefined ? {} : { kind: task.kind }),
+                    ready: task.state === "todo" && unmet.length === 0,
+                    blocked,
+                  },
+                ];
+              });
+            return {
+              id,
+              name,
+              initialized: true,
+              boardPath: location.path,
+              error: null,
+              tasks,
+            };
+          } catch (error) {
+            if (errorText(error).startsWith("No kanvas.json at ")) {
+              return { id, name, initialized: false, boardPath: location.path, error: null, tasks: [] };
+            }
+            return {
+              id,
+              name,
+              initialized: true,
+              boardPath: location.path,
+              error: errorText(error),
+              tasks: [],
+            };
+          }
+        }),
+      );
+      const projectNames = new Map(projects.map((project) => [project.id, project.name]));
+      type OverviewNeed = {
+        key: string;
+        source: "card" | "goal" | "proposal";
+        id: string;
+        projectId: string;
+        projectName: string;
+        title: string;
+        label: string;
+        taskId: string | null;
+        waitingSince: number | null;
       };
+      const needs: OverviewNeed[] = cardNeeds.map((need) => ({
+        key: `card:${need.projectId}:${need.taskId}`,
+        source: "card" as const,
+        id: need.taskId,
+        projectId: need.projectId,
+        projectName: need.projectName,
+        title: need.title,
+        label: need.label,
+        taskId: need.taskId,
+        waitingSince: need.waitingSince,
+      }));
+      for (const goal of Object.values(goals)) {
+        const projectName = projectNames.get(goal.projectId);
+        if (projectName === undefined) continue;
+        if (goal.status !== "awaiting_approval" && goal.status !== "awaiting_review") continue;
+        const awaitingCard =
+          goal.status === "awaiting_review"
+            ? goal.cards.find((card) => card.status === "awaiting_review")
+            : undefined;
+        needs.push({
+          key: `goal:${goal.id}`,
+          source: "goal" as const,
+          id: goal.id,
+          projectId: goal.projectId,
+          projectName,
+          title: goal.objective,
+          label:
+            goal.status === "awaiting_approval"
+              ? "Plan awaiting approval"
+              : "Acceptance awaiting review",
+          taskId: awaitingCard?.id ?? null,
+          waitingSince: goal.updatedAt,
+        });
+      }
+      for (const [projectId, proposals] of Object.entries(coordinatorProposals)) {
+        const projectName = projectNames.get(projectId);
+        if (projectName === undefined) continue;
+        for (const proposal of proposals) {
+          if (proposal.status !== "pending") continue;
+          needs.push({
+            key: `proposal:${proposal.id}`,
+            source: "proposal" as const,
+            id: proposal.id,
+            projectId,
+            projectName,
+            title: proposal.title,
+            label: proposal.kind === "goal" ? "Goal proposal" : "Card proposal",
+            taskId: null,
+            waitingSince: proposal.createdAt,
+          });
+        }
+      }
+      needs.sort((a, b) => {
+        const aAt = a.waitingSince ?? Number.POSITIVE_INFINITY;
+        const bAt = b.waitingSince ?? Number.POSITIVE_INFINITY;
+        if (aAt !== bAt) return aAt < bAt ? -1 : 1;
+        return a.projectName.localeCompare(b.projectName) || a.key.localeCompare(b.key);
+      });
+      return { projects: rows, needs };
     },
     kanvas_todo: async ({ projectId }) => {
       const location = await boardLocation(projectId);
@@ -7942,6 +8255,58 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         projectId: requireProjectId(args.projectId),
         parentThreadId: null,
       }),
+    coordinator_state: async ({ projectId }) => coordinatorState(requireProjectId(projectId)),
+    coordinator_proposal_decide: async ({ projectId, id, action, autonomy }) =>
+      decideCoordinatorProposal({
+        projectId: requireProjectId(projectId),
+        id,
+        action,
+        ...(autonomy === undefined ? {} : { autonomy }),
+      }),
+    coordinator_checkin_create: async ({
+      projectId,
+      name,
+      cron,
+      timezone,
+      message,
+      autoCreateGoals,
+      autoApprovePlan,
+      autonomy,
+    }) =>
+      createCoordinatorCheckin({
+        projectId: requireProjectId(projectId),
+        cron,
+        timezone,
+        autoCreateGoals,
+        autoApprovePlan,
+        autonomy,
+        ...(name === undefined ? {} : { name }),
+        ...(message === undefined ? {} : { message }),
+      }),
+    coordinator_checkin_update: async ({
+      projectId,
+      automationId,
+      name,
+      cron,
+      timezone,
+      message,
+      autoCreateGoals,
+      autoApprovePlan,
+      autonomy,
+    }) =>
+      updateCoordinatorCheckin({
+        projectId: requireProjectId(projectId),
+        automationId,
+        cron,
+        timezone,
+        autoCreateGoals,
+        autoApprovePlan,
+        autonomy,
+        ...(name === undefined ? {} : { name }),
+        ...(message === undefined ? {} : { message }),
+      }),
+    coordinator_checkin_delete: async ({ projectId, automationId }) =>
+      deleteCoordinatorCheckin(requireProjectId(projectId), automationId),
     digest_get: async ({ projectId }) => digestView(requireProjectId(projectId)),
     digest_clear: async ({ projectId }) => ({ cleared: await clearProjectDigest(requireProjectId(projectId)) }),
     auto_follow_get: async () => ({
@@ -8010,6 +8375,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       projectId: z.string().optional(),
     }),
     async execute({ role, stage, prompt, title, projectId }, context) {
+      rejectCoordinatorDirectStart(context.threadId, "orchestrate_spawn");
       const result = await spawnRole({
         roleName: role,
         stage,
@@ -8025,7 +8391,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_coordinator",
     description:
-      "Start or resume the project's coordinator thread: a persistent agent bound to the `coordinator` stage that turns the human's direction into orchestrated Runs/Goals, reports status and follows up. Resends fresh project digest, current state and the message to the existing coordinator thread unless it is gone/archived; plans still need human approval in the Run/Goal bar.",
+      "Start or resume the project's coordinator thread: a persistent agent bound to the `coordinator` stage that proposes Goals and cards for human approval via orchestrate_propose, reports status and follows up. Resends fresh project digest, current state and the message to the existing coordinator thread unless it is gone/archived; nothing starts before approval in the Coordinator dialog, and plans still need human approval in the Run/Goal bar.",
     presentation: {
       label: { pending: "Starting project coordinator", completed: "Started project coordinator" },
     },
@@ -8035,6 +8401,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       projectId: z.string().optional(),
     }),
     async execute({ message, title, projectId }, context) {
+      rejectCoordinatorRecursion(context.threadId, "orchestrate_coordinator");
       const result = await startCoordinator({
         message,
         ...(title === undefined ? {} : { title }),
@@ -8059,6 +8426,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       projectId: z.string().optional(),
     }),
     async execute({ text, title, kind, projectId }, context) {
+      rejectCoordinatorDirectStart(context.threadId, "orchestrate_intake");
       const result = await createIntake({
         text,
         ...(title === undefined ? {} : { title }),
@@ -8066,6 +8434,55 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         projectId: projectId ?? requireProjectId(context.projectId),
       });
       return JSON.stringify(result);
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_propose",
+    description:
+      "Queue a Goal or Kanvas card proposal for the human to approve in the Coordinator dialog. Nothing starts until they approve it, unless a check-in policy passes its policyToken with kind \"goal\" to auto-create that Goal. kind \"goal\" takes objective (plus optional title/doneWhen/limits/planInput); kind \"card\" takes text (plus optional title/taskKind matching a configured route). Pending duplicates are reused instead of adding a second proposal.",
+    presentation: {
+      label: { pending: "Proposing work", completed: "Proposed work for approval" },
+    },
+    parameters: z.object({
+      kind: z.enum(["goal", "card"]),
+      title: z.string().trim().max(140).optional(),
+      objective: z.string().trim().max(COORDINATOR_GOAL_OBJECTIVE_MAX).optional(),
+      doneWhen: z.string().trim().max(COORDINATOR_GOAL_TEXT_MAX).optional(),
+      limits: z.string().trim().max(COORDINATOR_GOAL_TEXT_MAX).optional(),
+      planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
+      text: z.string().trim().max(INTAKE_MAX_TEXT).optional(),
+      taskKind: z.string().trim().max(32).optional(),
+      policyToken: z.string().trim().max(128).optional(),
+      projectId: z.string().optional(),
+    }),
+    async execute(
+      { kind, title, objective, doneWhen, limits, planInput, text, taskKind, policyToken, projectId },
+      context,
+    ) {
+      const result = await proposeCoordinatorWork({
+        projectId: projectId ?? requireProjectId(context.projectId),
+        threadId: context.threadId ?? null,
+        kind,
+        ...(title === undefined ? {} : { title }),
+        ...(objective === undefined ? {} : { objective }),
+        ...(doneWhen === undefined ? {} : { doneWhen }),
+        ...(limits === undefined ? {} : { limits }),
+        ...(planInput === undefined ? {} : { planInput }),
+        ...(text === undefined ? {} : { text }),
+        ...(taskKind === undefined ? {} : { taskKind }),
+        ...(policyToken === undefined ? {} : { policyToken }),
+      });
+      const autoCreated = "autoCreated" in result && result.autoCreated === true;
+      return JSON.stringify({
+        ...result,
+        awaitingApproval: !autoCreated,
+        note: autoCreated
+          ? "Goal created automatically by the check-in policy; its plan follows the policy's auto-approve setting."
+          : result.policyApplied === false
+            ? "The policy token is not active; queued for the human in the Coordinator dialog."
+            : "Queued for the human in the Coordinator dialog; nothing runs until they approve it.",
+      });
     },
   });
 
@@ -8098,6 +8515,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       projectId: z.string().optional(),
     }),
     async execute({ objective, doneWhen, limits, planInput, attachments, projectId }, context) {
+      rejectCoordinatorDirectStart(context.threadId, "orchestrate_goal");
       const goal = await createGoal({
         projectId: projectId ?? context.projectId,
         objective,
@@ -8133,6 +8551,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (context.threadId === undefined) {
         throw new Error("orchestrate_run must run inside a thread.");
       }
+      rejectCoordinatorDirectStart(context.threadId, "orchestrate_run");
       const run = await createThreadRun({
         projectId: projectId ?? context.projectId,
         objective,
@@ -8808,6 +9227,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorDirectStart(context.threadId, "bb orchestrate goal");
             const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", {
@@ -8872,6 +9292,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-approve");
             const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", { code: "project_required" });
@@ -8899,6 +9320,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-request-changes");
             const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) {
               throw new PluginCliError("No project id available", { code: "project_required" });
@@ -8917,6 +9339,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-pause");
             const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const goal = await pauseGoal(projectId);
@@ -8933,6 +9356,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-resume");
             const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const goal = await resumeGoal(projectId);
@@ -8949,6 +9373,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-stop");
             const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const goal = await stopGoal(projectId);
@@ -8965,6 +9390,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-retry-blocked");
             const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const goal = await retryBlockedGoal(projectId);
@@ -8981,6 +9407,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-clear");
             const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
             const cleared = await clearGoal(projectId);
@@ -9001,14 +9428,52 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             },
             title: { type: "string", description: "Thread title (default: Project coordinator)" },
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            autoCreateGoals: {
+              type: "boolean",
+              description: "Check-in policy: auto-create Goals the coordinator proposes (Cards still wait for approval)",
+            },
+            autoApprovePlan: {
+              type: "boolean",
+              description: "Check-in policy: auto-approve the planner's first plan of auto-created Goals (requires autoCreateGoals)",
+            },
+            autonomy: {
+              type: "string",
+              description: "Check-in policy autonomy for auto-created Goals: auto (default) or supervised",
+            },
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorRecursion(context.threadId, "bb orchestrate coordinator");
+            const autoCreateGoals = input.options.autoCreateGoals === true;
+            const autoApprovePlan = input.options.autoApprovePlan === true;
+            const autonomyInput = input.options.autonomy;
+            let policy: CoordinatorRunPolicy | undefined;
+            if (autoCreateGoals) {
+              const autonomy: CoordinatorRunAutonomy =
+                autonomyInput === "supervised" ? "supervised" : "auto";
+              if (autonomyInput !== undefined && autonomyInput !== "auto" && autonomyInput !== "supervised") {
+                throw new PluginCliError(
+                  `Unknown autonomy "${autonomyInput}"; use auto or supervised.`,
+                  { code: "checkin_policy_invalid" },
+                );
+              }
+              policy = normalizeCoordinatorPolicy({
+                autoCreateGoals,
+                autoApprovePlan,
+                autonomy,
+              });
+            } else if (autoApprovePlan || autonomyInput !== undefined) {
+              throw new PluginCliError(
+                "Check-in policy flags --autoApprovePlan and --autonomy require --autoCreateGoals.",
+                { code: "checkin_policy_invalid" },
+              );
+            }
             const result = await startCoordinator({
               message: input.options.message,
               ...(input.options.title === undefined ? {} : { title: input.options.title }),
               projectId: requireProjectId(input.options.project ?? context.projectId),
               parentThreadId: context.threadId ?? null,
+              ...(policy === undefined ? {} : { policy }),
             });
             return {
               exitCode: 0,
@@ -9031,6 +9496,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ...jsonOption,
           },
           async run(input, context) {
+            rejectCoordinatorDirectStart(context.threadId, "bb orchestrate intake");
             const result = await createIntake({
               text: input.options.text,
               ...(input.options.title === undefined ? {} : { title: input.options.title }),
@@ -9196,6 +9662,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               stdout: json ? JSON.stringify(value) : text,
             });
             if (action === "create") {
+              rejectCoordinatorDirectStart(context.threadId, "bb orchestrate run create");
               const originThreadId = context.threadId ?? threadOption;
               if (originThreadId === undefined) {
                 throw new PluginCliError(
@@ -9293,6 +9760,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 return emit({ run: view }, `${view.id} — ${view.status} (${view.lane}/${view.autonomy})`);
               }
               case "submit": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run submit");
                 const planFileRaw = input.options["plan-file"];
                 if (planFileRaw === undefined || typeof planFileRaw === "boolean") {
                   throw new PluginCliError("Pass --plan-file for submit", { code: "plan_file_required" });
@@ -9314,6 +9782,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 break;
               }
               case "approve": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run approve");
                 const planVersion = String(input.options.planVersion ?? "").trim();
                 const planGeneration =
                   typeof input.options.generation === "number" ? input.options.generation : undefined;
@@ -9330,6 +9799,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 break;
               }
               case "request-changes": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run request-changes");
                 const comment = String(input.options.comment ?? extra).trim();
                 if (comment === "") {
                   throw new PluginCliError("Pass a comment for request-changes", { code: "comment_required" });
@@ -9339,16 +9809,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 break;
               }
               case "pause": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run pause");
                 const current = requireRunById(runId);
                 run = await pauseGoal(current.projectId, runId);
                 break;
               }
               case "resume": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run resume");
                 const current = requireRunById(runId);
                 run = await resumeGoal(current.projectId, runId);
                 break;
               }
               case "cancel": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run cancel");
                 const current = requireRunById(runId);
                 try {
                   run = await stopGoal(current.projectId, runId);
@@ -9363,16 +9836,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 break;
               }
               case "retry-blocked": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run retry-blocked");
                 const current = requireRunById(runId);
                 run = await retryBlockedGoal(current.projectId, runId);
                 break;
               }
               case "clear": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run clear");
                 const current = requireRunById(runId);
                 const cleared = await clearGoal(current.projectId, runId);
                 return emit({ cleared }, cleared ? "Run cleared." : "No run to clear.");
               }
               case "lane": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run lane");
                 const laneText = String(input.options.lane ?? extra).trim();
                 const parsed = topologyLaneSchema.safeParse(laneText);
                 if (!parsed.success) {
@@ -9385,6 +9861,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 break;
               }
               case "replan": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run replan");
                 const laneText = String(input.options.lane ?? "").trim();
                 const lane = laneText === "" ? undefined : runLaneSchema.parse(laneText);
                 const reason = String(input.options.comment ?? extra).trim();
@@ -9395,11 +9872,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 break;
               }
               case "accept": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run accept");
                 const comment = String(input.options.comment ?? extra).trim();
                 run = await acceptRunReview(runId, comment === "" ? undefined : comment);
                 break;
               }
               case "reject": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run reject");
                 const comment = String(input.options.comment ?? extra).trim();
                 run = await rejectRunReview(runId, comment === "" ? undefined : comment);
                 break;
@@ -9600,6 +10079,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         model: typeof v.model === "string" ? v.model : "",
         reasoningLevel: typeof v.reasoningLevel === "string" ? v.reasoningLevel : "",
         parentThreadId: typeof v.parentThreadId === "string" ? v.parentThreadId : null,
+        lastMessage: typeof v.lastMessage === "string" ? v.lastMessage.slice(0, COORDINATOR_MESSAGE_MAX) : "",
       };
     }
     return out;
@@ -9672,7 +10152,213 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return { created: card !== null, card };
   }
 
-  async function coordinatorPromptFor(projectId: string, message: string): Promise<string> {
+  function isCoordinatorThread(threadId: string | undefined): boolean {
+    if (threadId === undefined || threadId === "") return false;
+    return (
+      coordinatorThreadIds.has(threadId) ||
+      Object.values(coordinatorThreads).some((record) => record.threadId === threadId)
+    );
+  }
+
+  function rejectCoordinatorDirectStart(threadId: string | undefined, tool: string): void {
+    if (!isCoordinatorThread(threadId)) return;
+    throw new PluginCliError(
+      `${tool} cannot start work from the coordinator thread: propose it with orchestrate_propose so the human can approve it in the Coordinator dialog.`,
+      {
+        code: "coordinator_must_propose",
+        hint: 'Call orchestrate_propose with kind "goal" or "card".',
+      },
+    );
+  }
+
+  function rejectCoordinatorHumanControl(threadId: string | undefined, tool: string): void {
+    if (!isCoordinatorThread(threadId)) return;
+    throw new PluginCliError(
+      `${tool} is a human decision or state change and cannot run from the coordinator thread: leave approvals, acceptance, cancellation and Run/Goal controls to the human in the Run/Goal bar.`,
+      {
+        code: "coordinator_human_control",
+        hint: "Report the pending decision to the human instead of approving, accepting, cancelling or changing the Run/Goal.",
+      },
+    );
+  }
+
+  function rejectCoordinatorRecursion(threadId: string | undefined, tool: string): void {
+    if (!isCoordinatorThread(threadId)) return;
+    throw new PluginCliError(
+      `${tool} cannot start or message the coordinator from inside the coordinator thread.`,
+      {
+        code: "coordinator_loop",
+        hint: "This thread is already the project coordinator: use orchestrate_propose to queue work for the human.",
+      },
+    );
+  }
+
+  async function projectStateBlock(projectId: string): Promise<string> {
+    const lines: string[] = [];
+    const active = Object.values(goals)
+      .filter((goal) => goal.projectId === projectId && !goalIsTerminal(goal.status))
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+    if (active.length > 0) {
+      lines.push(`Active Runs/Goals (${active.length}):`);
+      for (const goal of active.slice(0, 5)) lines.push(`- ${goalSummary(goal)}`);
+      if (active.length > 5) lines.push(`- …and ${active.length - 5} more`);
+    } else {
+      const latest = latestGoal(projectId);
+      lines.push(
+        latest !== undefined
+          ? `No active Run/Goal. Latest: ${goalSummary(latest)}`
+          : "No Run/Goal yet for this project.",
+      );
+    }
+    const pending = (coordinatorProposals[projectId] ?? []).filter((item) => item.status === "pending");
+    if (pending.length === 0) lines.push("Pending coordinator proposals: none.");
+    else {
+      lines.push(`Pending coordinator proposals awaiting the human (${pending.length}):`);
+      for (const item of pending.slice(0, 5)) {
+        lines.push(`- [${item.kind}] ${item.id} "${item.title}"`);
+      }
+      if (pending.length > 5) lines.push(`- …and ${pending.length - 5} more`);
+    }
+    try {
+      const location = await boardLocation(projectId);
+      const { board } = await readBoardAt(location);
+      const tasks = boardTasks(board);
+      const readyTasks = kanvasReadyTasks(board);
+      const ready = readyTasks.length;
+      const proposed = tasks.filter((task) => task.state === "proposed");
+      const blocked = tasks.filter(
+        (task) => task.state === "blocked" || (task.state === "todo" && kanvasUnmetDeps(board, task).length > 0),
+      );
+      const inProgress = tasks.filter((task) => task.state === "doing" || task.state === "review");
+      const doing = tasks.filter((task) => task.state === "doing").length;
+      const review = tasks.filter((task) => task.state === "review").length;
+      lines.push(
+        `Board: ${ready} ready, ${blocked.length} blocked, ${proposed.length} proposed, ${doing} doing, ${review} in review.`,
+      );
+      if (readyTasks.length > 0) {
+        lines.push(
+          `Ready cards: ${readyTasks
+            .slice(0, 5)
+            .map((task) => `${task.id} "${task.title}"`)
+            .join(", ")}${readyTasks.length > 5 ? ", …" : ""}`,
+        );
+      }
+      if (inProgress.length > 0) {
+        lines.push(
+          `In progress: ${inProgress
+            .slice(0, 5)
+            .map((task) => `${task.id} "${task.title}" (${task.state})`)
+            .join(", ")}${inProgress.length > 5 ? ", …" : ""}`,
+        );
+      }
+      if (proposed.length > 0) {
+        lines.push(
+          `Proposed cards awaiting approval: ${proposed
+            .slice(0, 5)
+            .map((task) => `${task.id} "${task.title}"`)
+            .join(", ")}${proposed.length > 5 ? ", …" : ""}`,
+        );
+      }
+      if (blocked.length > 0) {
+        lines.push(
+          `Blocked cards: ${blocked
+            .slice(0, 5)
+            .map((task) => {
+              const unmet = kanvasUnmetDeps(board, task);
+              return `${task.id} "${task.title}"${unmet.length > 0 ? ` (waiting on ${unmet.join(", ")})` : ""}`;
+            })
+            .join(", ")}${blocked.length > 5 ? ", …" : ""}`,
+        );
+      }
+    } catch (error) {
+      lines.push(`Board: unavailable (${errorText(error)}).`);
+    }
+    return lines.join("\n");
+  }
+
+  let coordinatorProposalWriteQueue: Promise<void> = Promise.resolve();
+  function withCoordinatorProposalWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = coordinatorProposalWriteQueue.then(task, task);
+    coordinatorProposalWriteQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  let coordinatorCheckinWriteQueue: Promise<void> = Promise.resolve();
+  function withCoordinatorCheckinWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = coordinatorCheckinWriteQueue.then(task, task);
+    coordinatorCheckinWriteQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  function pruneCoordinatorRunPolicies(): void {
+    const now = Date.now();
+    for (const [token, entry] of coordinatorRunPolicies) {
+      if (entry.expiresAt <= now) coordinatorRunPolicies.delete(token);
+    }
+  }
+
+  function revokeCoordinatorRunPoliciesForProject(projectId: string): void {
+    for (const [token, entry] of coordinatorRunPolicies) {
+      if (entry.projectId === projectId) coordinatorRunPolicies.delete(token);
+    }
+  }
+
+  function revokeCoordinatorRunPolicy(token: string | undefined): void {
+    if (token !== undefined) coordinatorRunPolicies.delete(token);
+  }
+
+  function bindCoordinatorRunPolicy(token: string, threadId: string | null): void {
+    const entry = coordinatorRunPolicies.get(token);
+    if (entry !== undefined) entry.threadId = threadId;
+  }
+
+  function issueCoordinatorRunPolicy(projectId: string, policy: CoordinatorRunPolicy): string {
+    pruneCoordinatorRunPolicies();
+    const token = randomBytes(12).toString("hex");
+    coordinatorRunPolicies.set(token, {
+      projectId,
+      threadId: null,
+      policy,
+      expiresAt: Date.now() + COORDINATOR_RUN_POLICY_TTL_MS,
+    });
+    return token;
+  }
+
+  function activeCoordinatorRunPolicy(
+    token: string | undefined,
+    projectId: string,
+    threadId: string | null,
+  ): CoordinatorRunPolicy | null {
+    if (token === undefined || token === "") return null;
+    pruneCoordinatorRunPolicies();
+    const entry = coordinatorRunPolicies.get(token);
+    if (entry === undefined || entry.projectId !== projectId) return null;
+    if (entry.threadId !== null && entry.threadId !== threadId) return null;
+    return entry.policy;
+  }
+
+  function clearCoordinatorRunPoliciesForThread(threadId: string): void {
+    const projectIds = Object.entries(coordinatorThreads)
+      .filter(([, record]) => record.threadId === threadId)
+      .map(([projectId]) => projectId);
+    for (const [token, entry] of coordinatorRunPolicies) {
+      if (entry.threadId === threadId || (entry.threadId === null && projectIds.includes(entry.projectId))) {
+        coordinatorRunPolicies.delete(token);
+      }
+    }
+  }
+
+  async function coordinatorPromptFor(
+    projectId: string,
+    message: string,
+    runPolicy?: { token: string; policy: CoordinatorRunPolicy },
+  ): Promise<string> {
     const sections = [effectivePrompt("coordinatorPrompt"), `## Project\nProject id: ${projectId}`];
     try {
       const location = await boardLocation(projectId);
@@ -9682,20 +10368,492 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const digest = projectDigestBlock(projectId);
     if (digest !== "") sections.push(digest);
-    const active = activeGoal(projectId);
-    const latest = active ?? latestGoal(projectId);
-    const state =
-      active !== undefined
-        ? goalSummary(active)
-        : latest !== undefined
-          ? `No active Run/Goal. Latest: ${goalSummary(latest)}`
-          : "No Run/Goal yet for this project.";
-    sections.push(`## Current state\n${state}`);
+    sections.push(`## Current state\n${await projectStateBlock(projectId)}`);
     sections.push(
-      `Tools: orchestrate_goal (new Goal), orchestrate_intake (proposed card), orchestrate_run (thread-origin Runs), orchestrate_digest; CLI \`bb orchestrate followups <runId>\` (proposed follow-ups) and \`bb orchestrate goal-status --project ${projectId} --json\`. Plan approval, acceptance and cancellation stay with the human in the Run/Goal bar.`,
+      `Tools: orchestrate_propose (kind "goal": objective plus optional doneWhen/limits/planInput; kind "card": text plus optional title/taskKind) queues work for the human's approval in the Coordinator dialog — nothing starts until they approve; orchestrate_digest; CLI \`bb orchestrate followups <runId>\` (proposed follow-ups) and \`bb orchestrate goal-status --project ${projectId} --json\`. Starting Goals, Runs or intake cards directly (tools or the bb orchestrate CLI) is blocked in this thread. Plan approval, card acceptance and cancellation stay with the human and are blocked from this thread too.`,
     );
+    if (runPolicy !== undefined) {
+      sections.push(
+        `## Check-in automation policy (this run only)\nThe human opted this check-in into: auto-create Goals = yes; auto-approve the planner's plan = ${runPolicy.policy.autoApprovePlan ? "yes" : "no"}; default autonomy for auto-created Goals = ${runPolicy.policy.autonomy}. To create a Goal immediately instead of queuing it for approval, call orchestrate_propose with kind "goal" and policyToken "${runPolicy.token}". This token only works in this coordinator run; cards always wait for human approval. Mention every auto-created Goal (id and objective) in your concise report.`,
+      );
+    }
     sections.push(`## Human direction\n${message}`);
     return sections.join("\n\n");
+  }
+
+  async function proposeCoordinatorWork(args: {
+    projectId: string;
+    threadId: string | null;
+    kind: "goal" | "card";
+    title?: string;
+    objective?: string;
+    doneWhen?: string;
+    limits?: string;
+    planInput?: string;
+    text?: string;
+    taskKind?: string;
+    policyToken?: string;
+  }) {
+    return withCoordinatorProposalWrite(() => proposeCoordinatorWorkLocked(args));
+  }
+
+  async function proposeCoordinatorWorkLocked(args: {
+    projectId: string;
+    threadId: string | null;
+    kind: "goal" | "card";
+    title?: string;
+    objective?: string;
+    doneWhen?: string;
+    limits?: string;
+    planInput?: string;
+    text?: string;
+    taskKind?: string;
+    policyToken?: string;
+  }) {
+    const policy = activeCoordinatorRunPolicy(args.policyToken, args.projectId, args.threadId);
+    const policyRequested = args.policyToken !== undefined && args.policyToken !== "";
+    let taskKind = "";
+    if (args.kind === "card" && args.taskKind !== undefined && args.taskKind.trim() !== "") {
+      taskKind = normalizeTaskKind(args.taskKind);
+      const configured = configCache.taskRoutes.map((route) => route.kind).join(", ");
+      if (taskKind === "" || taskRouteFor(configCache.taskRoutes, taskKind) === undefined) {
+        throw new PluginCliError(`Task kind "${args.taskKind.trim()}" has no configured route`, {
+          code: "kind_unrouted",
+          hint:
+            configured === ""
+              ? "Configure a task kind first in Team settings, or omit taskKind."
+              : `Configured kinds: ${configured}. Omit taskKind to leave the card unrouted.`,
+        });
+      }
+    }
+    const input = {
+      projectId: args.projectId,
+      threadId: args.threadId,
+      kind: args.kind,
+      ...(args.title === undefined ? {} : { title: args.title }),
+      ...(args.objective === undefined ? {} : { objective: args.objective }),
+      ...(args.doneWhen === undefined ? {} : { doneWhen: args.doneWhen }),
+      ...(args.limits === undefined ? {} : { limits: args.limits }),
+      ...(args.planInput === undefined ? {} : { planInput: args.planInput }),
+      ...(args.text === undefined ? {} : { text: args.text }),
+      ...(args.taskKind === undefined ? {} : { taskKind }),
+      now: Date.now(),
+    };
+    if (args.kind === "goal" && policy?.autoCreateGoals === true) {
+      let candidate: CoordinatorProposal;
+      try {
+        candidate = buildProposal(input);
+      } catch (error) {
+        throw new PluginCliError(errorText(error), { code: "proposal_invalid" });
+      }
+      const list = coordinatorProposals[args.projectId] ?? [];
+      const existing = list.find(
+        (item) =>
+          item.kind === "goal" &&
+          item.fingerprint === candidate.fingerprint &&
+          item.status === "pending",
+      );
+      if (existing !== undefined) {
+        return {
+          created: false,
+          policyApplied: true,
+          autoCreated: false,
+          proposal: proposalView(existing),
+        };
+      }
+      const goal = await createGoal({
+        projectId: args.projectId,
+        objective: candidate.objective ?? "",
+        ...(candidate.doneWhen === undefined ? {} : { doneWhen: candidate.doneWhen }),
+        ...(candidate.limits === undefined ? {} : { limits: candidate.limits }),
+        ...(candidate.planInput === undefined ? {} : { planInput: candidate.planInput }),
+        originThreadId: args.threadId,
+        autonomy: policy.autonomy,
+        autoApprovePlan: policy.autoApprovePlan,
+      });
+      let id = candidate.id;
+      let suffix = 1;
+      while (list.some((item) => item.id === id)) {
+        id = `${candidate.id}-${suffix}`;
+        suffix += 1;
+      }
+      const record: CoordinatorProposal = {
+        ...candidate,
+        id,
+        status: "approved",
+        decidedAt: Date.now(),
+        resultId: goal.id,
+      };
+      coordinatorProposals = {
+        ...coordinatorProposals,
+        [args.projectId]: [...list, record].slice(-COORDINATOR_PROPOSAL_MAX_STORED),
+      };
+      await bb.storage.kv.set(COORDINATOR_PROPOSALS_KEY, coordinatorProposals);
+      bb.realtime.publish(CHANGED, { at: Date.now() });
+      return {
+        created: true,
+        policyApplied: true,
+        autoCreated: true,
+        goalId: goal.id,
+        goalStatus: goal.status,
+        proposal: proposalView(record),
+      };
+    }
+    let result: ReturnType<typeof addProposal>;
+    try {
+      result = addProposal(coordinatorProposals, input);
+    } catch (error) {
+      throw new PluginCliError(errorText(error), { code: "proposal_invalid" });
+    }
+    if (result.created) {
+      coordinatorProposals = result.store;
+      await bb.storage.kv.set(COORDINATOR_PROPOSALS_KEY, coordinatorProposals);
+      bb.realtime.publish(CHANGED, { at: Date.now() });
+    }
+    return {
+      created: result.created,
+      ...(policyRequested ? { policyApplied: policy !== null } : {}),
+      proposal: proposalView(result.proposal),
+    };
+  }
+
+  async function coordinatorState(projectId: string) {
+    const stored = coordinatorThreads[projectId];
+    const thread =
+      stored === undefined
+        ? null
+        : {
+            threadId: stored.threadId,
+            role: stored.role,
+            providerId: stored.providerId,
+            model: stored.model,
+            reasoningLevel: stored.reasoningLevel,
+            updatedAt: stored.updatedAt,
+            lastMessage: stored.lastMessage,
+            usable: await coordinatorThreadUsable(stored),
+          };
+    const pending = (coordinatorProposals[projectId] ?? []).filter((item) => item.status === "pending");
+    const cfg = await getConfig();
+    return {
+      thread,
+      proposals: pending.map(proposalView),
+      checkins: coordinatorCheckins[projectId] ?? [],
+      setup: {
+        coordinatorBound: stages["coordinator"] !== undefined,
+        planBound: stages["plan"] !== undefined,
+        taskKinds: [...new Set(cfg.taskRoutes.map((route) => route.kind))],
+        unboundTaskKinds: [
+          ...new Set(
+            cfg.taskRoutes
+              .filter((route) => (stages[route.stage]?.role ?? "").trim() === "")
+              .map((route) => route.kind),
+          ),
+        ],
+      },
+    };
+  }
+
+  async function decideCoordinatorProposal(args: {
+    projectId: string;
+    id: string;
+    action: "approve" | "dismiss";
+    autonomy?: CoordinatorRunAutonomy;
+  }) {
+    return withCoordinatorProposalWrite(() => decideCoordinatorProposalLocked(args));
+  }
+
+  async function decideCoordinatorProposalLocked(args: {
+    projectId: string;
+    id: string;
+    action: "approve" | "dismiss";
+    autonomy?: CoordinatorRunAutonomy;
+  }) {
+    const list = coordinatorProposals[args.projectId] ?? [];
+    const proposal = list.find((item) => item.id === args.id);
+    if (proposal === undefined) {
+      throw new PluginCliError(`Coordinator proposal "${args.id}" was not found for this project.`, {
+        code: "proposal_not_found",
+      });
+    }
+    if (proposal.status !== "pending") {
+      throw new PluginCliError(`This proposal was already ${proposal.status}.`, { code: "proposal_decided" });
+    }
+    let goalId: string | null = null;
+    let card: { id: string; title: string } | null = null;
+    if (args.action === "approve") {
+      if (proposal.kind === "goal") {
+        const goal = await createGoal({
+          projectId: proposal.projectId,
+          objective: proposal.objective ?? "",
+          ...(proposal.doneWhen === undefined ? {} : { doneWhen: proposal.doneWhen }),
+          ...(proposal.limits === undefined ? {} : { limits: proposal.limits }),
+          ...(proposal.planInput === undefined ? {} : { planInput: proposal.planInput }),
+          originThreadId: proposal.threadId,
+          autonomy: args.autonomy ?? "auto",
+        });
+        goalId = goal.id;
+      } else {
+        const result = await createIntake({
+          projectId: proposal.projectId,
+          text: proposal.text ?? "",
+          title: proposal.title,
+          ...(proposal.taskKind === undefined ? {} : { kind: proposal.taskKind }),
+        });
+        card = result.card;
+      }
+    }
+    const decidedAt = Date.now();
+    const decided: CoordinatorProposal = {
+      ...proposal,
+      status: args.action === "approve" ? "approved" : "dismissed",
+      decidedAt,
+      resultId: goalId ?? card?.id ?? null,
+    };
+    coordinatorProposals = {
+      ...coordinatorProposals,
+      [args.projectId]: list.map((item) => (item.id === decided.id ? decided : item)),
+    };
+    await bb.storage.kv.set(COORDINATOR_PROPOSALS_KEY, coordinatorProposals);
+    bb.realtime.publish(CHANGED, { at: Date.now() });
+    return {
+      proposal: {
+        id: decided.id,
+        kind: decided.kind,
+        title: decided.title,
+        status: decided.status === "approved" ? ("approved" as const) : ("dismissed" as const),
+        decidedAt,
+        resultId: decided.resultId,
+      },
+      goalId,
+      card,
+    };
+  }
+
+  const checkinNotFound = (error: unknown): boolean =>
+    /(?:automation|schedule).*(?:not found|does not exist|already deleted)|(?:not found|unknown|already deleted) automation|no such automation/i.test(
+      errorText(error),
+    );
+
+  async function persistCoordinatorCheckins(next: CoordinatorCheckinStore): Promise<void> {
+    await bb.storage.kv.set(COORDINATOR_CHECKINS_KEY, next);
+    coordinatorCheckins = next;
+    bb.realtime.publish(CHANGED, { at: Date.now() });
+  }
+
+  async function createCoordinatorCheckin(args: {
+    projectId: string;
+    name?: string;
+    cron: string;
+    timezone: string;
+    message?: string;
+    autoCreateGoals: boolean;
+    autoApprovePlan: boolean;
+    autonomy: CoordinatorRunAutonomy;
+  }) {
+    return withCoordinatorCheckinWrite(() => createCoordinatorCheckinLocked(args));
+  }
+
+  async function createCoordinatorCheckinLocked(args: {
+    projectId: string;
+    name?: string;
+    cron: string;
+    timezone: string;
+    message?: string;
+    autoCreateGoals: boolean;
+    autoApprovePlan: boolean;
+    autonomy: CoordinatorRunAutonomy;
+  }) {
+    const list = coordinatorCheckins[args.projectId] ?? [];
+    if (list.length >= COORDINATOR_CHECKIN_MAX_COUNT) {
+      throw new PluginCliError(
+        `This project already has ${list.length} coordinator check-ins (max ${COORDINATOR_CHECKIN_MAX_COUNT}). Remove one first.`,
+        { code: "checkin_limit" },
+      );
+    }
+    let name: string;
+    let cron: string;
+    let timezone: string;
+    let message: string;
+    let policy: CoordinatorRunPolicy;
+    try {
+      name = normalizeCheckinName(args.name, list);
+      cron = normalizeCron(args.cron);
+      timezone = normalizeTimezone(args.timezone);
+      message = normalizeCheckinMessage(args.message);
+      policy = normalizeCoordinatorPolicy({
+        autoCreateGoals: args.autoCreateGoals,
+        autoApprovePlan: args.autoApprovePlan,
+        autonomy: args.autonomy,
+      });
+    } catch (error) {
+      throw new PluginCliError(errorText(error), { code: "checkin_invalid" });
+    }
+    let stdout: string;
+    try {
+      ({ stdout } = await runBbCli(
+        automationCreateArgs({
+          projectId: args.projectId,
+          name,
+          cron,
+          timezone,
+          message,
+          policy,
+        }),
+      ));
+    } catch (error) {
+      throw new PluginCliError(`Could not create the BB automation: ${errorText(error)}`, {
+        code: "checkin_create_failed",
+        hint: `Create it in Automations with: ${coordinatorCheckinScript(args.projectId, message, policy)}`,
+      });
+    }
+    const automationId = automationIdFromCli(parseCliJson(stdout));
+    if (automationId === null) {
+      throw new PluginCliError("BB automation create returned no automation id.", {
+        code: "checkin_create_failed",
+        hint: `Check Automations in BB, or create it with: ${coordinatorCheckinScript(args.projectId, message, policy)}`,
+      });
+    }
+    const checkin: CoordinatorCheckin = {
+      automationId,
+      name,
+      cron,
+      timezone,
+      message,
+      createdAt: Date.now(),
+      ...policy,
+    };
+    try {
+      await persistCoordinatorCheckins({ ...coordinatorCheckins, [args.projectId]: [...list, checkin] });
+    } catch (error) {
+      let cleanup: string;
+      try {
+        await runBbCli(automationDeleteArgs(args.projectId, automationId));
+        cleanup = "The untracked BB automation was removed.";
+      } catch {
+        cleanup = `Delete automation ${automationId} in Automations if it still exists.`;
+      }
+      throw new PluginCliError(
+        `The BB automation was created but saving the check-in failed: ${errorText(error)}. ${cleanup}`,
+        { code: "checkin_save_failed" },
+      );
+    }
+    return { checkin };
+  }
+
+  async function updateCoordinatorCheckin(args: {
+    projectId: string;
+    automationId: string;
+    name?: string;
+    cron: string;
+    timezone: string;
+    message?: string;
+    autoCreateGoals: boolean;
+    autoApprovePlan: boolean;
+    autonomy: CoordinatorRunAutonomy;
+  }) {
+    return withCoordinatorCheckinWrite(() => updateCoordinatorCheckinLocked(args));
+  }
+
+  async function updateCoordinatorCheckinLocked(args: {
+    projectId: string;
+    automationId: string;
+    name?: string;
+    cron: string;
+    timezone: string;
+    message?: string;
+    autoCreateGoals: boolean;
+    autoApprovePlan: boolean;
+    autonomy: CoordinatorRunAutonomy;
+  }) {
+    const list = coordinatorCheckins[args.projectId] ?? [];
+    const existing = list.find((item) => item.automationId === args.automationId);
+    if (existing === undefined) {
+      throw new PluginCliError(`Coordinator check-in "${args.automationId}" was not found for this project.`, {
+        code: "checkin_not_found",
+      });
+    }
+    let name: string;
+    let cron: string;
+    let timezone: string;
+    let message: string;
+    let policy: CoordinatorRunPolicy;
+    try {
+      name = normalizeCheckinName(args.name ?? existing.name, list, existing.automationId);
+      cron = normalizeCron(args.cron);
+      timezone = normalizeTimezone(args.timezone);
+      message = normalizeCheckinMessage(args.message ?? existing.message);
+      policy = normalizeCoordinatorPolicy({
+        autoCreateGoals: args.autoCreateGoals,
+        autoApprovePlan: args.autoApprovePlan,
+        autonomy: args.autonomy,
+      });
+    } catch (error) {
+      throw new PluginCliError(errorText(error), { code: "checkin_invalid" });
+    }
+    try {
+      await runBbCli(
+        automationUpdateArgs({
+          projectId: args.projectId,
+          automationId: existing.automationId,
+          name,
+          cron,
+          timezone,
+          message,
+          policy,
+        }),
+      );
+    } catch (error) {
+      if (checkinNotFound(error)) {
+        const remaining = list.filter((item) => item.automationId !== existing.automationId);
+        const next = { ...coordinatorCheckins };
+        if (remaining.length === 0) delete next[args.projectId];
+        else next[args.projectId] = remaining;
+        await persistCoordinatorCheckins(next);
+        throw new PluginCliError(
+          "That BB automation no longer exists; its schedule record was removed. Create a new check-in.",
+          { code: "checkin_gone" },
+        );
+      }
+      throw new PluginCliError(`Could not update the BB automation: ${errorText(error)}`, {
+        code: "checkin_update_failed",
+      });
+    }
+    const updated: CoordinatorCheckin = {
+      ...existing,
+      name,
+      cron,
+      timezone,
+      message,
+      ...policy,
+    };
+    const nextList = list.map((item) => (item.automationId === existing.automationId ? updated : item));
+    await persistCoordinatorCheckins({ ...coordinatorCheckins, [args.projectId]: nextList });
+    return { checkin: updated };
+  }
+
+  async function deleteCoordinatorCheckin(projectId: string, automationId: string) {
+    return withCoordinatorCheckinWrite(() => deleteCoordinatorCheckinLocked(projectId, automationId));
+  }
+
+  async function deleteCoordinatorCheckinLocked(projectId: string, automationId: string) {
+    const list = coordinatorCheckins[projectId] ?? [];
+    const existing = list.find((item) => item.automationId === automationId);
+    if (existing === undefined) return { deleted: false };
+    try {
+      await runBbCli(automationDeleteArgs(projectId, existing.automationId));
+    } catch (error) {
+      if (!checkinNotFound(error)) {
+        throw new PluginCliError(`Could not delete the BB automation: ${errorText(error)}`, {
+          code: "checkin_delete_failed",
+        });
+      }
+    }
+    const remaining = list.filter((item) => item.automationId !== existing.automationId);
+    const next = { ...coordinatorCheckins };
+    if (remaining.length === 0) delete next[projectId];
+    else next[projectId] = remaining;
+    await persistCoordinatorCheckins(next);
+    return { deleted: true };
   }
 
   async function coordinatorThreadUsable(record: CoordinatorThreadRecord): Promise<boolean> {
@@ -9718,45 +10876,83 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     title?: string;
     projectId: string;
     parentThreadId: string | null;
+    policy?: CoordinatorRunPolicy;
   }) {
     const message = args.message.trim();
     if (message === "") {
       throw new PluginCliError("Coordinator message must not be empty", { code: "message_required" });
     }
-    const prompt = await coordinatorPromptFor(args.projectId, message);
-    const stored = coordinatorThreads[args.projectId];
-    if (stored !== undefined && (await coordinatorThreadUsable(stored))) {
+    let policy: CoordinatorRunPolicy | undefined;
+    if (args.policy !== undefined) {
       try {
-        await sendText(stored.threadId, prompt);
-        coordinatorThreads = {
-          ...coordinatorThreads,
-          [args.projectId]: { ...stored, updatedAt: Date.now() },
-        };
-        await bb.storage.kv.set(COORDINATOR_THREADS_KEY, coordinatorThreads);
-        return {
-          threadId: stored.threadId,
-          role: stored.role,
-          providerId: stored.providerId,
-          model: stored.model,
-          reasoningLevel: stored.reasoningLevel,
-          parentThreadId: stored.parentThreadId,
-          reused: true,
-        };
+        policy = normalizeCoordinatorPolicy(args.policy);
       } catch (error) {
-        bb.log.warn(
-          `coordinator reuse failed for ${stored.threadId} (${errorText(error)}); spawning a new thread`,
-        );
+        throw new PluginCliError(errorText(error), { code: "checkin_policy_invalid" });
       }
     }
-    const result = await spawnRole({
-      stage: "coordinator",
-      prompt,
-      title: args.title ?? "Project coordinator",
-      projectId: args.projectId,
-      parentThreadId: args.parentThreadId,
-      allowInheritFallback: true,
-    });
-    coordinatorThreads = {
+    revokeCoordinatorRunPoliciesForProject(args.projectId);
+    let runPolicy: { token: string; policy: CoordinatorRunPolicy } | undefined;
+    if (policy !== undefined && policy.autoCreateGoals) {
+      runPolicy = { token: issueCoordinatorRunPolicy(args.projectId, policy), policy };
+    }
+    const prompt = await coordinatorPromptFor(args.projectId, message, runPolicy);
+    const stored = coordinatorThreads[args.projectId];
+    let replacedStale = false;
+    if (stored !== undefined) {
+      if (await coordinatorThreadUsable(stored)) {
+        let sent = false;
+        if (runPolicy !== undefined) bindCoordinatorRunPolicy(runPolicy.token, stored.threadId);
+        try {
+          await sendText(stored.threadId, prompt);
+          sent = true;
+        } catch (error) {
+          if (runPolicy !== undefined) bindCoordinatorRunPolicy(runPolicy.token, null);
+          bb.log.warn(
+            `coordinator reuse failed for ${stored.threadId} (${errorText(error)}); spawning a new thread`,
+          );
+        }
+        if (sent) {
+          const nextThreads = {
+            ...coordinatorThreads,
+            [args.projectId]: {
+              ...stored,
+              updatedAt: Date.now(),
+              lastMessage: message.slice(0, COORDINATOR_MESSAGE_MAX),
+            },
+          };
+          await bb.storage.kv.set(COORDINATOR_THREADS_KEY, nextThreads);
+          coordinatorThreads = nextThreads;
+          coordinatorThreadIds.add(stored.threadId);
+          return {
+            threadId: stored.threadId,
+            role: stored.role,
+            providerId: stored.providerId,
+            model: stored.model,
+            reasoningLevel: stored.reasoningLevel,
+            parentThreadId: stored.parentThreadId,
+            reused: true,
+            replacedStale: false,
+          };
+        }
+      }
+      replacedStale = true;
+    }
+    let result: Awaited<ReturnType<typeof spawnRole>>;
+    try {
+      result = await spawnRole({
+        stage: "coordinator",
+        prompt,
+        title: args.title ?? "Project coordinator",
+        projectId: args.projectId,
+        parentThreadId: args.parentThreadId,
+        allowInheritFallback: true,
+      });
+    } catch (error) {
+      revokeCoordinatorRunPolicy(runPolicy?.token);
+      throw error;
+    }
+    if (runPolicy !== undefined) bindCoordinatorRunPolicy(runPolicy.token, result.threadId);
+    const nextThreads = {
       ...coordinatorThreads,
       [args.projectId]: {
         threadId: result.threadId,
@@ -9766,10 +10962,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         model: result.model,
         reasoningLevel: result.reasoningLevel,
         parentThreadId: result.parentThreadId,
+        lastMessage: message.slice(0, COORDINATOR_MESSAGE_MAX),
       },
     };
-    await bb.storage.kv.set(COORDINATOR_THREADS_KEY, coordinatorThreads);
-    return { ...result, reused: false };
+    await bb.storage.kv.set(COORDINATOR_THREADS_KEY, nextThreads);
+    coordinatorThreads = nextThreads;
+    coordinatorThreadIds.add(result.threadId);
+    return { ...result, reused: false, replacedStale };
   }
 
   // ---- auto-follow POC (bounded, opt-in, evidence-logged) --------------
@@ -10126,6 +11325,45 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
   }
 
+  async function maybeAutoApproveCheckinGoal(goalId: string): Promise<GoalRecord | null> {
+    const shot = await enqueue(async () => {
+      const current = goalById(goalId);
+      if (
+        current === undefined ||
+        current.autoApprovePlan !== true ||
+        current.status !== "awaiting_approval" ||
+        current.plan === null
+      ) {
+        return null;
+      }
+      current.autoApprovePlan = false;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return {
+        id: current.id,
+        planVersion: current.planVersion ?? planVersionOf(current.plan.tasks),
+        planGeneration: current.planGeneration,
+      };
+    });
+    if (shot === null) return null;
+    try {
+      return await approveRunInternal(shot.id, {
+        source: "coordinator-checkin",
+        planVersion: shot.planVersion,
+        planGeneration: shot.planGeneration,
+      });
+    } catch (error) {
+      await enqueue(async () => {
+        const current = goalById(shot.id);
+        if (current === undefined || current.status !== "awaiting_approval") return;
+        current.error = `Auto-approval of the plan failed: ${errorText(error)}`;
+        current.updatedAt = Date.now();
+        await persistGoals();
+      });
+      return goalById(shot.id) ?? null;
+    }
+  }
+
   async function maybeAutoApproveFollowUp(goal: GoalRecord): Promise<void> {
     const meta = goal.autoFollow ?? null;
     if (meta === null || (meta.approved ?? null) !== null) return;
@@ -10298,6 +11536,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     autoFollowPolicy = normalizeAutoFollowPolicy(await bb.storage.kv.get<unknown>(AUTO_FOLLOW_POLICY_KEY));
     autoFollowLog = normalizeAutoFollowLog(await bb.storage.kv.get<unknown>(AUTO_FOLLOW_LOG_KEY));
     coordinatorThreads = normalizeCoordinatorThreads(await bb.storage.kv.get<unknown>(COORDINATOR_THREADS_KEY));
+    for (const record of Object.values(coordinatorThreads)) coordinatorThreadIds.add(record.threadId);
+    coordinatorProposals = normalizeProposals(await bb.storage.kv.get<unknown>(COORDINATOR_PROPOSALS_KEY));
+    coordinatorCheckins = normalizeCheckins(await bb.storage.kv.get<unknown>(COORDINATOR_CHECKINS_KEY));
 
     const rawWatched = await bb.storage.kv.get<unknown>(WATCHED_KEY);
     const parsedWatched = watchedSchema.safeParse(rawWatched);

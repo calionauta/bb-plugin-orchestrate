@@ -13,6 +13,7 @@ import {
   renderDigest,
 } from "../lib/digest.ts";
 import { INTAKE_MAX_TEXT, intakeSpec } from "../lib/intake.ts";
+import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 
@@ -545,5 +546,761 @@ test("auto-follow metrics summarize shadow proposals and surface policy", async 
   });
   assert.equal(state.metrics.log.created, 0);
   assert.equal(state.metrics.goals.total, 0);
+  await harness.lifecycle.dispose();
+});
+
+
+test("coordinator state block lists active goals, board card counts and pending proposals", async () => {
+  const { harness, files, spawnCalls, sendCalls } = await setup();
+  files.set(
+    "/repo/kanvas.json",
+    JSON.stringify({
+      kanvas: 1,
+      title: "Repo",
+      groups: [],
+      tasks: [
+        { id: "K-01", title: "Awaiting approval", state: "proposed", group: "", desc: "" },
+        { id: "K-02", title: "Waiting on dep", state: "todo", group: "", deps: ["K-99"], desc: "" },
+        { id: "K-03", title: "Ready card", state: "todo", group: "", desc: "" },
+        { id: "K-04", title: "Stuck card", state: "blocked", group: "", desc: "" },
+        { id: "K-05", title: "Under review", state: "review", group: "", desc: "" },
+        { id: "K-06", title: "Being built", state: "doing", group: "", desc: "" },
+      ],
+    }),
+  );
+  const first = await harness.behavior.callRpc("coordinator", { projectId: "p1", message: "Give status" });
+  assert.equal(first.replacedStale, false);
+  const prompt = spawnCalls[0].prompt;
+  assert.match(prompt, /Board: 1 ready, 2 blocked, 1 proposed, 1 doing, 1 in review\./);
+  assert.match(prompt, /Ready cards: K-03 "Ready card"/);
+  assert.match(prompt, /In progress: K-05 "Under review" \(review\), K-06 "Being built" \(doing\)/);
+  assert.match(prompt, /Proposed cards awaiting approval: K-01 "Awaiting approval"/);
+  assert.match(prompt, /Blocked cards: K-02 "Waiting on dep" \(waiting on K-99\), K-04 "Stuck card"/);
+  assert.match(prompt, /Pending coordinator proposals: none\./);
+  assert.match(prompt, /orchestrate_propose/);
+
+  // Propose one Goal from the coordinator thread: the refreshed state shows it as pending.
+  const proposed = await harness.behavior.callAgentTool(
+    "orchestrate_propose",
+    { kind: "goal", objective: "Ship the approval queue", projectId: "p1" },
+    { threadId: first.threadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  const parsed = JSON.parse(proposed);
+  assert.equal(parsed.created, true);
+  assert.equal(parsed.awaitingApproval, true);
+  await harness.behavior.callRpc("coordinator", { projectId: "p1", message: "Next" });
+  const secondPrompt = sendCalls[0].input[0].text;
+  assert.match(secondPrompt, /Pending coordinator proposals awaiting the human \(1\):/);
+  assert.match(secondPrompt, /\[goal\] cp_/);
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator proposals queue in the UI store, approve once and start nothing before approval", async () => {
+  const { harness, board, spawnCalls } = await setup();
+  const current = (await harness.behavior.callRpc("config_get", null)).values;
+  await harness.behavior.callRpc("config_save", {
+    values: {
+      ...current,
+      taskRoutes: [{ kind: "bug", stage: "fixer", ui: false, escalateStage: "", reviewStage: "" }],
+    },
+  });
+  const started = await harness.behavior.callRpc("coordinator", { projectId: "p1", message: "Hello" });
+  const coordinatorThread = started.threadId;
+  const ctx = { threadId: coordinatorThread, projectId: "p1", signal: new AbortController().signal };
+
+  // Direct work tools are blocked from the coordinator thread.
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_goal",
+      { objective: "Bypass the queue", doneWhen: "no", projectId: "p1" },
+      ctx,
+    ),
+    /cannot start work from the coordinator thread/,
+  );
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_intake",
+      { text: "Bypass intake", projectId: "p1" },
+      ctx,
+    ),
+    /cannot start work from the coordinator thread/,
+  );
+  assert.equal(spawnCalls.length, 1, "blocked calls spawn nothing beyond the coordinator itself");
+
+  const goalRaw = await harness.behavior.callAgentTool(
+    "orchestrate_propose",
+    { kind: "goal", objective: "Ship approvals", doneWhen: "check-approvals", limits: "one PR", projectId: "p1" },
+    ctx,
+  );
+  const goalProposal = JSON.parse(goalRaw);
+  assert.equal(goalProposal.created, true);
+  const duplicateRaw = await harness.behavior.callAgentTool(
+    "orchestrate_propose",
+    { kind: "goal", objective: "Ship approvals", doneWhen: "check-approvals", limits: "one PR", projectId: "p1" },
+    ctx,
+  );
+  assert.equal(JSON.parse(duplicateRaw).created, false);
+  assert.equal(JSON.parse(duplicateRaw).proposal.id, goalProposal.proposal.id);
+
+  const cardRaw = await harness.behavior.callAgentTool(
+    "orchestrate_propose",
+    { kind: "card", text: "Login broken on Safari\nSteps: open /login", taskKind: "bug", projectId: "p1" },
+    ctx,
+  );
+  const cardProposal = JSON.parse(cardRaw);
+  assert.equal(cardProposal.created, true);
+
+  let state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.equal(state.thread.threadId, coordinatorThread);
+  assert.equal(state.thread.lastMessage, "Hello");
+  assert.equal(state.thread.usable, true);
+  assert.equal(state.proposals.length, 2);
+  assert.deepEqual(state.checkins, []);
+  assert.equal(spawnCalls.length, 1, "proposing starts no planner");
+
+  const approvedGoal = await harness.behavior.callRpc("coordinator_proposal_decide", {
+    projectId: "p1",
+    id: goalProposal.proposal.id,
+    action: "approve",
+  });
+  assert.ok(approvedGoal.goalId);
+  assert.equal(approvedGoal.proposal.status, "approved");
+  assert.equal(approvedGoal.proposal.resultId, approvedGoal.goalId);
+  assert.equal(spawnCalls.length, 2, "approval starts the planner thread");
+
+  const approvedCard = await harness.behavior.callRpc("coordinator_proposal_decide", {
+    projectId: "p1",
+    id: cardProposal.proposal.id,
+    action: "approve",
+  });
+  assert.ok(approvedCard.card);
+  assert.equal(approvedCard.proposal.status, "approved");
+  const cardTask = board().tasks.find((task) => task.id === approvedCard.card.id);
+  assert.equal(cardTask.state, "proposed");
+  assert.equal(cardTask.kind, "bug");
+
+  state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.equal(state.proposals.length, 0);
+  await assert.rejects(
+    harness.behavior.callRpc("coordinator_proposal_decide", {
+      projectId: "p1",
+      id: goalProposal.proposal.id,
+      action: "dismiss",
+    }),
+    /already approved/,
+  );
+
+  // Dismissing a pending proposal leaves work unstarted.
+  const beforeSpawns = spawnCalls.length;
+  const dismissedProposal = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "goal", objective: "Do not ship", projectId: "p1" },
+      ctx,
+    ),
+  );
+  const dismissed = await harness.behavior.callRpc("coordinator_proposal_decide", {
+    projectId: "p1",
+    id: dismissedProposal.proposal.id,
+    action: "dismiss",
+  });
+  assert.equal(dismissed.proposal.status, "dismissed");
+  assert.equal(dismissed.goalId, null);
+  assert.equal(spawnCalls.length, beforeSpawns);
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator reports a replaced stale thread and persists last message", async () => {
+  const { harness, threadStates, bb } = await setup();
+  const first = await harness.behavior.callRpc("coordinator", { projectId: "p1", message: "First" });
+  assert.equal(first.reused, false);
+  assert.equal(first.replacedStale, false);
+
+  threadStates.set(first.threadId, { status: "archived" });
+  const second = await harness.behavior.callRpc("coordinator", { projectId: "p1", message: "Again" });
+  assert.equal(second.reused, false);
+  assert.equal(second.replacedStale, true, "archived thread is replaced and reported");
+  assert.notEqual(second.threadId, first.threadId);
+
+  const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.equal(state.thread.threadId, second.threadId);
+  assert.equal(state.thread.lastMessage, "Again");
+  assert.equal(state.thread.usable, true);
+
+  // Fresh reload keeps proposals and check-in records from kv.
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  const reloadedState = await reloaded.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.equal(reloadedState.thread.threadId, second.threadId);
+  assert.equal(reloadedState.thread.lastMessage, "Again");
+
+  threadStates.set(second.threadId, { status: "archived" });
+  const reloadedStored = await reloaded.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.equal(reloadedStored.thread.usable, false);
+  await reloaded.lifecycle.dispose();
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator check-in policy auto-creates a Goal and auto-approves its first plan", async () => {
+  const { harness, spawnCalls } = await setup();
+  const started = await harness.behavior.runCli(
+    [
+      "coordinator",
+      "--project",
+      "p1",
+      "--message",
+      "Daily check-in",
+      "--autoCreateGoals",
+      "--autoApprovePlan",
+      "--autonomy",
+      "supervised",
+      "--json",
+    ],
+    {},
+  );
+  assert.equal(started.exitCode, 0);
+  const coordinatorThread = JSON.parse(started.stdout).threadId;
+  const prompt = spawnCalls[0].prompt;
+  const token = prompt.match(/policyToken "([a-f0-9]+)"/)?.[1];
+  assert.ok(token, "policy token is embedded in the coordinator prompt");
+
+  const ctx = { threadId: coordinatorThread, projectId: "p1", signal: new AbortController().signal };
+  const proposed = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      {
+        kind: "goal",
+        objective: "Ship the exported report",
+        doneWhen: "check-export",
+        planInput: "Spec: /docs/report.md",
+        policyToken: token,
+        projectId: "p1",
+      },
+      ctx,
+    ),
+  );
+  assert.equal(proposed.created, true);
+  assert.equal(proposed.autoCreated, true);
+  assert.equal(proposed.awaitingApproval, false);
+  assert.ok(proposed.goalId);
+
+  const created = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+  assert.equal(created.goal.id, proposed.goalId);
+  assert.equal(created.goal.status, "planning");
+  assert.equal(created.goal.autonomy, "supervised");
+  assert.equal(created.goal.planInput, "Spec: /docs/report.md");
+  assert.match(spawnCalls[1].prompt, /Spec: \/docs\/report\.md/);
+  assert.equal(
+    (await harness.behavior.callRpc("coordinator_state", { projectId: "p1" })).proposals.length,
+    0,
+  );
+
+  const submitted = await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    {
+      goalId: proposed.goalId,
+      cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+    },
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  assert.equal(JSON.parse(submitted).saved, true);
+  const after = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+  assert.notEqual(after.goal.status, "awaiting_approval", "policy auto-approved the first plan");
+  for (let i = 0; i < 50; i += 1) {
+    if (spawnCalls.some((call) => call.pluginMetadata?.orchestrateRole === "worker")) break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(
+    spawnCalls.some((call) => call.pluginMetadata?.orchestrateRole === "worker"),
+    "auto-approved plan starts a worker",
+  );
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator check-in policy flags reject auto-approval without auto-create", async () => {
+  const { harness } = await setup();
+  const rejected = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Check", "--autoApprovePlan", "--json"],
+    {},
+  );
+  assert.notEqual(rejected.exitCode, 0);
+  assert.match(rejected.stderr, /require --autoCreateGoals/);
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator check-ins are configurable, multiple per project and editable via the CLI", async () => {
+  const { harness } = await setup();
+  const calls = [];
+  let deleteFailure = null;
+  let updateFailure = null;
+  setBbCliRunnerForTests(async (args) => {
+    calls.push(args);
+    if (args[1] === "delete" && deleteFailure !== null) throw new Error(deleteFailure);
+    if (args[1] === "update" && updateFailure !== null) throw new Error(updateFailure);
+    return {
+      stdout: JSON.stringify({
+        ok: true,
+        id: args[1] === "create" ? `auto_${calls.filter((c) => c[1] === "create").length}` : args[2],
+        name: "Coordinator check-in",
+      }),
+      stderr: "",
+    };
+  });
+  try {
+    const created = await harness.behavior.callRpc("coordinator_checkin_create", {
+      projectId: "p1",
+      cron: "0 9 * * 1-5",
+      timezone: "Europe/Lisbon",
+      message: "Check blockers and propose the next card.",
+      autoCreateGoals: false,
+      autoApprovePlan: false,
+      autonomy: "auto",
+    });
+    assert.equal(created.checkin.automationId, "auto_1");
+    assert.equal(created.checkin.name, "Coordinator check-in");
+    assert.equal(created.checkin.cron, "0 9 * * 1-5");
+    assert.equal(created.checkin.message, "Check blockers and propose the next card.");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].slice(0, 5), ["automation", "create", "--project", "p1", "--name"]);
+    assert.equal(calls[0][calls[0].indexOf("--name") + 1], "Coordinator check-in");
+    assert.equal(calls[0][calls[0].indexOf("--cron") + 1], "0 9 * * 1-5");
+    assert.equal(calls[0][calls[0].indexOf("--timezone") + 1], "Europe/Lisbon");
+    const script = calls[0][calls[0].indexOf("--script") + 1];
+    assert.equal(
+      script,
+      "bb orchestrate coordinator --project 'p1' --message 'Check blockers and propose the next card.'",
+    );
+    assert.equal(calls[0][calls[0].indexOf("--interpreter") + 1], "bash");
+    assert.equal(calls[0][calls[0].indexOf("--working-directory") + 1], "project");
+
+    // Second schedule in the same project: auto-named and independently prompted.
+    const second = await harness.behavior.callRpc("coordinator_checkin_create", {
+      projectId: "p1",
+      cron: "0 9 * * 1",
+      timezone: "UTC",
+      message: "Weekly review of open goals.",
+      autoCreateGoals: true,
+      autoApprovePlan: true,
+      autonomy: "supervised",
+    });
+    assert.equal(second.checkin.automationId, "auto_2");
+    assert.equal(second.checkin.name, "Coordinator check-in 2");
+    const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+    assert.equal(state.checkins.length, 2);
+    assert.equal(state.checkins[0].message, "Check blockers and propose the next card.");
+    assert.equal(state.checkins[1].message, "Weekly review of open goals.");
+    assert.equal(state.checkins[1].autoCreateGoals, true);
+    assert.equal(state.checkins[1].autoApprovePlan, true);
+    assert.equal(state.checkins[1].autonomy, "supervised");
+    assert.match(
+      calls[1][calls[1].indexOf("--script") + 1],
+      /--autoCreateGoals --autoApprovePlan --autonomy supervised$/,
+    );
+
+    // Edit an existing schedule: updates the automation in place, keeping its id.
+    const updated = await harness.behavior.callRpc("coordinator_checkin_update", {
+      projectId: "p1",
+      automationId: "auto_2",
+      name: "Monday review",
+      cron: "30 8 * * 1",
+      timezone: "America/Sao_Paulo",
+      message: "Weekly review with fresh state.",
+      autoCreateGoals: false,
+      autoApprovePlan: false,
+      autonomy: "auto",
+    });
+    assert.equal(updated.checkin.automationId, "auto_2");
+    assert.equal(updated.checkin.name, "Monday review");
+    assert.equal(updated.checkin.cron, "30 8 * * 1");
+    const updateCall = calls.at(-1);
+    assert.deepEqual(updateCall.slice(0, 3), ["automation", "update", "auto_2"]);
+    assert.equal(updateCall[updateCall.indexOf("--name") + 1], "Monday review");
+    assert.equal(
+      updateCall[updateCall.indexOf("--script") + 1],
+      "bb orchestrate coordinator --project 'p1' --message 'Weekly review with fresh state.'",
+    );
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_create", {
+        projectId: "p1",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        autoCreateGoals: false,
+        autoApprovePlan: true,
+        autonomy: "auto",
+      }),
+      /requires autoCreateGoals/,
+    );
+    assert.equal(
+      (await harness.behavior.callRpc("coordinator_state", { projectId: "p1" })).checkins[1].name,
+      "Monday review",
+    );
+
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_create", {
+        projectId: "p1",
+        cron: "not a cron",
+        timezone: "UTC",
+        autoCreateGoals: false,
+        autoApprovePlan: false,
+        autonomy: "auto",
+      }),
+      /5 fields/,
+    );
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_create", {
+        projectId: "p1",
+        cron: "0 9 * * *",
+        timezone: "Mars/Olympus",
+        autoCreateGoals: false,
+        autoApprovePlan: false,
+        autonomy: "auto",
+      }),
+      /Unknown timezone/,
+    );
+
+    // A vanished upstream automation removes the stale record on update.
+    updateFailure = "bb automation update failed: automation not found";
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_update", {
+        projectId: "p1",
+        automationId: "auto_1",
+        name: "Coordinator check-in",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        message: "Check blockers and propose the next card.",
+        autoCreateGoals: false,
+        autoApprovePlan: false,
+        autonomy: "auto",
+      }),
+      /no longer exists/,
+    );
+    updateFailure = null;
+    assert.equal(
+      (await harness.behavior.callRpc("coordinator_state", { projectId: "p1" })).checkins.length,
+      1,
+    );
+
+    // A non-"not found" delete failure keeps the stored record so the user can retry.
+    deleteFailure = "bb automation delete failed: HTTP 500";
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_delete", {
+        projectId: "p1",
+        automationId: "auto_2",
+      }),
+      /Could not delete the BB automation/,
+    );
+    assert.equal(
+      (await harness.behavior.callRpc("coordinator_state", { projectId: "p1" })).checkins.length,
+      1,
+    );
+
+    // "not found" upstream is tolerated and clears the local record.
+    deleteFailure = "bb automation delete failed: automation not found";
+    const removed = await harness.behavior.callRpc("coordinator_checkin_delete", {
+      projectId: "p1",
+      automationId: "auto_2",
+    });
+    assert.equal(removed.deleted, true);
+    assert.deepEqual(
+      calls.find((c) => c[1] === "delete"),
+      ["automation", "delete", "auto_2", "--project", "p1", "--yes", "--json"],
+    );
+    assert.equal(
+      (await harness.behavior.callRpc("coordinator_state", { projectId: "p1" })).checkins.length,
+      0,
+    );
+    assert.equal(
+      (
+        await harness.behavior.callRpc("coordinator_checkin_delete", {
+          projectId: "p1",
+          automationId: "auto_2",
+        })
+      ).deleted,
+      false,
+    );
+  } finally {
+    setBbCliRunnerForTests(null);
+  }
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator policy token is bound to its coordinator thread and revoked by the next run", async () => {
+  const { harness, spawnCalls } = await setup();
+  const started = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Daily check-in", "--autoCreateGoals", "--json"],
+    {},
+  );
+  assert.equal(started.exitCode, 0);
+  const coordinatorThread = JSON.parse(started.stdout).threadId;
+  const token = spawnCalls[0].prompt.match(/policyToken "([a-f0-9]+)"/)?.[1];
+  assert.ok(token);
+  const ctx = (threadId) => ({ threadId, projectId: "p1", signal: new AbortController().signal });
+
+  // Another thread in the same project cannot spend the coordinator run's token.
+  const wrongThread = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "goal", objective: "Wrong thread goal", policyToken: token, projectId: "p1" },
+      ctx("th_other"),
+    ),
+  );
+  assert.equal(wrongThread.created, true);
+  assert.equal(wrongThread.autoCreated, undefined);
+  assert.equal(wrongThread.policyApplied, false);
+  assert.equal(wrongThread.awaitingApproval, true);
+  assert.equal(spawnCalls.length, 1, "no planner thread spawned");
+
+  const coordinator = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "goal", objective: "Right thread goal", policyToken: token, projectId: "p1" },
+      ctx(coordinatorThread),
+    ),
+  );
+  assert.equal(coordinator.created, true);
+  assert.equal(coordinator.autoCreated, true);
+  assert.equal(spawnCalls.length, 2);
+
+  // A new coordinator message (without a policy) revokes the previous run's token.
+  const next = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Manual follow-up", "--json"],
+    {},
+  );
+  assert.equal(next.exitCode, 0);
+  const stale = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "goal", objective: "After the run", policyToken: token, projectId: "p1" },
+      ctx(coordinatorThread),
+    ),
+  );
+  assert.equal(stale.created, true);
+  assert.equal(stale.autoCreated, undefined);
+  assert.equal(stale.policyApplied, false);
+  assert.equal(stale.awaitingApproval, true);
+  assert.equal(spawnCalls.length, 2, "revoked token never auto-creates");
+  await harness.lifecycle.dispose();
+});
+
+test("checked-in policy auto-creates a Goal again after an older matching proposal was decided", async () => {
+  const { harness, spawnCalls, sendCalls } = await setup();
+  const started = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Check-in 1", "--autoCreateGoals", "--json"],
+    {},
+  );
+  assert.equal(started.exitCode, 0);
+  const coordinatorThread = JSON.parse(started.stdout).threadId;
+  const firstToken = spawnCalls[0].prompt.match(/policyToken "([a-f0-9]+)"/)?.[1];
+  const ctx = { threadId: coordinatorThread, projectId: "p1", signal: new AbortController().signal };
+  const first = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "goal", objective: "Repeatable goal", policyToken: firstToken, projectId: "p1" },
+      ctx,
+    ),
+  );
+  assert.equal(first.autoCreated, true);
+  await harness.behavior.callRpc("goal_stop", { projectId: "p1" });
+  await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
+
+  const second = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Check-in 2", "--autoCreateGoals", "--json"],
+    {},
+  );
+  assert.equal(second.exitCode, 0);
+  const secondToken = sendCalls.at(-1).input[0].text.match(/policyToken "([a-f0-9]+)"/)?.[1];
+  assert.ok(secondToken && secondToken !== firstToken);
+  const beforeSpawns = spawnCalls.length;
+  const again = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "goal", objective: "Repeatable goal", policyToken: secondToken, projectId: "p1" },
+      ctx,
+    ),
+  );
+  assert.equal(again.created, true, "an approved historical proposal is not reused as a duplicate");
+  assert.equal(again.autoCreated, true);
+  assert.notEqual(again.goalId, first.goalId);
+  assert.equal(spawnCalls.length, beforeSpawns + 1);
+  await harness.lifecycle.dispose();
+});
+
+test("concurrent check-in creates respect the per-project cap", async () => {
+  const { harness, bb } = await setup();
+  const seeded = {};
+  for (let i = 1; i <= 9; i += 1) {
+    seeded[`seed_${i}`] = {
+      automationId: `seed_${i}`,
+      name: `Seed ${i}`,
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      message: "Review status.",
+      createdAt: i,
+      autoCreateGoals: false,
+      autoApprovePlan: false,
+      autonomy: "auto",
+    };
+  }
+  await bb.storage.kv.set("coordinator-checkins:v1", { p1: Object.values(seeded) });
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  let creates = 0;
+  setBbCliRunnerForTests(async (args) => {
+    if (args[1] === "create") {
+      creates += 1;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return { stdout: JSON.stringify({ automation: { id: `auto_${creates}` } }), stderr: "" };
+    }
+    return { stdout: "{}", stderr: "" };
+  });
+  try {
+    const input = (message) => ({
+      projectId: "p1",
+      cron: "0 9 * * *",
+      timezone: "UTC",
+      message,
+      autoCreateGoals: false,
+      autoApprovePlan: false,
+      autonomy: "auto",
+    });
+    const results = await Promise.allSettled([
+      reloaded.behavior.callRpc("coordinator_checkin_create", input("First concurrent.")),
+      reloaded.behavior.callRpc("coordinator_checkin_create", input("Second concurrent.")),
+    ]);
+    assert.equal(results.filter((item) => item.status === "fulfilled").length, 1);
+    const rejected = results.find((item) => item.status === "rejected");
+    assert.ok(rejected);
+    assert.match(String(rejected.reason), /max 10/);
+    assert.equal(creates, 1, "second request fails before creating an orphan automation");
+    const state = await reloaded.behavior.callRpc("coordinator_state", { projectId: "p1" });
+    assert.equal(state.checkins.length, 10);
+  } finally {
+    setBbCliRunnerForTests(null);
+    await reloaded.lifecycle.dispose();
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("failed check-in persistence rolls back the created automation", async () => {
+  const { harness, bb } = await setup();
+  const calls = [];
+  setBbCliRunnerForTests(async (args) => {
+    calls.push(args);
+    if (args[1] === "create") {
+      return { stdout: JSON.stringify({ ok: true, id: "auto_rollback" }), stderr: "" };
+    }
+    if (args[1] === "delete") return { stdout: "{}", stderr: "" };
+    throw new Error(`unexpected ${args.join(" ")}`);
+  });
+  let failKey = "coordinator-checkins:v1";
+  const originalMethod = bb.storage.kv.set;
+  bb.storage.kv.set = async (key, value) => {
+    if (key === failKey) {
+      failKey = "";
+      throw new Error("kv write failed");
+    }
+    return originalMethod(key, value);
+  };
+  try {
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_create", {
+        projectId: "p1",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        message: "Should not survive.",
+        autoCreateGoals: false,
+        autoApprovePlan: false,
+        autonomy: "auto",
+      }),
+      /saving the check-in failed.*kv write failed.*removed/i,
+    );
+    assert.deepEqual(
+      calls.map((args) => args.slice(0, 3)),
+      [
+        ["automation", "create", "--project"],
+        ["automation", "delete", "auto_rollback"],
+      ],
+    );
+    const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+    assert.equal(state.checkins.length, 0);
+  } finally {
+    bb.storage.kv.set = originalMethod;
+    setBbCliRunnerForTests(null);
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("all-projects overview dedupes Goal drafts and review cards into one Goal need", async () => {
+  const { harness } = await setup();
+  const created = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Ship the overview",
+  });
+  const goalId = created.goal.id;
+  const planner = created.goal.plannerThreadId;
+  const res = await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    {
+      goalId,
+      cards: [
+        { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+        { key: "b", title: "Card B", desc: "Do B", deps: ["a"], doneWhen: "check-b" },
+      ],
+    },
+    { threadId: planner, projectId: "p1", signal: new AbortController().signal },
+  );
+  assert.equal(JSON.parse(res).saved, true);
+  const overview = await harness.behavior.callRpc("kanvas_overview", null);
+  const project = overview.projects.find((item) => item.id === "p1");
+  assert.equal(project.tasks.length, 0, "Goal draft cards are represented by the Goal need");
+  assert.deepEqual(
+    overview.needs.map((need) => [need.source, need.id, need.label]),
+    [["goal", goalId, "Plan awaiting approval"]],
+  );
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator thread cannot start work or make human decisions through the CLI", async () => {
+  const { harness, spawnCalls } = await setup();
+  const started = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Status", "--json"],
+    {},
+  );
+  assert.equal(started.exitCode, 0);
+  const threadId = JSON.parse(started.stdout).threadId;
+  const ctx = { threadId, projectId: "p1" };
+  for (const argv of [
+    ["goal", "Ship it", "--project", "p1", "--json"],
+    ["intake", "--text", "A bug", "--project", "p1", "--json"],
+    ["run", "create", "Thread goal", "--project", "p1", "--json"],
+  ]) {
+    const result = await harness.behavior.runCli(argv, ctx);
+    assert.notEqual(result.exitCode, 0, `${argv.join(" ")} must fail`);
+    assert.match(result.stderr, /cannot start work from the coordinator thread/);
+  }
+  for (const argv of [
+    ["goal-approve", "--project", "p1", "--planVersion", "x", "--generation", "1", "--json"],
+    ["goal-stop", "--project", "p1", "--json"],
+    ["goal-pause", "--project", "p1", "--json"],
+    ["run", "accept", "goal_missing", "--json"],
+    ["run", "resume", "goal_missing", "--json"],
+  ]) {
+    const result = await harness.behavior.runCli(argv, ctx);
+    assert.notEqual(result.exitCode, 0, `${argv.join(" ")} must fail`);
+    assert.match(result.stderr, /human decision/);
+  }
+  const looped = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Again", "--json"],
+    ctx,
+  );
+  assert.notEqual(looped.exitCode, 0);
+  assert.match(looped.stderr, /cannot start or message the coordinator/);
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_coordinator",
+      { message: "Again", projectId: "p1" },
+      { threadId, projectId: "p1", signal: new AbortController().signal },
+    ),
+    /cannot start or message the coordinator/,
+  );
+  assert.equal(spawnCalls.length, 1, "guards fire before any planner/work is spawned");
   await harness.lifecycle.dispose();
 });

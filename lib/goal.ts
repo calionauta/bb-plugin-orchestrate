@@ -239,6 +239,8 @@ export type GoalRecord = {
   autoFollow?: GoalAutoFollow | null;
   /** Auto-follow POC: ids of follow-up Goals created from this parent. */
   autoFollowChildren?: string[];
+  /** Coordinator check-in policy: approve the planner's first plan automatically, once. */
+  autoApprovePlan?: boolean;
 };
 
 export type GoalCardView = {
