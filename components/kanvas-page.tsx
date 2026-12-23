@@ -3269,6 +3269,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
   const [citationText, setCitationText] = useState("");
   const [citationBusy, setCitationBusy] = useState(false);
   const pendingGoalId = useRef<string | null>(null);
+  const pendingPlanGoalId = useRef<string | null>(null);
   const toggleChainRoot = (forProject: string, taskId: string) => {
     setChainSel((previous) => {
       if (previous.projectId !== forProject && previous.taskIds.length > 0) {
@@ -3329,7 +3330,15 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
       need.taskId === null ? "board" : undefined,
     );
     if (need.source === "goal" && need.goalId !== null && need.goalId !== undefined) {
+      const wantsPlan = need.label === "Plan awaiting approval";
+      if (goal.goal?.id === need.goalId) {
+        pendingGoalId.current = null;
+        pendingPlanGoalId.current = null;
+        if (wantsPlan && goal.goal.status === "awaiting_approval") goal.setPlanOpen(true);
+        return;
+      }
       pendingGoalId.current = need.goalId;
+      pendingPlanGoalId.current = wantsPlan ? need.goalId : null;
       goal.select(need.goalId);
     }
   };
@@ -3338,13 +3347,17 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
     if (pending === null) return;
     if (goal.goal?.id === pending) {
       pendingGoalId.current = null;
+      if (
+        pendingPlanGoalId.current === pending &&
+        goal.goal.status === "awaiting_approval"
+      ) {
+        goal.setPlanOpen(true);
+      }
+      pendingPlanGoalId.current = null;
       return;
     }
-    if (goal.runs.some((run) => run.id === pending)) {
-      goal.select(pending);
-      pendingGoalId.current = null;
-    }
-  }, [goal.goal, goal.runs, goal.select]);
+    if (goal.runs.some((run) => run.id === pending)) goal.select(pending);
+  }, [goal.goal, goal.runs, goal.select, goal.setPlanOpen]);
 
   const approveNeed = (need: KanvasOverviewNeed) => {
     if (

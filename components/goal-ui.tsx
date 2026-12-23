@@ -83,10 +83,7 @@ export function useGoal(projectId: string) {
     selectedRef.current = id;
     setSelectedId(id);
     const chosen = runsRef.current.find((item) => item.id === id) ?? null;
-    if (chosen !== null) {
-      setGoal(chosen);
-      setPlanOpen(chosen.status === "awaiting_approval");
-    }
+    if (chosen !== null) setGoal(chosen);
   }, []);
 
   const refresh = useCallback(
@@ -827,6 +824,9 @@ export function GoalsHistoryDialog({
   );
 }
 
+const currentCardOf = (view: GoalView) =>
+  view.cards.find((card) => card.status === "running" || card.status === "awaiting_review");
+
 function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => void }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
@@ -836,6 +836,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
   const [acceptComment, setAcceptComment] = useState("");
   const [acceptResultOpen, setAcceptResultOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
   const [sendBackOpen, setSendBackOpen] = useState(false);
   const [sendBackComment, setSendBackComment] = useState("");
   const [followUpsBusy, setFollowUpsBusy] = useState(false);
@@ -916,9 +917,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
       () => toast.error(`Could not copy ${label.toLowerCase()}`),
     );
   };
-  const current = g.cards.find(
-    (card) => card.status === "running" || card.status === "awaiting_review",
-  );
+  const current = currentCardOf(g);
   const threadRun = g.origin?.kind === "thread";
   const label = threadRun ? "Run" : "Goal";
   const awaitingAcceptance = g.status === "awaiting_acceptance";
@@ -977,12 +976,11 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
   };
 
   const switched = goal.runs.filter((item) => item.status !== "queued");
-  const tabs =
+  const allGoals =
     switched.length === 0 || !switched.some((item) => item.id === g.id)
       ? [g, ...switched]
       : switched;
-  const multi = tabs.length > 1;
-  const pendingPlans = tabs.filter(
+  const pendingPlans = allGoals.filter(
     (item) => item.id !== g.id && item.status === "awaiting_approval",
   );
   const errors = [
@@ -994,81 +992,43 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
     <>
     <div
       id="orchestrate-goal-bar"
-      role="status"
-      aria-live="polite"
       tabIndex={-1}
       className="flex shrink-0 flex-wrap items-center gap-1.5 scroll-mt-2 border-b border-border bg-card px-3 py-1.5 text-xs focus:outline-none md:px-4"
     >
       <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-muted text-muted-foreground">
         <Icon name="Target" aria-hidden className="size-3.5" />
       </span>
-      <div
-        role={multi ? "tablist" : undefined}
-        aria-label={multi ? "Active goals" : undefined}
-        className="flex min-w-0 flex-wrap items-center gap-1"
+      <span className="sr-only" role="status">
+        {label} {g.objective}: {statusLabel(g.status)}, {g.progress.green} of {g.progress.total} cards verified
+      </span>
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={switcherOpen}
+        title={`${g.objective} · switch ${label.toLowerCase()}`}
+        onClick={() => setSwitcherOpen(true)}
+        className="flex min-w-0 max-w-[min(460px,55vw)] items-center gap-1.5 rounded-md border border-border bg-background px-2 py-0.5 text-left shadow-sm transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        {tabs.map((item) => {
-          const selected = item.id === g.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role={multi ? "tab" : undefined}
-              aria-selected={multi ? selected : undefined}
-              title={item.objective}
-              onClick={() => {
-                if (item.id !== g.id) goal.select(item.id);
-              }}
-              className={`flex min-w-0 max-w-[min(320px,60vw)] items-center gap-1.5 rounded-md px-2 py-0.5 text-left transition-colors ${
-                multi
-                  ? selected
-                    ? "border border-primary bg-background text-foreground shadow-sm"
-                    : "border border-border bg-transparent text-muted-foreground hover:bg-background/70"
-                  : "border border-transparent bg-transparent text-foreground"
-              }`}
-            >
-              <span className={`size-1.5 shrink-0 rounded-full ${goalStatusDotClass(item.status)}`} aria-hidden />
-              <span className="min-w-0 max-w-[200px] truncate">{item.objective}</span>
-              <Badge variant={goalStatusBadgeVariant(item.status)} className="shrink-0 font-normal">
-                {statusLabel(item.status)}
-              </Badge>
-              <span className="shrink-0 tabular-nums text-muted-foreground">
-                {item.progress.green}/{item.progress.total}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+        <span className={`size-1.5 shrink-0 rounded-full ${goalStatusDotClass(g.status)}`} aria-hidden />
+        <span className="min-w-0 truncate">{g.objective}</span>
+        <Badge variant={goalStatusBadgeVariant(g.status)} className="shrink-0 font-normal">
+          {statusLabel(g.status)}
+        </Badge>
+        <span className="shrink-0 tabular-nums text-muted-foreground">
+          {g.progress.green}/{g.progress.total} cards
+        </span>
+        <Icon name="ChevronDown" aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+      </button>
       {goal.queued.length > 0 ? (
-        <div className="flex min-w-0 flex-wrap items-center gap-1 border-l border-border pl-2">
-          <span className="shrink-0 text-muted-foreground">Queued ({goal.queued.length})</span>
-          {goal.queued.map((item) => (
-            <span
-              key={item.id}
-              className="flex min-w-0 max-w-[220px] items-center gap-1 rounded-md border border-dashed border-border bg-muted/30 px-2 py-0.5"
-            >
-              <span className="truncate" title={item.objective}>
-                {item.objective}
-              </span>
-              <button
-                type="button"
-                aria-label={`Remove queued goal: ${item.objective}`}
-                disabled={busy}
-                aria-busy={goal.acting === `cancel:${item.id}` || undefined}
-                className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
-                onClick={() =>
-                  void run(goal.cancelQueued(item.id), "Could not remove the queued goal")
-                }
-              >
-                <Icon
-                  name={goal.acting === `cancel:${item.id}` ? "Loader" : "X"}
-                  aria-hidden
-                  className={`size-3 ${goal.acting === `cancel:${item.id}` ? "animate-spin" : ""}`}
-                />
-              </button>
-            </span>
-          ))}
-        </div>
+        <button
+          type="button"
+          aria-haspopup="dialog"
+          onClick={() => setSwitcherOpen(true)}
+          title="Show queued goals"
+          className="shrink-0 rounded-md border border-dashed border-border px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {goal.queued.length} queued
+        </button>
       ) : null}
       {threadRun ? (
         <>
@@ -1098,7 +1058,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
       ) : null}
       {current !== undefined ? (
         <span className="hidden min-w-0 max-w-[220px] truncate text-muted-foreground xl:inline" title={current.title}>
-          {current.id} · {current.title}
+          Now: <span className="font-mono">{current.id}</span> · {current.title}
         </span>
       ) : g.status === "planning" && g.error === null ? (
         <span className="hidden text-muted-foreground lg:inline">Waiting for planner…</span>
@@ -1130,7 +1090,10 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             variant="outline"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
-            onClick={() => goal.select(pendingPlans[0].id)}
+            onClick={() => {
+              goal.select(pendingPlans[0].id);
+              goal.setPlanOpen(true);
+            }}
           >
             <Icon name="FileText" aria-hidden className="size-3.5" />
             Review next plan ({pendingPlans.length})
@@ -1884,6 +1847,118 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
       onOpenChange={setHistoryOpen}
       onChanged={() => void goal.refresh()}
     />
+    <Dialog open={switcherOpen} onOpenChange={setSwitcherOpen}>
+      <DialogContent className="flex max-h-[85vh] max-w-lg flex-col gap-2.5 overflow-hidden p-5">
+        <DialogHeader className="shrink-0 space-y-1">
+          <DialogTitle>Active goals and runs</DialogTitle>
+          <DialogDescription>
+            Active and queued goals in this project. Pick one to see its status, progress and
+            actions.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex min-h-0 flex-col gap-2 overflow-y-auto">
+          <ul className="flex flex-col gap-1">
+            {allGoals.map((item) => {
+              const selected = item.id === g.id;
+              const itemCurrent = currentCardOf(item);
+              return (
+                <li key={item.id}>
+                  <button
+                    type="button"
+                    aria-current={selected ? "true" : undefined}
+                    title={item.objective}
+                    onClick={() => {
+                      setSwitcherOpen(false);
+                      if (item.id !== g.id) {
+                        goal.select(item.id);
+                        goal.setPlanOpen(false);
+                      }
+                    }}
+                    className={`flex w-full min-w-0 flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      selected
+                        ? "border-primary bg-background shadow-sm"
+                        : "border-border hover:bg-muted/40"
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className={`size-1.5 shrink-0 rounded-full ${goalStatusDotClass(item.status)}`} aria-hidden />
+                      <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                        {item.objective}
+                      </span>
+                      <Badge variant={goalStatusBadgeVariant(item.status)} className="shrink-0 font-normal">
+                        {statusLabel(item.status)}
+                      </Badge>
+                      <span className="shrink-0 tabular-nums text-muted-foreground">
+                        {item.progress.green}/{item.progress.total}
+                      </span>
+                      {selected ? (
+                        <>
+                          <Icon name="Check" aria-hidden className="size-3.5 shrink-0 text-primary" />
+                          <span className="sr-only">current</span>
+                        </>
+                      ) : null}
+                    </span>
+                    {itemCurrent !== undefined ? (
+                      <span className="min-w-0 truncate pl-3 text-muted-foreground">
+                        Now: <span className="font-mono">{itemCurrent.id}</span> · {itemCurrent.title}
+                      </span>
+                    ) : null}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {goal.queued.length > 0 ? (
+            <div className="flex flex-col gap-1 border-t border-border pt-2">
+              <span className="text-muted-foreground">Queued ({goal.queued.length})</span>
+              <ul className="flex flex-col gap-1">
+                {goal.queued.map((item) => (
+                  <li
+                    key={item.id}
+                    className="flex min-w-0 items-center gap-1.5 rounded-lg border border-dashed border-border bg-muted/30 px-2.5 py-1.5"
+                  >
+                    <span className="min-w-0 flex-1 truncate" title={item.objective}>
+                      {item.objective}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Remove queued goal: ${item.objective}`}
+                      disabled={busy}
+                      aria-busy={goal.acting === `cancel:${item.id}` || undefined}
+                      className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
+                      onClick={() =>
+                        void run(goal.cancelQueued(item.id), "Could not remove the queued goal")
+                      }
+                    >
+                      <Icon
+                        name={goal.acting === `cancel:${item.id}` ? "Loader" : "X"}
+                        aria-hidden
+                        className={`size-3 ${goal.acting === `cancel:${item.id}` ? "animate-spin" : ""}`}
+                      />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+        <DialogFooter className="shrink-0">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+            onClick={() => {
+              setSwitcherOpen(false);
+              goal.setCreateOpen(true);
+            }}
+          >
+            <Icon name="Target" aria-hidden className="size-3.5" />
+            Add goal
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </>
   );
 }
@@ -2573,8 +2648,7 @@ export function GoalLayer({ goal }: { goal: GoalState }) {
   const goalId = goal.goal?.id ?? null;
 
   useEffect(() => {
-    if (status === "awaiting_approval") goal.setPlanOpen(true);
-    else goal.setPlanOpen(false);
+    if (status !== "awaiting_approval") goal.setPlanOpen(false);
   }, [status, goalId, goal.setPlanOpen]);
 
   return (
