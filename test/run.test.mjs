@@ -10,6 +10,8 @@ import {
   buildRunPlanMarkdown,
   canonicalTasksJson,
   canReplan,
+  declaredTaskFiles,
+  fileOverlap,
   finalChecksFrom,
   goalPacketToPlan,
   laneLockedReason,
@@ -360,4 +362,48 @@ test("tailText drops npm spinner rewrites and keeps the real failure output", ()
   assert.match(tail, /limite mínimo do Bastidor inválido/);
   assert.match(tail, /not ok 1 - E2E smoke/);
   assert.doesNotMatch(tail, /⠙|\u001b\[/);
+});
+
+test("declared task files normalize paths and report overlap across plans", () => {
+  const plan = goalPacketToPlan({
+    packet: {
+      cards: [
+        { key: "a", title: "A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["./src/a.ts", "src/shared.ts", "src/shared.ts"] },
+        { key: "b", title: "B", desc: "Do B", deps: [], doneWhen: "check-b", files: ["src\\b.ts"] },
+      ],
+      verifyDone: [],
+    },
+    doneWhen: "check-final",
+    planGeneration: 1,
+  });
+  const other = goalPacketToPlan({
+    packet: {
+      cards: [
+        { key: "x", title: "X", desc: "Do X", deps: [], doneWhen: "check-x", files: ["src/shared.ts", "docs/x.md"] },
+      ],
+      verifyDone: [],
+    },
+    doneWhen: "check-x",
+    planGeneration: 1,
+  });
+  assert.deepEqual(declaredTaskFiles(plan), ["src/a.ts", "src/shared.ts", "src/b.ts"]);
+  assert.deepEqual(fileOverlap(declaredTaskFiles(plan), declaredTaskFiles(other)), ["src/shared.ts"]);
+  assert.deepEqual(declaredTaskFiles(null), []);
+  assert.deepEqual(fileOverlap([], declaredTaskFiles(other)), []);
+});
+
+test("plan lint rejects task files that leave the project root or are absolute", () => {
+  const plan = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "a", title: "A", description: "Do A", files: ["../outside.ts", "/etc/passwd"], criteriaIds: ["c-a"], deps: [] },
+    ],
+    criteria: [{ id: "c-a", criterion: "Do A", verify: "`check-a` exits 0", command: "check-a" }],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const issues = lintRunPlan(plan, { autonomy: "auto" });
+  assert.equal(issues.filter((issue) => issue.code === "task_file_path").length, 2);
 });

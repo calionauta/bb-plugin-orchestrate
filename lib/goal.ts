@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import type { EscalationRecord } from "./review.ts";
 import type { GoalAttachment } from "./goal-inputs.ts";
+import type { GoalGitState } from "./git-policy.ts";
 import {
   canReplan,
   laneLockedReason,
@@ -294,6 +295,8 @@ export type GoalRecord = {
   autoApprovePlan?: boolean;
   /** Present on Goals created by adopting an existing Kanvas chain (cards reused, no planner). */
   adoptedChain?: GoalAdoptedChain | null;
+  /** Opt-in git delivery policy resolved at creation (absent/off = no git side effects). */
+  git?: GoalGitState | null;
 };
 
 export type GoalCardView = {
@@ -366,6 +369,7 @@ export type GoalView = {
   replanLockedReason: string | null;
   autoFollow?: GoalAutoFollow | null;
   adoptedChain?: GoalAdoptedChain | null;
+  git?: GoalGitState | null;
 };
 
 export const TRAILING_ISO = (date: Date): string => date.toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -460,6 +464,7 @@ export function goalView(goal: GoalRecord): GoalView {
     planMarkdown: goal.planMarkdown,
     plannerFeedback: goal.plannerFeedback ?? null,
     previousPlanMarkdown: goal.previousPlanMarkdown ?? null,
+    ...(goal.git !== undefined && goal.git !== null ? { git: goal.git } : {}),
     progress,
     cards: goal.cards.map((card) => ({
       key: card.key,

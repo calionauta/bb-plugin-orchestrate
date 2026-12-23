@@ -1,0 +1,172 @@
+import { normalizeRepoPath } from "./repo-path.ts";
+
+export { normalizeRepoPath };
+
+export type GitCommitPolicy = "off" | "per-card" | "per-goal";
+export type GitBranchPolicy = "off" | "goal";
+export type GitPushPolicy = "off" | "branch" | "pr";
+
+export type GoalGitPolicy = {
+  commit: GitCommitPolicy;
+  branch: GitBranchPolicy;
+  push: GitPushPolicy;
+};
+
+export type GitBaseline = {
+  head: string | null;
+  dirty: string[];
+};
+
+export type GitCommitRecord = {
+  at: number;
+  cardKey: string | null;
+  sha: string | null;
+  message: string;
+};
+
+export type GoalGitState = {
+  policy: GoalGitPolicy;
+  /** True once the baseline/branch were captured at the first card start. */
+  prepared?: boolean;
+  /** True when another active Goal in the same project owns Git delivery. */
+  disabled?: boolean;
+  baseline: GitBaseline | null;
+  branch: string | null;
+  commits: GitCommitRecord[];
+  pushed: GitPushPolicy | null;
+  notes: string[];
+};
+
+export const GIT_POLICY_OFF: GoalGitPolicy = { commit: "off", branch: "off", push: "off" };
+
+export const GIT_STATUS_MARKER = "__ORCHESTRATE_GIT_STATUS__";
+
+export const GIT_STATUS_COMMAND = "git status --porcelain";
+
+export const GIT_BASELINE_COMMAND = `git rev-parse HEAD 2>/dev/null; printf '%s\\n' '${GIT_STATUS_MARKER}'; git status --porcelain`;
+
+export function gitPolicyError(policy: GoalGitPolicy): string | null {
+  if (policy.push !== "off" && policy.branch !== "goal") {
+    return 'Git push requires a Goal branch: set "Branch per goal" to "goal" or turn push off.';
+  }
+  if (policy.push === "pr" && policy.commit === "off") {
+    return 'Git push "pr" requires commits: set commits to per-card or per-goal.';
+  }
+  return null;
+}
+
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function gitBranchName(goalId: string): string {
+  return `orchestrate/goal-${goalId.replace(/[^A-Za-z0-9._-]/g, "-")}`;
+}
+
+function unquotePorcelain(path: string): string {
+  if (path.startsWith('"') && path.endsWith('"') && path.length >= 2) {
+    return path.slice(1, -1).replace(/\\(["\\])/g, "$1");
+  }
+  return path;
+}
+
+export function parseGitStatusPaths(output: string): string[] {
+  const dirty: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    if (line.length < 4) continue;
+    if (line.slice(0, 2) === "!!") continue;
+    let rest = line.slice(3);
+    const arrow = rest.indexOf(" -> ");
+    if (arrow !== -1) rest = rest.slice(arrow + 4);
+    const isDir = /\/"?$/.test(rest.trim());
+    const path = normalizeRepoPath(unquotePorcelain(rest.trim()));
+    if (path === "") continue;
+    const entry = isDir ? `${path}/` : path;
+    if (!dirty.includes(entry)) dirty.push(entry);
+  }
+  return dirty;
+}
+
+export function parseGitBaseline(output: string): GitBaseline {
+  const lines = output.split(/\r?\n/);
+  const markerIndex = lines.findIndex((line) => line.trim() === GIT_STATUS_MARKER);
+  const headLines = markerIndex === -1 ? lines.slice(0, 1) : lines.slice(0, markerIndex);
+  const head =
+    headLines.map((line) => line.trim()).find((line) => /^[0-9a-f]{7,64}$/i.test(line)) ?? null;
+  const statusLines = markerIndex === -1 ? [] : lines.slice(markerIndex + 1);
+  return { head, dirty: parseGitStatusPaths(statusLines.join("\n")) };
+}
+
+export function gitPathDirty(baseline: GitBaseline | null, path: string): boolean {
+  if (baseline === null) return false;
+  const target = normalizeRepoPath(path);
+  return baseline.dirty.some((entry) => {
+    const isDir = entry.endsWith("/");
+    const dirtyPath = normalizeRepoPath(entry);
+    if (dirtyPath === target) return true;
+    return isDir && target.startsWith(`${dirtyPath}/`);
+  });
+}
+
+export function gitBranchCommand(branch: string): string {
+  const quoted = shellQuote(branch);
+  return `if git rev-parse --verify --quiet ${shellQuote(`refs/heads/${branch}`)} >/dev/null; then git checkout ${quoted}; else git checkout -b ${quoted}; fi`;
+}
+
+export function gitCommitPaths(args: {
+  files: string[];
+  boardPath?: string | null;
+  baseline: GitBaseline | null;
+}): { paths: string[]; skipped: string[] } {
+  const paths: string[] = [];
+  const skipped: string[] = [];
+  const add = (raw: string, checkBaseline: boolean): void => {
+    const path = normalizeRepoPath(raw);
+    if (path === "") return;
+    if (checkBaseline && gitPathDirty(args.baseline, path)) {
+      if (!skipped.includes(path)) skipped.push(path);
+      return;
+    }
+    if (!paths.includes(path)) paths.push(path);
+  };
+  for (const file of args.files) add(file, true);
+  if (args.boardPath !== undefined && args.boardPath !== null) add(args.boardPath, false);
+  return { paths, skipped };
+}
+
+export function gitCommitMessage(args: {
+  goalId: string;
+  cardKey?: string | null;
+  title?: string;
+  objective?: string;
+}): string {
+  const clean = (value: string): string => value.replace(/\s+/g, " ").trim();
+  if (args.cardKey !== undefined && args.cardKey !== null && args.cardKey !== "") {
+    return `orchestrate: ${args.goalId} card ${args.cardKey} — ${clean(args.title ?? "")}`.trim();
+  }
+  return `orchestrate: ${args.goalId} goal — ${clean(args.objective ?? "").slice(0, 72)}`.trim();
+}
+
+export function gitCommitCommand(paths: string[], message: string): string {
+  return `git add -- ${paths.map(shellQuote).join(" ")} && git commit -m ${shellQuote(message)} && git rev-parse --short HEAD`;
+}
+
+export function gitPushCommand(branch: string, push: GitPushPolicy): string {
+  const quoted = shellQuote(branch);
+  if (push === "pr") {
+    return `git push -u origin ${quoted} && gh pr create --fill --head ${quoted}`;
+  }
+  return `git push -u origin ${quoted}`;
+}
+
+export function isNothingToCommit(output: string): boolean {
+  return /nothing to commit|nothing added to commit|no changes added to commit/i.test(output);
+}
+
+export function lastOutputLine(output: string): string {
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  return lines.at(-1) ?? "";
+}

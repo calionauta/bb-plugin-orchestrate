@@ -1,5 +1,6 @@
 // Pure Run contract: the unified plan/model shared by thread-origin and board-origin
 // execution, plus deterministic lint and lane/state transition helpers.
+import { normalizeRepoPath, trimRepoPath } from "./repo-path.ts";
 import { createHash } from "node:crypto";
 import { normalizeTaskKind } from "./team.ts";
 
@@ -126,8 +127,7 @@ function stringArray(value: unknown): string[] {
 }
 
 export function normalizeProtectedPath(raw: string): string {
-  let path = raw.trim().replace(/\\/g, "/");
-  while (path.startsWith("./")) path = path.slice(2);
+  const path = trimRepoPath(raw);
   if (path === "") throw new Error("a protected path is empty");
   if (path.startsWith("/") || /^[A-Za-z]:\//.test(path)) {
     throw new Error(`protected path "${raw}" must be relative to the project root`);
@@ -153,7 +153,7 @@ function normalizeTask(raw: Record<string, unknown>): RunTask {
     id,
     title: cleanLine(trimString(raw.title)),
     description: trimString(raw.description ?? raw.desc),
-    files: stringArray(raw.files),
+    files: stringArray(raw.files).map(normalizeRepoPath).filter((file) => file !== ""),
     constraints: trimString(raw.constraints),
     criteriaIds,
     ui: raw.ui === true,
@@ -317,8 +317,16 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
     }
     const protectedPaths = new Set(plan.protectedPaths);
     for (const rawFile of task.files) {
-      let file = rawFile.trim().replace(/\\/g, "/");
-      while (file.startsWith("./")) file = file.slice(2);
+      const file = normalizeRepoPath(rawFile);
+      if (
+        file === "" ||
+        file.startsWith("/") ||
+        /^[A-Za-z]:\//.test(file) ||
+        file.split("/").includes("..")
+      ) {
+        add("task_file_path", `task ${task.id} lists file "${rawFile}" which must be relative to the project root`);
+        continue;
+      }
       if (protectedPaths.has(file)) {
         add("task_protected_overlap", `task ${task.id} lists protected path "${file}" in files; workers must not edit protected paths`);
       }
@@ -393,10 +401,42 @@ export function finalChecksFrom(doneWhen: string, verifyDone: string[]): string[
 }
 
 /** Adapter: Goal packet (compact input format) -> one normalized RunPlan. */
+/** Union of the files a plan's cards declare they expect to change. */
+export function declaredTaskFiles(plan: Pick<RunPlan, "tasks"> | null | undefined): string[] {
+  if (plan === null || plan === undefined) return [];
+  const files: string[] = [];
+  for (const task of plan.tasks) {
+    for (const raw of task.files ?? []) {
+      const file = normalizeRepoPath(raw);
+      if (file !== "" && !files.includes(file)) files.push(file);
+    }
+  }
+  return files;
+}
+
+export function fileOverlap(left: string[], right: string[]): string[] {
+  const rightSet = new Set(right.map(normalizeRepoPath).filter((file) => file !== ""));
+  const overlap: string[] = [];
+  for (const raw of left) {
+    const file = normalizeRepoPath(raw);
+    if (file !== "" && rightSet.has(file) && !overlap.includes(file)) overlap.push(file);
+  }
+  return overlap;
+}
+
 export function goalPacketToPlan(args: {
   packet: {
     notes?: string;
-    cards: Array<{ key: string; title: string; desc: string; deps: string[]; doneWhen: string; kind?: string; ui?: boolean }>;
+    cards: Array<{
+      key: string;
+      title: string;
+      desc: string;
+      deps: string[];
+      doneWhen: string;
+      kind?: string;
+      ui?: boolean;
+      files?: string[];
+    }>;
     protectedPaths?: string[];
     verifyDone?: string[];
   };
@@ -417,7 +457,7 @@ export function goalPacketToPlan(args: {
       id: key,
       title: card.title,
       description: card.desc,
-      files: [],
+      files: stringArray(card.files),
       constraints: "",
       criteriaIds: [criterionId],
       ui: card.ui === true,

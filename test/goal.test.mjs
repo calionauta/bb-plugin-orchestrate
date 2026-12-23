@@ -19,6 +19,7 @@ import {
   promptTemplateIssues,
   renderPromptTemplate,
 } from "../lib/prompts.ts";
+import { configWithDefaults } from "../lib/config.ts";
 import {
   goalAcceptanceIsStale,
   goalAcceptanceReasons,
@@ -34,6 +35,16 @@ import {
   worktreeSnapshotCommand,
 } from "../lib/review.ts";
 import { buildRunPlanMarkdown, goalPacketToPlan } from "../lib/run.ts";
+import {
+  GIT_BASELINE_COMMAND,
+  GIT_STATUS_COMMAND,
+  GIT_STATUS_MARKER,
+  gitBranchCommand,
+  gitBranchName,
+  gitCommitCommand,
+  gitCommitMessage,
+  gitPushCommand,
+} from "../lib/git-policy.ts";
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -6560,4 +6571,184 @@ test("goal packet rejects a prose card check before plan approval", async () => 
   const current = (await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
   assert.equal(current.status, "planning");
   await env.harness.lifecycle.dispose();
+});
+
+test("git delivery is off by default and goal_create rejects push without a Goal branch", async () => {
+  const env = await setup({ files: { "/repo/src/a.ts": "a\n" } });
+  const { harness, spawnCalls, commands, settle } = env;
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Off by default" });
+  assert.equal(created.goal.git, undefined);
+  await assert.rejects(
+    () =>
+      harness.behavior.callRpc("goal_create", {
+        projectId: "p1",
+        objective: "Push without branch",
+        gitPush: "branch",
+      }),
+    /requires a Goal branch/,
+  );
+  await assert.rejects(
+    () =>
+      harness.behavior.callRpc("goal_create", {
+        projectId: "p1",
+        objective: "PR without commits",
+        gitBranch: "goal",
+        gitPush: "pr",
+      }),
+    /requires commits/,
+  );
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(created.goal.id, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  const done = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete");
+  assert.equal(done.git, undefined);
+  assert.equal(commands.some((entry) => entry.command.startsWith("git ")), false);
+  await harness.lifecycle.dispose();
+});
+
+test("config git settings opt in per-card commits and Goal branch, skipping pre-existing dirty paths", async () => {
+  const env = await setup({ files: { "/repo/src/a.ts": "a\n", "/repo/src/dirty.ts": "dirty\n" } });
+  const { harness, spawnCalls, commands, queueCommand, settle } = env;
+  await patchConfig(harness, { goalGitCommit: "per-card", goalGitBranch: "goal" });
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Commit cards" });
+  const goalId = created.goal.id;
+  assert.deepEqual(created.goal.git.policy, { commit: "per-card", branch: "goal", push: "off" });
+  const baselineOutput = `abc1234\n${GIT_STATUS_MARKER}\n M src/dirty.ts\n`;
+  queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: baselineOutput });
+  const branch = gitBranchName(goalId);
+  queueCommand(gitBranchCommand(branch), { exitCode: 0, output: "Switched to a new branch" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [
+      {
+        key: "a",
+        title: "Card A",
+        desc: "Do A",
+        deps: [],
+        doneWhen: "check-a",
+        files: ["src/a.ts", "src/dirty.ts"],
+      },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  queueCommand(GIT_STATUS_COMMAND, { exitCode: 0, output: " M src/a.ts\n M src/dirty.ts\n M kanvas.json\n" });
+  const commitCommand = gitCommitCommand(
+    ["src/a.ts", "kanvas.json"],
+    gitCommitMessage({ goalId, cardKey: "a", title: "Card A" }),
+  );
+  queueCommand(commitCommand, { exitCode: 0, output: "[orchestrate/goal-x abc1234] msg\n\nabc1234\n" });
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  const done = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete");
+  assert.equal(done.git.branch, branch);
+  assert.equal(done.git.baseline.head, "abc1234");
+  assert.deepEqual(done.git.baseline.dirty, ["src/dirty.ts"]);
+  assert.equal(done.git.commits.length, 1);
+  assert.equal(done.git.commits[0].sha, "abc1234");
+  assert.equal(done.git.commits[0].cardKey, "a");
+  assert.deepEqual(done.plan.tasks[0].files, ["src/a.ts", "src/dirty.ts"]);
+  assert.ok(done.git.notes.includes("git: skipped pre-existing dirty path src/dirty.ts"));
+  assert.ok(commands.some((entry) => entry.command === commitCommand));
+  assert.ok(commands.some((entry) => entry.command === gitBranchCommand(branch)));
+  assert.ok(commands.some((entry) => entry.command === GIT_BASELINE_COMMAND));
+  await harness.lifecycle.dispose();
+});
+
+test("per-goal git override commits once at finish and pushes the Goal branch; failures are recorded and do not block", async () => {
+  const env = await setup({ files: { "/repo/src/a.ts": "a\n", "/repo/src/b.ts": "b\n" } });
+  const { harness, spawnCalls, commands, queueCommand, settle } = env;
+  const created = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Commit once and push",
+    gitCommit: "per-goal",
+    gitBranch: "goal",
+    gitPush: "branch",
+  });
+  const goalId = created.goal.id;
+  const baselineOutput = `def5678\n${GIT_STATUS_MARKER}\n`;
+  queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: baselineOutput });
+  const branch = gitBranchName(goalId);
+  queueCommand(gitBranchCommand(branch), { exitCode: 0, output: "Switched to a new branch" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] },
+      { key: "b", title: "Card B", desc: "Do B", deps: ["a"], doneWhen: "check-b", files: ["src/b.ts"] },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  queueCommand(GIT_STATUS_COMMAND, { exitCode: 0, output: " M src/a.ts\n M src/b.ts\n M kanvas.json\n" });
+  const commitCommand = gitCommitCommand(
+    ["src/a.ts", "src/b.ts", "kanvas.json"],
+    gitCommitMessage({ goalId, objective: "Commit once and push" }),
+  );
+  queueCommand(commitCommand, { exitCode: 1, output: "fatal: unable to write commit" });
+  queueCommand(gitPushCommand(branch, "branch"), { exitCode: 1, output: "fatal: no remote" });
+  await waitFor(() => spawnCalls.length === 2, "worker A spawn");
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  await waitFor(() => spawnCalls.length === 3, "worker B spawn");
+  await settle("th_3", "completed", { lastAssistantText: "B done" });
+  const done = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete despite git failures");
+  // Per-goal policy: no per-card commits, one goal-level commit attempt + push attempt.
+  assert.equal(done.git.commits.length, 0);
+  assert.equal(done.git.pushed, null);
+  assert.ok(done.git.notes.some((note) => note.includes("git: commit failed (exit 1)")));
+  assert.ok(done.git.notes.some((note) => note.includes("git: push failed (exit 1)")));
+  assert.equal(commands.filter((entry) => entry.command.includes("git commit")).length, 1);
+  assert.ok(commands.some((entry) => entry.command === gitPushCommand(branch, "branch")));
+  // Per-goal override can also turn a configured policy off.
+  await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
+  await patchConfig(harness, { goalGitCommit: "per-card" });
+  const off = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "No git here",
+    gitCommit: "off",
+  });
+  assert.equal(off.goal.git, undefined);
+  await harness.lifecycle.dispose();
+});
+
+test("plan approval rejects declared files that overlap another active Goal", async () => {
+  const env = await setup();
+  const { harness, spawnCalls } = env;
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Goal one" });
+  const goal1 = created.goal.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goal1, [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/shared.ts"] }]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker A spawn");
+
+  const second = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Goal two" });
+  const goal2 = second.goal.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goal2, [{ key: "b", title: "Card B", desc: "Do B", deps: [], doneWhen: "check-b", files: ["./src/shared.ts"] }]),
+    { threadId: second.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await assert.rejects(
+    () => approveGoalRpc(harness, "p1"),
+    /Declared files overlap active Goal .* on src\/shared\.ts/,
+  );
+  await harness.lifecycle.dispose();
 });

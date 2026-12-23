@@ -53,7 +53,7 @@ Goal id: {{goalId}}
 {{feedback}}
 Decompose the goal into 1..40 small sequential cards and then call the tool orchestrate_goal_packet exactly once with:
 - goalId: "{{goalId}}"
-- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases), deps (earlier card keys), doneWhen (ONE shell command run from the project root that exits 0 when the card is proven), kind (optional; one of the configured task kinds when one matches), ui (optional boolean; true only when the card changes what a user sees or interacts with) }]
+- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases), deps (earlier card keys), doneWhen (ONE shell command run from the project root that exits 0 when the card is proven), kind (optional; one of the configured task kinds when one matches), ui (optional boolean; true only when the card changes what a user sees or interacts with), files (optional array of repo-relative paths the card expects to change; keep it accurate — it feeds review scope and cross-goal collision checks) }]
 - protectedPaths: explicit existing tests/fixtures/check scripts (files or directories) relative to the project root that workers must not edit; each file at most 5 MB, never generated or bundled artifacts (e.g. *.generated.js, build output)
 - verifyDone: optional final check commands for the whole goal
 - notes: assumptions and anything the human should know

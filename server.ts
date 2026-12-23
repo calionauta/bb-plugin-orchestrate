@@ -32,6 +32,23 @@ import {
   type ConfigKey,
   type OrchestrateConfig,
 } from "./lib/config.ts";
+import {
+  GIT_BASELINE_COMMAND,
+  GIT_STATUS_COMMAND,
+  gitBranchCommand,
+  gitBranchName,
+  gitCommitCommand,
+  gitCommitMessage,
+  gitCommitPaths,
+  gitPolicyError,
+  gitPushCommand,
+  isNothingToCommit,
+  lastOutputLine,
+  parseGitBaseline,
+  parseGitStatusPaths,
+  type GoalGitPolicy,
+  type GoalGitState,
+} from "./lib/git-policy.ts";
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasTaskWaitingSince, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
 import {
   affectedLenses,
@@ -101,6 +118,8 @@ import {
   canReplan,
   cardCommands,
   criteriaForTask,
+  declaredTaskFiles,
+  fileOverlap,
   finalChecksFrom,
   regressionCommands,
   goalPacketToPlan,
@@ -414,6 +433,7 @@ const goalCardSpecSchema = z.object({
   doneWhen: z.string().trim().min(1).max(2000),
   kind: z.string().trim().max(32).default(""),
   ui: z.boolean().optional(),
+  files: z.array(z.string().trim().min(1).max(300)).max(40).optional(),
 });
 const goalPacketSchema = z.object({
   notes: z.string().trim().max(4000).default(""),
@@ -523,6 +543,9 @@ const reasoningEscalationSchema = z.object({
   at: z.number().optional(),
 });
 const reviewPolicySchema = z.enum(["lenses", "commands-only"]);
+const gitCommitPolicySchema = z.enum(["off", "per-card", "per-goal"]);
+const gitBranchPolicySchema = z.enum(["off", "goal"]);
+const gitPushPolicySchema = z.enum(["off", "branch", "pr"]);
 const runTaskInputSchema = z.object({
   id: runTaskIdSchema,
   title: z.string().trim().min(1).max(160),
@@ -791,6 +814,34 @@ const autoFollowPolicySnapshotSchema = z.object({
   maxMinutes: z.number(),
 });
 
+const goalGitPolicySchema = z.object({
+  commit: gitCommitPolicySchema,
+  branch: gitBranchPolicySchema,
+  push: gitPushPolicySchema,
+});
+const goalGitStateSchema = z.object({
+  policy: goalGitPolicySchema,
+  prepared: z.boolean().optional(),
+  disabled: z.boolean().optional(),
+  baseline: z
+    .object({ head: z.string().nullable(), dirty: z.array(z.string()) })
+    .nullable()
+    .default(null),
+  branch: z.string().nullable().default(null),
+  commits: z
+    .array(
+      z.object({
+        at: z.number(),
+        cardKey: z.string().nullable(),
+        sha: z.string().nullable(),
+        message: z.string(),
+      }),
+    )
+    .default([]),
+  pushed: gitPushPolicySchema.nullable().default(null),
+  notes: z.array(z.string()).default([]),
+});
+
 const goalRecordSchema = z.object({
   id: z.string(),
   projectId: z.string(),
@@ -856,6 +907,7 @@ const goalRecordSchema = z.object({
   autoFollowChildren: z.array(z.string()).max(12).optional(),
   autoApprovePlan: z.boolean().optional(),
   adoptedChain: goalAdoptedChainSchema.nullable().default(null),
+  git: goalGitStateSchema.nullable().optional(),
 });
 const goalsSchema = z.record(z.string(), goalRecordSchema);
 const queuedGoalSchema = z.object({
@@ -961,6 +1013,7 @@ const goalViewSchema = z.object({
     .nullable()
     .optional(),
   adoptedChain: goalAdoptedChainSchema.nullable().default(null),
+  git: goalGitStateSchema.nullable().optional(),
 });
 
 const topologyLaneSchema = z.enum(["direct", "lite", "full"]);
@@ -1008,6 +1061,9 @@ const configViewSchema = z.object({
   runAutonomy: runAutonomySchema,
   goalReviewPolicy: reviewPolicySchema,
   goalAutonomy: runAutonomySchema,
+  goalGitCommit: gitCommitPolicySchema,
+  goalGitBranch: gitBranchPolicySchema,
+  goalGitPush: gitPushPolicySchema,
   reviewRoundCap: z.number().int().min(1).max(4),
   adaptiveReasoning: z.boolean(),
   freshWorkerContext: z.boolean(),
@@ -1353,6 +1409,9 @@ export const rpcContract = defineRpcContract({
       startMode: z.enum(["queue", "parallel"]).optional(),
       reviewPolicy: reviewPolicySchema.optional(),
       autonomy: runAutonomySchema.optional(),
+      gitCommit: gitCommitPolicySchema.optional(),
+      gitBranch: gitBranchPolicySchema.optional(),
+      gitPush: gitPushPolicySchema.optional(),
     }),
     output: z.object({ goal: goalViewSchema }),
   },
@@ -5510,6 +5569,170 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return lines.join("\n");
   }
 
+  function boardPathInRepo(goal: GoalRecord): string | null {
+    const root = goal.location.rootPath.replace(/\/+$/, "");
+    const full = goal.location.path;
+    if (full === root || full === "") return null;
+    if (full.startsWith(`${root}/`)) return full.slice(root.length + 1);
+    if (!full.startsWith("/")) return full;
+    return null;
+  }
+
+  async function prepareGoalGit(goal: GoalRecord): Promise<void> {
+    const git = goal.git;
+    if (git === undefined || git === null || git.prepared === true) return;
+    git.prepared = true;
+    const otherActive = Object.values(goals).some(
+      (item) =>
+        item.projectId === goal.projectId &&
+        item.id !== goal.id &&
+        !GOAL_TERMINAL_STATUSES.includes(item.status) &&
+        item.git !== undefined &&
+        item.git !== null &&
+        item.git.prepared === true &&
+        item.git.disabled !== true &&
+        (item.git.policy.commit !== "off" || item.git.policy.branch !== "off" || item.git.policy.push !== "off"),
+    );
+    if (otherActive) {
+      git.disabled = true;
+      git.notes.push("git: skipped — another active Goal owns Git delivery in this shared checkout");
+      goal.updatedAt = Date.now();
+      await persistGoals();
+      return;
+    }
+    const location = boardLocationOfGoal(goal);
+    try {
+      const baseline = await runHostCommand(location, GIT_BASELINE_COMMAND, 20000);
+      git.baseline = parseGitBaseline(baseline.output);
+      if (git.baseline.head === null && baseline.exitCode !== 0) {
+        git.notes.push(
+          `git: baseline unavailable (${baseline.output.trim().slice(0, 200) || `exit ${baseline.exitCode}`})`,
+        );
+      }
+    } catch (error) {
+      git.notes.push(`git: baseline failed: ${errorText(error)}`);
+    }
+    if (git.policy.branch === "goal") {
+      const branch = gitBranchName(goal.id);
+      try {
+        const result = await runHostCommand(location, gitBranchCommand(branch), 20000);
+        if (result.exitCode === 0) {
+          git.branch = branch;
+          git.notes.push(`git: on branch ${branch}`);
+        } else {
+          git.notes.push(
+            `git: branch ${branch} failed (exit ${result.exitCode}): ${result.output.trim().slice(-200)}`,
+          );
+        }
+      } catch (error) {
+        git.notes.push(`git: branch ${branch} failed: ${errorText(error)}`);
+      }
+    }
+    goal.updatedAt = Date.now();
+    await persistGoals();
+  }
+
+  async function runGoalGitCommit(
+    goal: GoalRecord,
+    git: GoalGitState,
+    args: { cardKey: string | null; title?: string; files: string[] },
+  ): Promise<void> {
+    if (git.disabled === true) return;
+    const location = boardLocationOfGoal(goal);
+    let changed: string[] = [];
+    try {
+      const status = await runHostCommand(location, GIT_STATUS_COMMAND, 20000);
+      if (status.exitCode === 0) changed = parseGitStatusPaths(status.output);
+    } catch {
+      changed = [];
+    }
+    const { paths, skipped } = gitCommitPaths({
+      files: [...changed, ...args.files],
+      boardPath: boardPathInRepo(goal),
+      baseline: git.baseline,
+    });
+    for (const path of skipped) {
+      const note = `git: skipped pre-existing dirty path ${path}`;
+      if (!git.notes.includes(note)) git.notes.push(note);
+    }
+    if (paths.length === 0) return;
+    const message = gitCommitMessage(
+      args.cardKey === null
+        ? { goalId: goal.id, objective: goal.objective }
+        : { goalId: goal.id, cardKey: args.cardKey, title: args.title ?? "" },
+    );
+    try {
+      const result = await runHostCommand(location, gitCommitCommand(paths, message), 30000);
+      if (result.exitCode === 0) {
+        const sha = lastOutputLine(result.output);
+        git.commits.push({
+          at: Date.now(),
+          cardKey: args.cardKey,
+          sha: /^[0-9a-f]{4,40}$/i.test(sha) ? sha : null,
+          message,
+        });
+        git.notes.push(`git: committed ${sha === "" ? "(unknown sha)" : sha} (${paths.join(", ")})`);
+      } else if (isNothingToCommit(result.output)) {
+        git.notes.push("git: nothing to commit for this change set");
+      } else {
+        git.notes.push(`git: commit failed (exit ${result.exitCode}): ${result.output.trim().slice(-300)}`);
+      }
+    } catch (error) {
+      git.notes.push(`git: commit failed: ${errorText(error)}`);
+    }
+  }
+
+  async function commitGoalCardGit(goalId: string, cardKey: string): Promise<void> {
+    await enqueue(async () => {
+      const goal = goalById(goalId);
+      const git = goal?.git ?? null;
+      if (goal === undefined || git === null || git.policy.commit !== "per-card") return;
+      const card = goal.cards.find((item) => item.key === cardKey);
+      if (card === undefined) return;
+      const task = goal.plan?.tasks.find((item) => item.id === cardKey);
+      await runGoalGitCommit(goal, git, { cardKey, title: card.title, files: task?.files ?? [] });
+      goal.updatedAt = Date.now();
+      await persistGoals();
+    });
+  }
+
+  async function finalizeGoalGit(goalId: string): Promise<void> {
+    await enqueue(async () => {
+      const goal = goalById(goalId);
+      const git = goal?.git ?? null;
+      if (goal === undefined || git === null || git.disabled === true) return;
+      if (git.policy.commit === "per-goal") {
+        const files = [...new Set((goal.plan?.tasks ?? []).flatMap((task) => task.files))];
+        await runGoalGitCommit(goal, git, { cardKey: null, files });
+      }
+      if (git.policy.push !== "off") {
+        if (git.branch === null) {
+          git.notes.push(`git: push (${git.policy.push}) skipped: no Goal branch`);
+        } else {
+          try {
+            const result = await runHostCommand(
+              boardLocationOfGoal(goal),
+              gitPushCommand(git.branch, git.policy.push),
+              60000,
+            );
+            if (result.exitCode === 0) {
+              git.pushed = git.policy.push;
+              git.notes.push(
+                `git: pushed ${git.branch}${git.policy.push === "pr" ? " and opened a PR" : ""}`,
+              );
+            } else {
+              git.notes.push(`git: push failed (exit ${result.exitCode}): ${result.output.trim().slice(-300)}`);
+            }
+          } catch (error) {
+            git.notes.push(`git: push failed: ${errorText(error)}`);
+          }
+        }
+      }
+      goal.updatedAt = Date.now();
+      await persistGoals();
+    });
+  }
+
   async function startGoalCard(projectId: string, goalId: string, cardKey: string): Promise<void> {
     const pendingVerification = activeVerifications.get(goalId);
     if (pendingVerification !== undefined) await pendingVerification.done;
@@ -5555,6 +5778,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         await persistGoals();
         return null;
       }
+      await prepareGoalGit(goal);
       card.status = "running";
       card.everStarted = true;
       goal.currentWorkerThreadId = `starting:${card.key}`;
@@ -6219,7 +6443,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       });
       return;
     }
-    if (applied.kind === "green" || applied.kind === "blocked") {
+    if (applied.kind === "green") {
+      await commitGoalCardGit(goalId, cardKey);
+      requestKick(projectId);
+      return;
+    }
+    if (applied.kind === "blocked") {
       requestKick(projectId);
       return;
     }
@@ -6551,6 +6780,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return current;
     });
     if (final !== null) {
+      if (final.status === "complete" || final.status === "awaiting_acceptance") {
+        await finalizeGoalGit(final.id);
+      }
       const finalText =
         final.status === "awaiting_acceptance"
           ? `${goalSummary(final)}\nResult awaits your acceptance${
@@ -6796,6 +7028,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     startMode?: GoalStartMode;
     /** Coordinator check-in policy: approve the planner's first plan automatically. */
     autoApprovePlan?: boolean;
+    /** Opt-in git delivery policy resolved at creation (absent = no git side effects). */
+    gitPolicy?: GoalGitPolicy;
     /** Auto-follow only: replace a blocked parent goal with this follow-up. */
     supersedeBlockedParent?: string;
     /** Auto-follow only: atomically link this child to its parent and verify maxPerRun. */
@@ -6902,6 +7136,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         createdAt: now,
         updatedAt: now,
         ...(args.autoApprovePlan === true ? { autoApprovePlan: true } : {}),
+        ...(args.gitPolicy !== undefined &&
+        (args.gitPolicy.commit !== "off" || args.gitPolicy.branch !== "off" || args.gitPolicy.push !== "off")
+          ? {
+              git: {
+                policy: args.gitPolicy,
+                baseline: null,
+                branch: null,
+                commits: [],
+                pushed: null,
+                notes: [],
+              },
+            }
+          : {}),
         originThreadId: args.originThreadId ?? null,
         plannerThreadId: null,
         plannerFeedback: null,
@@ -6957,7 +7204,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     reviewPolicy?: ReviewPolicy;
     autoApprovePlan?: boolean;
     startMode?: GoalStartMode;
+    gitCommit?: GoalGitPolicy["commit"];
+    gitBranch?: GoalGitPolicy["branch"];
+    gitPush?: GoalGitPolicy["push"];
   }): Promise<GoalRecord> {
+    const gitPolicy: GoalGitPolicy = {
+      commit: args.gitCommit ?? configCache.goalGitCommit,
+      branch: args.gitBranch ?? configCache.goalGitBranch,
+      push: args.gitPush ?? configCache.goalGitPush,
+    };
+    const gitProblem = gitPolicyError(gitPolicy);
+    if (gitProblem !== null) {
+      throw new PluginCliError(gitProblem, { code: "goal_invalid_argument" });
+    }
     const goal = await createRunRecord({
       projectId: args.projectId,
       objective: args.objective,
@@ -6973,6 +7232,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ...(args.reviewPolicy === undefined ? {} : { reviewPolicy: args.reviewPolicy }),
       startMode: args.startMode ?? "queue",
       provenance: { config: { source: "default" } },
+      gitPolicy,
     });
     if (goal.status === "queued") {
       void startNextQueuedGoal(goal.projectId).catch((error: unknown) => {
@@ -7255,6 +7515,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           `Plan rejected: ${issues.map((issue) => issue.message).join("; ")}`,
           { code: autoIssue === undefined ? "plan_lint_failed" : "auto_without_command" },
         );
+      }
+      const declaredFiles = declaredTaskFiles(plan);
+      if (declaredFiles.length > 0) {
+        for (const other of projectActiveGoals(current.projectId)) {
+          if (other.id === current.id) continue;
+          const overlap = fileOverlap(declaredFiles, declaredTaskFiles(other.plan));
+          if (overlap.length > 0) {
+            throw new PluginCliError(
+              `Declared files overlap active ${runLabel(other)} ${other.id} on ${overlap.join(", ")}; finish or stop it before approving this plan.`,
+              { code: "plan_file_conflict" },
+            );
+          }
+        }
       }
       const location = boardLocationOfGoal(current);
       assertProtectedPathsAllowed(location, plan.protectedPaths);
@@ -7708,6 +7981,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   ): Promise<boolean> {
     let kick = false;
     const rejected: GoalRecord[] = [];
+    const acceptedCards: Array<{ goalId: string; cardKey: string }> = [];
     const judgedReverts: Array<{
       cardId: string;
       task: Record<string, unknown>;
@@ -7727,6 +8001,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             card.lastError = null;
             const evidence = "Accepted by human: marked Done on the Kanvas board.";
             card.evidence = card.evidence === null ? evidence : `${card.evidence}\n${evidence}`;
+            acceptedCards.push({ goalId: current.id, cardKey: card.key });
             touched = true;
             continue;
           }
@@ -7748,6 +8023,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             card.threadId = null;
             card.lastError = null;
             card.evidence = card.evidence === null ? evidence : `${card.evidence}\n${evidence}`;
+            acceptedCards.push({ goalId: current.id, cardKey: card.key });
             current.currentWorkerThreadId = null;
             if (current.status === "awaiting_review") {
               current.status = "running";
@@ -7788,6 +8064,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         await persistGoals();
       }
     });
+    for (const accepted of acceptedCards) {
+      await commitGoalCardGit(accepted.goalId, accepted.cardKey);
+    }
     if (kick) requestKick(projectId);
     if (judgedReverts.length > 0) {
       for (const revert of judgedReverts) {
@@ -9139,6 +9418,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   async function acceptRunReview(runId: string, comment?: string): Promise<GoalRecord> {
+    let acceptedCardKey: string | null = null;
     const accepted = await enqueue(async () => {
       const current = requireRunById(runId);
       if (current.status !== "awaiting_review") {
@@ -9169,6 +9449,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         commentText === ""
           ? "Accepted by human."
           : `Accepted by human${judged.length > 0 || card.proof === "judged" ? " (citation)" : ""}: ${commentText}`;
+      acceptedCardKey = card.key;
       card.status = "green";
       card.threadId = null;
       card.lastError = null;
@@ -9186,6 +9467,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
+    if (acceptedCardKey !== null) await commitGoalCardGit(accepted.id, acceptedCardKey);
     requestKick(accepted.projectId);
     return accepted;
   }
@@ -10177,7 +10459,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const goal = latestGoal(projectId);
       return { goal: goal === undefined ? null : goalView(goal) };
     },
-    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy }) => ({
+    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, gitCommit, gitBranch, gitPush }) => ({
       goal: goalView(
         await createGoal({
           projectId,
@@ -10189,6 +10471,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           ...(startMode === undefined ? {} : { startMode }),
           ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
           ...(autonomy === undefined ? {} : { autonomy }),
+          ...(gitCommit === undefined ? {} : { gitCommit }),
+          ...(gitBranch === undefined ? {} : { gitBranch }),
+          ...(gitPush === undefined ? {} : { gitPush }),
           originThreadId: null,
         }),
       ),
@@ -10598,9 +10883,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       startMode: z.enum(["queue", "parallel"]).default("queue"),
       reviewPolicy: reviewPolicySchema.optional(),
       autonomy: runAutonomySchema.optional(),
+      gitCommit: gitCommitPolicySchema.optional(),
+      gitBranch: gitBranchPolicySchema.optional(),
+      gitPush: gitPushPolicySchema.optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, gitCommit, gitBranch, gitPush, projectId }, context) {
       rejectCoordinatorDirectStart(context.threadId, "orchestrate_goal");
       const goal = await createGoal({
         projectId: projectId ?? context.projectId,
@@ -10612,6 +10900,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         startMode,
         ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
         ...(autonomy === undefined ? {} : { autonomy }),
+        ...(gitCommit === undefined ? {} : { gitCommit }),
+        ...(gitBranch === undefined ? {} : { gitBranch }),
+        ...(gitPush === undefined ? {} : { gitPush }),
         originThreadId: context.threadId ?? null,
       });
       return JSON.stringify({ goal: goalView(goal) });
@@ -11325,6 +11616,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               type: "string",
               description: "Per-goal autonomy override: auto or supervised (default from settings)",
             },
+            gitCommit: {
+              type: "string",
+              description: "Per-goal git commit policy override: off, per-card or per-goal (default from settings)",
+            },
+            gitBranch: {
+              type: "string",
+              description: "Per-goal git branch override: off or goal (default from settings)",
+            },
+            gitPush: {
+              type: "string",
+              description: "Per-goal git push override: off, branch or pr; requires gitBranch goal (default from settings)",
+            },
             ...jsonOption,
           },
           async run(input, context) {
@@ -11374,6 +11677,37 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 hint: "Use auto or supervised.",
               });
             }
+            const parseGitChoice = <T extends string>(
+              flag: string,
+              raw: unknown,
+              schema: { safeParse: (value: unknown) => { success: boolean } },
+              hint: string,
+            ): T | undefined => {
+              if (raw === undefined || raw === "") return undefined;
+              if (schema.safeParse(raw).success) return raw as T;
+              throw new PluginCliError(`Unknown --${flag} "${String(raw)}"`, {
+                code: "goal_invalid_argument",
+                hint,
+              });
+            };
+            const gitCommit = parseGitChoice<GoalGitPolicy["commit"]>(
+              "gitCommit",
+              input.options.gitCommit,
+              gitCommitPolicySchema,
+              "Use off, per-card or per-goal.",
+            );
+            const gitBranch = parseGitChoice<GoalGitPolicy["branch"]>(
+              "gitBranch",
+              input.options.gitBranch,
+              gitBranchPolicySchema,
+              "Use off or goal.",
+            );
+            const gitPush = parseGitChoice<GoalGitPolicy["push"]>(
+              "gitPush",
+              input.options.gitPush,
+              gitPushPolicySchema,
+              "Use off, branch or pr (requires --gitBranch goal).",
+            );
             const goal = await createGoal({
               projectId,
               objective: input.positionals.objective ?? "",
@@ -11384,6 +11718,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               startMode,
               ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
               ...(autonomy === undefined ? {} : { autonomy }),
+              ...(gitCommit === undefined ? {} : { gitCommit }),
+              ...(gitBranch === undefined ? {} : { gitBranch }),
+              ...(gitPush === undefined ? {} : { gitPush }),
               originThreadId: context.threadId ?? null,
             });
             return {

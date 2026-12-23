@@ -1,0 +1,148 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { CONFIG_DEFAULTS, configWithDefaults } from "../lib/config.ts";
+import {
+  GIT_BASELINE_COMMAND,
+  GIT_STATUS_MARKER,
+  gitBranchCommand,
+  gitBranchName,
+  gitCommitCommand,
+  gitCommitMessage,
+  gitCommitPaths,
+  gitPathDirty,
+  gitPolicyError,
+  gitPushCommand,
+  isNothingToCommit,
+  lastOutputLine,
+  normalizeRepoPath,
+  GIT_STATUS_COMMAND,
+  parseGitBaseline,
+  parseGitStatusPaths,
+  shellQuote,
+} from "../lib/git-policy.ts";
+
+test("git policy rejects push without a Goal branch", () => {
+  assert.equal(gitPolicyError({ commit: "off", branch: "off", push: "off" }), null);
+  assert.equal(gitPolicyError({ commit: "per-card", branch: "off", push: "off" }), null);
+  assert.equal(gitPolicyError({ commit: "per-goal", branch: "goal", push: "off" }), null);
+  assert.equal(gitPolicyError({ commit: "per-card", branch: "goal", push: "branch" }), null);
+  assert.match(gitPolicyError({ commit: "off", branch: "goal", push: "pr" }) ?? "", /requires commits/);
+  assert.equal(gitPolicyError({ commit: "per-card", branch: "goal", push: "pr" }), null);
+  assert.match(gitPolicyError({ commit: "off", branch: "off", push: "branch" }) ?? "", /requires a Goal branch/);
+  assert.match(gitPolicyError({ commit: "off", branch: "off", push: "pr" }) ?? "", /requires a Goal branch/);
+});
+
+test("git commands quote user text and sanitize branch names", () => {
+  assert.equal(shellQuote("it's ok"), `'it'\\''s ok'`);
+  assert.equal(gitBranchName("goal-abc123"), "orchestrate/goal-goal-abc123");
+  assert.equal(gitBranchName("goal/weird name"), "orchestrate/goal-goal-weird-name");
+  assert.equal(
+    gitBranchCommand("orchestrate/goal-g1"),
+    `if git rev-parse --verify --quiet 'refs/heads/orchestrate/goal-g1' >/dev/null; then git checkout 'orchestrate/goal-g1'; else git checkout -b 'orchestrate/goal-g1'; fi`,
+  );
+  assert.equal(
+    gitCommitCommand(["src/a.ts", "board path.json"], "orchestrate: g1 card a — T"),
+    `git add -- 'src/a.ts' 'board path.json' && git commit -m 'orchestrate: g1 card a — T' && git rev-parse --short HEAD`,
+  );
+  assert.equal(
+    gitPushCommand("orchestrate/goal-g1", "branch"),
+    "git push -u origin 'orchestrate/goal-g1'",
+  );
+  assert.equal(
+    gitPushCommand("orchestrate/goal-g1", "pr"),
+    "git push -u origin 'orchestrate/goal-g1' && gh pr create --fill --head 'orchestrate/goal-g1'",
+  );
+});
+
+test("git baseline parses HEAD and porcelain dirty paths, including renames and untracked dirs", () => {
+  const output = [
+    "abc123def456",
+    GIT_STATUS_MARKER,
+    " M src/a.ts",
+    "R  old.ts -> src/b.ts",
+    " M \"src/with space.ts\"",
+    "?? scratch/",
+    "!! ignored.log",
+  ].join("\n");
+  const baseline = parseGitBaseline(output);
+  assert.equal(baseline.head, "abc123def456");
+  assert.deepEqual(baseline.dirty, ["src/a.ts", "src/b.ts", "src/with space.ts", "scratch/"]);
+  assert.equal(gitPathDirty(baseline, "./src/a.ts"), true);
+  assert.equal(gitPathDirty(baseline, "src/b.ts"), true);
+  assert.equal(gitPathDirty(baseline, "scratch/file.txt"), true);
+  assert.equal(gitPathDirty(baseline, "src/clean.ts"), false);
+  assert.equal(gitPathDirty(null, "src/a.ts"), false);
+  assert.match(GIT_BASELINE_COMMAND, /git status --porcelain/);
+  assert.ok(GIT_BASELINE_COMMAND.includes(GIT_STATUS_MARKER));
+  assert.deepEqual(parseGitBaseline("fatal: not a git repository"), { head: null, dirty: [] });
+});
+
+test("commit paths protect pre-existing dirty files but always include the runner-owned board path", () => {
+  const baseline = { head: "abc", dirty: ["src/dirty.ts", "scratch"] };
+  const plan = gitCommitPaths({
+    files: ["./src/dirty.ts", "src/clean.ts", "src/clean.ts/"],
+    boardPath: "kanvas.json",
+    baseline,
+  });
+  assert.deepEqual(plan.paths, ["src/clean.ts", "kanvas.json"]);
+  assert.deepEqual(plan.skipped, ["src/dirty.ts"]);
+  // Board path is runner-owned: even when it was dirty at baseline it is committed.
+  const boardDirty = gitCommitPaths({
+    files: ["src/clean.ts"],
+    boardPath: "kanvas.json",
+    baseline: { head: "abc", dirty: ["kanvas.json"] },
+  });
+  assert.deepEqual(boardDirty.paths, ["src/clean.ts", "kanvas.json"]);
+  assert.deepEqual(boardDirty.skipped, []);
+  assert.deepEqual(normalizeRepoPath("./a/b.ts/"), "a/b.ts");
+  assert.equal(normalizeRepoPath("a\\b.ts"), "a/b.ts");
+});
+
+test("status paths parse plain porcelain output without a marker", () => {
+  assert.equal(GIT_STATUS_COMMAND, "git status --porcelain");
+  assert.deepEqual(parseGitStatusPaths(" M src/a.ts\n?? new/\nR  old.ts -> new.ts\n"), [
+    "src/a.ts",
+    "new/",
+    "new.ts",
+  ]);
+});
+
+test("commit messages and output helpers", () => {
+  assert.equal(
+    gitCommitMessage({ goalId: "goal-1", cardKey: "a", title: "Card A" }),
+    "orchestrate: goal-1 card a — Card A",
+  );
+  assert.equal(
+    gitCommitMessage({ goalId: "goal-1", objective: "Ship   it\nnow with a very long objective that should be cut" }),
+    "orchestrate: goal-1 goal — Ship it now with a very long objective that should be cut",
+  );
+  assert.equal(gitCommitMessage({ goalId: "goal-1", objective: "x".repeat(120) }).length, "orchestrate: goal-1 goal — ".length + 72);
+  assert.equal(isNothingToCommit("[main abc] nothing to commit, working tree clean"), true);
+  assert.equal(isNothingToCommit("create mode 100644 a.ts"), false);
+  assert.equal(lastOutputLine("[main abc] msg\n\ndeadbee\n"), "deadbee");
+  assert.equal(lastOutputLine(""), "");
+});
+
+test("config defaults keep git delivery off and coerce push off without a Goal branch", () => {
+  assert.equal(CONFIG_DEFAULTS.goalGitCommit, "off");
+  assert.equal(CONFIG_DEFAULTS.goalGitBranch, "off");
+  assert.equal(CONFIG_DEFAULTS.goalGitPush, "off");
+  const coerced = configWithDefaults({ goalGitBranch: "off", goalGitPush: "branch" });
+  assert.equal(coerced.goalGitPush, "off");
+  const kept = configWithDefaults({
+    goalGitCommit: "per-goal",
+    goalGitBranch: "goal",
+    goalGitPush: "pr",
+  });
+  assert.equal(kept.goalGitCommit, "per-goal");
+  assert.equal(kept.goalGitBranch, "goal");
+  assert.equal(kept.goalGitPush, "pr");
+  const cleaned = configWithDefaults({ goalGitCommit: "bogus" });
+  assert.equal(cleaned.goalGitCommit, "off");
+  const prWithoutCommit = configWithDefaults({
+    goalGitCommit: "off",
+    goalGitBranch: "goal",
+    goalGitPush: "pr",
+  });
+  assert.equal(prWithoutCommit.goalGitPush, "off");
+});

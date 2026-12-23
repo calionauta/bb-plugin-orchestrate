@@ -3,6 +3,7 @@ import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
 import type { GoalStartMode, GoalView } from "../lib/goal";
+import type { GitBranchPolicy, GitCommitPolicy, GitPushPolicy } from "@/lib/git-policy";
 import { percent } from "@/lib/decision-copy";
 import {
   DecisionErrorNote,
@@ -43,6 +44,9 @@ type GoalActionResult = Promise<string | null>;
 type GoalCreateOverrides = {
   reviewPolicy?: "commands-only" | "lenses";
   autonomy?: "auto" | "supervised";
+  gitCommit?: GitCommitPolicy;
+  gitBranch?: GitBranchPolicy;
+  gitPush?: GitPushPolicy;
 };
 
 export function useGoal(projectId: string) {
@@ -1032,8 +1036,17 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
       ) : null}
       {threadRun ? (
         <>
-          <Badge variant="outline" className="shrink-0 font-normal">
+          <Badge
+            variant="outline"
+            className="shrink-0 font-normal"
+            title={g.git && g.git.notes.length > 0 ? g.git.notes.join("\n") : undefined}
+          >
             {g.lane ?? "full"} · {g.autonomy ?? "auto"}
+            {g.git
+              ? ` · git ${g.git.policy.commit}${g.git.policy.branch === "goal" ? " · branch" : ""}${
+                  g.git.policy.push !== "off" ? ` · push ${g.git.policy.push}` : ""
+                }`
+              : ""}
           </Badge>
           <span
             className="hidden shrink-0 font-mono text-muted-foreground lg:inline"
@@ -2120,7 +2133,16 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
   const [startMode, setStartMode] = useState<GoalStartMode>("queue");
   const [reviewPolicy, setReviewPolicy] = useState<"" | "commands-only" | "lenses">("");
   const [autonomy, setAutonomy] = useState<"" | "auto" | "supervised">("");
-  const [defaults, setDefaults] = useState<{ reviewPolicy: string; autonomy: string } | null>(null);
+  const [gitCommit, setGitCommit] = useState<"" | GitCommitPolicy>("");
+  const [gitBranch, setGitBranch] = useState<"" | GitBranchPolicy>("");
+  const [gitPush, setGitPush] = useState<"" | GitPushPolicy>("");
+  const [defaults, setDefaults] = useState<{
+    reviewPolicy: string;
+    autonomy: string;
+    gitCommit: GitCommitPolicy;
+    gitBranch: GitBranchPolicy;
+    gitPush: GitPushPolicy;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const busy = goal.acting === "create";
   const hasActive = goal.runs.some((item) => item.status !== "queued");
@@ -2130,12 +2152,18 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
     setStartMode("queue");
     setReviewPolicy("");
     setAutonomy("");
+    setGitCommit("");
+    setGitBranch("");
+    setGitPush("");
     let cancelled = false;
     void rpc.call("config_get", null).then((result) => {
       if (!cancelled) {
         setDefaults({
           reviewPolicy: result.values.goalReviewPolicy,
           autonomy: result.values.goalAutonomy,
+          gitCommit: result.values.goalGitCommit,
+          gitBranch: result.values.goalGitBranch,
+          gitPush: result.values.goalGitPush,
         });
       }
     }).catch(() => {
@@ -2168,6 +2196,9 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
       }),
   });
 
+  const effectiveGitBranch = gitBranch === "" ? (defaults?.gitBranch ?? "off") : gitBranch;
+  const effectiveGitCommit = gitCommit === "" ? (defaults?.gitCommit ?? "off") : gitCommit;
+  const prAllowed = effectiveGitBranch === "goal" && effectiveGitCommit !== "off";
   const submit = async (): Promise<void> => {
     if (invalid !== null) {
       setError(invalid);
@@ -2177,6 +2208,9 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
     const failure = await goal.create(inputs, hasActive ? startMode : "queue", {
       ...(reviewPolicy === "" ? {} : { reviewPolicy }),
       ...(autonomy === "" ? {} : { autonomy }),
+      ...(gitCommit === "" ? {} : { gitCommit }),
+      ...(gitBranch === "" ? {} : { gitBranch }),
+      ...(gitPush === "" || !prAllowed ? {} : { gitPush }),
     });
     if (failure !== null) {
       setError(failure);
@@ -2316,6 +2350,107 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
                     </button>
                   ))}
                 </div>
+              </div>
+              <div className="grid gap-1">
+                <span className="font-medium text-foreground">Git commits</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {([
+                    ["", defaults === null ? "Default (settings)" : `Default (${defaults.gitCommit})`],
+                    ["off", "Off (leave uncommitted)"],
+                    ["per-card", "Per card"],
+                    ["per-goal", "At Goal end"],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value === "" ? "default" : value}
+                      type="button"
+                      aria-pressed={gitCommit === value}
+                      disabled={busy}
+                      onClick={() => {
+                        setGitCommit(value);
+                        const next = value === "" ? (defaults?.gitCommit ?? "off") : value;
+                        if (next === "off") {
+                          const push = gitPush === "" ? (defaults?.gitPush ?? "off") : gitPush;
+                          if (push === "pr") setGitPush("off");
+                        }
+                      }}
+                      className={`rounded-md border px-2 py-1 text-[11px] transition-colors disabled:opacity-60 ${
+                        gitCommit === value
+                          ? "border-primary bg-primary/5 text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:bg-muted/40"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="grid gap-1">
+                <span className="font-medium text-foreground">Git branch</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {([
+                    ["", defaults === null ? "Default (settings)" : `Default (${defaults.gitBranch})`],
+                    ["off", "Off"],
+                    ["goal", "Branch per Goal"],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value === "" ? "default" : value}
+                      type="button"
+                      aria-pressed={gitBranch === value}
+                      disabled={busy}
+                      onClick={() => {
+                        setGitBranch(value);
+                        const next = value === "" ? (defaults?.gitBranch ?? "off") : value;
+                        if (next !== "goal") setGitPush("");
+                      }}
+                      className={`rounded-md border px-2 py-1 text-[11px] transition-colors disabled:opacity-60 ${
+                        gitBranch === value
+                          ? "border-primary bg-primary/5 text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:bg-muted/40"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="grid gap-1">
+                <span className="font-medium text-foreground">Git push</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {([
+                    ["", defaults === null ? "Default (settings)" : `Default (${defaults.gitPush})`],
+                    ["off", "Off"],
+                    ["branch", "Push branch"],
+                    ["pr", "Push + open PR"],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value === "" ? "default" : value}
+                      type="button"
+                      aria-pressed={gitPush === value}
+                      disabled={
+                        busy ||
+                        effectiveGitBranch !== "goal" ||
+                        (value === "pr" && effectiveGitCommit === "off")
+                      }
+                      onClick={() => setGitPush(value)}
+                      className={`rounded-md border px-2 py-1 text-[11px] transition-colors disabled:opacity-60 ${
+                        gitPush === value
+                          ? "border-primary bg-primary/5 text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:bg-muted/40"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {effectiveGitBranch !== "goal" ? (
+                  <span className="text-[11px] leading-relaxed text-muted-foreground">
+                    Push requires a Goal branch; it stays off while branch is off.
+                  </span>
+                ) : effectiveGitCommit === "off" ? (
+                  <span className="text-[11px] leading-relaxed text-muted-foreground">
+                    Push + open PR requires commits; pick a commit policy to enable it.
+                  </span>
+                ) : null}
               </div>
               <p className="leading-relaxed text-muted-foreground">
                 Overrides apply only to this Goal. Both origins use the same runner, plan schema,
@@ -2501,6 +2636,18 @@ function GoalPlanDialog({
               {g?.autonomy ? (
                 <Badge variant="outline" className="font-normal">
                   {g.autonomy}
+                </Badge>
+              ) : null}
+              {g?.git ? (
+                <Badge
+                  variant="outline"
+                  className="font-normal"
+                  title={
+                    g.git.notes.length > 0 ? g.git.notes.join("\n") : "Git delivery for this Goal"
+                  }
+                >
+                  git {g.git.policy.commit} · branch {g.git.policy.branch} · push {g.git.policy.push}
+                  {g.git.disabled ? " (skipped: another active Goal)" : ""}
                 </Badge>
               ) : null}
               {g?.planVersion ? (

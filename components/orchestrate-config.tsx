@@ -799,6 +799,83 @@ export function OrchestrateConfig() {
           </SettingsSection>
 
           <SettingsSection
+            icon="GitBranch"
+            title="Git delivery (opt-in)"
+            description="Off by default: Goals leave changes uncommitted in the working tree. Turn on to commit card changes (per-card or one commit at goal end), isolate the Goal on its own branch, and optionally push that branch or open a PR. Existing dirty files present before the Goal starts are never committed; Git failures are recorded as notes and never block the Goal."
+          >
+            <div className="grid gap-4 md:grid-cols-3">
+              <Field
+                label="Commits"
+                description="off leaves changes in the working tree; per-card commits after each card passes; per-goal makes one commit when final checks pass."
+              >
+                <Select
+                  value={draft.goalGitCommit}
+                  onValueChange={(value) =>
+                    update(
+                      "goalGitCommit",
+                      value === "per-card" || value === "per-goal" ? value : "off",
+                    )
+                  }
+                >
+                  <SelectTrigger className="h-9 text-[13px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="off" className="text-[13px]">Off</SelectItem>
+                    <SelectItem value="per-card" className="text-[13px]">Per card</SelectItem>
+                    <SelectItem value="per-goal" className="text-[13px]">At Goal end</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field
+                label="Branch per Goal"
+                description="Creates and checks out orchestrate/goal-<id> when the first card starts. Turning it off also turns push off."
+              >
+                <Select
+                  value={draft.goalGitBranch}
+                  onValueChange={(value) => {
+                    const branch = value === "goal" ? "goal" : "off";
+                    update("goalGitBranch", branch);
+                    if (branch !== "goal") update("goalGitPush", "off");
+                  }}
+                >
+                  <SelectTrigger className="h-9 text-[13px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="off" className="text-[13px]">Off</SelectItem>
+                    <SelectItem value="goal" className="text-[13px]">Branch per Goal</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field
+                label="Push"
+                description="Pushes the Goal branch after final checks pass (requires a Goal branch). 'Open a PR' also runs gh pr create."
+              >
+                <Select
+                  value={draft.goalGitPush}
+                  disabled={draft.goalGitBranch !== "goal"}
+                  onValueChange={(value) =>
+                    update(
+                      "goalGitPush",
+                      value === "branch" || value === "pr" ? value : "off",
+                    )
+                  }
+                >
+                  <SelectTrigger className="h-9 text-[13px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="off" className="text-[13px]">Off</SelectItem>
+                    <SelectItem value="branch" className="text-[13px]">Push branch</SelectItem>
+                    <SelectItem value="pr" className="text-[13px]">Push + open PR</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
             icon="Clock"
             title="Worker execution"
             description="Advisory budgets for worker turns and context handling across retries and review rounds."

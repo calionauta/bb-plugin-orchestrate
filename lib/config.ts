@@ -8,6 +8,7 @@ import {
   DEFAULT_GOAL_WORKER_PROMPT,
   DEFAULT_KANVAS_CARD_PROMPT,
 } from "./prompts.ts";
+import type { GitBranchPolicy, GitCommitPolicy, GitPushPolicy } from "./git-policy.ts";
 import { normalizeReviewLenses, normalizeTaskRoutes, type ReviewLensDef, type TaskRoute } from "./team.ts";
 
 export const DEFAULT_RESUME_PROMPT =
@@ -191,6 +192,9 @@ export interface OrchestrateConfig {
   runAutonomy: "supervised" | "auto";
   goalReviewPolicy: "lenses" | "commands-only";
   goalAutonomy: "supervised" | "auto";
+  goalGitCommit: GitCommitPolicy;
+  goalGitBranch: GitBranchPolicy;
+  goalGitPush: GitPushPolicy;
   reviewRoundCap: number;
   adaptiveReasoning: boolean;
   freshWorkerContext: boolean;
@@ -242,6 +246,9 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   runAutonomy: "supervised",
   goalReviewPolicy: "commands-only",
   goalAutonomy: "auto",
+  goalGitCommit: "off",
+  goalGitBranch: "off",
+  goalGitPush: "off",
   reviewRoundCap: 2,
   adaptiveReasoning: true,
   freshWorkerContext: true,
@@ -364,8 +371,14 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
       if ((key === "runAutonomy" || key === "goalAutonomy") && value !== "supervised" && value !== "auto") {
         continue;
       }
+      if (key === "goalGitCommit" && value !== "off" && value !== "per-card" && value !== "per-goal") continue;
+      if (key === "goalGitBranch" && value !== "off" && value !== "goal") continue;
+      if (key === "goalGitPush" && value !== "off" && value !== "branch" && value !== "pr") continue;
       (out as unknown as Record<string, unknown>)[key] = value;
     }
   }
+  // Push only makes sense with a Goal branch, and opening a PR only with commits.
+  if (out.goalGitBranch !== "goal") out.goalGitPush = "off";
+  if (out.goalGitPush === "pr" && out.goalGitCommit === "off") out.goalGitPush = "off";
   return out;
 }
