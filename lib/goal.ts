@@ -74,12 +74,22 @@ export type ReasoningEscalation = {
   at?: number;
 };
 
+export type GoalStartMode = "queue" | "parallel";
+
+/** Existing Kanvas cards adopted as a chain: roots selected by the human and every card included. */
+export type GoalAdoptedChain = {
+  roots: string[];
+  cards: string[];
+};
+
 export type GoalStatus =
+  | "queued"
   | "planning"
   | "awaiting_approval"
   | "running"
   | "paused"
   | "awaiting_review"
+  | "awaiting_acceptance"
   | "blocked"
   | "complete"
   | "failed"
@@ -200,6 +210,40 @@ export type GoalAutoFollow = {
   } | null;
 };
 
+export type GoalBlockedKind = "card" | "final_check" | "protected_file" | "unreachable";
+
+export type FinalCheckAttempt = {
+  at: number;
+  ok: boolean;
+  durationMs: number;
+  command: string | null;
+  exitCode: number | null;
+  summary: string;
+  location: string | null;
+  output: string;
+  looksFlaky: boolean;
+};
+
+export type BaselineRefreshNotice = {
+  at: number;
+  paths: string[];
+};
+
+export type GoalFixThread = {
+  threadId: string;
+  at: number;
+};
+
+export type GoalAcceptance = {
+  state: "pending" | "accepted" | "changes_requested" | "superseded";
+  requestedAt: number;
+  decidedAt: number | null;
+  comment: string | null;
+  /** `at` of the passing final check attempt this decision covers (stale once it changes). */
+  finalCheckAt: number;
+  reasons: string[];
+};
+
 export type GoalRecord = {
   id: string;
   projectId: string;
@@ -211,7 +255,14 @@ export type GoalRecord = {
   attachments: GoalAttachment[];
   definitionOfDone: string;
   status: GoalStatus;
+  startMode: GoalStartMode;
   error: string | null;
+  blockedKind?: GoalBlockedKind | null;
+  finalCheckAttempts?: FinalCheckAttempt[];
+  baselineRefreshNotice?: BaselineRefreshNotice | null;
+  fixThreads?: GoalFixThread[];
+  acceptance?: GoalAcceptance | null;
+  acceptanceHistory?: GoalAcceptance[];
   createdAt: number;
   updatedAt: number;
   originThreadId: string | null;
@@ -241,6 +292,8 @@ export type GoalRecord = {
   autoFollowChildren?: string[];
   /** Coordinator check-in policy: approve the planner's first plan automatically, once. */
   autoApprovePlan?: boolean;
+  /** Present on Goals created by adopting an existing Kanvas chain (cards reused, no planner). */
+  adoptedChain?: GoalAdoptedChain | null;
 };
 
 export type GoalCardView = {
@@ -275,7 +328,14 @@ export type GoalView = {
   attachments: GoalAttachment[];
   definitionOfDone: string;
   status: GoalStatus;
+  startMode: GoalStartMode;
   error: string | null;
+  blockedKind?: GoalBlockedKind | null;
+  finalCheckAttempts?: FinalCheckAttempt[];
+  baselineRefreshNotice?: BaselineRefreshNotice | null;
+  fixThreads?: GoalFixThread[];
+  acceptance?: GoalAcceptance | null;
+  acceptanceHistory?: GoalAcceptance[];
   planMarkdown: string | null;
   plannerFeedback: string | null;
   previousPlanMarkdown: string | null;
@@ -305,14 +365,50 @@ export type GoalView = {
   canReplan: boolean;
   replanLockedReason: string | null;
   autoFollow?: GoalAutoFollow | null;
+  adoptedChain?: GoalAdoptedChain | null;
 };
 
 export const TRAILING_ISO = (date: Date): string => date.toISOString().replace(/\.\d{3}Z$/, "Z");
 
 const cleanLine = (value: string): string => value.replace(/\s+/g, " ").trim();
 
-export function goalCardIsLeaf(goal: GoalRecord, key: string): boolean {
-  return !goal.cards.some((card) => card.deps.includes(key));
+/** Reasons a verified Goal result still needs a human acceptance decision; empty means it can complete directly. */
+export function goalAcceptanceReasons(goal: GoalRecord): string[] {
+  const reasons: string[] = [];
+  if (goal.adoptedChain !== null && goal.adoptedChain !== undefined) {
+    reasons.push(
+      "Adopted Kanvas chain cards were self-verified by workers without per-card shell commands",
+    );
+  }
+  if ((goal.autonomy ?? "auto") !== "auto") return reasons;
+  if ((goal.reviewPolicy ?? "commands-only") === "lenses") {
+    const backlog = goal.cards.reduce((count, card) => count + (card.review?.backlog?.length ?? 0), 0);
+    if (backlog > 0) {
+      reasons.push(
+        `Independent review lenses left ${backlog} non-blocking finding${backlog === 1 ? "" : "s"} pending your decision`,
+      );
+    }
+  }
+  if ((goal.baselineRefreshNotice ?? null) !== null) {
+    reasons.push("Protected baseline files changed during the run");
+  }
+  if (goal.acceptance?.state === "changes_requested") {
+    reasons.push("You sent this result back for changes");
+  }
+  return reasons;
+}
+
+/** A pending acceptance only covers the final check it was requested for. */
+export function goalAcceptanceIsStale(
+  goal: Pick<GoalRecord, "finalCheckAttempts">,
+  acceptance: GoalAcceptance,
+): boolean {
+  const attempts = goal.finalCheckAttempts ?? [];
+  for (let index = attempts.length - 1; index >= 0; index -= 1) {
+    const attempt = attempts[index];
+    if (attempt !== undefined && attempt.ok) return attempt.at !== acceptance.finalCheckAt;
+  }
+  return true;
 }
 
 export function goalReadyCard(goal: GoalRecord): GoalCardState | null {
@@ -353,7 +449,14 @@ export function goalView(goal: GoalRecord): GoalView {
     attachments: goal.attachments ?? [],
     definitionOfDone: goal.definitionOfDone,
     status: goal.status,
+    startMode: goal.startMode ?? "queue",
     error: goal.error,
+    blockedKind: goal.blockedKind ?? null,
+    finalCheckAttempts: goal.finalCheckAttempts ?? [],
+    baselineRefreshNotice: goal.baselineRefreshNotice ?? null,
+    fixThreads: goal.fixThreads ?? [],
+    acceptance: goal.acceptance ?? null,
+    acceptanceHistory: goal.acceptanceHistory ?? [],
     planMarkdown: goal.planMarkdown,
     plannerFeedback: goal.plannerFeedback ?? null,
     previousPlanMarkdown: goal.previousPlanMarkdown ?? null,
@@ -425,6 +528,7 @@ export function goalView(goal: GoalRecord): GoalView {
     ...(goal.autoFollow !== undefined && goal.autoFollow !== null
       ? { autoFollow: goal.autoFollow }
       : {}),
+    adoptedChain: goal.adoptedChain ?? null,
   };
 }
 

@@ -187,6 +187,10 @@ export interface OrchestrateConfig {
   decisionSuggestionThrottleMs: number;
   decisionInstructions: string;
   reviewMode: "digest" | "full";
+  runReviewPolicy: "lenses" | "commands-only";
+  runAutonomy: "supervised" | "auto";
+  goalReviewPolicy: "lenses" | "commands-only";
+  goalAutonomy: "supervised" | "auto";
   reviewRoundCap: number;
   adaptiveReasoning: boolean;
   freshWorkerContext: boolean;
@@ -234,6 +238,10 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   decisionSuggestionThrottleMs: 15000,
   decisionInstructions: "",
   reviewMode: "digest",
+  runReviewPolicy: "lenses",
+  runAutonomy: "supervised",
+  goalReviewPolicy: "commands-only",
+  goalAutonomy: "auto",
   reviewRoundCap: 2,
   adaptiveReasoning: true,
   freshWorkerContext: true,
@@ -346,6 +354,16 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
       if (Number.isFinite(number)) (out as unknown as Record<string, unknown>)[key] = number;
     } else if (typeof value === "string") {
       if (key === "reviewMode" && value !== "digest" && value !== "full") continue;
+      if (
+        (key === "runReviewPolicy" || key === "goalReviewPolicy") &&
+        value !== "lenses" &&
+        value !== "commands-only"
+      ) {
+        continue;
+      }
+      if ((key === "runAutonomy" || key === "goalAutonomy") && value !== "supervised" && value !== "auto") {
+        continue;
+      }
       (out as unknown as Record<string, unknown>)[key] = value;
     }
   }

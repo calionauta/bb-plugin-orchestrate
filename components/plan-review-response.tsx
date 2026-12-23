@@ -6,11 +6,14 @@ import { cn } from "@/lib/utils";
 
 const COMMENT_MAX = 4000;
 
-/** The general comment, busy/error status and verdict actions shared by both plan review surfaces. */
+export type PlanReviewPending = "cancel" | "changes" | "approve";
+
+/** The general comment, error and verdict actions shared by both plan review surfaces. */
 export function PlanReviewResponse({
   comment,
   onCommentChange,
   busy,
+  pending = null,
   error,
   onCancel,
   cancelLabel = "Cancel",
@@ -19,12 +22,14 @@ export function PlanReviewResponse({
   requestDisabled,
   onApprove,
   approveLabel,
-  busyLabel = "Submitting…",
   className,
 }: {
   comment: string;
   onCommentChange: (value: string) => void;
+  /** Disables the review controls while any action is in flight. */
   busy: boolean;
+  /** Which button started the in-flight request, so it can show its own progress. */
+  pending?: PlanReviewPending | null;
   error: string | null;
   onCancel: () => void | Promise<void>;
   cancelLabel?: string;
@@ -33,10 +38,16 @@ export function PlanReviewResponse({
   requestDisabled: boolean;
   onApprove: () => void | Promise<void>;
   approveLabel: string;
-  busyLabel?: string;
   className?: string;
 }) {
   const commentId = useId();
+  const icon = (action: PlanReviewPending, idle: "X" | "MessageSquare" | "Check") => (
+    <Icon
+      name={pending === action ? "Loader" : idle}
+      aria-hidden
+      className={cn("size-3.5", pending === action && "animate-spin")}
+    />
+  );
   return (
     <div className={cn("flex flex-col gap-2 rounded-md border border-muted-foreground p-2", className)}>
       <label htmlFor={commentId} className="text-xs font-medium">
@@ -52,20 +63,22 @@ export function PlanReviewResponse({
         value={comment}
         onChange={(event) => onCommentChange(event.target.value)}
       />
-      {busy ? (
-        <p role="status" aria-live="polite" className="text-xs text-muted-foreground">
-          {busyLabel}
-        </p>
-      ) : null}
       {error !== null ? (
         <p role="alert" className="text-xs text-destructive">
           {error}
         </p>
       ) : null}
       <div className="flex flex-wrap items-center justify-end gap-2">
-        <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void onCancel()}>
-          <Icon name="X" aria-hidden className="size-3.5" />
-          {cancelLabel}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={busy}
+          aria-busy={pending === "cancel" || undefined}
+          onClick={() => void onCancel()}
+        >
+          {icon("cancel", "X")}
+          {pending === "cancel" ? "Closing…" : cancelLabel}
         </Button>
         {extraActions}
         <Button
@@ -73,15 +86,22 @@ export function PlanReviewResponse({
           variant="outline"
           size="sm"
           disabled={busy || requestDisabled}
+          aria-busy={pending === "changes" || undefined}
           onClick={() => void onRequestChanges()}
           className="border-muted-foreground"
         >
-          <Icon name="MessageSquare" aria-hidden className="size-3.5" />
-          Request changes
+          {icon("changes", "MessageSquare")}
+          {pending === "changes" ? "Sending…" : "Request changes"}
         </Button>
-        <Button type="button" size="sm" disabled={busy} onClick={() => void onApprove()}>
-          <Icon name="Check" aria-hidden className="size-3.5" />
-          {approveLabel}
+        <Button
+          type="button"
+          size="sm"
+          disabled={busy}
+          aria-busy={pending === "approve" || undefined}
+          onClick={() => void onApprove()}
+        >
+          {icon("approve", "Check")}
+          {pending === "approve" ? "Approving…" : approveLabel}
         </Button>
       </div>
     </div>

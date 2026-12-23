@@ -85,8 +85,9 @@ import {
   type DecisionOutcome,
 } from "./lib/decision.ts";
 import { stripOrchestrateInvocation } from "./lib/decision-copy.ts";
-import { materializeCards } from "./lib/kanvas.ts";
+import { materializeCards, planKanvasChain, type KanvasChainPlan } from "./lib/kanvas.ts";
 import {
+  PROTECTED_DIR_MAX_FILES,
   ProtectedFileError,
   guardProtectedFiles as guardProtectedFilesHelper,
   runVerification,
@@ -158,7 +159,8 @@ import {
 } from "./lib/goal-inputs.ts";
 import {
   TRAILING_ISO,
-  goalCardIsLeaf,
+  goalAcceptanceIsStale,
+  goalAcceptanceReasons,
   goalReadyCard,
   followUpSpecs,
   goalSummary,
@@ -173,6 +175,7 @@ import {
   type GoalPacket,
   type GoalProtectedFile,
   type GoalRecord,
+  type GoalStartMode,
   type GoalStatus,
   type ReviewPolicy,
 } from "./lib/goal.ts";
@@ -229,6 +232,7 @@ import {
   digestEntryForGoal,
   formatDigestBlock,
   normalizeCleared,
+  renderDigest,
   normalizeDigest,
   type DigestCleared,
   type DigestEntry,
@@ -342,6 +346,7 @@ const goalLocationSchema = z.object({
 });
 const taskRouteSchema = z.object({
   kind: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,31}$/, "Use lowercase letters, digits and dashes (max 32 chars)"),
+  description: z.string().trim().max(160).default(""),
   stage: z.string().trim().min(1).max(64),
   lenses: z
     .array(z.string().trim().regex(REVIEW_LENS_NAME, "Use a lowercase lens slug (letters, digits, dashes; max 32 chars)"))
@@ -407,6 +412,7 @@ const goalCardSpecSchema = z.object({
   deps: z.array(z.string().trim().min(1).max(32)).max(40).default([]),
   doneWhen: z.string().trim().min(1).max(2000),
   kind: z.string().trim().max(32).default(""),
+  ui: z.boolean().optional(),
 });
 const goalPacketSchema = z.object({
   notes: z.string().trim().max(4000).default(""),
@@ -669,7 +675,7 @@ const runCreateInputSchema = z.object({
   planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
   attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
   lane: runLaneSchema.default("full"),
-  autonomy: runAutonomySchema.default("supervised"),
+  autonomy: runAutonomySchema.optional(),
   provenance: runConfigAdviceSchema.optional(),
   originThreadId: z.string().trim().min(1).max(128).optional(),
 });
@@ -687,11 +693,13 @@ const preflightAdviceSetSchema = z.object({
   latencyMs: z.number().optional(),
 });
 const goalStatusSchema = z.enum([
+  "queued",
   "planning",
   "awaiting_approval",
   "running",
   "paused",
   "awaiting_review",
+  "awaiting_acceptance",
   "blocked",
   "complete",
   "failed",
@@ -726,12 +734,54 @@ const goalCardStateSchema = z.object({
   durationMs: z.number().nullable().default(null),
   attemptsLog: z.array(cardAttemptSchema).max(4).default([]),
 });
+const goalAcceptanceSchema = z.object({
+  state: z.enum(["pending", "accepted", "changes_requested", "superseded"]),
+  requestedAt: z.number(),
+  decidedAt: z.number().nullable(),
+  comment: z.string().nullable(),
+  finalCheckAt: z.number(),
+  reasons: z.array(z.string()).default([]),
+});
 const goalProtectedFileSchema = z.object({
   path: z.string(),
   sha256: z.string().nullable(),
   content: z.string().nullable(),
   contentEncoding: z.enum(["utf8", "base64"]).nullable(),
 });
+const goalBlockedKindSchema = z.enum(["card", "final_check", "protected_file", "unreachable"]);
+const finalCheckAttemptSchema = z.object({
+  at: z.number(),
+  ok: z.boolean(),
+  durationMs: z.number(),
+  command: z.string().nullable(),
+  exitCode: z.number().nullable(),
+  summary: z.string(),
+  location: z.string().nullable(),
+  output: z.string().default(""),
+  looksFlaky: z.boolean().default(false),
+});
+const baselineRefreshNoticeSchema = z.object({
+  at: z.number(),
+  paths: z.array(z.string()),
+});
+const goalFixThreadSchema = z.object({
+  threadId: z.string(),
+  at: z.number(),
+});
+const goalAdoptedChainSchema = z.object({
+  roots: z.array(z.string()).default([]),
+  cards: z.array(z.string()).default([]),
+});
+const kanvasChainCardSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  desc: z.string(),
+  group: z.string().nullable(),
+  deps: z.array(z.string()),
+  chainDeps: z.array(z.string()),
+  state: z.string(),
+});
+const kanvasChainIssueSchema = z.object({ code: z.string(), message: z.string() });
 const autoFollowPolicySnapshotSchema = z.object({
   kinds: z.array(z.string()),
   maxCards: z.number().int().min(1).max(5),
@@ -751,7 +801,14 @@ const goalRecordSchema = z.object({
   attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).default([]),
   definitionOfDone: z.string().default(DEFAULT_DEFINITION_OF_DONE),
   status: goalStatusSchema,
+  startMode: z.enum(["queue", "parallel"]).default("queue"),
   error: z.string().nullable(),
+  blockedKind: goalBlockedKindSchema.nullable().default(null),
+  finalCheckAttempts: z.array(finalCheckAttemptSchema).max(12).default([]),
+  baselineRefreshNotice: baselineRefreshNoticeSchema.nullable().default(null),
+  fixThreads: z.array(goalFixThreadSchema).max(5).default([]),
+  acceptance: goalAcceptanceSchema.nullable().default(null),
+  acceptanceHistory: z.array(goalAcceptanceSchema).max(20).default([]),
   createdAt: z.number(),
   updatedAt: z.number(),
   originThreadId: z.string().nullable(),
@@ -797,8 +854,14 @@ const goalRecordSchema = z.object({
     .optional(),
   autoFollowChildren: z.array(z.string()).max(12).optional(),
   autoApprovePlan: z.boolean().optional(),
+  adoptedChain: goalAdoptedChainSchema.nullable().default(null),
 });
 const goalsSchema = z.record(z.string(), goalRecordSchema);
+const queuedGoalSchema = z.object({
+  id: z.string(),
+  objective: z.string(),
+  createdAt: z.number(),
+});
 const goalViewSchema = z.object({
   id: z.string(),
   projectId: z.string(),
@@ -809,7 +872,14 @@ const goalViewSchema = z.object({
   attachments: z.array(goalAttachmentSchema).default([]),
   definitionOfDone: z.string(),
   status: goalStatusSchema,
+  startMode: z.enum(["queue", "parallel"]).default("queue"),
   error: z.string().nullable(),
+  blockedKind: goalBlockedKindSchema.nullable().default(null),
+  finalCheckAttempts: z.array(finalCheckAttemptSchema).default([]),
+  baselineRefreshNotice: baselineRefreshNoticeSchema.nullable().default(null),
+  fixThreads: z.array(goalFixThreadSchema).default([]),
+  acceptance: goalAcceptanceSchema.nullable().default(null),
+  acceptanceHistory: z.array(goalAcceptanceSchema).default([]),
   planMarkdown: z.string().nullable(),
   plannerFeedback: z.string().nullable(),
   previousPlanMarkdown: z.string().nullable(),
@@ -889,6 +959,7 @@ const goalViewSchema = z.object({
     })
     .nullable()
     .optional(),
+  adoptedChain: goalAdoptedChainSchema.nullable().default(null),
 });
 
 const topologyLaneSchema = z.enum(["direct", "lite", "full"]);
@@ -932,6 +1003,10 @@ const configViewSchema = z.object({
   decisionSuggestionThrottleMs: z.number().int().min(3000).max(120000),
   decisionInstructions: z.string().max(60000),
   reviewMode: z.enum(["digest", "full"]),
+  runReviewPolicy: reviewPolicySchema,
+  runAutonomy: runAutonomySchema,
+  goalReviewPolicy: reviewPolicySchema,
+  goalAutonomy: runAutonomySchema,
   reviewRoundCap: z.number().int().min(1).max(4),
   adaptiveReasoning: z.boolean(),
   freshWorkerContext: z.boolean(),
@@ -1105,7 +1180,9 @@ export const rpcContract = defineRpcContract({
     output: z.record(z.string(), z.object({ awaitingApproval: z.boolean() })),
   },
   kanvas_overview: {
-    input: z.null(),
+    input: z
+      .object({ projectId: z.string().trim().min(1).max(128).optional() })
+      .nullable(),
     output: z.object({
       projects: z.array(
         z.object({
@@ -1138,6 +1215,8 @@ export const rpcContract = defineRpcContract({
           label: z.string(),
           taskId: z.string().nullable(),
           waitingSince: z.number().nullable(),
+          judged: z.boolean().default(false),
+          goalId: z.string().nullable().default(null),
         }),
       ),
     }),
@@ -1150,7 +1229,96 @@ export const rpcContract = defineRpcContract({
       tasks: z.array(
         z.object({ id: z.string(), title: z.string(), group: z.string().optional() }),
       ),
+      proposed: z.array(z.object({ id: z.string(), title: z.string() })),
+      done: z.array(
+        z.object({ id: z.string(), title: z.string(), group: z.string().optional() }),
+      ),
     }),
+  },
+  kanvas_chain_preview: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      taskIds: z.array(z.string().trim().min(1).max(64)).min(1).max(40),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      roots: z.array(z.string()),
+      cards: z.array(kanvasChainCardSchema),
+      skippedDone: z.array(z.string()),
+      issues: z.array(kanvasChainIssueSchema),
+    }),
+  },
+  kanvas_adopt_chain: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      taskIds: z.array(z.string().trim().min(1).max(64)).min(1).max(40),
+      finalCheck: z.string().trim().max(2000).optional(),
+      limits: z.string().trim().max(1000).optional(),
+      startMode: z.enum(["queue", "parallel"]).optional(),
+    }),
+    output: z.object({ goal: goalViewSchema }),
+  },
+  kanvas_archive_cards: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      taskIds: z.array(z.string().trim().min(1).max(64)).min(1).max(300),
+    }),
+    output: z.object({ archived: z.number() }),
+  },
+  goal_archive: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      runId: z.string().trim().min(1).max(128).optional(),
+    }),
+    output: z.object({ archived: z.boolean(), cards: z.number(), boardMissing: z.boolean() }),
+  },
+  archive_list: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    output: z.object({
+      goals: z.array(
+        z.object({
+          archivedAt: z.number(),
+          goal: goalViewSchema,
+          cards: z.array(
+            z.object({ archivedId: z.string(), cardId: z.string(), title: z.string() }),
+          ),
+        }),
+      ),
+      cards: z.array(
+        z.object({
+          archivedId: z.string(),
+          cardId: z.string(),
+          title: z.string(),
+          state: z.string(),
+          group: z.string().nullable(),
+          archivedAt: z.number(),
+          goalId: z.string().nullable(),
+          projectId: z.string(),
+        }),
+      ),
+    }),
+  },
+  archive_restore: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      kind: z.enum(["card", "goal"]),
+      archivedId: z.string().trim().min(1).max(256),
+    }),
+    output: z.object({ restored: z.boolean(), cards: z.number(), goal: goalViewSchema.nullable() }),
+  },
+  kanvas_approve_tasks: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      taskIds: z.array(z.string().trim().min(1).max(64)).min(1).max(300),
+    }),
+    output: z.object({ approved: z.number() }),
+  },
+  kanvas_complete_tasks: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      taskIds: z.array(z.string().trim().min(1).max(64)).min(1).max(300),
+    }),
+    output: z.object({ completed: z.number() }),
   },
   kanvas_init: {
     input: z.object({ projectId: z.string().trim().min(1).max(128) }),
@@ -1181,6 +1349,9 @@ export const rpcContract = defineRpcContract({
       limits: z.string().trim().max(1000).optional(),
       planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
       attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
+      startMode: z.enum(["queue", "parallel"]).optional(),
+      reviewPolicy: reviewPolicySchema.optional(),
+      autonomy: runAutonomySchema.optional(),
     }),
     output: z.object({ goal: goalViewSchema }),
   },
@@ -1226,7 +1397,11 @@ export const rpcContract = defineRpcContract({
       threadId: z.string().trim().min(1).max(128).optional(),
       projectId: z.string().trim().min(1).max(128).optional(),
     }),
-    output: z.object({ run: goalViewSchema.nullable() }),
+    output: z.object({
+      run: goalViewSchema.nullable(),
+      queued: z.array(queuedGoalSchema),
+      runs: z.array(goalViewSchema),
+    }),
   },
   run_list: {
     input: z.object({ projectId: z.string().trim().min(1).max(128) }),
@@ -1268,6 +1443,13 @@ export const rpcContract = defineRpcContract({
     input: z.object({ runId: z.string().trim().min(1).max(128) }),
     output: z.object({ run: goalViewSchema }),
   },
+  run_request_fix: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      instruction: z.string().trim().max(2000).optional(),
+    }),
+    output: z.object({ run: goalViewSchema, threadId: z.string() }),
+  },
   run_clear: {
     input: z.object({ runId: z.string().trim().min(1).max(128) }),
     output: z.object({ cleared: z.boolean() }),
@@ -1298,6 +1480,20 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       runId: z.string().trim().min(1).max(128),
       comment: z.string().trim().max(2000).optional(),
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_accept_result: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      comment: z.string().trim().max(2000).optional(),
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_send_back: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      comment: z.string().trim().max(4000),
     }),
     output: z.object({ run: goalViewSchema }),
   },
@@ -1477,7 +1673,24 @@ export const rpcContract = defineRpcContract({
   },
   digest_get: {
     input: z.object({ projectId: z.string().trim().min(1).max(128) }),
-    output: z.object({ projectId: z.string(), text: z.string(), entries: z.number() }),
+    output: z.object({
+      projectId: z.string(),
+      text: z.string(),
+      entries: z.number(),
+      chars: z.number(),
+      items: z.array(
+        z.object({
+          runId: z.string(),
+          at: z.number(),
+          label: z.enum(["Run", "Goal"]),
+          objective: z.string(),
+          status: z.enum(["complete", "blocked", "failed"]),
+          verified: z.number(),
+          total: z.number(),
+          note: z.string(),
+        }),
+      ),
+    }),
   },
   digest_clear: {
     input: z.object({ projectId: z.string().trim().min(1).max(128) }),
@@ -1632,6 +1845,7 @@ const WATCHED_KEY = "watched";
 const ORCHESTRATORS_KEY = "orchestrators";
 const GOALS_KEY = "goals";
 const RUNS_KEY = "runs";
+const RUNS_KV_MAX_BYTES = 200_000;
 const RUNS_BACKUP_KEY = "runs_backup";
 const PREFLIGHT_KEY = "preflightAdvice";
 const PREFLIGHT_TTL_MS = 30 * 60 * 1000;
@@ -1822,6 +2036,7 @@ export default async function plugin(bb: BbPluginApi) {
     const seenKinds = new Set<string>();
     for (const route of values.taskRoutes) {
       if (seenKinds.has(route.kind)) return `Duplicate task route kind "${route.kind}".`;
+      if (route.description.length > 160) return `Task route "${route.kind}": planner guidance is too long (max 160 chars).`;
       seenKinds.add(route.kind);
       for (const [label, stage] of [
         ["stage", route.stage],
@@ -2131,7 +2346,12 @@ export default async function plugin(bb: BbPluginApi) {
     await persistCapabilityLedger();
   }
 
-  const FOLLOW_UP_STATUSES = new Set<GoalStatus>(["complete", "blocked", "failed"]);
+  const FOLLOW_UP_STATUSES = new Set<GoalStatus>([
+    "complete",
+    "awaiting_acceptance",
+    "blocked",
+    "failed",
+  ]);
 
   async function proposeFollowUps(
     goal: GoalRecord,
@@ -2202,7 +2422,10 @@ export default async function plugin(bb: BbPluginApi) {
       routes.length === 0
         ? "\n\nConfigured task kinds: none (omit kind)."
         : `\n\nConfigured task kinds (set a task's kind when one matches; its route chooses the worker stage and review lenses):\n${routes
-            .map((route) => `- ${route.kind} -> stage ${route.stage}${routeLensSummary(route)}`)
+            .map(
+              (route) =>
+                `- ${route.kind}${route.description === "" ? "" : ` (${route.description})`} -> stage ${route.stage}${routeLensSummary(route)}`,
+            )
             .join("\n")}`;
     const digest = projectId === undefined ? "" : projectDigestBlock(projectId);
     const suffix = kindNote + (digest === "" ? "" : `\n\n${digest}`);
@@ -2932,7 +3155,11 @@ export default async function plugin(bb: BbPluginApi) {
       const feed = feedFor(location);
       feed.sha256 = saved.sha256;
       wake(feed);
-      await reconcileBoardDoneCards(projectId, location, board);
+      const reverted = await reconcileBoardDoneCards(projectId, location, board);
+      if (reverted) {
+        const current = await readBoardAt(location);
+        return jsonResponse({ board: current.board, sha256: current.sha256 });
+      }
       return jsonResponse({ board, sha256: saved.sha256 });
     } catch (error) {
       return jsonResponse({ error: errorText(error) }, 400);
@@ -3556,6 +3783,80 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- goals ------------------------------------------------------------
   let goals: Record<string, GoalRecord> = {};
+  let stateDbReady = false;
+
+  function stateDb() {
+    const db = bb.storage.database();
+    if (!stateDbReady) {
+      bb.storage.migrate(db, [
+        "CREATE TABLE IF NOT EXISTS protected_snapshots (goal_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL, content_encoding TEXT NOT NULL, PRIMARY KEY (goal_id, path))",
+        "CREATE TABLE IF NOT EXISTS goal_runs (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS goal_runs_backup (key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS archive_goals (goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload TEXT NOT NULL, archived_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS archive_cards (archived_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, board_path TEXT NOT NULL, goal_id TEXT, card_id TEXT NOT NULL, payload TEXT NOT NULL, archived_at INTEGER NOT NULL)",
+      ]);
+      stateDbReady = true;
+    }
+    return db;
+  }
+
+  function writeRunsStateDb(serialized: string): void {
+    stateDb()
+      .prepare(
+        "INSERT INTO goal_runs (id, payload, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
+      )
+      .run(serialized, Date.now());
+  }
+
+  function readRunsStateDb(): unknown | null {
+    const row = stateDb()
+      .prepare("SELECT payload FROM goal_runs WHERE id = 1")
+      .get() as { payload: string } | undefined;
+    return row === undefined ? null : (JSON.parse(row.payload) as unknown);
+  }
+
+  function writeRunsBackupDb(source: string, serialized: string): void {
+    stateDb()
+      .prepare(
+        "INSERT INTO goal_runs_backup (key, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
+      )
+      .run(source, serialized, Date.now());
+  }
+
+  const isRunsKvPointer = (value: unknown): boolean =>
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    (value as { storedInSqlite?: unknown }).storedInSqlite === true;
+
+  // Snapshot contents can exceed the 256KB kv limit; keep them in SQLite and only paths/shas in kv.
+  function storeProtectedSnapshots(goalId: string, files: GoalProtectedFile[]): void {
+    const db = stateDb();
+    const remove = db.prepare("DELETE FROM protected_snapshots WHERE goal_id = ?");
+    const insert = db.prepare(
+      "INSERT INTO protected_snapshots (goal_id, path, content, content_encoding) VALUES (?, ?, ?, ?)",
+    );
+    db.transaction(() => {
+      remove.run(goalId);
+      for (const file of files) {
+        if (file.content !== null && file.contentEncoding !== null) {
+          insert.run(goalId, file.path, file.content, file.contentEncoding);
+        }
+      }
+    })();
+  }
+
+  function loadProtectedSnapshots(goalId: string): Map<string, { content: string; contentEncoding: "utf8" | "base64" }> {
+    const rows = stateDb()
+      .prepare("SELECT path, content, content_encoding FROM protected_snapshots WHERE goal_id = ?")
+      .all(goalId) as { path: string; content: string; content_encoding: string }[];
+    return new Map(
+      rows.map((row) => [
+        row.path,
+        { content: row.content, contentEncoding: row.content_encoding as "utf8" | "base64" },
+      ]),
+    );
+  }
 
   const goalLocationOf = (location: BoardLocation): GoalLocation => ({
     hostId: location.hostId ?? null,
@@ -3570,10 +3871,63 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   const goalIsTerminal = (status: GoalStatus): boolean => GOAL_TERMINAL_STATUSES.includes(status);
+  // Settled for execution: no worker/planner is running, but acceptance may still be pending.
+  const goalIsFinished = (status: GoalStatus): boolean =>
+    goalIsTerminal(status) || status === "awaiting_acceptance";
+
+  function latestPassingFinalCheckAt(goal: GoalRecord): number | null {
+    const attempts = goal.finalCheckAttempts ?? [];
+    for (let index = attempts.length - 1; index >= 0; index -= 1) {
+      const attempt = attempts[index];
+      if (attempt !== undefined && attempt.ok) return attempt.at;
+    }
+    return null;
+  }
+
+  function closeGoalAcceptance(
+    goal: GoalRecord,
+    state: "accepted" | "superseded",
+    comment: string | null,
+  ): void {
+    const now = Date.now();
+    const previous = goal.acceptance ?? null;
+    const entry = {
+      state,
+      requestedAt: previous?.requestedAt ?? now,
+      decidedAt: now,
+      comment,
+      finalCheckAt: previous?.finalCheckAt ?? latestPassingFinalCheckAt(goal) ?? now,
+      reasons: previous?.reasons ?? [],
+    };
+    goal.acceptance = entry;
+    goal.acceptanceHistory = [...(goal.acceptanceHistory ?? []), entry].slice(-20);
+    goal.status = "complete";
+    goal.updatedAt = now;
+  }
   const goalShort = (text: string, max = 60): string => text.replace(/\s+/g, " ").trim().slice(0, max);
 
   async function persistGoals(): Promise<void> {
-    await bb.storage.kv.set(RUNS_KEY, goals);
+    const stored: Record<string, GoalRecord> = {};
+    for (const [id, goal] of Object.entries(goals)) {
+      stored[id] = {
+        ...goal,
+        protectedFiles: goal.protectedFiles.map((file) => ({
+          path: file.path,
+          sha256: file.sha256,
+          content: null,
+          contentEncoding: null,
+        })),
+      };
+    }
+    const serialized = JSON.stringify(stored);
+    writeRunsStateDb(serialized);
+    const bytes = Buffer.byteLength(serialized, "utf8");
+    try {
+      if (bytes <= RUNS_KV_MAX_BYTES) await bb.storage.kv.set(RUNS_KEY, stored);
+      else await bb.storage.kv.set(RUNS_KEY, { storedInSqlite: true, bytes, at: Date.now() });
+    } catch (error) {
+      bb.log.warn(`runs kv mirror failed: ${errorText(error)}`);
+    }
     await recordGoalDigests();
     bb.realtime.publish(CHANGED, { at: Date.now() });
   }
@@ -3713,9 +4067,40 @@ export default async function plugin(bb: BbPluginApi) {
 
   function activeGoal(projectId: string): GoalRecord | undefined {
     return Object.values(goals)
-      .filter((goal) => goal.projectId === projectId && !goalIsTerminal(goal.status))
+      .filter(
+        (goal) =>
+          goal.projectId === projectId && goal.status !== "queued" && !goalIsFinished(goal.status),
+      )
       .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))[0];
   }
+
+  function queuedGoals(projectId: string): GoalRecord[] {
+    return Object.values(goals)
+      .filter((goal) => goal.projectId === projectId && goal.status === "queued")
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** Every non-terminal Goal of a project, in UI/creation order (queued last). */
+  function projectActiveGoals(projectId: string): GoalRecord[] {
+    const queuedRank = (goal: GoalRecord): number => (goal.status === "queued" ? 1 : 0);
+    return Object.values(goals)
+      .filter((goal) => goal.projectId === projectId && !goalIsTerminal(goal.status))
+      .sort(
+        (a, b) =>
+          queuedRank(a) - queuedRank(b) || a.createdAt - b.createdAt || a.id.localeCompare(b.id),
+      );
+  }
+
+  /** Goals still creating their plan/cards (planning or awaiting plan approval). */
+  function setupInProgress(projectId: string, excludeGoalId?: string): boolean {
+    return Object.values(goals).some(
+      (goal) =>
+        goal.projectId === projectId &&
+        goal.id !== excludeGoalId &&
+        (goal.status === "planning" || goal.status === "awaiting_approval"),
+    );
+  }
+
 
   function latestGoal(projectId: string): GoalRecord | undefined {
     const active = activeGoal(projectId);
@@ -3768,7 +4153,8 @@ export default async function plugin(bb: BbPluginApi) {
       (run) =>
         run.origin.kind === "thread" &&
         run.origin.threadId === threadId &&
-        !goalIsTerminal(run.status),
+        run.status !== "queued" &&
+        !goalIsFinished(run.status),
     );
   }
 
@@ -3794,6 +4180,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (/plan approved|executing \d+ card/i.test(text)) return;
     const actionableStatus =
       goal.status === "awaiting_review" ||
+      goal.status === "awaiting_acceptance" ||
       goal.status === "blocked" ||
       goal.status === "complete" ||
       goal.status === "failed" ||
@@ -4262,7 +4649,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     verification: VerificationOutcome;
     priorRounds: number;
   }): Promise<void> {
-    const active = activeGoal(args.projectId);
+    const active = goalById(args.runId);
     if (active === undefined || active.id !== args.runId) return;
     const card = active.cards.find((item) => item.key === args.cardKey);
     const plan = active.plan;
@@ -4303,7 +4690,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const storePending = async (fresh: boolean) =>
       enqueue(async () => {
-        const current = activeGoal(args.projectId);
+        const current = goalById(args.runId);
         if (
           current === undefined ||
           current.id !== args.runId ||
@@ -4386,7 +4773,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return;
       }
       const stillOwned = await enqueue(async () => {
-        const current = activeGoal(args.projectId);
+        const current = goalById(args.runId);
         const currentCard = current?.cards.find((item) => item.key === args.cardKey);
         return (
           current !== undefined &&
@@ -4448,7 +4835,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       });
       threadId = thread.threadId;
       const accepted = await enqueue(async () => {
-        const current = activeGoal(args.projectId);
+        const current = goalById(args.runId);
         if (
           current === undefined ||
           current.id !== args.runId ||
@@ -4559,6 +4946,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (supersededError !== null) run.boardError = supersededError;
     run.cards = [];
     run.protectedFiles = [];
+    storeProtectedSnapshots(run.id, []);
     run.finalChecks = [];
   }
 
@@ -4606,7 +4994,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         : `\n\nConfigured task kinds (set a card's kind when it matches; the stage bound to that route spawns the card's worker):\n${routes
             .map(
               (route) =>
-                `- ${route.kind} -> stage ${route.stage}${routeLensSummary(route)}${route.escalateStage === "" ? "" : `, on failed verification -> stage ${route.escalateStage}`}`,
+                `- ${route.kind}${route.description === "" ? "" : ` (${route.description})`} -> stage ${route.stage}${routeLensSummary(route)}${route.escalateStage === "" ? "" : `, on failed verification -> stage ${route.escalateStage}`}`,
             )
             .join("\n")}`;
     const digest = projectDigestBlock(goal.projectId);
@@ -4883,6 +5271,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       remove: async (path) => {
         await bb.sdk.files.remove(locationArgs(location, path));
       },
+      list: async (path) => {
+        const directory = locationArgs(location, path);
+        const listed = await bb.sdk.files.list({
+          ...(directory.hostId === undefined ? {} : { hostId: directory.hostId }),
+          path: directory.path,
+          limit: PROTECTED_DIR_MAX_FILES + 1,
+          includeHidden: true,
+        });
+        const files = listed.files.flatMap((file) => {
+          const nested = file.path.replace(/\\/g, "/");
+          if (nested === "" || nested.startsWith("/") || nested.split("/").includes("..")) return [];
+          return [`${path}/${nested}`];
+        });
+        return { files, truncated: listed.truncated || files.length > PROTECTED_DIR_MAX_FILES };
+      },
     };
   }
 
@@ -4923,9 +5326,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   /** Returns null when every protected path matches the approved snapshot; otherwise a failure reason. */
   async function guardProtectedFiles(
     location: BoardLocation,
-    guards: GoalProtectedFile[],
+    goal: GoalRecord,
   ): Promise<string | null> {
-    return guardProtectedFilesHelper(protectedFileIo(location), guards);
+    const directories = (goal.plan?.protectedPaths ?? [])
+      .map((path) => path.replace(/\/+$/, ""))
+      .filter((path) => goal.protectedFiles.some((file) => file.path.startsWith(`${path}/`)));
+    return guardProtectedFilesHelper(protectedFileIo(location), goal.protectedFiles, directories);
   }
 
   async function runHostCommand(
@@ -5033,7 +5439,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     for (const criterion of criteria) {
       const command =
         criterion.command === undefined || criterion.command.trim() === ""
-          ? "judged: verification pauses for human acceptance"
+          ? run.adoptedChain !== null && run.adoptedChain !== undefined
+            ? "judged: worker self-checks; the Goal result awaits one human acceptance at the end"
+            : "judged: verification pauses for human acceptance"
           : `command \`${criterion.command}\``;
       lines.push(`- [${criterion.id}] ${criterion.criterion} — verify: ${criterion.verify} (${command})`);
     }
@@ -5054,12 +5462,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return lines.join("\n");
   }
 
-  async function startGoalCard(projectId: string, cardKey: string): Promise<void> {
-    const activeGoalId = activeGoal(projectId)?.id;
-    const pendingVerification = activeGoalId === undefined ? undefined : activeVerifications.get(activeGoalId);
+  async function startGoalCard(projectId: string, goalId: string, cardKey: string): Promise<void> {
+    const pendingVerification = activeVerifications.get(goalId);
     if (pendingVerification !== undefined) await pendingVerification.done;
     const prepared = await enqueue(async () => {
-      const goal = activeGoal(projectId);
+      const goal = goalById(goalId);
       if (goal === undefined || goal.status !== "running" || goal.currentWorkerThreadId !== null) return null;
       const card = goal.cards.find((item) => item.key === cardKey && item.status === "pending");
       if (card === undefined) return null;
@@ -5081,7 +5488,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         await persistGoals();
         return null;
       }
-      const guardFailure = await guardProtectedFiles(boardLocationOfGoal(goal), goal.protectedFiles);
+      const guardFailure = await guardProtectedFiles(boardLocationOfGoal(goal), goal);
       if (guardFailure !== null) {
         const label = runLabel(goal);
         card.status = "blocked";
@@ -5147,10 +5554,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         location: prepared.location,
       });
       const accepted = await enqueue(async () => {
-        const goal = activeGoal(projectId);
+        const goal = goalById(prepared.goalId);
         if (
           goal === undefined ||
-          goal.id !== prepared.goalId ||
           goal.status !== "running" ||
           goal.currentWorkerThreadId !== `starting:${prepared.card.key}`
         ) {
@@ -5204,8 +5610,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     } catch (error) {
       const reason = `Could not spawn worker: ${errorText(error)}`;
       const blocked = await enqueue(async () => {
-        const goal = activeGoal(projectId);
-        if (goal === undefined || goal.id !== prepared.goalId) return null;
+        const goal = goalById(prepared.goalId);
+        if (goal === undefined) return null;
         if (goal.currentWorkerThreadId !== `starting:${prepared.card.key}`) return null;
         const card = goal.cards.find((item) => item.key === prepared.card.key);
         if (card === undefined) return null;
@@ -5241,7 +5647,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     threadId: string,
     event: PluginThreadSettledEvent,
   ): Promise<void> {
-    const goal = activeGoal(projectId);
+    const goal = goalById(goalId);
     if (goal === undefined || goal.id !== goalId || goal.status !== "running") return;
     if (goal.currentWorkerThreadId !== threadId) return;
     const card = goal.cards.find((item) => item.key === cardKey && item.threadId === threadId);
@@ -5252,7 +5658,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (event.outcome !== "completed") {
       const reason = `Worker thread ended with outcome ${event.outcome}.`;
       await enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         if (
           current === undefined ||
           current.id !== goalId ||
@@ -5290,15 +5696,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const reviewDigestMode = cfg.reviewMode !== "full";
     const handoffEnabled =
       reviewDigestMode &&
-      (goal.reviewPolicy ?? (goal.origin.kind === "thread" ? "lenses" : "commands-only")) === "lenses" &&
-      goal.origin.kind === "thread";
+      (goal.reviewPolicy ?? (goal.origin.kind === "thread" ? "lenses" : "commands-only")) === "lenses";
     const verificationCommands = regressionCommands(goal, cardKey);
     let snapshot: WorktreeSnapshot | null =
       cfg.reviewMode !== "full" ? await inspectWorktreeForGoal(goal) : null;
 
     const verificationStillOwned = async (): Promise<boolean> =>
       enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         if (
           current === undefined ||
           current.id !== goalId ||
@@ -5316,7 +5721,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (snapshot !== null) {
       const snapshotHash = snapshot.treeHash;
       const cached = await enqueue(async (): Promise<VerificationOutcome | null> => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         if (
           current === undefined ||
           current.id !== goalId ||
@@ -5352,7 +5757,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         };
       });
       if (cached !== null) {
-        const guardFailure = await guardProtectedFiles(location, goal.protectedFiles);
+        const guardFailure = await guardProtectedFiles(location, goal);
         if (!(await verificationStillOwned())) return;
         verification =
           guardFailure === null
@@ -5389,7 +5794,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               verificationController.abort();
               return "Verification cancelled: the card is no longer running in this worker thread.";
             }
-            return guardProtectedFiles(location, goal.protectedFiles);
+            return guardProtectedFiles(location, goal);
           },
           runCommand: async (command) => {
             if (
@@ -5418,7 +5823,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const failure = verification.failure;
 
     const applied = await enqueue(async () => {
-      const current = activeGoal(projectId);
+      const current = goalById(goalId);
       if (
         current === undefined ||
         current.id !== goalId ||
@@ -5491,7 +5896,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return { kind: "review", roundPlan: planned, priorRounds: currentCard.reviewRounds ?? 0 };
       };
       if (effectiveFailure === null && current.reviewPolicy === "lenses") {
-        if (!reviewDigestMode || snapshot === null || current.origin.kind !== "thread") {
+        if (!reviewDigestMode || snapshot === null) {
           if (currentCard.review === null) {
             effectiveFailure = `Review evidence missing for task ${currentCard.key}: run the review workflow and call orchestrate_run_review before finishing.`;
           }
@@ -5586,7 +5991,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return { kind: "review" as const, roundPlan, priorRounds: currentCard.reviewRounds ?? 0 };
       }
       if (effectiveFailure === null) {
-        const evidence = `${verification.evidence ?? ""}${reusedReviewDrift ? "\nReview evidence reused: task-scope file hashes stayed identical across unrelated tree drift." : ""}`;
+        let evidence = `${verification.evidence ?? ""}${reusedReviewDrift ? "\nReview evidence reused: task-scope file hashes stayed identical across unrelated tree drift." : ""}`;
         const cardReview = currentCard.review ?? null;
         const reviewBacklog = cardReview?.backlog ?? [];
         const followUpNote =
@@ -5603,7 +6008,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ? ""
             : `\n\nReview evidence (${cardReview.verdict}): ${cardReview.summary.slice(0, 1000)}\nCitations: ${cardReview.citations.join(" | ")}${followUpNote}`;
         const judged = judgedCriteria(current.plan, currentCard.key);
-        if (current.autonomy === "auto" && (judged.length > 0 || currentCard.proof === "judged")) {
+        const adoptedSelfVerified = current.adoptedChain !== null && current.adoptedChain !== undefined;
+        if (adoptedSelfVerified) {
+          evidence = "Self-reported by worker; no shell command configured for this adopted Kanvas card. Goal result awaits one human acceptance.";
+        }
+        if (adoptedSelfVerified) {
+          // Adopted cards advance automatically after the worker's self-check; the Goal has one
+          // result acceptance gate at the end instead of pausing for every card.
+        } else if (current.autonomy === "auto" && (judged.length > 0 || currentCard.proof === "judged")) {
           currentCard.status = "blocked";
           currentCard.threadId = null;
           currentCard.lastError = "Autonomy auto requires a command for every criterion; this card has judged criteria.";
@@ -5620,7 +6032,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           notifyGoalOrigin(current, `${runLabel(current)} ${current.id}: card ${currentCard.key} blocked: ${currentCard.lastError}`);
           return { kind: "blocked" as const };
         }
-        if (current.autonomy === "supervised" || judged.length > 0) {
+        if (!adoptedSelfVerified && (current.autonomy === "supervised" || judged.length > 0)) {
           currentCard.status = "awaiting_review";
           currentCard.lastError = null;
           currentCard.threadId = null;
@@ -5677,11 +6089,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           greenCardReview === null
             ? ""
             : `\n\nReview evidence (${greenCardReview.verdict}): ${greenCardReview.summary.slice(0, 1000)}\nCitations: ${greenCardReview.citations.join(" | ")}${greenFollowUpNote}`;
+        const adoptedNote = adoptedSelfVerified
+          ? "\n\nAdopted Kanvas chain card self-verified by the worker (no shell command configured); the Goal result awaits one human acceptance."
+          : "";
         await updateGoalBoard(current, (board) => {
           const task = boardTaskObject(board, currentCard.id);
           if (task === undefined) return;
-          task.state = goalCardIsLeaf(current, currentCard.key) ? "review" : "done";
-          addBoardTaskNote(task, `${evidence}${greenReviewNote}`);
+          task.state = "done";
+          addBoardTaskNote(task, `${evidence}${greenReviewNote}${adoptedNote}`);
         }, currentCard.id);
         currentCard.durationMs =
           currentCard.startedAt !== null && currentCard.startedAt !== undefined
@@ -5764,7 +6179,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
     if (cfg.freshWorkerContext !== false || applied.escalated) {
       const requeued = await enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         if (
           current === undefined ||
           current.id !== goalId ||
@@ -5795,7 +6210,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     });
     try {
       const retryStarted = await enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         const currentCard = current?.cards.find((item) => item.key === cardKey);
         const owned =
           current !== undefined &&
@@ -5820,7 +6235,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       await sendText(threadId, retryPrompt);
       const stillOwned = await enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         const currentCard = current?.cards.find((item) => item.key === cardKey);
         return (
           current !== undefined &&
@@ -5840,7 +6255,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     } catch (error) {
       const reason = `Could not resume worker thread: ${errorText(error)}`;
       await enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         if (
           current === undefined ||
           current.id !== goalId ||
@@ -5871,15 +6286,60 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
   }
 
-  async function finishGoal(projectId: string): Promise<void> {
-    const goal = activeGoal(projectId);
+  const FINAL_OUTPUT_MAX = 16000;
+
+  function capFinalOutput(output: string): string {
+    if (output.length <= FINAL_OUTPUT_MAX) return output;
+    return `[... truncated ${output.length - FINAL_OUTPUT_MAX} chars ...]\n${output.slice(-FINAL_OUTPUT_MAX)}`;
+  }
+
+  function parseFinalFailure(
+    command: string | null,
+    exitCode: number | null,
+    output: string,
+    rootPath: string,
+  ): { summary: string; location: string | null; looksFlaky: boolean } {
+    const lines = output.split(/\r?\n/);
+    const notOk = lines.find((line) => /^\s*not ok \d+\s*-/.test(line));
+    const tapSummary = notOk?.replace(/^\s*not ok \d+\s*-\s*/, "").trim();
+    const locationMatch = output.match(/location:\s*'([^']+)'/);
+    let location: string | null = locationMatch !== null ? locationMatch[1] : null;
+    if (location === null) {
+      const pathMatch = output.match(
+        /((?:[\w.-]+\/)*[\w.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|rb|go|rs|java|json|yaml|yml|md|html|css)):(\d+)(?::(\d+))?/,
+      );
+      if (pathMatch !== null) {
+        location = `${pathMatch[1]}:${pathMatch[2]}${pathMatch[3] === undefined ? "" : `:${pathMatch[3]}`}`;
+      }
+    }
+    if (location !== null && (location === rootPath || location.startsWith(`${rootPath}/`))) {
+      location = location.slice(rootPath.length).replace(/^\//, "");
+    }
+    const errorLine = lines
+      .map((line) => line.trim())
+      .find((line) => /error|assertion|timeout|timed out|failed|cannot|not found/i.test(line) && !/^npm (error|warn)/i.test(line));
+    const summary =
+      tapSummary ??
+      errorLine ??
+      lines.find((line) => line.trim() !== "")?.trim() ??
+      (exitCode === null ? `Could not run \`${command ?? "final check"}\`` : `Exited ${exitCode}`);
+    return {
+      summary: summary.slice(0, 300),
+      location,
+      looksFlaky: /\b(timeout|timed out|ETIMEDOUT|flaky)\b/i.test(output),
+    };
+  }
+
+  async function finishGoal(goalId: string): Promise<void> {
+    const goal = goalById(goalId);
     if (goal === undefined || goal.status !== "running" || goal.currentWorkerThreadId !== null) return;
     const blockedCard = goal.cards.find((card) => card.status === "blocked");
     if (blockedCard !== undefined) {
       const final = await enqueue(async () => {
-        const current = activeGoal(projectId);
-        if (current === undefined || current.id !== goal.id || current.status !== "running") return null;
+        const current = goalById(goalId);
+        if (current === undefined || current.status !== "running") return null;
         current.status = "blocked";
+        current.blockedKind = "card";
         current.error = `Card ${blockedCard.id} is blocked: ${blockedCard.lastError ?? "verification failed"}`;
         current.updatedAt = Date.now();
         await persistGoals();
@@ -5893,9 +6353,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     if (!goal.cards.every((card) => card.status === "green")) {
       const unreachable = await enqueue(async () => {
-        const current = activeGoal(projectId);
-        if (current === undefined || current.id !== goal.id || current.status !== "running") return null;
+        const current = goalById(goalId);
+        if (current === undefined || current.status !== "running") return null;
         current.status = "blocked";
+        current.blockedKind = "unreachable";
         current.error = "No runnable card: unresolved card dependencies.";
         current.updatedAt = Date.now();
         await persistGoals();
@@ -5908,10 +6369,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const location = boardLocationOfGoal(goal);
     const finalStillOwned = async (): Promise<boolean> =>
       enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         return (
           current !== undefined &&
-          current.id === goal.id &&
           current.status === "running" &&
           current.currentWorkerThreadId === null
         );
@@ -5931,9 +6391,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       done: finalDone,
     };
     activeVerifications.set(goal.id, finalEntry);
+    const finalStartedAt = Date.now();
     let failure: string | null = null;
+    let failureKind: "final_check" | "protected_file" = "final_check";
+    let failureCommand: string | null = null;
+    let failureExitCode: number | null = null;
+    let failureOutput = "";
     try {
-      failure = await guardProtectedFiles(location, goal.protectedFiles);
+      failure = await guardProtectedFiles(location, goal);
+      if (failure !== null) failureKind = "protected_file";
       if (finalController.signal.aborted || !(await finalStillOwned()) || finalController.signal.aborted) finalCancelled = true;
       if (!finalCancelled && failure === null) {
         for (const command of goal.finalChecks) {
@@ -5950,6 +6416,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             );
             if (result.exitCode !== 0) {
               failure = `Final check \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
+              failureCommand = command;
+              failureExitCode = result.exitCode;
+              failureOutput = result.output;
               break;
             }
           } catch (error) {
@@ -5958,6 +6427,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               break;
             }
             failure = `Final check \`${command}\` could not run: ${errorText(error)}`;
+            failureCommand = command;
+            failureOutput = errorText(error);
             break;
           }
         }
@@ -5967,25 +6438,84 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       resolveFinalDone();
     }
     if (finalCancelled || finalController.signal.aborted) return;
+    const parsedFailure =
+      failure === null
+        ? null
+        : failureKind === "protected_file"
+          ? { summary: failure.split(/\r?\n/)[0].trim().slice(0, 300), location: null, looksFlaky: false }
+          : parseFinalFailure(failureCommand, failureExitCode, failureOutput || failure, location.rootPath);
+    const noShellCheck = failure === null && goal.finalChecks.length === 0;
+    const attempt = {
+      at: Date.now(),
+      ok: failure === null,
+      durationMs: Math.max(0, Date.now() - finalStartedAt),
+      command: failure === null ? null : failureCommand,
+      exitCode: failure === null ? (noShellCheck ? null : 0) : failureExitCode,
+      summary:
+        failure === null
+          ? noShellCheck
+            ? goal.adoptedChain !== null && goal.adoptedChain !== undefined
+              ? "No shell final check configured (adopted cards self-verified; awaiting human acceptance)"
+              : "No shell final check configured (cards accepted by human)"
+            : "Final checks passed"
+          : (parsedFailure?.summary ?? "Final check failed"),
+      location: failure === null ? null : (parsedFailure?.location ?? null),
+      output:
+        failure === null
+          ? ""
+          : capFinalOutput(
+              failureKind === "protected_file" ? failure : failureOutput || failure,
+            ),
+      looksFlaky: failure === null ? false : (parsedFailure?.looksFlaky ?? false),
+    };
     const final = await enqueue(async () => {
-      const current = activeGoal(projectId);
+      const current = goalById(goalId);
       if (
         current === undefined ||
-        current.id !== goal.id ||
         current.status !== "running" ||
         current.currentWorkerThreadId !== null
       ) {
         return null;
       }
-      current.status = failure === null ? "complete" : "blocked";
+      current.finalCheckAttempts = [...(current.finalCheckAttempts ?? []), attempt].slice(-12);
+      current.blockedKind = failure === null ? null : failureKind;
       current.error = failure === null ? null : `Final check failed: ${failure}`;
+      if (failure === null) {
+        const reasons = goalAcceptanceReasons(current);
+        if (reasons.length > 0) {
+          current.status = "awaiting_acceptance";
+          current.acceptance = {
+            state: "pending",
+            requestedAt: attempt.at,
+            decidedAt: null,
+            comment: null,
+            finalCheckAt: attempt.at,
+            reasons,
+          };
+        } else {
+          current.status = "complete";
+        }
+      } else {
+        current.status = "blocked";
+      }
       current.updatedAt = Date.now();
       await persistGoals();
       return current;
     });
     if (final !== null) {
-      notifyGoalOrigin(final, goalSummary(final));
+      const finalText =
+        final.status === "awaiting_acceptance"
+          ? `${goalSummary(final)}\nResult awaits your acceptance${
+              (final.acceptance?.reasons.length ?? 0) > 0
+                ? ` (${final.acceptance?.reasons.join("; ")})`
+                : ""
+            }. Accept or send it back in the ${runLabel(final)} bar.`
+          : goalSummary(final);
+      notifyGoalOrigin(final, finalText);
       scheduleFollowUpDiscovery(final);
+      if (final.status === "complete" || final.status === "awaiting_acceptance") {
+        await startNextQueuedGoal(goal.projectId);
+      }
     }
   }
 
@@ -5995,20 +6525,29 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     try {
       while (true) {
         runnerAgain.delete(projectId);
-        const goal = activeGoal(projectId);
-        if (goal === undefined || goal.status !== "running") return;
-        if (goal.currentWorkerThreadId !== null) return;
-        const pendingVerification = activeVerifications.get(goal.id);
-        if (pendingVerification !== undefined) {
-          await pendingVerification.done;
+        const running = projectActiveGoals(projectId)
+          .filter((goal) => goal.status === "running")
+          .sort(
+            (a, b) =>
+              (a.approval?.at ?? a.createdAt) - (b.approval?.at ?? b.createdAt) ||
+              a.id.localeCompare(b.id),
+          );
+        if (running.length === 0) return;
+        if (running.some((item) => item.currentWorkerThreadId !== null)) return;
+        const goal = running.find((item) => !activeVerifications.has(item.id));
+        if (goal === undefined) {
+          const verifying = running.find((item) => activeVerifications.has(item.id));
+          if (verifying === undefined) return;
+          const pending = activeVerifications.get(verifying.id);
+          if (pending !== undefined) await pending.done;
           continue;
         }
         const next = goalReadyCard(goal);
         if (next === null) {
-          await finishGoal(projectId);
-          return;
+          await finishGoal(goal.id);
+          continue;
         }
-        await startGoalCard(projectId, next.key);
+        await startGoalCard(projectId, goal.id, next.key);
         if (!runnerAgain.has(projectId)) return;
       }
     } finally {
@@ -6028,11 +6567,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   async function spawnGoalPlanner(goalId: string, projectId: string): Promise<void> {
-    const goal = activeGoal(projectId);
-    if (goal === undefined || goal.id !== goalId || goal.status !== "planning") return;
+    const goal = goalById(goalId);
+    if (goal === undefined || goal.status !== "planning") return;
     try {
       await enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         if (current !== undefined && current.id === goalId && current.status === "planning") {
           current.plannerThreadId = "starting:planner";
         }
@@ -6049,7 +6588,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         location: boardLocationOfGoal(goal),
       });
       const accepted = await enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         if (
           current === undefined ||
           current.id !== goalId ||
@@ -6076,7 +6615,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     } catch (error) {
       const message = errorText(error);
       const failed = await enqueue(async () => {
-        const current = activeGoal(projectId);
+        const current = goalById(goalId);
         if (current === undefined || current.id !== goalId || current.status !== "planning") return null;
         current.status = "failed";
         current.error = `Could not start the planner: ${message}`;
@@ -6087,8 +6626,71 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (failed !== null) {
         notifyGoalOrigin(failed, goalSummary(failed));
         scheduleFollowUpDiscovery(failed);
+        await startNextQueuedGoal(projectId);
       }
       throw error;
+    }
+  }
+
+  /** Start the oldest queued Goal once no other Goal is still planning, awaiting approval or awaiting acceptance. */
+  async function startNextQueuedGoal(projectId: string): Promise<void> {
+    const next = await enqueue(async () => {
+      if (setupInProgress(projectId)) return null;
+      if (
+        Object.values(goals).some(
+          (goal) => goal.projectId === projectId && goal.status === "awaiting_acceptance",
+        )
+      ) {
+        return null;
+      }
+      while (true) {
+        const queued = queuedGoals(projectId)[0];
+        if (queued === undefined) return null;
+        if (queued.adoptedChain !== null && queued.adoptedChain !== undefined) {
+          const roots = queued.adoptedChain.roots;
+          let problem: string | null = null;
+          try {
+            const { board } = await readBoardAt(boardLocationOfGoal(queued));
+            const chain = planKanvasChain(board, roots);
+            const ids = chain.cards.map((card) => card.id);
+            const expected = queued.cards.map((card) => card.id);
+            if (!chain.ok) problem = chainIssuesMessage(chain);
+            else if (ids.length !== expected.length || ids.some((id, index) => id !== expected[index])) {
+              problem = `the board chain changed while queued (now ${ids.join(", ") || "empty"}).`;
+            }
+          } catch (error) {
+            problem = errorText(error);
+          }
+          if (problem !== null) {
+            queued.status = "blocked";
+            queued.blockedKind = "card";
+            queued.error = `Adopted Kanvas chain cannot start: ${problem}`;
+            queued.updatedAt = Date.now();
+            await persistGoals();
+            continue;
+          }
+          queued.status = "running";
+          queued.error = null;
+          queued.updatedAt = Date.now();
+          await persistGoals();
+          return queued;
+        }
+        queued.status = "planning";
+        queued.error = null;
+        queued.updatedAt = Date.now();
+        await persistGoals();
+        return queued;
+      }
+    });
+    if (next === null) return;
+    if (next.adoptedChain !== null && next.adoptedChain !== undefined) {
+      requestKick(next.projectId);
+      return;
+    }
+    try {
+      await spawnGoalPlanner(next.id, next.projectId);
+    } catch (error) {
+      bb.log.warn(`queued goal planner failed to start: ${errorText(error)}`);
     }
   }
 
@@ -6115,8 +6717,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     origin: { kind: "board" } | { kind: "thread"; threadId: string };
     lane: RunLane;
     autonomy: RunAutonomy;
+    reviewPolicy?: ReviewPolicy;
     provenance: RunProvenance;
     originThreadId?: string | null;
+    startMode?: GoalStartMode;
     /** Coordinator check-in policy: approve the planner's first plan automatically. */
     autoApprovePlan?: boolean;
     /** POC auto-follow only: replace a blocked parent goal with this follow-up. */
@@ -6161,27 +6765,47 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           });
         }
       }
-      const existing = activeGoal(args.projectId);
-      if (existing !== undefined) {
-        const blockedParent = args.supersedeBlockedParent === existing.id && existing.status === "blocked";
-        if (!blockedParent) {
+      const startMode = args.startMode ?? "queue";
+      const parent = args.supersedeBlockedParent === undefined ? undefined : goals[args.supersedeBlockedParent];
+      const blockedParent =
+        parent !== undefined && parent.projectId === args.projectId && parent.status === "blocked" ? parent : undefined;
+      if (blockedParent !== undefined) {
+        blockedParent.status = "cancelled";
+        blockedParent.error = `Superseded by auto-follow POC follow-up for blocked ${runLabel(blockedParent)} ${blockedParent.id}.`;
+        blockedParent.updatedAt = Date.now();
+      } else if (args.origin.kind === "thread") {
+        const existing = activeGoal(args.projectId);
+        if (existing !== undefined) {
           throw new PluginCliError(
             `A ${label} is already ${existing.status} for this project. Finish or stop it before starting another.`,
             { code: activeCode },
           );
         }
-        existing.status = "cancelled";
-        existing.error = `Superseded by auto-follow POC follow-up for blocked ${runLabel(existing)} ${existing.id}.`;
-        existing.updatedAt = Date.now();
       }
-      const location = await ensureProjectBoard(args.projectId);
-      const previous = latestGoal(args.projectId);
-      if (previous !== undefined) {
-        const supersededError = await markRunCardsSuperseded(
+      for (const previous of Object.values(goals)) {
+        if (previous.projectId !== args.projectId || previous.status !== "awaiting_acceptance") continue;
+        closeGoalAcceptance(
           previous,
-          `a newer ${label === "Run" ? "Run" : "Goal"} replaced it for this project.`,
+          "superseded",
+          `A newer ${label === "Run" ? "Run" : "Goal"} was created for this project before this result was accepted.`,
         );
-        if (supersededError !== null) previous.boardError = supersededError;
+      }
+      const queued =
+        args.origin.kind === "board" &&
+        blockedParent === undefined &&
+        startMode === "queue" &&
+        (setupInProgress(args.projectId) || queuedGoals(args.projectId).length > 0);
+      const location = await ensureProjectBoard(args.projectId);
+      if (!queued) {
+        for (const previous of Object.values(goals)) {
+          if (previous.projectId !== args.projectId || !goalIsTerminal(previous.status)) continue;
+          if (previous.cards.length === 0) continue;
+          const supersededError = await markRunCardsSuperseded(
+            previous,
+            `a newer ${label === "Run" ? "Run" : "Goal"} replaced it for this project.`,
+          );
+          if (supersededError !== null) previous.boardError = supersededError;
+        }
       }
       const prefix = args.origin.kind === "thread" ? "run" : "goal";
       const now = Date.now();
@@ -6195,7 +6819,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         planInput,
         attachments,
         definitionOfDone,
-        status: "planning",
+        status: queued ? "queued" : "planning",
+        startMode,
         error: null,
         createdAt: now,
         updatedAt: now,
@@ -6210,7 +6835,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         finalChecks: [],
         currentWorkerThreadId: null,
         origin: args.origin,
-        reviewPolicy: args.origin.kind === "thread" ? "lenses" : "commands-only",
+        reviewPolicy:
+          args.reviewPolicy ??
+          (args.origin.kind === "thread" ? configCache.runReviewPolicy : configCache.goalReviewPolicy),
         lane: args.lane,
         autonomy: args.autonomy,
         planGeneration: 1,
@@ -6250,7 +6877,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     attachments?: GoalAttachment[];
     originThreadId?: string | null;
     autonomy?: RunAutonomy;
+    reviewPolicy?: ReviewPolicy;
     autoApprovePlan?: boolean;
+    startMode?: GoalStartMode;
   }): Promise<GoalRecord> {
     const goal = await createRunRecord({
       projectId: args.projectId,
@@ -6263,11 +6892,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ...(args.autoApprovePlan === true ? { autoApprovePlan: true } : {}),
       origin: { kind: "board" },
       lane: "full",
-      autonomy: args.autonomy ?? "auto",
+      autonomy: args.autonomy ?? configCache.goalAutonomy,
+      ...(args.reviewPolicy === undefined ? {} : { reviewPolicy: args.reviewPolicy }),
+      startMode: args.startMode ?? "queue",
       provenance: { config: { source: "default" } },
     });
+    if (goal.status === "queued") {
+      void startNextQueuedGoal(goal.projectId).catch((error: unknown) => {
+        bb.log.warn(`queued goal start failed: ${errorText(error)}`);
+      });
+      return goal;
+    }
     await spawnGoalPlanner(goal.id, goal.projectId);
-    return requireGoal(args.projectId);
+    return goalById(goal.id) ?? goal;
   }
 
   async function createThreadRun(args: {
@@ -6283,7 +6920,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     provenance?: z.infer<typeof runConfigAdviceSchema>;
   }): Promise<GoalRecord> {
     const lane = args.lane ?? "full";
-    const autonomy = args.autonomy ?? "supervised";
+    const autonomy = args.autonomy ?? configCache.runAutonomy;
     const configInput = args.provenance ?? { source: "default" as const };
     const provenance: RunProvenance = {
       config: {
@@ -6410,6 +7047,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const location = boardLocationOfGoal(current);
     assertProtectedPathsAllowed(location, plan.protectedPaths);
+    // Catch unapprovable protected paths (size, empty/large directory, missing file) while the planner can still fix them.
+    await snapshotProtectedFiles(location, plan.protectedPaths);
     const planMarkdown = buildRunPlanMarkdown({
       objective: current.objective,
       doneWhen: current.doneWhen,
@@ -6455,6 +7094,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     current.planMarkdown = planMarkdown;
     current.cards = draftCards;
     current.protectedFiles = [];
+    storeProtectedSnapshots(current.id, []);
     current.finalChecks = [];
     current.boardError = null;
     current.status = "awaiting_approval";
@@ -6652,6 +7292,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       current.plan = plan;
       current.cards = cards;
       current.protectedFiles = protectedFiles;
+      storeProtectedSnapshots(current.id, protectedFiles);
       const finalChecks =
         plan.finalChecks.length > 0 ? plan.finalChecks : finalChecksFrom(current.doneWhen, plan.verifyDone);
       plan.finalChecks = finalChecks;
@@ -6676,6 +7317,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return current;
     });
     requestKick(approved.projectId);
+    await startNextQueuedGoal(approved.projectId);
     if (approved.origin.kind === "thread") {
       notifyGoalOrigin(approved, planApprovedMessage(approved, approved.cards.length), { kind: "progress" });
     }
@@ -6807,7 +7449,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return changed;
     }
     await spawnGoalPlanner(result.goalId, result.projectId);
-    return requireGoal(projectId);
+    return requireRunById(result.goalId);
   }
 
   async function resetGoalCardBoard(goal: GoalRecord, cardId: string): Promise<void> {
@@ -6856,6 +7498,47 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return paused;
   }
 
+  async function refreshProtectedBaseline(goal: GoalRecord): Promise<void> {
+    const paths = goal.plan?.protectedPaths ?? [];
+    if (paths.length === 0) return;
+    // Another Goal may have legitimately updated these files while this Goal was blocked/paused.
+    const ownActivityAt = Math.max(
+      goal.approval?.at ?? goal.createdAt,
+      ...goal.cards.map((card) =>
+        Math.max(
+          card.verification?.at ?? 0,
+          card.attemptsLog?.at(-1)?.at ?? 0,
+          card.startedAt ?? 0,
+        ),
+      ),
+    );
+    const otherChanged = Object.values(goals).some(
+      (other) =>
+        other.id !== goal.id &&
+        other.projectId === goal.projectId &&
+        other.updatedAt > ownActivityAt,
+    );
+    if (!otherChanged) return;
+    try {
+      const protectedFiles = await snapshotProtectedFiles(boardLocationOfGoal(goal), paths);
+      const previous = new Map(goal.protectedFiles.map((file) => [file.path, file.sha256]));
+      const changed = protectedFiles
+        .filter((file) => previous.get(file.path) !== file.sha256)
+        .map((file) => file.path);
+      const removed = [...previous.keys()].filter(
+        (path) => !protectedFiles.some((file) => file.path === path),
+      );
+      const changedPaths = [...new Set([...changed, ...removed])];
+      goal.protectedFiles = protectedFiles;
+      storeProtectedSnapshots(goal.id, protectedFiles);
+      if (changedPaths.length > 0) {
+        goal.baselineRefreshNotice = { at: Date.now(), paths: changedPaths };
+      }
+    } catch (error) {
+      bb.log.warn(`could not refresh protected baseline for ${goal.id}: ${errorText(error)}`);
+    }
+  }
+
   async function resumeGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {
     const resumed = await enqueue(async () => {
       const current = resolveGoalForMutation(projectId, expectedRunId);
@@ -6871,6 +7554,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           clearReviewHandoffTimer(current.id, card.key);
         }
       }
+      await refreshProtectedBaseline(current);
       current.status = "running";
       current.error = null;
       current.updatedAt = Date.now();
@@ -6888,7 +7572,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const stopped = await enqueue(async () => {
       const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status === "cancelled") return current;
-      if (goalIsTerminal(current.status)) {
+      if (goalIsFinished(current.status)) {
         throw new PluginCliError(`${runLabel(current)} is already ${current.status}.`, {
           code: "goal_terminal",
         });
@@ -6921,7 +7605,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         bb.log.warn(`goal stop failed: ${errorText(error)}`);
       });
     }
-    if (newlyStopped) notifyGoalOrigin(stopped, goalSummary(stopped), { kind: "progress" });
+    if (newlyStopped) {
+      notifyGoalOrigin(stopped, goalSummary(stopped), { kind: "progress" });
+      await startNextQueuedGoal(projectId);
+    }
     return stopped;
   }
 
@@ -6931,38 +7618,123 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     projectId: string,
     location: BoardLocation,
     board: Record<string, unknown>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let kick = false;
+    const rejected: GoalRecord[] = [];
+    const judgedReverts: Array<{
+      cardId: string;
+      task: Record<string, unknown>;
+      note: string;
+    }> = [];
     await enqueue(async () => {
-      const current = latestGoal(projectId);
-      if (current === undefined) return;
-      if (current.location.rootPath !== location.rootPath || current.location.path !== location.path) return;
-      if (goalIsTerminal(current.status)) return;
-      let touched = false;
-      for (const card of current.cards) {
-        if (card.status !== "blocked") continue;
-        const task = boardTaskObject(board, card.id);
-        if (task === undefined || task.state !== "done") continue;
-        card.status = "green";
-        card.threadId = null;
-        card.lastError = null;
-        const evidence = "Accepted by human: marked Done on the Kanvas board.";
-        card.evidence = card.evidence === null ? evidence : `${card.evidence}\n${evidence}`;
-        touched = true;
+      for (const current of projectActiveGoals(projectId)) {
+        if (current.location.rootPath !== location.rootPath || current.location.path !== location.path) continue;
+        let touched = false;
+        for (const card of current.cards) {
+          const task = boardTaskObject(board, card.id);
+          if (task === undefined) continue;
+          if (card.status === "blocked") {
+            if (task.state !== "done") continue;
+            card.status = "green";
+            card.threadId = null;
+            card.lastError = null;
+            const evidence = "Accepted by human: marked Done on the Kanvas board.";
+            card.evidence = card.evidence === null ? evidence : `${card.evidence}\n${evidence}`;
+            touched = true;
+            continue;
+          }
+          if (card.status !== "awaiting_review") continue;
+          if (task.state === "done") {
+            const judged = current.plan === null ? [] : judgedCriteria(current.plan, card.key);
+            if (card.proof === "judged" || judged.length > 0) {
+              // Fail closed: judged criteria need a cited Accept. Revert the board Done below and
+              // leave the Goal awaiting review until the human supplies a citation.
+              judgedReverts.push({
+                cardId: card.id,
+                task,
+                note: `Marked done without a citation: judged criteria need a cited Accept in the ${runLabel(current)} bar (or run_accept / bb orchestrate goal-accept --comment "..."). The card was returned to review.`,
+              });
+              continue;
+            }
+            const evidence = "Accepted by human: marked Done on the Kanvas board.";
+            card.status = "green";
+            card.threadId = null;
+            card.lastError = null;
+            card.evidence = card.evidence === null ? evidence : `${card.evidence}\n${evidence}`;
+            current.currentWorkerThreadId = null;
+            if (current.status === "awaiting_review") {
+              current.status = "running";
+              current.error = null;
+            }
+            kick = true;
+            touched = true;
+            continue;
+          }
+          if (task.state === "todo") {
+            const notes = Array.isArray(task.notes) ? (task.notes as Array<Record<string, unknown>>) : [];
+            const sentBack = [...notes]
+              .reverse()
+              .find((note) => typeof note.text === "string" && /^Sent back:\s*/i.test(note.text));
+            if (sentBack === undefined) continue;
+            const feedback = String(sentBack.text).replace(/^Sent back:\s*/i, "").trim();
+            appendAttemptLog(card, "rejected", 0);
+            await recordRejection(card);
+            card.status = "blocked";
+            card.threadId = null;
+            card.lastError = `Rejected at review${feedback === "" ? "" : `: ${feedback}`}`;
+            current.status = "blocked";
+            current.error = `Task ${card.id} was rejected at review${feedback === "" ? "" : `: ${feedback}`}`;
+            rejected.push(current);
+            touched = true;
+          }
+        }
+        if (!touched) continue;
+        const stillBlocked = current.cards.some((card) => card.status === "blocked");
+        if (!stillBlocked && current.status === "blocked") {
+          current.status = "running";
+          current.error = null;
+          kick = true;
+        } else if (current.status === "running") {
+          kick = true;
+        }
+        current.updatedAt = Date.now();
+        await persistGoals();
       }
-      if (!touched) return;
-      const stillBlocked = current.cards.some((card) => card.status === "blocked");
-      if (!stillBlocked && current.status === "blocked") {
-        current.status = "running";
-        current.error = null;
-        kick = true;
-      } else if (current.status === "running") {
-        kick = true;
-      }
-      current.updatedAt = Date.now();
-      await persistGoals();
     });
     if (kick) requestKick(projectId);
+    if (judgedReverts.length > 0) {
+      for (const revert of judgedReverts) {
+        revert.task.state = "review";
+        delete revert.task.started;
+        const notes = Array.isArray(revert.task.notes)
+          ? (revert.task.notes as Array<Record<string, unknown>>)
+          : [];
+        if (!notes.some((note) => typeof note.text === "string" && /^Marked done without a citation:/.test(note.text))) {
+          addBoardTaskNote(revert.task, revert.note);
+        }
+      }
+      try {
+        await mutateGoalBoard(location, (board) => {
+          for (const revert of judgedReverts) {
+            const fresh = boardTaskObject(board, revert.cardId);
+            if (fresh === undefined || fresh.state !== "done") continue;
+            fresh.state = "review";
+            delete fresh.started;
+            addBoardTaskNote(fresh, revert.note);
+          }
+        });
+      } catch (error) {
+        bb.log.warn(`could not revert uncited judged Done card on the board: ${errorText(error)}`);
+      }
+    }
+    for (const goal of rejected) {
+      notifyGoalOrigin(
+        goal,
+        `${runLabel(goal)} ${goal.id}: a card was sent back from review and blocked. Retry blocked in the ${runLabel(goal)} bar.`,
+      );
+      scheduleFollowUpDiscovery(goal);
+    }
+    return judgedReverts.length > 0;
   }
 
   async function retryBlockedGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {
@@ -7005,8 +7777,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         card.durationMs = null;
         await resetGoalCardBoard(current, card.id);
       }
+      await refreshProtectedBaseline(current);
       current.status = "running";
       current.error = null;
+      current.blockedKind = null;
       current.currentWorkerThreadId = null;
       current.updatedAt = Date.now();
       await persistGoals();
@@ -7016,8 +7790,68 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return retried;
   }
 
+  async function requestFixWorker(
+    runId: string,
+    instruction?: string,
+  ): Promise<{ run: GoalRecord; threadId: string }> {
+    const current = requireRunById(runId);
+    if (current.status !== "blocked") {
+      throw new PluginCliError(`${runLabel(current)} is ${current.status}, not blocked.`, {
+        code: "goal_not_blocked",
+      });
+    }
+    const attempts = current.finalCheckAttempts ?? [];
+    const lastFailure = [...attempts].reverse().find((attempt) => !attempt.ok) ?? null;
+    const location = boardLocationOfGoal(current);
+    const blockedCard = current.cards.find((card) => card.status === "blocked") ?? null;
+    const blockedKind =
+      current.blockedKind ??
+      (blockedCard !== null
+        ? "card"
+        : current.cards.every((card) => card.status === "green")
+          ? "final_check"
+          : "unreachable");
+    const parts = [
+      `Goal: ${current.objective}`,
+      current.doneWhen.trim() === "" ? "" : `Final verification command: ${current.doneWhen}`,
+      blockedCard !== null
+        ? `Blocked card ${blockedCard.id} (${blockedCard.title}): ${blockedCard.lastError ?? "verification failed"}`
+        : blockedKind === "unreachable"
+          ? "The Goal is blocked: unresolved card dependencies."
+          : `The Goal's final verification failed (${blockedKind}).`,
+      lastFailure?.command ? `Failing command: ${lastFailure.command}` : "",
+      lastFailure?.location ? `Failure location: ${lastFailure.location}` : "",
+      lastFailure?.summary ? `Failure summary: ${lastFailure.summary}` : "",
+      lastFailure?.output ? `Failure output:\n${tailText(lastFailure.output, 6000)}` : "",
+      instruction !== undefined && instruction.trim() !== ""
+        ? `Human instructions: ${instruction.trim()}`
+        : "",
+      "Fix the failing check in the repository without reverting completed work. Do not edit protected files against their baseline. When you finish, reply with a short summary of what changed; the human will run the final check again from the Goal bar.",
+    ].filter((part) => part !== "");
+    const thread = await spawnRole({
+      stage: "worker",
+      projectId: current.projectId,
+      parentThreadId: null,
+      prompt: parts.join("\n\n"),
+      title: `Fix final check: ${goalShort(current.objective, 48)}`,
+      extraMetadata: { orchestrateGoalId: current.id, orchestrateFixFor: current.id },
+      watchdog: false,
+      allowInheritFallback: true,
+      location,
+    });
+    const updated = await enqueue(async () => {
+      const latest = goalById(runId);
+      if (latest === undefined) return current;
+      latest.fixThreads = [...(latest.fixThreads ?? []), { threadId: thread.threadId, at: Date.now() }].slice(-5);
+      latest.updatedAt = Date.now();
+      await persistGoals();
+      return latest;
+    });
+    return { run: updated, threadId: thread.threadId };
+  }
+
   async function clearGoal(projectId: string, expectedRunId?: string): Promise<boolean> {
-    return enqueue(async () => {
+    const cleared = await enqueue(async () => {
       const current =
         expectedRunId !== undefined
           ? requireRunById(expectedRunId)
@@ -7028,7 +7862,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           code: "run_not_found",
         });
       }
-      if (!goalIsTerminal(current.status)) {
+      if (current.status === "queued") {
+        delete goals[current.id];
+        storeProtectedSnapshots(current.id, []);
+        await persistGoals();
+        return true;
+      }
+      if (!goalIsFinished(current.status)) {
         const isRun = expectedRunId !== undefined;
         throw new PluginCliError(
           `${runLabel(current)} is ${current.status}; stop it before clearing.`,
@@ -7043,9 +7883,608 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         throw new PluginCliError(supersededError, { code: "board_sync_failed" });
       }
       delete goals[current.id];
+      storeProtectedSnapshots(current.id, []);
       await persistGoals();
       return true;
     });
+    if (cleared) await startNextQueuedGoal(projectId);
+    return cleared;
+  }
+
+  // ---- Chain adoption, Goals history and archive --------------------------
+
+  function cardCriteriaJudged(goal: GoalRecord, card: GoalCardState): boolean {
+    if (card.proof === "judged") return true;
+    const criteria = new Map((goal.plan?.criteria ?? []).map((item) => [item.id, item]));
+    return (card.criteriaIds ?? []).some((id) => {
+      const criterion = criteria.get(id);
+      return (
+        criterion !== undefined &&
+        (criterion.command === undefined || criterion.command.trim() === "")
+      );
+    });
+  }
+
+  /** The non-terminal Goal card awaiting review for this board card, if any. */
+  function awaitingReviewOwner(
+    projectId: string,
+    cardId: string,
+  ): { goal: GoalRecord; card: GoalCardState } | null {
+    const wanted = cardId.trim().toUpperCase();
+    for (const goal of Object.values(goals)) {
+      if (goal.projectId !== projectId || goalIsTerminal(goal.status)) continue;
+      const card = goal.cards.find(
+        (item) => item.id.toUpperCase() === wanted && item.status === "awaiting_review",
+      );
+      if (card !== undefined) return { goal, card };
+    }
+    return null;
+  }
+
+  function chainObjective(chain: KanvasChainPlan): string {
+    const [first, ...rest] = chain.cards;
+    const head = first === undefined ? "Kanvas chain" : `${first.id}: ${first.title}`;
+    const suffix = rest.length === 0 ? "" : ` (+${rest.length} card${rest.length === 1 ? "" : "s"})`;
+    return `Kanvas chain: ${head}${suffix}`.slice(0, GOAL_OBJECTIVE_MAX).trim();
+  }
+
+  function chainIssuesMessage(chain: KanvasChainPlan): string {
+    return chain.issues.map((item) => item.message).join(" ");
+  }
+
+  async function adoptKanvasChain(args: {
+    projectId: string;
+    taskIds: string[];
+    finalCheck?: string;
+    limits?: string;
+    startMode?: GoalStartMode;
+  }): Promise<GoalRecord> {
+    const finalCheck = (args.finalCheck ?? "").trim();
+    if (finalCheck.length > GOAL_DONE_WHEN_MAX) {
+      throw new PluginCliError(
+        `Final verification command must be at most ${GOAL_DONE_WHEN_MAX} characters.`,
+        { code: "goal_invalid_argument" },
+      );
+    }
+    const limits = (args.limits ?? "").trim();
+    if (limits.length > GOAL_LIMITS_MAX) {
+      throw new PluginCliError(`Constraints / non-goals must be at most ${GOAL_LIMITS_MAX} characters.`, {
+        code: "goal_invalid_argument",
+      });
+    }
+    const startMode = args.startMode ?? "queue";
+    const definitionOfDone = (await sharedDefinitionOfDone()).text;
+    const chainConflict = (projectId: string, ids: Set<string>): string | null => {
+      for (const goal of Object.values(goals)) {
+        if (goal.projectId !== projectId || goalIsTerminal(goal.status)) continue;
+        const overlap = goal.cards
+          .filter((card) => ids.has(card.id.toUpperCase()))
+          .map((card) => card.id);
+        if (overlap.length > 0) {
+          return `Kanvas chain conflicts with active ${runLabel(goal)} ${goal.id} (${goal.status}), which already owns ${overlap.join(", ")}. Finish or stop it first.`;
+        }
+      }
+      return null;
+    };
+    const created = await enqueue(async () => {
+      const location = await boardLocation(args.projectId);
+      const { board } = await readBoardAt(location);
+      const requested = new Set(
+        args.taskIds.map((id) => String(id).trim().toUpperCase()).filter((id) => id !== ""),
+      );
+      const rootConflict = chainConflict(args.projectId, requested);
+      if (rootConflict !== null) {
+        throw new PluginCliError(rootConflict, { code: "chain_conflict" });
+      }
+      const chain = planKanvasChain(board, args.taskIds);
+      if (!chain.ok) {
+        throw new PluginCliError(`Kanvas chain cannot be adopted: ${chainIssuesMessage(chain)}`, {
+          code: chain.issues[0]?.code ?? "chain_invalid",
+        });
+      }
+      const chainConflictText = chainConflict(
+        args.projectId,
+        new Set(chain.cards.map((card) => card.id.toUpperCase())),
+      );
+      if (chainConflictText !== null) {
+        throw new PluginCliError(chainConflictText, { code: "chain_conflict" });
+      }
+      const objective = chainObjective(chain);
+      const doneWhen =
+        finalCheck === "" ? "Every adopted Kanvas card completes and the Goal result is accepted" : finalCheck;
+      const plan = normalizeRunPlan(
+        {
+          planGeneration: 1,
+          tasks: chain.cards.map((card) => ({
+            id: card.id,
+            title: card.title,
+            description: card.desc.trim() === "" ? card.title : card.desc.trim(),
+            files: [],
+            constraints: "",
+            criteriaIds: [`c-${card.id}`],
+            ui: false,
+            kind: "",
+            deps: card.chainDeps,
+            protectedPaths: [],
+          })),
+          criteria: chain.cards.map((card) => ({
+            id: `c-${card.id}`,
+            criterion: card.title,
+            verify: "human accepts this adopted Kanvas card with a citation (no shell command configured)",
+          })),
+          protectedPaths: [],
+          assumptions: ["Adopted existing Kanvas cards; no planner rewrote titles, descriptions, deps or groups."],
+          risks: [
+            "Adopted cards have no shell commands: workers self-check each card and the Goal stops once for human result acceptance; the optional final check is the only shell verification.",
+          ],
+          notes: `Adopted Kanvas chain rooted at ${chain.roots.join(", ")}.`,
+          verifyDone: [],
+          finalChecks: finalCheck === "" ? [] : [finalCheck],
+        },
+        { planGeneration: 1 },
+      );
+      const planVersion = planVersionOf(plan.tasks);
+      const planMarkdown = buildRunPlanMarkdown({
+        objective,
+        doneWhen,
+        limits,
+        definitionOfDone,
+        plan,
+        reviewPolicy: "commands-only",
+        label: "Goal",
+      });
+      const inputs = runPlanCards(plan);
+      const cards: GoalCardState[] = inputs.baseCards.map((card) => ({ ...card, id: card.key }));
+      const queued =
+        startMode === "queue" &&
+        (setupInProgress(args.projectId) || queuedGoals(args.projectId).length > 0);
+      const now = Date.now();
+      const record: GoalRecord = {
+        id: `goal-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        projectId: args.projectId,
+        location: goalLocationOf(location),
+        objective,
+        doneWhen,
+        limits,
+        planInput: "",
+        attachments: [],
+        definitionOfDone,
+        status: queued ? "queued" : "running",
+        startMode,
+        error: null,
+        blockedKind: null,
+        finalCheckAttempts: [],
+        baselineRefreshNotice: null,
+        fixThreads: [],
+        acceptance: null,
+        acceptanceHistory: [],
+        createdAt: now,
+        updatedAt: now,
+        originThreadId: null,
+        plannerThreadId: null,
+        plannerFeedback: null,
+        packet: null,
+        planMarkdown,
+        cards,
+        protectedFiles: [],
+        finalChecks: plan.finalChecks,
+        verificationCache: [],
+        currentWorkerThreadId: null,
+        origin: { kind: "board" },
+        reviewPolicy: "commands-only",
+        lane: "full",
+        autonomy: "supervised",
+        planGeneration: 1,
+        plan,
+        planVersion,
+        approval: {
+          planVersion,
+          planGeneration: 1,
+          verdict: "approved",
+          at: now,
+          source: "chain-adoption",
+        },
+        provenance: { config: { source: "human-chosen" } },
+        boardError: null,
+        adoptedChain: { roots: chain.roots, cards: chain.cards.map((card) => card.id) },
+      };
+      goals[record.id] = record;
+      await persistGoals();
+      return record;
+    });
+    if (created.status === "running") requestKick(created.projectId);
+    else {
+      void startNextQueuedGoal(created.projectId).catch((error: unknown) => {
+        bb.log.warn(`queued chain goal start failed: ${errorText(error)}`);
+      });
+    }
+    return created;
+  }
+
+  type ArchivedCardSummary = {
+    archivedId: string;
+    cardId: string;
+    title: string;
+    state: string;
+    group: string | null;
+    archivedAt: number;
+    goalId: string | null;
+    projectId: string;
+  };
+
+  function insertArchivedCardRow(args: {
+    archivedId: string;
+    projectId: string;
+    boardPath: string;
+    goalId: string | null;
+    cardId: string;
+    payload: string;
+    archivedAt: number;
+  }): void {
+    stateDb()
+      .prepare(
+        "INSERT INTO archive_cards (archived_id, project_id, board_path, goal_id, card_id, payload, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(archived_id) DO UPDATE SET payload = excluded.payload, archived_at = excluded.archived_at",
+      )
+      .run(
+        args.archivedId,
+        args.projectId,
+        args.boardPath,
+        args.goalId,
+        args.cardId,
+        args.payload,
+        args.archivedAt,
+      );
+  }
+
+  /** Remove done cards from a board and store their full payloads; rejects non-done cards unless skipNonDone. */
+  async function archiveCardsAt(
+    projectId: string,
+    location: BoardLocation,
+    cardIds: string[],
+    goalId: string | null,
+    skipNonDone = false,
+  ): Promise<number> {
+    const archivedAt = Date.now();
+    let inserted: string[] = [];
+    try {
+      await mutateGoalBoard(location, (board) => {
+        const targets: Record<string, unknown>[] = [];
+        for (const raw of cardIds) {
+          const task = boardTaskObject(board, raw);
+          if (task === undefined) {
+            if (goalId !== null) continue; // Goal cards already gone from the board are fine.
+            throw new PluginCliError(`Kanvas card ${raw} was not found in ${location.path}.`, {
+              code: "card_not_found",
+            });
+          }
+          const state = String(task.state ?? "unknown");
+          if (state !== "done") {
+            if (skipNonDone) continue;
+            throw new PluginCliError(
+              `Kanvas card ${String(task.id ?? raw)} is ${state}, not done — only done cards can be archived.`,
+              { code: "card_not_done" },
+            );
+          }
+          targets.push(task);
+        }
+        inserted = [];
+        const targetIds = new Set(targets.map((task) => String(task.id ?? "").toUpperCase()));
+        for (const task of targets) {
+          const cardId = String(task.id ?? "");
+          const archivedId = `arc-${archivedAt.toString(36)}-${cardId.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+          insertArchivedCardRow({
+            archivedId,
+            projectId,
+            boardPath: location.path,
+            goalId,
+            cardId,
+            payload: JSON.stringify(task),
+            archivedAt,
+          });
+          inserted.push(archivedId);
+        }
+        const tasks = Array.isArray(board.tasks) ? (board.tasks as Array<Record<string, unknown>>) : [];
+        // Archived cards are all done; drop them from remaining deps so dependents stay runnable.
+        for (const task of tasks) {
+          if (targetIds.has(String(task.id ?? "").toUpperCase())) continue;
+          if (!Array.isArray(task.deps)) continue;
+          const removed = (task.deps as unknown[])
+            .map((dep) => String(dep))
+            .filter((dep) => targetIds.has(dep.toUpperCase()));
+          if (removed.length === 0) continue;
+          task.deps = (task.deps as unknown[]).filter(
+            (dep) => !targetIds.has(String(dep).toUpperCase()),
+          );
+          addBoardTaskNote(
+            task,
+            `Archived completed dependency ${removed.join(", ")} (treated as satisfied).`,
+          );
+        }
+        board.tasks = tasks.filter(
+          (task) => !targetIds.has(String(task.id ?? "").toUpperCase()),
+        );
+      });
+      if (inserted.length > 0) bb.realtime.publish(CHANGED, { at: Date.now() });
+      return inserted.length;
+    } catch (error) {
+      for (const archivedId of inserted) {
+        stateDb().prepare("DELETE FROM archive_cards WHERE archived_id = ?").run(archivedId);
+      }
+      throw error;
+    }
+  }
+
+  async function archiveGoalRecord(
+    projectId: string,
+    runId?: string,
+  ): Promise<{ archived: boolean; cards: number; boardMissing: boolean }> {
+    const target =
+      runId !== undefined
+        ? goalById(runId)
+        : Object.values(goals)
+            .filter((goal) => goal.projectId === projectId && goalIsTerminal(goal.status))
+            .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))[0];
+    if (target === undefined) {
+      throw new PluginCliError(
+        runId !== undefined
+          ? `Run ${runId} was not found.`
+          : `No finished Goal to archive for project ${projectId}.`,
+        { code: "goal_not_found" },
+      );
+    }
+    if (target.projectId !== projectId) {
+      throw new PluginCliError(`Run ${target.id} does not belong to project ${projectId}.`, {
+        code: "run_not_found",
+      });
+    }
+    if (!goalIsTerminal(target.status)) {
+      throw new PluginCliError(
+        `${runLabel(target)} is ${target.status}; only finished Goals (complete, failed, cancelled) can be archived.`,
+        { code: "goal_not_finished" },
+      );
+    }
+    const location = boardLocationOfGoal(target);
+    let boardMissing = false;
+    let cards = 0;
+    try {
+      await readBoardAt(location);
+    } catch (error) {
+      if (errorText(error).startsWith("No kanvas.json at ")) boardMissing = true;
+      else throw error;
+    }
+    if (!boardMissing) {
+      cards = await archiveCardsAt(
+        projectId,
+        location,
+        target.cards.map((card) => card.id),
+        target.id,
+        true,
+      );
+    }
+    const archivedAt = Date.now();
+    const snapshot: GoalRecord = {
+      ...target,
+      protectedFiles: target.protectedFiles.map((file) => ({ ...file, content: null })),
+    };
+    stateDb()
+      .prepare(
+        "INSERT INTO archive_goals (goal_id, project_id, payload, archived_at) VALUES (?, ?, ?, ?) ON CONFLICT(goal_id) DO UPDATE SET payload = excluded.payload, archived_at = excluded.archived_at",
+      )
+      .run(target.id, projectId, JSON.stringify(snapshot), archivedAt);
+    await enqueue(async () => {
+      delete goals[target.id];
+      storeProtectedSnapshots(target.id, []);
+      await persistGoals();
+    });
+    bb.realtime.publish(CHANGED, { at: Date.now() });
+    return { archived: true, cards, boardMissing };
+  }
+
+  async function archiveKanvasCards(projectId: string, taskIds: string[]): Promise<number> {
+    const activeCards = new Map<string, string>();
+    for (const goal of projectActiveGoals(projectId)) {
+      for (const card of goal.cards) activeCards.set(card.id.toUpperCase(), goal.id);
+    }
+    const conflicts = taskIds.filter((id) => activeCards.has(id.toUpperCase()));
+    if (conflicts.length > 0) {
+      throw new PluginCliError(
+        `Kanvas card(s) ${conflicts.join(", ")} are still owned by an active Goal (${activeCards.get(conflicts[0].toUpperCase())}); finish or stop it first, then archive the Goal.`,
+        { code: "card_active_goal" },
+      );
+    }
+    const location = await boardLocation(projectId);
+    return archiveCardsAt(projectId, location, taskIds, null);
+  }
+
+  function archiveList(projectId: string) {
+    const goalRows = stateDb()
+      .prepare("SELECT goal_id, payload, archived_at FROM archive_goals WHERE project_id = ? ORDER BY archived_at DESC")
+      .all(projectId) as Array<{ goal_id: string; payload: string; archived_at: number }>;
+    const cardRows = stateDb()
+      .prepare(
+        "SELECT archived_id, project_id, board_path, goal_id, card_id, payload, archived_at FROM archive_cards WHERE project_id = ? ORDER BY archived_at DESC",
+      )
+      .all(projectId) as Array<{
+      archived_id: string;
+      project_id: string;
+      board_path: string;
+      goal_id: string | null;
+      card_id: string;
+      payload: string;
+      archived_at: number;
+    }>;
+    const cardSummary = (row: (typeof cardRows)[number]): ArchivedCardSummary => {
+      let title = row.card_id;
+      let state = "done";
+      let group: string | null = null;
+      try {
+        const parsed = JSON.parse(row.payload) as Record<string, unknown>;
+        if (typeof parsed.title === "string") title = parsed.title;
+        if (typeof parsed.state === "string") state = parsed.state;
+        if (typeof parsed.group === "string") group = parsed.group;
+      } catch {
+        // Keep the card id as the fallback summary when a payload is unreadable.
+      }
+      return {
+        archivedId: row.archived_id,
+        cardId: row.card_id,
+        title,
+        state,
+        group,
+        archivedAt: row.archived_at,
+        goalId: row.goal_id,
+        projectId: row.project_id,
+      };
+    };
+    const cards = cardRows.map(cardSummary);
+    const goals = goalRows.flatMap((row) => {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload);
+      } catch {
+        return [];
+      }
+      const parsed = goalRecordSchema.safeParse(payload);
+      if (!parsed.success) return [];
+      return [
+        {
+          archivedAt: row.archived_at,
+          goal: goalView(parsed.data),
+          cards: cards
+            .filter((card) => card.goalId === row.goal_id)
+            .map((card) => ({ archivedId: card.archivedId, cardId: card.cardId, title: card.title })),
+        },
+      ];
+    });
+    return { goals, cards };
+  }
+
+  async function restoreArchive(
+    projectId: string,
+    kind: "card" | "goal",
+    archivedId: string,
+  ): Promise<{ restored: boolean; cards: number; goal: GoalRecord | null }> {
+    if (kind === "card") {
+      const row = stateDb()
+        .prepare(
+          "SELECT archived_id, project_id, board_path, goal_id, card_id, payload, archived_at FROM archive_cards WHERE archived_id = ? AND project_id = ?",
+        )
+        .get(archivedId, projectId) as
+        | {
+            archived_id: string;
+            project_id: string;
+            board_path: string;
+            goal_id: string | null;
+            card_id: string;
+            payload: string;
+            archived_at: number;
+          }
+        | undefined;
+      if (row === undefined) {
+        throw new PluginCliError(`Archived card ${archivedId} was not found for project ${projectId}.`, {
+          code: "archive_not_found",
+        });
+      }
+      let task: Record<string, unknown>;
+      try {
+        task = JSON.parse(row.payload) as Record<string, unknown>;
+      } catch {
+        throw new PluginCliError(`Archived card ${archivedId} has an unreadable payload.`, {
+          code: "archive_corrupt",
+        });
+      }
+      const location = await boardLocation(projectId);
+      try {
+        await readBoardAt(location);
+      } catch (error) {
+        if (errorText(error).startsWith("No kanvas.json at ")) {
+          throw new PluginCliError(
+            `Kanvas board not found at ${location.path}; cannot restore card ${row.card_id} without a board.`,
+            { code: "board_not_found" },
+          );
+        }
+        throw error;
+      }
+      await mutateGoalBoard(location, (board) => {
+        if (boardTaskObject(board, row.card_id) !== undefined) {
+          throw new PluginCliError(
+            `Kanvas card ${row.card_id} already exists on the board; cannot restore the archived copy.`,
+            { code: "archive_conflict" },
+          );
+        }
+        if (!Array.isArray(board.tasks)) board.tasks = [];
+        (board.tasks as Array<Record<string, unknown>>).push(task);
+      });
+      stateDb().prepare("DELETE FROM archive_cards WHERE archived_id = ?").run(archivedId);
+      bb.realtime.publish(CHANGED, { at: Date.now() });
+      return { restored: true, cards: 1, goal: null };
+    }
+    const goalRow = stateDb()
+      .prepare("SELECT goal_id, payload, archived_at FROM archive_goals WHERE goal_id = ? AND project_id = ?")
+      .get(archivedId, projectId) as
+      | { goal_id: string; payload: string; archived_at: number }
+      | undefined;
+    if (goalRow === undefined) {
+      throw new PluginCliError(`Archived Goal ${archivedId} was not found for project ${projectId}.`, {
+        code: "archive_not_found",
+      });
+    }
+    if (goals[archivedId] !== undefined) {
+      throw new PluginCliError(`Goal ${archivedId} is already present; cannot restore the archived copy.`, {
+        code: "archive_conflict",
+      });
+    }
+    let snapshot: GoalRecord;
+    try {
+      snapshot = goalRecordSchema.parse(JSON.parse(goalRow.payload) as unknown);
+    } catch {
+      throw new PluginCliError(`Archived Goal ${archivedId} has an unreadable payload.`, {
+        code: "archive_corrupt",
+      });
+    }
+    const cardRows = stateDb()
+      .prepare(
+        "SELECT archived_id, card_id, payload FROM archive_cards WHERE project_id = ? AND goal_id = ? ORDER BY archived_at ASC",
+      )
+      .all(projectId, archivedId) as Array<{ archived_id: string; card_id: string; payload: string }>;
+    let restoredCards = 0;
+    if (cardRows.length > 0) {
+      const location = await boardLocation(projectId);
+      try {
+        await readBoardAt(location);
+      } catch (error) {
+        if (errorText(error).startsWith("No kanvas.json at ")) {
+          throw new PluginCliError(
+            `Kanvas board not found at ${location.path}; cannot restore Goal ${archivedId} without its cards' board.`,
+            { code: "board_not_found" },
+          );
+        }
+        throw error;
+      }
+      const payloads = cardRows.map((row) => JSON.parse(row.payload) as Record<string, unknown>);
+      await mutateGoalBoard(location, (board) => {
+        for (const row of cardRows) {
+          if (boardTaskObject(board, row.card_id) !== undefined) {
+            throw new PluginCliError(
+              `Kanvas card ${row.card_id} already exists on the board; cannot restore Goal ${archivedId}.`,
+              { code: "archive_conflict" },
+            );
+          }
+        }
+        if (!Array.isArray(board.tasks)) board.tasks = [];
+        const tasks = board.tasks as Array<Record<string, unknown>>;
+        for (const payload of payloads) tasks.push(payload);
+      });
+      restoredCards = cardRows.length;
+    }
+    await enqueue(async () => {
+      goals[snapshot.id] = { ...snapshot, protectedFiles: snapshot.protectedFiles.map((file) => ({ ...file, content: null })) };
+      stateDb().prepare("DELETE FROM archive_goals WHERE goal_id = ?").run(archivedId);
+      stateDb().prepare("DELETE FROM archive_cards WHERE project_id = ? AND goal_id = ?").run(projectId, archivedId);
+      await persistGoals();
+    });
+    bb.realtime.publish(CHANGED, { at: Date.now() });
+    return { restored: true, cards: restoredCards, goal: requireRunById(archivedId) };
   }
 
   async function notifyPlanAwaitingApproval(run: GoalRecord): Promise<void> {
@@ -7199,6 +8638,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return { run: current, message: reset.message, changed: true };
     });
+    if (result.changed && result.run.status === "cancelled") {
+      await startNextQueuedGoal(result.run.projectId);
+    }
     if (sendMessage && result.changed) {
       const threadId = originThreadOf(result.run);
       if (threadId !== null) {
@@ -7555,7 +8997,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await updateGoalBoard(current, (board) => {
         const task = boardTaskObject(board, card.id);
         if (task === undefined) return;
-        task.state = goalCardIsLeaf(current, card.key) ? "review" : "done";
+        task.state = "done";
         addBoardTaskNote(task, humanEvidence);
       }, card.id);
       await persistGoals();
@@ -7605,6 +9047,145 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     );
     scheduleFollowUpDiscovery(rejected);
     return rejected;
+  }
+
+  async function acceptGoalResult(runId: string, comment?: string): Promise<GoalRecord> {
+    const commentText = (comment ?? "").trim();
+    if (commentText.length > 2000) {
+      throw new PluginCliError("Acceptance comment must be at most 2000 characters.", {
+        code: "goal_invalid_argument",
+      });
+    }
+    const accepted = await enqueue(async () => {
+      const current = requireRunById(runId);
+      if (current.status !== "awaiting_acceptance") {
+        throw new PluginCliError(`${runLabel(current)} is ${current.status}, not awaiting acceptance.`, {
+          code: "goal_not_awaiting_acceptance",
+        });
+      }
+      const pending = current.acceptance ?? null;
+      if (pending === null || pending.state !== "pending") {
+        throw new PluginCliError("No result is awaiting acceptance.", {
+          code: "goal_not_awaiting_acceptance",
+        });
+      }
+      if (goalAcceptanceIsStale(current, pending)) {
+        throw new PluginCliError(
+          "The Goal result changed since acceptance was requested; review the latest result before accepting.",
+          { code: "acceptance_stale" },
+        );
+      }
+      const now = Date.now();
+      const entry = {
+        ...pending,
+        state: "accepted" as const,
+        decidedAt: now,
+        comment: commentText === "" ? null : commentText,
+      };
+      current.acceptance = entry;
+      current.acceptanceHistory = [...(current.acceptanceHistory ?? []), entry].slice(-20);
+      current.status = "complete";
+      current.updatedAt = now;
+      await persistGoals();
+      return current;
+    });
+    await startNextQueuedGoal(accepted.projectId);
+    return accepted;
+  }
+
+  async function sendBackGoal(runId: string, comment: string): Promise<GoalRecord> {
+    const trimmed = (comment ?? "").trim();
+    if (trimmed === "") {
+      throw new PluginCliError("Send back needs feedback describing what should change.", {
+        code: "feedback_required",
+      });
+    }
+    if (trimmed.length > 4000) {
+      throw new PluginCliError("Send-back feedback must be at most 4000 characters.", {
+        code: "goal_invalid_argument",
+      });
+    }
+    const result = await enqueue(async () => {
+      const current = requireRunById(runId);
+      if (current.status !== "complete" && current.status !== "awaiting_acceptance") {
+        throw new PluginCliError(
+          `${runLabel(current)} is ${current.status}; only a completed result can be sent back.`,
+          { code: "goal_not_complete" },
+        );
+      }
+      const now = Date.now();
+      const previous = current.acceptance ?? null;
+      const entry = {
+        state: "changes_requested" as const,
+        requestedAt: previous?.requestedAt ?? now,
+        decidedAt: now,
+        comment: trimmed,
+        finalCheckAt: latestPassingFinalCheckAt(current) ?? now,
+        reasons: previous?.reasons ?? [],
+      };
+      current.acceptance = entry;
+      current.acceptanceHistory = [...(current.acceptanceHistory ?? []), entry].slice(-20);
+      const delivered = current.cards
+        .map((card) => `- ${card.id} ${card.title} (${card.status})`)
+        .join("\n");
+      await discardDraftPreview(current, "the completed result was sent back for changes.");
+      const feedback = [
+        "The human reviewed the completed result and requested changes.",
+        trimmed,
+        delivered === ""
+          ? ""
+          : `Already delivered (verified; keep what still satisfies the objective and plan only the needed fixes or follow-up work):\n${delivered}`,
+      ]
+        .filter((part) => part !== "")
+        .join("\n\n");
+      const oldPlanner = current.plannerThreadId;
+      current.previousPlanMarkdown = current.planMarkdown ?? current.previousPlanMarkdown ?? null;
+      current.status = "planning";
+      current.plannerThreadId = null;
+      current.plannerFeedback = feedback;
+      current.packet = null;
+      current.planGeneration += 1;
+      current.plan = null;
+      current.planVersion = null;
+      current.planMarkdown = null;
+      current.approval = null;
+      current.error = null;
+      current.blockedKind = null;
+      current.updatedAt = now;
+      await persistGoals();
+      return {
+        goalId: current.id,
+        projectId: current.projectId,
+        oldPlanner,
+        threadOrigin: current.origin.kind === "thread",
+        planGeneration: current.planGeneration,
+        feedback,
+      };
+    });
+    if (result.oldPlanner !== null) {
+      const oldPlanner = result.oldPlanner;
+      void bb.sdk.threads.stop({ threadId: oldPlanner }).catch((error: unknown) => {
+        bb.log.warn(`old planner stop failed: ${errorText(error)}`);
+      });
+    }
+    if (result.threadOrigin) {
+      const changed = requireRunById(result.goalId);
+      const summary =
+        result.feedback.length > 420 ? `${result.feedback.slice(0, 420)}…` : result.feedback;
+      notifyGoalOrigin(
+        changed,
+        [
+          `Run ${changed.id}: the human requested changes to the completed result and sent it back.`,
+          `Full feedback is in plannerFeedback and the previous plan in previousPlanMarkdown from \`bb orchestrate run get ${changed.id} --json\`.`,
+          `Re-plan and resubmit with planGeneration ${changed.planGeneration} via orchestrate_run_plan.`,
+          "",
+          `Feedback summary: ${summary}`,
+        ].join("\n"),
+      );
+      return changed;
+    }
+    await spawnGoalPlanner(result.goalId, result.projectId);
+    return requireRunById(result.goalId);
   }
 
   async function saveGoalPacket(raw: {
@@ -7704,6 +9285,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (failed !== null) {
         notifyGoalOrigin(failed, goalSummary(failed));
         scheduleFollowUpDiscovery(failed);
+        await startNextQueuedGoal(failed.projectId);
       }
       return true;
     }
@@ -7814,8 +9396,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   // ---- RPC (the settings/app UI) ---------------------------------------
-  async function computeKanvasOverview() {
-    const projects = await bb.sdk.projects.list({ includePersonal: false });
+  async function computeKanvasOverview(input: { projectId?: string } | null) {
+    const allProjects = await bb.sdk.projects.list({ includePersonal: false });
+    const projects =
+      input?.projectId === undefined
+        ? allProjects
+        : allProjects.filter((project) => project.id === input.projectId);
     const cardNeeds: Array<{
       projectId: string;
       projectName: string;
@@ -7823,6 +9409,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       title: string;
       label: string;
       waitingSince: number | null;
+      judged: boolean;
+      goalId: string | null;
     }> = [];
     const rows = await Promise.all(
       projects.map(async ({ id, name }) => {
@@ -7835,8 +9423,17 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         try {
           const { board } = await readBoardAt(location);
           const goalManagedCards = new Map<string, "approval" | "review">();
+          const reviewOwners = new Map<string, { goalId: string; judged: boolean }>();
           for (const goal of Object.values(goals)) {
-            if (goal.projectId !== id) continue;
+            if (goal.projectId !== id || goalIsTerminal(goal.status)) continue;
+            for (const card of goal.cards) {
+              if (card.status === "awaiting_review") {
+                reviewOwners.set(card.id.toUpperCase(), {
+                  goalId: goal.id,
+                  judged: cardCriteriaJudged(goal, card),
+                });
+              }
+            }
             if (goal.status === "awaiting_approval") {
               for (const card of goal.cards) goalManagedCards.set(card.id.toUpperCase(), "approval");
             } else if (goal.status === "awaiting_review") {
@@ -7862,6 +9459,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               const blocked =
                 task.state === "blocked" || (task.state === "todo" && unmet.length > 0);
               if (task.state === "proposed" || task.state === "review") {
+                const owner = reviewOwners.get(task.id.toUpperCase());
                 cardNeeds.push({
                   projectId: id,
                   projectName: name,
@@ -7869,6 +9467,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                   title: task.title,
                   label: task.state === "proposed" ? "Needs approval" : "Needs review",
                   waitingSince: kanvasTaskWaitingSince(board, task.id),
+                  judged: owner?.judged ?? false,
+                  goalId: owner?.goalId ?? null,
                 });
               }
               return [
@@ -7917,6 +9517,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       label: string;
       taskId: string | null;
       waitingSince: number | null;
+      judged?: boolean;
+      goalId?: string | null;
     };
     const needs: OverviewNeed[] = cardNeeds.map((need) => ({
       key: `card:${need.projectId}:${need.taskId}`,
@@ -7928,11 +9530,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       label: need.label,
       taskId: need.taskId,
       waitingSince: need.waitingSince,
+      judged: need.judged,
+      goalId: need.goalId,
     }));
     for (const goal of Object.values(goals)) {
       const projectName = projectNames.get(goal.projectId);
       if (projectName === undefined) continue;
-      if (goal.status !== "awaiting_approval" && goal.status !== "awaiting_review") continue;
+      if (
+        goal.status !== "awaiting_approval" &&
+        goal.status !== "awaiting_review" &&
+        goal.status !== "awaiting_acceptance"
+      ) {
+        continue;
+      }
       const awaitingCard =
         goal.status === "awaiting_review"
           ? goal.cards.find((card) => card.status === "awaiting_review")
@@ -7947,9 +9557,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         label:
           goal.status === "awaiting_approval"
             ? "Plan awaiting approval"
-            : "Acceptance awaiting review",
+            : goal.status === "awaiting_acceptance"
+              ? "Goal awaiting acceptance"
+              : "Acceptance awaiting review",
         taskId: awaitingCard?.id ?? null,
         waitingSince: goal.updatedAt,
+        judged:
+          awaitingCard !== undefined && cardCriteriaJudged(goal, awaitingCard),
+        goalId: goal.id,
       });
     }
     for (const [projectId, proposals] of Object.entries(coordinatorProposals)) {
@@ -7967,6 +9582,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           label: proposal.kind === "goal" ? "Goal proposal" : "Card proposal",
           taskId: null,
           waitingSince: proposal.createdAt,
+          judged: false,
+          goalId: null,
         });
       }
     }
@@ -7976,7 +9593,6 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (aAt !== bAt) return aAt < bAt ? -1 : 1;
       return a.projectName.localeCompare(b.projectName) || a.key.localeCompare(b.key);
     });
-
     return { projects: rows, needs };
   }
 
@@ -7997,7 +9613,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return needsBadgeCache.value;
     }
     if (!fresh && needsBadgeCache.inflight !== null) return needsBadgeCache.inflight;
-    const run = computeKanvasOverview()
+    const run = computeKanvasOverview(null)
       .then((overview) => {
         const value = {
           count: overview.needs.length,
@@ -8114,7 +9730,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         name,
       })),
     }),
-    kanvas_overview: async () => computeKanvasOverview(),
+    kanvas_overview: async (input) => computeKanvasOverview(input),
     needs_badge: async (input) => computeNeedsBadge(input?.fresh === true),
     thread_plan_badges: async ({ keys }) => {
       const awaitingThreads = new Set<string>();
@@ -8137,7 +9753,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ({ board } = await readBoardAt(location));
       } catch (error) {
         if (!errorText(error).startsWith("No kanvas.json at ")) throw error;
-        return { initialized: false, boardPath: location.path, tasks: [] };
+        return { initialized: false, boardPath: location.path, tasks: [], proposed: [], done: [] };
       }
       return {
         initialized: true,
@@ -8147,6 +9763,109 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           title: task.title,
           ...(task.group === undefined ? {} : { group: task.group }),
         })),
+        proposed: boardTasks(board)
+          .filter((task) => task.state === "proposed")
+          .map((task) => ({ id: task.id, title: task.title })),
+        done: boardTasks(board)
+          .filter((task) => task.state === "done")
+          .map((task) => ({
+            id: task.id,
+            title: task.title,
+            ...(task.group === undefined ? {} : { group: task.group }),
+          })),
+      };
+    },
+    kanvas_approve_tasks: async ({ projectId, taskIds }) => {
+      const location = await boardLocation(projectId);
+      let approved = 0;
+      await mutateGoalBoard(location, (board) => {
+        const targets: Array<Record<string, unknown>> = [];
+        for (const raw of taskIds) {
+          const task = boardTaskObject(board, raw);
+          if (task === undefined) {
+            throw new Error(`Kanvas card ${raw} was not found in ${location.path}.`);
+          }
+          if (task.state === "proposed") targets.push(task);
+          else if (task.state !== "todo") {
+            throw new Error(
+              `Kanvas card ${String(task.id ?? raw)} is ${String(task.state ?? "unknown")}, not proposed — cannot approve.`,
+            );
+          }
+        }
+        approved = 0;
+        for (const task of targets) {
+          if (task.state !== "proposed") continue;
+          task.state = "todo";
+          delete task.started;
+          approved += 1;
+        }
+      });
+      return { approved };
+    },
+    kanvas_complete_tasks: async ({ projectId, taskIds }) => {
+      const location = await boardLocation(projectId);
+      let completed = 0;
+      let settledBoard: Record<string, unknown> | null = null;
+      await mutateGoalBoard(location, (board) => {
+        const targets: Array<Record<string, unknown>> = [];
+        for (const raw of taskIds) {
+          const task = boardTaskObject(board, raw);
+          if (task === undefined) {
+            throw new Error(`Kanvas card ${raw} was not found in ${location.path}.`);
+          }
+          if (task.state === "review") targets.push(task);
+          else if (task.state !== "done") {
+            throw new Error(
+              `Kanvas card ${String(task.id ?? raw)} is ${String(task.state ?? "unknown")}, not in review — cannot mark done.`,
+            );
+          }
+        }
+        completed = 0;
+        for (const task of targets) {
+          const owner = awaitingReviewOwner(projectId, String(task.id ?? ""));
+          if (owner !== null && cardCriteriaJudged(owner.goal, owner.card)) {
+            throw new PluginCliError(
+              `Kanvas card ${String(task.id ?? "")} has judged criteria: mark it done by accepting with a citation in the ${runLabel(owner.goal)} bar (or run_accept / bb orchestrate goal-accept --comment "..."). The board was not changed.`,
+              { code: "review_citation_required" },
+            );
+          }
+        }
+        for (const task of targets) {
+          if (task.state !== "review") continue;
+          task.state = "done";
+          completed += 1;
+        }
+        settledBoard = board;
+      });
+      if (settledBoard !== null) await reconcileBoardDoneCards(projectId, location, settledBoard);
+      return { completed };
+    },
+    kanvas_chain_preview: async ({ projectId, taskIds }) => {
+      const location = await boardLocation(projectId);
+      const { board } = await readBoardAt(location);
+      return planKanvasChain(board, taskIds);
+    },
+    kanvas_adopt_chain: async ({ projectId, taskIds, finalCheck, limits, startMode }) => {
+      const goal = await adoptKanvasChain({
+        projectId,
+        taskIds,
+        ...(finalCheck === undefined ? {} : { finalCheck }),
+        ...(limits === undefined ? {} : { limits }),
+        ...(startMode === undefined ? {} : { startMode }),
+      });
+      return { goal: goalView(goal) };
+    },
+    kanvas_archive_cards: async ({ projectId, taskIds }) => ({
+      archived: await archiveKanvasCards(projectId, taskIds),
+    }),
+    goal_archive: async ({ projectId, runId }) => archiveGoalRecord(projectId, runId),
+    archive_list: async ({ projectId }) => archiveList(projectId),
+    archive_restore: async ({ projectId, kind, archivedId }) => {
+      const result = await restoreArchive(projectId, kind, archivedId);
+      return {
+        restored: result.restored,
+        cards: result.cards,
+        goal: result.goal === null ? null : goalView(result.goal),
       };
     },
     kanvas_init: async ({ projectId }) => initKanvasAt(await boardLocation(projectId)),
@@ -8206,7 +9925,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const goal = latestGoal(projectId);
       return { goal: goal === undefined ? null : goalView(goal) };
     },
-    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments }) => ({
+    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy }) => ({
       goal: goalView(
         await createGoal({
           projectId,
@@ -8215,6 +9934,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           ...(limits === undefined ? {} : { limits }),
           ...(planInput === undefined ? {} : { planInput }),
           ...(attachments === undefined ? {} : { attachments }),
+          ...(startMode === undefined ? {} : { startMode }),
+          ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
+          ...(autonomy === undefined ? {} : { autonomy }),
           originThreadId: null,
         }),
       ),
@@ -8260,7 +9982,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             .filter((item) => item.origin.kind === "thread" && item.origin.threadId === threadId)
             .sort((a, b) => b.updatedAt - a.updatedAt)[0];
       } else if (projectId !== undefined) run = latestGoal(projectId);
-      return { run: run === undefined ? null : goalView(run) };
+      const queued =
+        projectId === undefined
+          ? []
+          : queuedGoals(projectId).map((item) => ({
+              id: item.id,
+              objective: item.objective,
+              createdAt: item.createdAt,
+            }));
+      const runs = projectId === undefined ? [] : projectActiveGoals(projectId).map(goalView);
+      return { run: run === undefined ? null : goalView(run), queued, runs };
     },
     run_list: async ({ projectId }) => ({
       runs: Object.values(goals)
@@ -8309,6 +10040,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const run = requireRunById(runId);
       return { run: goalView(await retryBlockedGoal(run.projectId, runId)) };
     },
+    run_request_fix: async ({ runId, instruction }) => {
+      const result = await requestFixWorker(runId, instruction);
+      return { run: goalView(result.run), threadId: result.threadId };
+    },
     run_clear: async ({ runId }) => {
       const current = requireRunById(runId);
       return { cleared: await clearGoal(current.projectId, runId) };
@@ -8330,6 +10065,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }),
     run_reject: async ({ runId, comment }) => ({
       run: goalView(await rejectRunReview(runId, comment)),
+    }),
+    run_accept_result: async ({ runId, comment }) => ({
+      run: goalView(await acceptGoalResult(runId, comment)),
+    }),
+    run_send_back: async ({ runId, comment }) => ({
+      run: goalView(await sendBackGoal(runId, comment)),
     }),
     intake: async (args) =>
       createIntake({
@@ -8592,7 +10333,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_goal",
     description:
-      "Start an Orchestrate Goal for the project (board-origin, autonomous command-verified): spawns a planner thread that decomposes the objective into verified Kanvas cards. The plan awaits human approval before the goal runner executes cards. For a thread-owned task where this thread shapes, plans, asks the human and reviews, use orchestrate_run instead.",
+      "Start an Orchestrate Goal for the project (board-origin, autonomous command-verified): spawns a planner thread that decomposes the objective into verified Kanvas cards. The plan awaits human approval before the goal runner executes cards. startMode \"queue\" (default) waits for Goals still in setup to get their plan approved; \"parallel\" starts planning now while approved Goals run their cards (one worker at a time on the shared repo). For a thread-owned task where this thread shapes, plans, asks the human and reviews, use orchestrate_run instead.",
     presentation: {
       label: { pending: "Starting orchestration goal", completed: "Started orchestration goal" },
     },
@@ -8602,9 +10343,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       limits: z.string().trim().max(1000).optional(),
       planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
       attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
+      startMode: z.enum(["queue", "parallel"]).default("queue"),
+      reviewPolicy: reviewPolicySchema.optional(),
+      autonomy: runAutonomySchema.optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, planInput, attachments, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, projectId }, context) {
       rejectCoordinatorDirectStart(context.threadId, "orchestrate_goal");
       const goal = await createGoal({
         projectId: projectId ?? context.projectId,
@@ -8613,6 +10357,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(limits === undefined ? {} : { limits }),
         ...(planInput === undefined ? {} : { planInput }),
         ...(attachments === undefined ? {} : { attachments }),
+        startMode,
+        ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
+        ...(autonomy === undefined ? {} : { autonomy }),
         originThreadId: context.threadId ?? null,
       });
       return JSON.stringify({ goal: goalView(goal) });
@@ -8633,7 +10380,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
       attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
       lane: runLaneSchema.default("full"),
-      autonomy: runAutonomySchema.default("supervised"),
+      autonomy: runAutonomySchema.optional(),
       provenance: runConfigAdviceSchema.optional(),
       projectId: z.string().optional(),
     }),
@@ -9296,7 +11043,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           },
         }),
         goal: cliCommand({
-          summary: "Start a goal: a planner decomposes it into a reviewed plan and the runner executes every card until done",
+          summary: "Start a goal: a planner decomposes it into a reviewed plan and the runner executes every card until done (--start queue|parallel)",
           positionals: [{ name: "objective", description: "The goal objective", required: true }],
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
@@ -9314,6 +11061,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               repeatable: true,
               description: "Path to a text plan/spec file to attach (repeatable; max 5 files, 64 KB each, 128 KB total)",
             },
+            start: {
+              type: "string",
+              description: "startMode: queue (wait for the plan in progress) or parallel (start planning now)",
+            },
+            reviewPolicy: {
+              type: "string",
+              description: "Per-goal review policy override: commands-only or lenses (default from settings)",
+            },
+            autonomy: {
+              type: "string",
+              description: "Per-goal autonomy override: auto or supervised (default from settings)",
+            },
             ...jsonOption,
           },
           async run(input, context) {
@@ -9326,6 +11085,43 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               });
             }
             const attachments = await readAttachmentFiles(input.options.attachment);
+            const startRaw = input.options.start;
+            const startMode =
+              startRaw === undefined || startRaw === "queue" || startRaw === "parallel"
+                ? (startRaw ?? "queue")
+                : null;
+            if (startMode === null) {
+              throw new PluginCliError(`Unknown --start "${String(startRaw)}"`, {
+                code: "goal_invalid_argument",
+                hint: "Use queue or parallel.",
+              });
+            }
+            const reviewRaw = input.options.reviewPolicy;
+            const reviewPolicy =
+              reviewRaw === undefined || reviewRaw === ""
+                ? undefined
+                : reviewPolicySchema.safeParse(reviewRaw).success
+                  ? (reviewRaw as ReviewPolicy)
+                  : null;
+            if (reviewPolicy === null) {
+              throw new PluginCliError(`Unknown --reviewPolicy "${String(reviewRaw)}"`, {
+                code: "goal_invalid_argument",
+                hint: "Use commands-only or lenses.",
+              });
+            }
+            const autonomyRaw = input.options.autonomy;
+            const autonomy =
+              autonomyRaw === undefined || autonomyRaw === ""
+                ? undefined
+                : runAutonomySchema.safeParse(autonomyRaw).success
+                  ? (autonomyRaw as RunAutonomy)
+                  : null;
+            if (autonomy === null) {
+              throw new PluginCliError(`Unknown --autonomy "${String(autonomyRaw)}"`, {
+                code: "goal_invalid_argument",
+                hint: "Use auto or supervised.",
+              });
+            }
             const goal = await createGoal({
               projectId,
               objective: input.positionals.objective ?? "",
@@ -9333,13 +11129,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               limits: input.options.limits,
               ...(typeof input.options.planInput === "string" ? { planInput: input.options.planInput } : {}),
               ...(attachments.length === 0 ? {} : { attachments }),
+              startMode,
+              ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
+              ...(autonomy === undefined ? {} : { autonomy }),
               originThreadId: context.threadId ?? null,
             });
             return {
               exitCode: 0,
               stdout: input.options.json
                 ? JSON.stringify(goalView(goal))
-                : `${goalSummary(goal)}\n\n${goal.planMarkdown ?? "Planner is drafting the plan. Run `bb orchestrate goal-status` to follow it."}`,
+                : goal.status === "queued"
+                  ? `${goalSummary(goal)}\n\nQueued behind the plan in progress; it starts planning when that goal's plan is approved.`
+                  : `${goalSummary(goal)}\n\n${goal.planMarkdown ?? "Planner is drafting the plan. Run `bb orchestrate goal-status` to follow it."}`,
             };
           },
         }),
@@ -9366,10 +11167,193 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                       goalSummary(goal),
                       `Plan: ${view.planMarkdown === null ? "(none yet)" : `ready (see goal-status --json or the Orchestrate ${view.origin?.kind === "thread" ? "Run" : "Goal"} bar)`}`,
                       `Cards: ${view.cards.map((card) => `${card.id}=${card.status}`).join(" ") || "(none)"}`,
+                      view.status === "awaiting_acceptance"
+                        ? `Acceptance: awaiting your decision${view.acceptance?.reasons.length ? ` (${view.acceptance.reasons.join("; ")})` : ""}`
+                        : "",
                       goal.error === null ? "" : `Error: ${goal.error}`,
                     ]
                       .filter((line) => line !== "")
                       .join("\n"),
+            };
+          },
+        }),
+        "goal-history": cliCommand({
+          summary: "List every Run/Goal for the project (active, finished and archived) with status and evidence",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const runs = Object.values(goals)
+              .filter((goal) => goal.projectId === projectId)
+              .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
+              .map((goal) => goalView(goal));
+            const archived = archiveList(projectId);
+            if (input.options.json === true) {
+              return { exitCode: 0, stdout: JSON.stringify({ runs, archived: archived.goals }) };
+            }
+            const line = (view: (typeof runs)[number], archivedAt?: number): string => {
+              const green = view.progress.green;
+              const total = view.progress.total;
+              const acceptance =
+                view.acceptance === null || view.acceptance === undefined
+                  ? ""
+                  : ` acceptance=${view.acceptance.state}${view.acceptance.comment ? `: ${view.acceptance.comment}` : ""}`;
+              return `${view.origin?.kind === "thread" ? "Run" : "Goal"} ${view.id} [${view.status}] ${green}/${total} ${view.objective}${acceptance}${archivedAt === undefined ? "" : ` (archived ${new Date(archivedAt).toISOString()})`}`;
+            };
+            const lines = [
+              ...runs.map((view) => line(view)),
+              ...archived.goals.map((item) => line(item.goal, item.archivedAt)),
+            ];
+            return { exitCode: 0, stdout: lines.join("\n") || "No Runs or Goals for this project." };
+          },
+        }),
+        "chain-adopt": cliCommand({
+          summary: "Adopt an existing Kanvas chain (ready roots plus transitive dependents) as a Goal without re-planning",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            card: {
+              type: "string",
+              repeatable: true,
+              description: "Ready Kanvas root card id (repeatable for multiple roots)",
+            },
+            finalCheck: { type: "string", description: "Optional final verification shell command for the chain" },
+            limits: { type: "string", description: "Optional constraints / non-goals" },
+            startMode: { type: "string", description: "queue (default) or parallel" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate chain-adopt");
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const rawCards = input.options.card;
+            const taskIds = (Array.isArray(rawCards)
+              ? rawCards.map(String)
+              : typeof rawCards === "string"
+                ? [rawCards]
+                : []
+            )
+              .map((id) => id.trim())
+              .filter((id) => id !== "");
+            if (taskIds.length === 0) {
+              throw new PluginCliError("Pass at least one --card <id> ready root card", {
+                code: "chain_invalid_argument",
+              });
+            }
+            const startModeRaw =
+              typeof input.options.startMode === "string" ? input.options.startMode.trim() : "";
+            if (startModeRaw !== "" && startModeRaw !== "queue" && startModeRaw !== "parallel") {
+              throw new PluginCliError(`Unknown --startMode "${startModeRaw}"`, {
+                code: "chain_invalid_argument",
+                hint: "Use queue or parallel.",
+              });
+            }
+            const goal = await adoptKanvasChain({
+              projectId,
+              taskIds,
+              ...(typeof input.options.finalCheck === "string" && input.options.finalCheck.trim() !== ""
+                ? { finalCheck: input.options.finalCheck }
+                : {}),
+              ...(typeof input.options.limits === "string" ? { limits: input.options.limits } : {}),
+              ...(startModeRaw === "" ? {} : { startMode: startModeRaw as GoalStartMode }),
+            });
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(goalView(goal))
+                : `${goalSummary(goal)}\n\nAdopted cards (self-verified; the Goal stops once for result acceptance): ${goal.cards.map((card) => card.id).join(", ")}${goal.finalChecks.length === 0 ? "\nNo shell final check configured: workers self-check each card; accept the Goal result when it finishes." : `\nFinal check: ${goal.finalChecks.join(" && ")}`}`,
+            };
+          },
+        }),
+        "goal-archive": cliCommand({
+          summary: "Archive a finished Goal and its done cards off the board (restorable)",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            runId: { type: "string", description: "Goal id (defaults to the latest finished Goal)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-archive");
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const result = await archiveGoalRecord(
+              projectId,
+              typeof input.options.runId === "string" && input.options.runId.trim() !== ""
+                ? input.options.runId.trim()
+                : undefined,
+            );
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(result)
+                : `Archived Goal (${result.cards} done card${result.cards === 1 ? "" : "s"} removed${result.boardMissing ? "; board was missing" : ""}).`,
+            };
+          },
+        }),
+        "archive-list": cliCommand({
+          summary: "List archived Goals and cards for the project",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const archive = archiveList(projectId);
+            if (input.options.json === true) {
+              return { exitCode: 0, stdout: JSON.stringify(archive) };
+            }
+            const lines = [
+              ...archive.goals.map(
+                (item) =>
+                  `Goal ${item.goal.id} [${item.goal.status}] ${item.goal.objective} (${item.cards.length} archived card${item.cards.length === 1 ? "" : "s"}, archived ${new Date(item.archivedAt).toISOString()})`,
+              ),
+              ...archive.cards.map(
+                (card) =>
+                  `Card ${card.cardId} ${card.title} [${card.state}] (${card.archivedId}, archived ${new Date(card.archivedAt).toISOString()})`,
+              ),
+            ];
+            return { exitCode: 0, stdout: lines.join("\n") || "No archived Goals or cards for this project." };
+          },
+        }),
+        "archive-restore": cliCommand({
+          summary: "Restore an archived Goal (with its cards) or an archived card to the board",
+          positionals: [{ name: "archivedId", description: "Archived goal id or archived card id", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            kind: { type: "string", description: "card or goal" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate archive-restore");
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const kindRaw = typeof input.options.kind === "string" ? input.options.kind.trim() : "";
+            if (kindRaw !== "card" && kindRaw !== "goal") {
+              throw new PluginCliError("Pass --kind card or --kind goal", { code: "archive_invalid_argument" });
+            }
+            const result = await restoreArchive(projectId, kindRaw, input.positionals.archivedId ?? "");
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify({
+                    restored: result.restored,
+                    cards: result.cards,
+                    goal: result.goal === null ? null : goalView(result.goal),
+                  })
+                : `Restored ${kindRaw} ${input.positionals.archivedId ?? ""} (${result.cards} card${result.cards === 1 ? "" : "s"} back on the board).`,
             };
           },
         }),
@@ -9419,6 +11403,49 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             return {
               exitCode: 0,
               stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+            };
+          },
+        }),
+        "goal-accept": cliCommand({
+          summary: "Accept a completed Run/Goal result awaiting your acceptance",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            comment: { type: "string", description: "Optional acceptance comment" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-accept");
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const goal = requireGoal(projectId);
+            const comment = typeof input.options.comment === "string" ? input.options.comment : undefined;
+            const accepted = await acceptGoalResult(goal.id, comment);
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify(goalView(accepted)) : goalSummary(accepted),
+            };
+          },
+        }),
+        "goal-send-back": cliCommand({
+          summary: "Send a completed Run/Goal result back for changes with required feedback",
+          positionals: [{ name: "comment", description: "What should change or be fixed", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-send-back");
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const goal = requireGoal(projectId);
+            const changed = await sendBackGoal(goal.id, input.positionals.comment ?? "");
+            return {
+              exitCode: 0,
+              stdout: input.options.json ? JSON.stringify(goalView(changed)) : goalSummary(changed),
             };
           },
         }),
@@ -10187,7 +12214,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   function digestView(projectId: string) {
     const entries = digestEntriesFor(projectId);
-    return { projectId, text: projectDigestBlock(projectId), entries: entries.length };
+    return {
+      projectId,
+      text: projectDigestBlock(projectId),
+      entries: entries.length,
+      chars: renderDigest(entries).length,
+      items: entries,
+    };
   }
 
   async function clearProjectDigest(projectId: string): Promise<number> {
@@ -10286,7 +12319,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   async function projectStateBlock(projectId: string): Promise<string> {
     const lines: string[] = [];
     const active = Object.values(goals)
-      .filter((goal) => goal.projectId === projectId && !goalIsTerminal(goal.status))
+      .filter((goal) => goal.projectId === projectId && !goalIsFinished(goal.status))
       .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
     if (active.length > 0) {
       lines.push(`Active Runs/Goals (${active.length}):`);
@@ -11129,7 +13162,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     await bb.storage.kv.set(AUTO_FOLLOW_POLICY_KEY, autoFollowPolicy);
     for (const goal of Object.values(goals)) {
       if ((goal.autoFollow ?? null) === null) continue;
-      if (goalIsTerminal(goal.status) || goal.status === "cancelled") continue;
+      if (goalIsFinished(goal.status) || goal.status === "cancelled") continue;
       scheduleAutoFollowDeadline(goal.id);
     }
     return autoFollowPolicy;
@@ -11189,7 +13222,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (current === undefined) return undefined;
       const meta = current.autoFollow ?? null;
       if (meta === null) return undefined;
-      if (goalIsTerminal(current.status) || current.status === "cancelled") return undefined;
+      if (goalIsFinished(current.status) || current.status === "cancelled") return undefined;
       const deadline = autoFollowEffectiveDeadline(current);
       if (deadline === null) return undefined;
       if (!autoFollowDeadlineExceeded(deadline)) {
@@ -11383,7 +13416,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       parent: { id: parent.id, isFollowUp: (parent.autoFollow ?? null) !== null },
       specs: specs.length,
       priorCreated,
-      hasActiveRun: activeGoal(parent.projectId)?.id !== parent.id && activeGoal(parent.projectId) !== undefined,
+      hasActiveRun: Object.values(goals).some(
+        (goal) =>
+          goal.projectId === parent.projectId &&
+          goal.id !== parent.id &&
+          !goalIsFinished(goal.status),
+      ),
     });
     if (!decision.ok) {
       if (
@@ -11683,11 +13721,35 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
     }
 
-    const rawRuns = await bb.storage.kv.get<unknown>(RUNS_KEY);
+    let kvRuns: unknown = null;
+    let kvRunsReadable = true;
+    try {
+      kvRuns = await bb.storage.kv.get<unknown>(RUNS_KEY);
+    } catch (error) {
+      kvRunsReadable = false;
+      bb.log.warn(`runs kv not readable (${errorText(error)}); using SQLite goal state`);
+    }
+    let rawRuns: unknown = null;
+    let runsMigratedFromKv = false;
+    if (kvRunsReadable && kvRuns !== null && kvRuns !== undefined && !isRunsKvPointer(kvRuns)) {
+      rawRuns = kvRuns;
+      runsMigratedFromKv = true;
+    } else {
+      try {
+        rawRuns = readRunsStateDb();
+      } catch (error) {
+        bb.log.warn(`stored runs in SQLite could not be read: ${errorText(error)}`);
+        rawRuns = null;
+      }
+    }
     goals = {};
-    let goalsChanged = false;
+    let goalsChanged = runsMigratedFromKv && rawRuns !== null && rawRuns !== undefined;
     const backupStored = async (source: string, raw: unknown): Promise<void> => {
       try {
+        const serialized = JSON.stringify(raw);
+        writeRunsBackupDb(source, serialized);
+        // Keep the legacy kv backup only while it fits; large payloads live in SQLite.
+        if (Buffer.byteLength(serialized, "utf8") > RUNS_KV_MAX_BYTES) return;
         const existing = await bb.storage.kv.get<{ source?: string; raw?: unknown } | null>(RUNS_BACKUP_KEY);
         if (source === "runs") {
           if (
@@ -11739,7 +13801,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     let loadedSource: string | null = null;
     let loadedRaw: unknown = null;
     const loadLegacyGoals = async (): Promise<void> => {
-      const rawGoals = await bb.storage.kv.get<unknown>(GOALS_KEY);
+      let rawGoals: unknown = null;
+      try {
+        rawGoals = await bb.storage.kv.get<unknown>(GOALS_KEY);
+      } catch (error) {
+        bb.log.warn(`legacy goals kv not readable: ${errorText(error)}`);
+        return;
+      }
       if (rawGoals === null || rawGoals === undefined) return;
       loadedSource = "goals";
       loadedRaw = rawGoals;
@@ -11765,6 +13833,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (result.bad && Object.keys(goals).length === 0) await loadLegacyGoals();
     } else {
       await loadLegacyGoals();
+    }
+    for (const goal of Object.values(goals)) {
+      if (goal.protectedFiles.length === 0) continue;
+      if (goal.protectedFiles.some((file) => file.content !== null)) {
+        storeProtectedSnapshots(goal.id, goal.protectedFiles);
+        goalsChanged = true;
+        continue;
+      }
+      const snapshots = loadProtectedSnapshots(goal.id);
+      goal.protectedFiles = goal.protectedFiles.map((file) => {
+        const snapshot = snapshots.get(file.path);
+        return snapshot === undefined ? file : { ...file, ...snapshot };
+      });
     }
     let migrationChanged = false;
     const sameStringList = (left: string[], right: string[]): boolean =>
@@ -11898,15 +13979,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
     }
     if (goalsChanged) {
-      await bb.storage.kv.set(RUNS_KEY, goals);
-      bb.realtime.publish(CHANGED, { at: Date.now() });
+      await persistGoals();
     }
     await recordGoalDigests();
+    const queuedProjects = new Set(
+      Object.values(goals)
+        .filter((goal) => goal.status === "queued")
+        .map((goal) => goal.projectId),
+    );
 
     for (const goal of Object.values(goals)) {
       const meta = goal.autoFollow ?? null;
       if (meta === null) continue;
-      if (goalIsTerminal(goal.status) || goal.status === "cancelled") continue;
+      if (goalIsFinished(goal.status) || goal.status === "cancelled") continue;
       scheduleAutoFollowDeadline(goal.id);
     }
 
@@ -11935,6 +14020,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     for (const { goalId, projectId } of resumePlannerGoals) {
       void spawnGoalPlanner(goalId, projectId).catch((error: unknown) => {
         bb.log.warn(`goal planner resume failed: ${errorText(error)}`);
+      });
+    }
+    for (const projectId of queuedProjects) {
+      void startNextQueuedGoal(projectId).catch((error: unknown) => {
+        bb.log.warn(`queued goal start failed: ${errorText(error)}`);
       });
     }
   } catch (error) {

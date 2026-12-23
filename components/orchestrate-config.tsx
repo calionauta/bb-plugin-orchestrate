@@ -42,9 +42,77 @@ type Confirm = {
 };
 
 const PROMPT_TABS = ["Goal & Kanban", "Workflow", "Review"] as const;
+const INLINE_CODE =
+  "rounded-md border border-border/60 bg-muted px-1.5 py-0.5 font-mono text-[0.88em] font-medium text-foreground";
 
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
+}
+
+function SettingsSection({
+  icon,
+  title,
+  description,
+  action,
+  children,
+}: {
+  icon: string;
+  title: string;
+  description?: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="overflow-hidden rounded-xl border border-border/80 bg-card">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/60 bg-muted/20 px-4 py-3.5">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-background text-muted-foreground">
+            <Icon name={icon} aria-hidden className="size-4" />
+          </span>
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-foreground">{title}</h3>
+            {description === undefined ? null : (
+              <p className="mt-1 max-w-3xl text-[13px] leading-5 text-muted-foreground">{description}</p>
+            )}
+          </div>
+        </div>
+        {action === undefined ? null : <div className="shrink-0">{action}</div>}
+      </div>
+      <div className="grid gap-4 p-4">{children}</div>
+    </section>
+  );
+}
+
+function InfoCallout({
+  tone = "info",
+  title,
+  children,
+}: {
+  tone?: "info" | "warning";
+  title?: string;
+  children: React.ReactNode;
+}) {
+  const warning = tone === "warning";
+  return (
+    <div
+      className={cn(
+        "flex items-start gap-2.5 rounded-lg border px-3.5 py-3 text-[13px] leading-5",
+        warning
+          ? "border-amber-500/30 bg-amber-500/[0.07] text-amber-800 dark:text-amber-200"
+          : "border-border/70 bg-muted/25 text-muted-foreground",
+      )}
+    >
+      <Icon
+        name={warning ? "AlertTriangle" : "Info"}
+        aria-hidden
+        className="mt-0.5 size-4 shrink-0"
+      />
+      <div className="min-w-0 space-y-0.5">
+        {title === undefined ? null : <p className="font-medium text-foreground">{title}</p>}
+        <div>{children}</div>
+      </div>
+    </div>
+  );
 }
 
 function Field({
@@ -59,16 +127,16 @@ function Field({
   error?: string;
 }) {
   return (
-    <label className="flex h-full min-w-0 flex-col gap-1.5">
+    <label className="flex h-full min-w-0 flex-col gap-2">
       <span className="block space-y-1">
-        <span className="block text-sm font-medium text-foreground">{label}</span>
+        <span className="block text-[13px] font-medium text-foreground">{label}</span>
         {description === undefined ? null : (
-          <span className="block text-xs leading-relaxed text-muted-foreground">{description}</span>
+          <span className="block text-[13px] leading-5 text-muted-foreground">{description}</span>
         )}
       </span>
       <span className="mt-auto block">{children}</span>
       {error === undefined ? null : (
-        <span role="alert" className="block text-xs leading-relaxed text-destructive">
+        <span role="alert" className="block text-[13px] leading-5 text-destructive">
           {error}
         </span>
       )}
@@ -92,7 +160,7 @@ function Toggle({
   return (
     <label
       className={cn(
-        "flex items-start gap-2.5 rounded-lg border border-border p-3",
+        "flex items-start gap-3 rounded-lg border border-border/70 bg-background/50 px-3.5 py-3 transition-colors hover:border-border",
         disabled ? "opacity-60" : "",
       )}
     >
@@ -102,9 +170,9 @@ function Toggle({
         disabled={disabled}
         onCheckedChange={(value) => onCheckedChange(value === true)}
       />
-      <span className="min-w-0 space-y-0.5">
-        <span className="block text-sm font-medium text-foreground">{label}</span>
-        <span className="block text-xs leading-relaxed text-muted-foreground">{description}</span>
+      <span className="min-w-0 space-y-1">
+        <span className="block text-[13px] font-medium text-foreground">{label}</span>
+        <span className="block text-[13px] leading-5 text-muted-foreground">{description}</span>
       </span>
     </label>
   );
@@ -459,16 +527,19 @@ export function OrchestrateConfig() {
     PROMPT_FIELDS.filter((field) => field.group === group);
 
   return (
-    <div className="space-y-4 rounded-xl border border-border bg-card p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
+    <div className="mx-auto w-full max-w-5xl space-y-5 pb-8">
+      <div className="flex flex-wrap items-start justify-between gap-4 rounded-xl border border-border/80 bg-card px-5 py-4">
+        <div className="min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-sm font-semibold text-foreground">Orchestrate settings</h2>
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+              <Icon name="Settings" aria-hidden className="size-4.5" />
+            </span>
+            <h2 className="text-lg font-semibold tracking-tight text-foreground">Orchestrate settings</h2>
             {dirty ? <Badge variant="secondary">Unsaved changes</Badge> : null}
             {!dirty && savedNotice ? <Badge variant="outline">Saved</Badge> : null}
           </div>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            Grouped by concern. Every prompt has a default and can be reset without touching the rest.
+          <p className="text-[13px] leading-5 text-muted-foreground">
+            Workflow, routing, detector and prompt defaults for every project.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -500,7 +571,7 @@ export function OrchestrateConfig() {
       {actionError === null ? null : (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+          className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/5 px-3.5 py-3 text-[13px] leading-5 text-destructive"
         >
           <Icon name="AlertCircle" className="mt-0.5 size-3.5 shrink-0" />
           <span>{actionError}</span>
@@ -511,25 +582,39 @@ export function OrchestrateConfig() {
         value={settingsTab}
         onValueChange={(value) => setSettingsTab(value as OrchestrateConfigTab)}
       >
-        <TabsList className="h-auto flex-wrap justify-start">
-          <TabsTrigger value="general">General</TabsTrigger>
-          <TabsTrigger value="team">Team</TabsTrigger>
-          <TabsTrigger value="flow">Flow</TabsTrigger>
-          <TabsTrigger value="decision">Decision model</TabsTrigger>
-          <TabsTrigger value="prompts">Prompts</TabsTrigger>
+        <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 bg-muted/70 p-1">
+          <TabsTrigger value="general" className="h-8 rounded-md px-3.5 text-[13px]">
+            General
+          </TabsTrigger>
+          <TabsTrigger value="team" className="h-8 rounded-md px-3.5 text-[13px]">
+            Team
+          </TabsTrigger>
+          <TabsTrigger value="flow" className="h-8 rounded-md px-3.5 text-[13px]">
+            Flow
+          </TabsTrigger>
+          <TabsTrigger value="decision" className="h-8 rounded-md px-3.5 text-[13px]">
+            Decision model
+          </TabsTrigger>
+          <TabsTrigger value="prompts" className="h-8 rounded-md px-3.5 text-[13px]">
+            Prompts
+          </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="general" className="space-y-4">
-          <Toggle
-            label="Watchdog enabled"
-            description="Resume a watched thread whose turn ended with no assistant output (thinking-only stop)."
-            checked={draft.watchdogEnabled}
-            onCheckedChange={(checked) => update("watchdogEnabled", checked)}
-          />
-          <div className="grid gap-3 md:grid-cols-2">
+        <TabsContent value="general" className="mt-4 space-y-4">
+          <SettingsSection
+            icon="RotateCcw"
+            title="Watchdog"
+            description="Recover watched threads that stop after a thinking-only turn without producing output."
+          >
+            <Toggle
+              label="Watchdog enabled"
+              description="Resume a watched thread whose turn ended with no assistant output."
+              checked={draft.watchdogEnabled}
+              onCheckedChange={(checked) => update("watchdogEnabled", checked)}
+            />
             <Field
               label="Max resume attempts per thread"
-              description="How many times the watchdog nudges the same thread before giving up."
+              description="How many times the watchdog nudges the same thread before giving up (0–20)."
             >
               <Input
                 type="number"
@@ -539,9 +624,220 @@ export function OrchestrateConfig() {
                 onChange={(event) => update("maxResumeAttempts", Number(event.target.value))}
               />
             </Field>
+          </SettingsSection>
+
+          <SettingsSection
+            icon="Target"
+            title="Reviews"
+            description="Controls the runner-owned review workflow and its bounded reasoning escalation."
+          >
+            <div className="grid gap-4 md:grid-cols-3">
+              <Field
+                label="Review mode"
+                description="Digest sends reviewers a bounded diff and command evidence. Full is the legacy worker-driven workflow."
+              >
+                <Select
+                  value={draft.reviewMode}
+                  onValueChange={(value) => update("reviewMode", value === "full" ? "full" : "digest")}
+                >
+                  <SelectTrigger className="h-9 text-[13px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="digest" className="text-[13px]">Digest (recommended)</SelectItem>
+                    <SelectItem value="full" className="text-[13px]">Full (legacy)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field
+                label="Round cap"
+                description="Complete round + localized delta round, plus one confirmation round for blocking findings (1–4)."
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  max={4}
+                  value={draft.reviewRoundCap}
+                  onChange={(event) => update("reviewRoundCap", Number(event.target.value))}
+                />
+              </Field>
+              <Field
+                label="Max reasoning escalations"
+                description="Maximum steps adaptive reasoning may raise a stage or lens above its baseline (0–4)."
+              >
+                <Input
+                  type="number"
+                  min={0}
+                  max={4}
+                  value={draft.maxReasoningSteps}
+                  onChange={(event) => update("maxReasoningSteps", Number(event.target.value))}
+                />
+              </Field>
+            </div>
+            <Toggle
+              label="Adaptive review reasoning"
+              description="Raise a stage or lens one reasoning rung only after verified findings (or an acceptance failure), resetting on a clean round. Off keeps configured levels static."
+              checked={draft.adaptiveReasoning}
+              onCheckedChange={(checked) => update("adaptiveReasoning", checked)}
+            />
+          </SettingsSection>
+
+          <SettingsSection
+            icon="Target"
+            title="Origin defaults"
+            description="Defaults when a Run or Goal is created without an override. Both origins share the same runner, RunPlan schema, verification and review code. Structural differences: /orchestrate plans interactively in the origin thread (full structured workflow or lite), while a Kanvas Goal spawns a single-pass planner thread and asks for approval in the Goal dialog."
+          >
+            <div className="space-y-3">
+              <div>
+                <h4 className="text-[13px] font-medium text-foreground">
+                  Command <code className={INLINE_CODE}>/orchestrate</code> (thread Run)
+                </h4>
+                <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                  Planning, shaping and plan review stay in the origin thread. These defaults apply
+                  when Run creation omits the option.
+                </p>
+              </div>
+              <div className="grid gap-4 md:grid-cols-2">
+                <Field
+                  label="Review policy"
+                  description="lenses runs a fresh review workflow per card; commands-only trusts verified checks."
+                >
+                  <Select
+                    value={draft.runReviewPolicy}
+                    onValueChange={(value) =>
+                      update("runReviewPolicy", value === "commands-only" ? "commands-only" : "lenses")
+                    }
+                  >
+                    <SelectTrigger className="h-9 text-[13px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="lenses" className="text-[13px]">Fresh review lenses</SelectItem>
+                      <SelectItem value="commands-only" className="text-[13px]">Commands only</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field
+                  label="Autonomy"
+                  description="supervised pauses for human acceptance on judged criteria; auto requires deterministic checks."
+                >
+                  <Select
+                    value={draft.runAutonomy}
+                    onValueChange={(value) =>
+                      update("runAutonomy", value === "auto" ? "auto" : "supervised")
+                    }
+                  >
+                    <SelectTrigger className="h-9 text-[13px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="supervised" className="text-[13px]">Supervised</SelectItem>
+                      <SelectItem value="auto" className="text-[13px]">Auto</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+              </div>
+            </div>
+            <div className="mt-4 space-y-3 border-t border-border pt-4">
+              <div>
+                <h4 className="text-[13px] font-medium text-foreground">
+                  Goal via Kanvas UI (board Goal)
+                </h4>
+                <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                  The plugin spawns a planner thread that submits a plan packet for your approval;
+                  these defaults can be overridden per Goal in Advanced options.
+                </p>
+              </div>
+              <div className="grid gap-4 md:grid-cols-2">
+                <Field
+                  label="Review policy"
+                  description="lenses uses the same runner-owned review workflow and handoff as a thread Run."
+                >
+                  <Select
+                    value={draft.goalReviewPolicy}
+                    onValueChange={(value) =>
+                      update("goalReviewPolicy", value === "lenses" ? "lenses" : "commands-only")
+                    }
+                  >
+                    <SelectTrigger className="h-9 text-[13px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="commands-only" className="text-[13px]">Commands only</SelectItem>
+                      <SelectItem value="lenses" className="text-[13px]">Fresh review lenses</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+                <Field
+                  label="Autonomy"
+                  description="supervised pauses each card for human acceptance."
+                >
+                  <Select
+                    value={draft.goalAutonomy}
+                    onValueChange={(value) =>
+                      update("goalAutonomy", value === "supervised" ? "supervised" : "auto")
+                    }
+                  >
+                    <SelectTrigger className="h-9 text-[13px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto" className="text-[13px]">Auto</SelectItem>
+                      <SelectItem value="supervised" className="text-[13px]">Supervised</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+              </div>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
+            icon="Clock"
+            title="Worker execution"
+            description="Advisory budgets for worker turns and context handling across retries and review rounds."
+          >
+            <div className="grid gap-4 md:grid-cols-2">
+              <Field
+                label="Worker turn budget"
+                description="Advisory assistant-turn budget in worker and retry prompts (10–400)."
+              >
+                <Input
+                  type="number"
+                  min={10}
+                  max={400}
+                  value={draft.workerTurnBudget}
+                  onChange={(event) => update("workerTurnBudget", Number(event.target.value))}
+                />
+              </Field>
+              <Field
+                label="Worker time budget (min)"
+                description="Advisory wall-clock budget in worker and retry prompts (5–240)."
+              >
+                <Input
+                  type="number"
+                  min={5}
+                  max={240}
+                  value={draft.workerTimeBudgetMinutes}
+                  onChange={(event) => update("workerTimeBudgetMinutes", Number(event.target.value))}
+                />
+              </Field>
+            </div>
+            <Toggle
+              label="Fresh worker context per retry / review round"
+              description="Spawn a fresh worker thread with the task brief, feedback and bounded review digest each retry. Off reuses the same thread and accumulates context."
+              checked={draft.freshWorkerContext}
+              onCheckedChange={(checked) => update("freshWorkerContext", checked)}
+            />
+          </SettingsSection>
+
+          <SettingsSection
+            icon="Columns"
+            title="Kanvas board"
+            description="Where this plugin reads the project's Kanvas board."
+          >
             <Field
-              label="Kanvas board folder override"
-              description="Optional folder holding kanvas.json. Leave empty to use the selected project's default source folder."
+              label="Board folder override"
+              description="Optional folder containing kanvas.json. Leave empty to use the selected project's default source folder."
             >
               <Input
                 value={draft.kanvasBoardPath}
@@ -549,123 +845,36 @@ export function OrchestrateConfig() {
                 onChange={(event) => update("kanvasBoardPath", event.target.value)}
               />
             </Field>
-          </div>
-          <div className="grid gap-3 md:grid-cols-3">
-            <Field
-              label="Review mode"
-              description="Digest sends reviewers a bounded runner digest (diff, changed files, command exit codes); full keeps the legacy worker-driven workflow."
-            >
-              <Select
-                value={draft.reviewMode}
-                onValueChange={(value) => update("reviewMode", value === "full" ? "full" : "digest")}
-              >
-                <SelectTrigger className="h-9 text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="digest" className="text-xs">Digest (recommended)</SelectItem>
-                  <SelectItem value="full" className="text-xs">Full (legacy)</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-            <Field
-              label="Review round cap"
-              description="Complete round + localized delta round; one extra confirmation round only for blocking findings. 1–4."
-            >
-              <Input
-                type="number"
-                min={1}
-                max={4}
-                value={draft.reviewRoundCap}
-                onChange={(event) => update("reviewRoundCap", Number(event.target.value))}
-              />
-            </Field>
-            <Field
-              label="Max reasoning escalations"
-              description="Degrees the adaptive policy may raise a stage/lens above its configured baseline when verified findings recur. 0–4."
-            >
-              <Input
-                type="number"
-                min={0}
-                max={4}
-                value={draft.maxReasoningSteps}
-                onChange={(event) => update("maxReasoningSteps", Number(event.target.value))}
-              />
-            </Field>
-            <Field
-              label="Worker turn budget"
-              description="Advisory assistant-turn budget in worker and retry prompts; workers stop and report a blocker when reached."
-            >
-              <Input
-                type="number"
-                min={10}
-                max={400}
-                value={draft.workerTurnBudget}
-                onChange={(event) => update("workerTurnBudget", Number(event.target.value))}
-              />
-            </Field>
-            <Field
-              label="Worker time budget (min)"
-              description="Advisory wall-clock budget in worker and retry prompts; 5–240 minutes."
-            >
-              <Input
-                type="number"
-                min={5}
-                max={240}
-                value={draft.workerTimeBudgetMinutes}
-                onChange={(event) => update("workerTimeBudgetMinutes", Number(event.target.value))}
-              />
-            </Field>
-          </div>
-          <Toggle
-            label="Adaptive review reasoning"
-            description="Start at each stage/role's configured level and raise it one rung per lens only after verified findings (or after an acceptance failure), resetting on a clean round. Off keeps configured levels static."
-            checked={draft.adaptiveReasoning}
-            onCheckedChange={(checked) => update("adaptiveReasoning", checked)}
-          />
-          <Toggle
-            label="Fresh worker context per retry / review round"
-            description="Spawn a fresh worker thread carrying the structured task brief, feedback and bounded review digest each retry or review round. Off reuses the same thread and accumulates its context."
-            checked={draft.freshWorkerContext}
-            onCheckedChange={(checked) => update("freshWorkerContext", checked)}
-          />
+          </SettingsSection>
         </TabsContent>
 
-        <TabsContent value="team" className="space-y-4">
+        <TabsContent value="team" className="mt-4 space-y-4">
           {showValidation && configIssues.length > 0 ? (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-destructive"
+              className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/5 px-3.5 py-3 text-[13px] leading-5 text-destructive"
             >
-              <Icon name="AlertTriangle" aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+              <Icon name="AlertTriangle" aria-hidden className="mt-0.5 size-4 shrink-0" />
               <span>Fix the highlighted fields before saving.</span>
             </div>
           ) : null}
-          <Toggle
-            label="Propose follow-up cards when a Run blocks or completes"
-            description="After a Run finishes (or blocks), turn non-blocking review backlog items and blocked cards into proposed cards on the Kanvas board. Nothing is scheduled — the cards wait for your approval, and discovery is idempotent per Run."
-            checked={draft.discoverFollowUps}
-            onCheckedChange={(checked) => update("discoverFollowUps", checked)}
-          />
-          <section className="space-y-3 rounded-lg border border-border p-3">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="min-w-0 space-y-0.5">
-                <h3 className="text-sm font-medium text-foreground">Task-kind routing</h3>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  Plan tasks may carry a <code className="font-mono">kind</code> slug. A matching route
-                  spawns that card with the bound stage instead of the default <code className="font-mono">worker</code>{" "}
-                  stage — the stage binding supplies the role, provider, model and reasoning. The
-                  escalation stage (optional) is used for the retry after the first failed verification;
-                  the review stage (optional) replaces the <code className="font-mono">review</code>{" "}
-                  binding for that kind&apos;s review handoff; verify/acceptance stages (optional)
-                  replace the <code className="font-mono">verify</code> and{" "}
-                  <code className="font-mono">acceptance</code> bindings for its review workflow. The
-                  built-in <code className="font-mono">ui</code> lens runs automatically when the task
-                  carries the planner&apos;s <code className="font-mono">ui</code> flag (override per route
-                  with Auto/Always/Never); custom lenses run in addition to the baseline correctness +
-                  standards lenses.
-                </p>
-              </div>
+          <SettingsSection
+            icon="Plus"
+            title="Follow-up cards"
+            description="Turn leftover work from finished Runs into proposed board cards for your review."
+          >
+            <Toggle
+              label="Propose follow-up cards when a Run blocks or completes"
+              description="Converts non-blocking review backlog items and blocked cards into proposed Kanvas cards. Nothing is scheduled — cards wait for approval, and discovery is idempotent per Run."
+              checked={draft.discoverFollowUps}
+              onCheckedChange={(checked) => update("discoverFollowUps", checked)}
+            />
+          </SettingsSection>
+          <SettingsSection
+            icon="Workflow"
+            title="Task-kind routing"
+            description="Optional per-kind overrides: a card kind like ui or migration can use a different stage/role/model, add review lenses, or route retries/review/acceptance. Without a route every card uses the default worker binding, and verification still uses the same commands."
+            action={
               <Button
                 type="button"
                 size="sm"
@@ -675,24 +884,59 @@ export function OrchestrateConfig() {
                 onClick={() =>
                   update("taskRoutes", [
                     ...draft.taskRoutes,
-                    { kind: "", stage: "worker", lenses: [], uiLens: "auto", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" },
+                    { kind: "", description: "", stage: "worker", lenses: [], uiLens: "auto", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" },
                   ])
                 }
               >
                 <Icon name="Plus" className="size-3.5" />
                 Add route
               </Button>
-            </div>
+            }
+          >
+            <details className="group rounded-lg border border-border/70 bg-muted/20 px-3.5 py-3 text-[13px] leading-5 text-muted-foreground">
+              <summary className="flex cursor-pointer list-none select-none items-center gap-2 font-medium text-foreground [&::-webkit-details-marker]:hidden">
+                <Icon
+                  name="ChevronDown"
+                  aria-hidden
+                  className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180"
+                />
+                How routing and lenses work
+              </summary>
+              <ul className="mt-3 grid gap-2 pl-1">
+                <li>
+                  <code className={INLINE_CODE}>kind</code> is a plan task slug; its route supplies
+                  the stage, role, provider, model and reasoning.
+                </li>
+                <li>
+                  Without a route, every task uses the default <code className={INLINE_CODE}>worker</code>{" "}
+                  binding. Example: a route for <code className={INLINE_CODE}>ui</code> could send UI
+                  cards to a <code className={INLINE_CODE}>worker-ui</code> stage with its own model and{" "}
+                  <code className={INLINE_CODE}>ui</code> lens, while backend cards stay on the default worker.
+                </li>
+                <li>
+                  Optional stages override escalation (retry after failed verification), review,
+                  verify and acceptance for that kind only.
+                </li>
+                <li>
+                  <code className={INLINE_CODE}>ui</code> lens runs when Auto sees the planner&apos;s UI
+                  flag or Always overrides it; custom lenses add to baseline correctness + standards.
+                </li>
+              </ul>
+            </details>
             {draft.taskRoutes.length === 0 ? (
-              <p className="rounded-md border border-dashed border-border px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-                No routes yet — every task runs with the <code className="font-mono">worker</code>{" "}
-                stage binding. Example: kind <code className="font-mono">ui</code> → a stage bound to a
-                frontend role, UI lens Auto (or Always), escalation to a stage bound to a stronger role.
-              </p>
+              <div className="rounded-lg border border-dashed border-border/80 bg-muted/20 px-4 py-3.5">
+                <p className="text-[13px] font-medium text-foreground">Default routing is active</p>
+                <p className="mt-1 text-[13px] leading-5 text-muted-foreground">
+                  No custom routes — every plan card uses the{" "}
+                  <code className={INLINE_CODE}>worker</code> stage binding. Add a route for kinds such
+                  as <code className={INLINE_CODE}>ui</code> or{" "}
+                  <code className={INLINE_CODE}>migration</code>.
+                </p>
+              </div>
             ) : (
               <div className="space-y-2">
                 {draft.taskRoutes.map((route, index) => (
-                  <div key={index} className="grid gap-2 rounded-md border border-border p-2">
+                  <div key={index} className="grid gap-3 rounded-xl border border-border/80 bg-background/40 p-3.5">
                     <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
                       <Field
                         label="Kind"
@@ -733,12 +977,12 @@ export function OrchestrateConfig() {
                             );
                           }}
                         >
-                          <SelectTrigger aria-label={`Route ${index + 1} worker stage`} className="h-9 text-xs">
+                          <SelectTrigger aria-label={`Route ${index + 1} worker stage`} className="h-9 text-[13px]">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
                             {routeStageOptions(route.stage).map((stage) => (
-                              <SelectItem key={stage} value={stage} className="text-xs">
+                              <SelectItem key={stage} value={stage} className="text-[13px]">
                                 {stageLabel(stage)}
                               </SelectItem>
                             ))}
@@ -763,6 +1007,25 @@ export function OrchestrateConfig() {
                         <Icon name="Trash" className="size-3.5" />
                       </Button>
                     </div>
+                    <Field
+                      label="Planner guidance"
+                      description="Optional one-line hint shown to the planner LLM so it knows when to choose this kind. Example: “Changes visible UI components, styles or flows”."
+                    >
+                      <Input
+                        aria-label={`Route ${index + 1} planner guidance`}
+                        value={route.description}
+                        placeholder="Use for user-facing UI changes"
+                        maxLength={160}
+                        onChange={(event) => {
+                          update(
+                            "taskRoutes",
+                            draft.taskRoutes.map((item, itemIndex) =>
+                              itemIndex === index ? { ...item, description: event.target.value } : item,
+                            ),
+                          );
+                        }}
+                      />
+                    </Field>
                     <div className="grid gap-2 md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)] md:items-start">
                       <Field
                         label="UI review lens"
@@ -781,17 +1044,17 @@ export function OrchestrateConfig() {
                             );
                           }}
                         >
-                          <SelectTrigger aria-label={`Route ${index + 1} UI lens`} className="h-9 text-xs">
+                          <SelectTrigger aria-label={`Route ${index + 1} UI lens`} className="h-9 text-[13px]">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
-                            <SelectItem value="auto" className="text-xs">
+                            <SelectItem value="auto" className="text-[13px]">
                               Auto (planner ui flag)
                             </SelectItem>
-                            <SelectItem value="always" className="text-xs">
+                            <SelectItem value="always" className="text-[13px]">
                               Always
                             </SelectItem>
-                            <SelectItem value="never" className="text-xs">
+                            <SelectItem value="never" className="text-[13px]">
                               Never
                             </SelectItem>
                           </SelectContent>
@@ -832,7 +1095,7 @@ export function OrchestrateConfig() {
                                 <span className="font-mono">{lens}</span>
                               </label>
                             ))}
-                          <span className="text-[11px] text-muted-foreground">
+                          <span className="text-xs leading-5 text-muted-foreground">
                             {draft.reviewLenses.length === 0
                               ? "No custom lenses defined — add them under Review lenses below."
                               : "Baseline correctness + standards always run."}
@@ -845,7 +1108,30 @@ export function OrchestrateConfig() {
                         )}
                       </div>
                     </div>
-                    <div className="grid gap-2 md:grid-cols-2">
+                    <details className="group rounded-lg border border-border/70 bg-muted/20">
+                      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium text-muted-foreground [&::-webkit-details-marker]:hidden">
+                        <span className="flex items-center gap-2 text-foreground">
+                          <Icon
+                            name="ChevronDown"
+                            aria-hidden
+                            className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180"
+                          />
+                          Advanced stages &amp; capability
+                        </span>
+                        <span className="font-normal">
+                          {[route.escalateStage, route.reviewStage, route.verifyStage, route.acceptanceStage].filter(
+                            (value) => value !== "",
+                          ).length === 0
+                            ? "Using defaults"
+                            : `${
+                                [route.escalateStage, route.reviewStage, route.verifyStage, route.acceptanceStage].filter(
+                                  (value) => value !== "",
+                                ).length
+                              } override(s)`}
+                        </span>
+                      </summary>
+                      <div className="grid gap-3 border-t border-border/60 p-3.5">
+                      <div className="grid gap-3 md:grid-cols-2">
                     <Field label="Escalation stage" description="Used for the retry after the first failed verification. None keeps the worker stage.">
                       <Select
                         value={route.escalateStage === "" ? "__none__" : route.escalateStage}
@@ -860,15 +1146,15 @@ export function OrchestrateConfig() {
                           )
                         }
                       >
-                        <SelectTrigger aria-label={`Route ${index + 1} escalation stage`} className="h-9 text-xs">
+                        <SelectTrigger aria-label={`Route ${index + 1} escalation stage`} className="h-9 text-[13px]">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="__none__" className="text-xs">
+                          <SelectItem value="__none__" className="text-[13px]">
                             None (same stage)
                           </SelectItem>
                           {routeStageOptions(route.escalateStage).map((stage) => (
-                            <SelectItem key={stage} value={stage} className="text-xs">
+                            <SelectItem key={stage} value={stage} className="text-[13px]">
                               {stageLabel(stage)}
                             </SelectItem>
                           ))}
@@ -889,15 +1175,15 @@ export function OrchestrateConfig() {
                           )
                         }
                       >
-                        <SelectTrigger aria-label={`Route ${index + 1} review stage`} className="h-9 text-xs">
+                        <SelectTrigger aria-label={`Route ${index + 1} review stage`} className="h-9 text-[13px]">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="__none__" className="text-xs">
+                          <SelectItem value="__none__" className="text-[13px]">
                             None (review binding)
                           </SelectItem>
                           {routeStageOptions(route.reviewStage).map((stage) => (
-                            <SelectItem key={stage} value={stage} className="text-xs">
+                            <SelectItem key={stage} value={stage} className="text-[13px]">
                               {stageLabel(stage)}
                             </SelectItem>
                           ))}
@@ -918,15 +1204,15 @@ export function OrchestrateConfig() {
                           )
                         }
                       >
-                        <SelectTrigger aria-label={`Route ${index + 1} verify stage`} className="h-9 text-xs">
+                        <SelectTrigger aria-label={`Route ${index + 1} verify stage`} className="h-9 text-[13px]">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="__none__" className="text-xs">
+                          <SelectItem value="__none__" className="text-[13px]">
                             None (verify binding)
                           </SelectItem>
                           {routeStageOptions(route.verifyStage).map((stage) => (
-                            <SelectItem key={stage} value={stage} className="text-xs">
+                            <SelectItem key={stage} value={stage} className="text-[13px]">
                               {stageLabel(stage)}
                             </SelectItem>
                           ))}
@@ -947,15 +1233,15 @@ export function OrchestrateConfig() {
                           )
                         }
                       >
-                        <SelectTrigger aria-label={`Route ${index + 1} acceptance stage`} className="h-9 text-xs">
+                        <SelectTrigger aria-label={`Route ${index + 1} acceptance stage`} className="h-9 text-[13px]">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="__none__" className="text-xs">
+                          <SelectItem value="__none__" className="text-[13px]">
                             None (acceptance binding)
                           </SelectItem>
                           {routeStageOptions(route.acceptanceStage).map((stage) => (
-                            <SelectItem key={stage} value={stage} className="text-xs">
+                            <SelectItem key={stage} value={stage} className="text-[13px]">
                               {stageLabel(stage)}
                             </SelectItem>
                           ))}
@@ -973,8 +1259,8 @@ export function OrchestrateConfig() {
                           ? 0
                           : Math.round(rows.reduce((total, row) => total + (row.avgMs ?? 0) * (row.attempts ?? 0), 0) / attempts);
                       return (
-                        <p className="text-[11px] leading-relaxed text-muted-foreground">
-                          Stage <code className="font-mono">{route.stage}</code>:{" "}
+                        <p className="text-xs leading-5 text-muted-foreground">
+                          Stage <code className={INLINE_CODE}>{route.stage}</code>:{" "}
                           {attempts === 0
                             ? "no verified outcomes yet"
                             : `${passes}/${attempts} verified (${Math.round((passes / attempts) * 100)}%), avg ${avgMs} ms`}
@@ -983,43 +1269,26 @@ export function OrchestrateConfig() {
                         </p>
                       );
                     })()}
+                      </div>
+                    </details>
                   </div>
                 ))}
               </div>
             )}
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              Stages must be bound to a role; add an extra stage in the Flow settings tab&apos;s Stages section
-              (or <code className="font-mono">bb orchestrate stage-set &lt;stage&gt; &lt;role&gt;</code>)
-              before routing to it. Observed pass/fail, rejections and duration feed the capability
-              ledger — it never changes routing automatically.
-            </p>
-          </section>
+            <InfoCallout>
+              Stages must be bound to a role first. Add or bind stages in the Flow tab&apos;s Stages
+              section of these settings, or with{" "}
+              <code className={INLINE_CODE}>bb orchestrate stage-set &lt;stage&gt; &lt;role&gt;</code>.
+              Observed pass/fail, rejections and duration feed the capability ledger and never change
+              routing automatically.
+            </InfoCallout>
+          </SettingsSection>
 
-          <section className="space-y-3 rounded-lg border border-border p-3">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="min-w-0 space-y-0.5">
-                <h3 className="text-sm font-medium text-foreground">Review lenses</h3>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  Built-in lenses ship installed: <code className="font-mono">correctness</code> and{" "}
-                  <code className="font-mono">standards</code> always run, and{" "}
-                  <code className="font-mono">ui</code> runs according to each route&apos;s UI lens policy
-                  (Auto follows the planner&apos;s ui flag). Their prompts are editable in the Prompts tab →
-                  Review. Define custom lenses below; each route can enable any of them as an extra lens,
-                  and the review workflow spawns a fresh reviewer per lens and verifies findings the same
-                  way.
-                </p>
-              </div>
-            </div>
-            <div className="grid gap-1 rounded-md border border-border bg-muted/30 p-2 text-xs leading-relaxed text-muted-foreground">
-              <span className="font-medium text-foreground">Built-in lenses</span>
-              <span>
-                <code className="font-mono">correctness</code> and{" "}
-                <code className="font-mono">standards</code> always run;{" "}
-                <code className="font-mono">ui</code> runs when the route&apos;s UI lens policy selects it.
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-medium text-foreground">Custom lenses</span>
+          <SettingsSection
+            icon="MessageSquare"
+            title="Review lenses"
+            description="Each enabled lens spawns a fresh reviewer and verifies its findings the same way. Built-in prompts live in Prompts → Review."
+            action={
               <Button
                 type="button"
                 size="sm"
@@ -1033,16 +1302,56 @@ export function OrchestrateConfig() {
                 <Icon name="Plus" className="size-3.5" />
                 Add lens
               </Button>
+            }
+          >
+            <div className="grid gap-2.5 md:grid-cols-3">
+              <div className="rounded-lg border border-border/70 bg-background/50 px-3.5 py-3">
+                <div className="flex items-center justify-between gap-2">
+                  <code className={INLINE_CODE}>correctness</code>
+                  <Badge variant="secondary">Always</Badge>
+                </div>
+                <p className="mt-2 text-[13px] leading-5 text-muted-foreground">
+                  Checks logic, regressions and correctness of the changed code.
+                </p>
+              </div>
+              <div className="rounded-lg border border-border/70 bg-background/50 px-3.5 py-3">
+                <div className="flex items-center justify-between gap-2">
+                  <code className={INLINE_CODE}>standards</code>
+                  <Badge variant="secondary">Always</Badge>
+                </div>
+                <p className="mt-2 text-[13px] leading-5 text-muted-foreground">
+                  Checks repository conventions, principles and required updates.
+                </p>
+              </div>
+              <div className="rounded-lg border border-border/70 bg-background/50 px-3.5 py-3">
+                <div className="flex items-center justify-between gap-2">
+                  <code className={INLINE_CODE}>ui</code>
+                  <Badge variant="outline">Route policy</Badge>
+                </div>
+                <p className="mt-2 text-[13px] leading-5 text-muted-foreground">
+                  Runs when the route&apos;s UI lens is Auto (planner flag), Always or Never.
+                </p>
+              </div>
+            </div>
+            <div className="space-y-1">
+              <p className="text-[13px] font-medium text-foreground">Custom lenses</p>
+              <p className="text-[13px] leading-5 text-muted-foreground">
+                Extra checks enabled per route, in addition to correctness and standards.
+              </p>
             </div>
             {draft.reviewLenses.length === 0 ? (
-              <p className="rounded-md border border-dashed border-border px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-                No custom lenses. Examples: <code className="font-mono">security</code>,{" "}
-                <code className="font-mono">data-migrations</code> or <code className="font-mono">api-contract</code>.
-              </p>
+              <div className="rounded-lg border border-dashed border-border/80 bg-muted/20 px-4 py-3.5">
+                <p className="text-[13px] font-medium text-foreground">No custom lenses yet</p>
+                <p className="mt-1 text-[13px] leading-5 text-muted-foreground">
+                  Examples: <code className={INLINE_CODE}>security</code>,{" "}
+                  <code className={INLINE_CODE}>data-migrations</code> or{" "}
+                  <code className={INLINE_CODE}>api-contract</code>.
+                </p>
+              </div>
             ) : (
               <div className="space-y-2">
                 {draft.reviewLenses.map((lens, index) => (
-                  <div key={index} className="grid gap-2 rounded-md border border-border p-2 md:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_auto] md:items-start">
+                  <div key={index} className="grid gap-3 rounded-xl border border-border/80 bg-background/40 p-3.5 md:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_auto] md:items-start">
                     <Field
                       label="Name"
                       description="Used in routes and report findings."
@@ -1117,22 +1426,26 @@ export function OrchestrateConfig() {
                 ))}
               </div>
             )}
-          </section>
+          </SettingsSection>
         </TabsContent>
 
-        <TabsContent value="flow" className="space-y-4">
+        <TabsContent value="flow" className="mt-4 space-y-8">
           <OrchestrationFlowSettings scrollTo={flowScroll} />
         </TabsContent>
 
-        <TabsContent value="decision" className="space-y-4">
+        <TabsContent value="decision" className="mt-4 space-y-4">
           <DecisionStatus />
-          <p className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-            Orchestrate calls an endpoint speaking TypeSafe's System One API ({`{baseUrl}/systemone`}).
-            BB's provider/model picker configures agent execution providers, not this classifier
-            catalog, so the endpoint, model and key stay explicit here. Use{" "}
-            <span className="font-medium text-foreground">Test decision model</span> to confirm the
-            endpoint answers as a decision model or get a friendly diagnosis.
-          </p>
+          <InfoCallout title="TypeSafe System One endpoint">
+            Orchestrate calls <code className={INLINE_CODE}>{`{baseUrl}/systemone`}</code>. This is
+            separate from BB&apos;s provider/model picker, so the endpoint, model and key stay explicit
+            here. Use <span className="font-medium text-foreground">Test decision model</span> to
+            verify the connection or get a friendly diagnosis.
+          </InfoCallout>
+          <SettingsSection
+            icon="Settings"
+            title="Decision model connection"
+            description="Endpoint and credentials used for advisory System One checks."
+          >
           <div className="grid gap-3 md:grid-cols-2">
             <Field
               label="Endpoint base URL"
@@ -1198,6 +1511,12 @@ export function OrchestrateConfig() {
               ) : null}
             </span>
           </Field>
+          </SettingsSection>
+          <SettingsSection
+            icon="MessageSquare"
+            title="Composer detector"
+            description="Advisory checks while you type. Suggestions never block or delay sending."
+          >
           <div className="grid gap-3 md:grid-cols-3">
             <Field label="Confidence threshold" description="0 to 1; a decision at or above this confidence is treated as confident.">
               <Input
@@ -1230,7 +1549,7 @@ export function OrchestrateConfig() {
           </div>
           <Toggle
             label="Enable Orchestrate detector in the composer"
-            description="Checks explicit /orchestrate prompts as you type and suggests Orchestrate when another draft looks like a good fit. Checks run after you stop typing; checks and suggestions are advisory and never block sending."
+            description="Checks explicit /orchestrate prompts and suggests Orchestrate for suitable drafts after you stop typing. Advisory; never blocks sending."
             checked={draft.decisionDetectorEnabled}
             onCheckedChange={(checked) => update("decisionDetectorEnabled", checked)}
           />
@@ -1240,8 +1559,8 @@ export function OrchestrateConfig() {
                 label="Also infer lane and autonomy when Orchestrate is accepted"
                 description={
                   decisionConfigured
-                    ? "Uses the same decision model call as the composer gate to suggest lite/full and supervised/auto. The suggestion is editable in the gate card; if the model is unsure, lane is decided at preflight and autonomy stays supervised."
-                    : "Configure the decision model above (base URL, model and API key) to enable lane and autonomy inference."
+                    ? "Suggests lite/full and supervised/auto from the same decision call. Editable in the gate card; when unsure, preflight decides the lane and autonomy stays supervised."
+                    : "Add the decision model base URL, model and API key above to enable this."
                 }
                 checked={draft.decisionInferRunConfigEnabled}
                 disabled={!decisionConfigured}
@@ -1249,54 +1568,62 @@ export function OrchestrateConfig() {
               />
             </>
           ) : (
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              Lane and autonomy inference uses the composer detector; enable it above to edit this
-              option.
-            </p>
+            <InfoCallout>Enable the composer detector above to configure lane and autonomy inference.</InfoCallout>
           )}
           <Field
             label="Extra decision instructions"
             description="Appended to the model instructions for every Orchestrate decision. Leave empty for defaults."
           >
             <Textarea
-              className="min-h-24 font-mono text-xs"
+              className="min-h-28 font-mono text-[12px] leading-5"
               value={draft.decisionInstructions}
               onChange={(event) => update("decisionInstructions", event.target.value)}
             />
           </Field>
+          </SettingsSection>
         </TabsContent>
 
-        <TabsContent value="prompts" className="space-y-3">
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            Runtime prompts used by goal workers, workflows and reviews. Reset a prompt to its default,
-            then Save changes to apply edits across all tabs.
-          </p>
-          <Tabs defaultValue={PROMPT_TABS[0]}>
-            <TabsList className="h-auto flex-wrap justify-start">
+        <TabsContent value="prompts" className="mt-4 space-y-4">
+          <InfoCallout>
+            Runtime prompts grouped by area. Reset restores one prompt without changing other fields;
+            Save applies edits across all tabs.
+          </InfoCallout>
+          <Tabs defaultValue={PROMPT_TABS[0]} className="space-y-3">
+            <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 bg-muted/70 p-1">
               {PROMPT_TABS.map((tab) => (
-                <TabsTrigger key={tab} value={tab}>
+                <TabsTrigger key={tab} value={tab} className="h-8 rounded-md px-3.5 text-[13px]">
                   {tab}
                 </TabsTrigger>
               ))}
             </TabsList>
             {PROMPT_TABS.map((tab) => (
-              <TabsContent key={tab} value={tab} className="space-y-4">
+              <TabsContent key={tab} value={tab} className="mt-3 space-y-4">
                 {promptsByGroup(tab).map((field) => {
                   const isDefault = draft[field.key] === CONFIG_DEFAULTS[field.key];
                   return (
-                    <section key={field.key} className="space-y-1.5 rounded-lg border border-border p-3">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-0.5">
+                    <section
+                      key={field.key}
+                      className="overflow-hidden rounded-xl border border-border/80 bg-card"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/60 bg-muted/20 px-4 py-3.5">
+                        <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-medium">{field.label}</span>
-                            {isDefault ? <Badge variant="outline">Default</Badge> : <Badge variant="secondary">Custom</Badge>}
+                            <h3 className="text-sm font-semibold text-foreground">{field.label}</h3>
+                            {isDefault ? (
+                              <Badge variant="outline">Default</Badge>
+                            ) : (
+                              <Badge variant="secondary">Custom</Badge>
+                            )}
                           </div>
-                          <p className="text-xs leading-relaxed text-muted-foreground">{field.description}</p>
+                          <p className="max-w-3xl text-[13px] leading-5 text-muted-foreground">
+                            {field.description}
+                          </p>
                         </div>
                         <Button
                           type="button"
                           size="sm"
                           variant="ghost"
+                          className="h-8 gap-1.5 text-xs"
                           disabled={isDefault || busy !== null}
                           onClick={() =>
                             setConfirm({
@@ -1312,14 +1639,16 @@ export function OrchestrateConfig() {
                           Reset
                         </Button>
                       </div>
-                      <Textarea
-                        className={cn(
-                          "min-h-32 font-mono text-xs leading-relaxed",
-                          field.key === "definitionOfDone" ? "min-h-28" : "",
-                        )}
-                        value={String(draft[field.key] ?? "")}
-                        onChange={(event) => update(field.key, event.target.value)}
-                      />
+                      <div className="p-4">
+                        <Textarea
+                          className={cn(
+                            "min-h-36 font-mono text-[12px] leading-5",
+                            field.key === "definitionOfDone" ? "min-h-32" : "",
+                          )}
+                          value={String(draft[field.key] ?? "")}
+                          onChange={(event) => update(field.key, event.target.value)}
+                        />
+                      </div>
                     </section>
                   );
                 })}

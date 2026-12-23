@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
-import type { GoalView } from "../lib/goal";
+import type { GoalStartMode, GoalView } from "../lib/goal";
 import { percent } from "@/lib/decision-copy";
 import {
   DecisionErrorNote,
@@ -40,17 +40,54 @@ import type { PlanReviewAnnotation, WirePlanAnnotation } from "@/lib/plan-editor
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 
 type GoalActionResult = Promise<string | null>;
+type GoalCreateOverrides = {
+  reviewPolicy?: "commands-only" | "lenses";
+  autonomy?: "auto" | "supervised";
+};
 
 export function useGoal(projectId: string) {
   const rpc = useRpc<typeof rpcContract>();
   const [goal, setGoal] = useState<GoalView | null>(null);
+  const [runs, setRuns] = useState<GoalView[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [acting, setActing] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [planOpen, setPlanOpen] = useState(false);
+  const [queued, setQueued] = useState<{ id: string; objective: string; createdAt: number }[]>([]);
   const projectRef = useRef("");
   projectRef.current = projectId;
   const goalRef = useRef<GoalView | null>(null);
   goalRef.current = goal;
+  const runsRef = useRef<GoalView[]>([]);
+  runsRef.current = runs;
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = selectedId;
+  const planActingRef = useRef(false);
+
+  const applyRun = useCallback((updated: GoalView) => {
+    setGoal(updated);
+    const terminal = updated.status === "complete" || updated.status === "failed" || updated.status === "cancelled";
+    setRuns((previous) => {
+      const next = terminal
+        ? previous.filter((item) => item.id !== updated.id)
+        : previous.some((item) => item.id === updated.id)
+          ? previous.map((item) => (item.id === updated.id ? updated : item))
+          : [...previous, updated];
+      runsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const select = useCallback((id: string) => {
+    selectedRef.current = id;
+    setSelectedId(id);
+    const chosen = runsRef.current.find((item) => item.id === id) ?? null;
+    if (chosen !== null) {
+      setGoal(chosen);
+      setPlanOpen(chosen.status === "awaiting_approval");
+    }
+  }, []);
 
   const refresh = useCallback(
     async (forProject?: string) => {
@@ -59,7 +96,21 @@ export function useGoal(projectId: string) {
       try {
         const result = await rpc.call("run_get", { projectId: id });
         if (id !== projectRef.current) return;
-        setGoal(result.run);
+        const activeRuns = result.runs ?? [];
+        runsRef.current = activeRuns;
+        setRuns(activeRuns);
+        setQueued(result.queued);
+        let chosenId = selectedRef.current;
+        if (chosenId !== null && !activeRuns.some((item) => item.id === chosenId)) chosenId = null;
+        selectedRef.current = chosenId;
+        setSelectedId(chosenId);
+        const chosen =
+          chosenId !== null
+            ? activeRuns.find((item) => item.id === chosenId) ?? result.run
+            : activeRuns.find((item) => item.status === "awaiting_approval") ??
+              activeRuns[0] ??
+              result.run;
+        setGoal(chosen);
       } catch {
         // Keep the last known goal; transient read errors should not blank the bar.
       } finally {
@@ -73,6 +124,12 @@ export function useGoal(projectId: string) {
     setGoal(null);
     setLoaded(projectId === "");
     setCreateOpen(false);
+    setPlanOpen(false);
+    setQueued([]);
+    setRuns([]);
+    runsRef.current = [];
+    selectedRef.current = null;
+    setSelectedId(null);
     if (projectId === "") return;
     void refresh(projectId);
   }, [projectId, refresh]);
@@ -83,7 +140,11 @@ export function useGoal(projectId: string) {
   useRealtime("orchestrate-changed", onRealtime);
 
   const create = useCallback(
-    async (input: GoalInputValues): GoalActionResult => {
+    async (
+      input: GoalInputValues,
+      startMode: GoalStartMode = "queue",
+      overrides: GoalCreateOverrides = {},
+    ): GoalActionResult => {
       const inputs = normalizeGoalInputs(input);
       const invalid = validateGoalInputs(inputs);
       if (invalid !== null) return invalid;
@@ -96,8 +157,19 @@ export function useGoal(projectId: string) {
           ...(inputs.limits === "" ? {} : { limits: inputs.limits }),
           ...(inputs.planInput === "" ? {} : { planInput: inputs.planInput }),
           ...(inputs.attachments.length === 0 ? {} : { attachments: inputs.attachments }),
+          startMode,
+          ...overrides,
         });
-        setGoal(result.goal);
+        if (result.goal.status !== "queued") {
+          selectedRef.current = result.goal.id;
+          setSelectedId(result.goal.id);
+        }
+        await refresh();
+        if (result.goal.status === "queued") {
+          toast.info("Goal queued", {
+            description: "It starts planning when the plan currently in setup is approved.",
+          });
+        }
         return null;
       } catch (cause) {
         return errorMessage(cause);
@@ -105,10 +177,11 @@ export function useGoal(projectId: string) {
         setActing(null);
       }
     },
-    [rpc],
+    [rpc, refresh],
   );
 
   const approve = useCallback(async (): GoalActionResult => {
+    if (planActingRef.current) return null;
     const current = goalRef.current;
     if (current === null) return "No active run";
     const planVersion = current.planVersion ?? undefined;
@@ -116,6 +189,7 @@ export function useGoal(projectId: string) {
     if (planVersion === undefined || planGeneration === undefined) {
       return "This run has no plan awaiting approval.";
     }
+    planActingRef.current = true;
     setActing("approve");
     try {
       const result = await rpc.call("run_approve", {
@@ -123,14 +197,26 @@ export function useGoal(projectId: string) {
         planVersion,
         planGeneration,
       });
-      setGoal(result.run);
+      applyRun(result.run);
+      await refresh();
+      const nextPlan = runsRef.current.find(
+        (item) => item.id !== current.id && item.status === "awaiting_approval",
+      );
+      toast.success(`Approved plan: ${current.objective}`, {
+        description:
+          nextPlan === undefined
+            ? "No other plans are waiting for approval."
+            : `Next pending plan: ${nextPlan.objective}`,
+      });
+      if (nextPlan !== undefined) select(nextPlan.id);
       return null;
     } catch (cause) {
       return errorMessage(cause);
     } finally {
+      planActingRef.current = false;
       setActing(null);
     }
-  }, [rpc]);
+  }, [applyRun, refresh, rpc, select]);
 
   const requestChanges = useCallback(
     async (change: {
@@ -138,6 +224,7 @@ export function useGoal(projectId: string) {
       annotations?: WirePlanAnnotation[];
       inputs?: GoalInputPatch;
     }): GoalActionResult => {
+      if (planActingRef.current) return null;
       const runId = goalRef.current?.id;
       if (runId === undefined) return "No active run";
       const comment = (change.comment ?? "").trim();
@@ -150,6 +237,7 @@ export function useGoal(projectId: string) {
       if (comment === "" && annotations === undefined && inputs === undefined) {
         return "Add an annotation, a comment, or edit the inputs before requesting changes.";
       }
+      planActingRef.current = true;
       setActing("changes");
       try {
         const result = await rpc.call("run_request_changes", {
@@ -158,15 +246,17 @@ export function useGoal(projectId: string) {
           ...(annotations === undefined ? {} : { annotations }),
           ...(inputs === undefined ? {} : { inputs }),
         });
-        setGoal(result.run);
+        applyRun(result.run);
+        await refresh();
         return null;
       } catch (cause) {
         return errorMessage(cause);
       } finally {
+        planActingRef.current = false;
         setActing(null);
       }
     },
-    [rpc],
+    [applyRun, refresh, rpc],
   );
 
   const action = useCallback(
@@ -179,7 +269,8 @@ export function useGoal(projectId: string) {
       setActing(label);
       try {
         const result = await rpc.call(method, { runId });
-        setGoal(result.run);
+        applyRun(result.run);
+        await refresh();
         return null;
       } catch (cause) {
         return errorMessage(cause);
@@ -187,7 +278,7 @@ export function useGoal(projectId: string) {
         setActing(null);
       }
     },
-    [rpc],
+    [applyRun, refresh, rpc],
   );
 
   const accept = useCallback(async (comment?: string): GoalActionResult => {
@@ -200,7 +291,8 @@ export function useGoal(projectId: string) {
         runId,
         ...(trimmed === "" ? {} : { comment: trimmed }),
       });
-      setGoal(result.run);
+      applyRun(result.run);
+      await refresh();
       return null;
     } catch (cause) {
       return errorMessage(cause);
@@ -219,7 +311,8 @@ export function useGoal(projectId: string) {
           runId,
           ...(comment.trim() === "" ? {} : { comment: comment.trim() }),
         });
-        setGoal(result.run);
+        applyRun(result.run);
+        await refresh();
         return null;
       } catch (cause) {
         return errorMessage(cause);
@@ -227,8 +320,44 @@ export function useGoal(projectId: string) {
         setActing(null);
       }
     },
-    [rpc],
+    [applyRun, refresh, rpc],
   );
+
+  const acceptResult = useCallback(async (comment?: string): GoalActionResult => {
+    const runId = goalRef.current?.id;
+    if (runId === undefined) return "No active run";
+    setActing("accept_result");
+    try {
+      const trimmed = (comment ?? "").trim();
+      const result = await rpc.call("run_accept_result", {
+        runId,
+        ...(trimmed === "" ? {} : { comment: trimmed }),
+      });
+      applyRun(result.run);
+      await refresh();
+      return null;
+    } catch (cause) {
+      return errorMessage(cause);
+    } finally {
+      setActing(null);
+    }
+  }, [applyRun, refresh, rpc]);
+
+  const sendBack = useCallback(async (comment: string): GoalActionResult => {
+    const runId = goalRef.current?.id;
+    if (runId === undefined) return "No active run";
+    setActing("send_back");
+    try {
+      const result = await rpc.call("run_send_back", { runId, comment });
+      applyRun(result.run);
+      await refresh();
+      return null;
+    } catch (cause) {
+      return errorMessage(cause);
+    } finally {
+      setActing(null);
+    }
+  }, [applyRun, refresh, rpc]);
 
   const replan = useCallback(async (): GoalActionResult => {
     const runId = goalRef.current?.id;
@@ -236,7 +365,8 @@ export function useGoal(projectId: string) {
     setActing("replan");
     try {
       const result = await rpc.call("run_replan", { runId });
-      setGoal(result.run);
+      applyRun(result.run);
+      await refresh();
       return null;
     } catch (cause) {
       return errorMessage(cause);
@@ -251,33 +381,61 @@ export function useGoal(projectId: string) {
     setActing("clear");
     try {
       await rpc.call("run_clear", { runId });
+      selectedRef.current = null;
+      setSelectedId(null);
       setGoal(null);
+      await refresh();
       return null;
     } catch (cause) {
       return errorMessage(cause);
     } finally {
       setActing(null);
     }
-  }, [rpc]);
+  }, [rpc, refresh]);
+
+  const cancelQueued = useCallback(
+    async (runId: string): GoalActionResult => {
+      setActing(`cancel:${runId}`);
+      try {
+        await rpc.call("run_clear", { runId });
+        await refresh();
+        return null;
+      } catch (cause) {
+        return errorMessage(cause);
+      } finally {
+        setActing(null);
+      }
+    },
+    [rpc, refresh],
+  );
 
   return {
     goal,
+    runs,
+    selectedId,
+    select,
+    queued,
     loaded,
     acting,
     createOpen,
     setCreateOpen,
+    planOpen,
+    setPlanOpen,
     refresh,
     create,
     approve,
     requestChanges,
     accept,
     reject,
+    acceptResult,
+    sendBack,
     pause: () => action("pause", "run_pause"),
     resume: () => action("resume", "run_resume"),
     stop: () => action("stop", "run_cancel"),
     retryBlocked: () => action("retry", "run_retry_blocked"),
     replan,
     clear,
+    cancelQueued,
   };
 }
 
@@ -288,6 +446,8 @@ const provenanceLabel = (config: { source: string; overriddenBy?: string | null 
 
 const statusLabel = (status: string): string => {
   switch (status) {
+    case "queued":
+      return "Queued";
     case "planning":
       return "Planning";
     case "awaiting_approval":
@@ -298,6 +458,8 @@ const statusLabel = (status: string): string => {
       return "Paused";
     case "awaiting_review":
       return "Awaiting review";
+    case "awaiting_acceptance":
+      return "Awaiting acceptance";
     case "blocked":
       return "Blocked";
     case "complete":
@@ -311,6 +473,29 @@ const statusLabel = (status: string): string => {
   }
 };
 
+const goalStatusBadgeVariant = (status: string): "default" | "secondary" | "destructive" | "outline" =>
+  status === "blocked" || status === "failed"
+    ? "destructive"
+    : status === "complete"
+      ? "default"
+      : status === "cancelled"
+        ? "outline"
+        : "secondary";
+
+const goalStatusDotClass = (status: string): string =>
+  status === "running"
+    ? "bg-primary"
+    : status === "paused" ||
+        status === "awaiting_approval" ||
+        status === "awaiting_review" ||
+        status === "awaiting_acceptance"
+      ? "bg-amber-500"
+      : status === "blocked" || status === "failed" || status === "cancelled"
+        ? "bg-destructive"
+        : status === "complete"
+          ? "bg-emerald-500"
+          : "bg-muted-foreground";
+
 function cardHasJudgedCriteria(g: GoalView, cardKey: string, fallbackProof?: string): boolean {
   if (fallbackProof === "judged") return true;
   const task = g.plan?.tasks.find((item) => item.id === cardKey);
@@ -322,19 +507,322 @@ function cardHasJudgedCriteria(g: GoalView, cardKey: string, fallbackProof?: str
   });
 }
 
+type ArchivedGoalItem = {
+  archivedAt: number;
+  goal: GoalView;
+  cards: { archivedId: string; cardId: string; title: string }[];
+};
+
+export function GoalsHistoryDialog({
+  projectId,
+  open,
+  onOpenChange,
+  onChanged,
+  onOpenBoard,
+}: {
+  projectId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onChanged?: () => void;
+  onOpenBoard?: (taskId: string | null) => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [loading, setLoading] = useState(false);
+  const [runs, setRuns] = useState<GoalView[]>([]);
+  const [archived, setArchived] = useState<ArchivedGoalItem[]>([]);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [confirmArchive, setConfirmArchive] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    if (projectId === "") return;
+    setLoading(true);
+    try {
+      const [live, archive] = await Promise.all([
+        rpc.call("run_list", { projectId }),
+        rpc.call("archive_list", { projectId }),
+      ]);
+      setRuns(live.runs);
+      setArchived(archive.goals);
+    } catch (cause: unknown) {
+      toast.error("Could not load Goals history", { description: errorMessage(cause) });
+    } finally {
+      setLoading(false);
+    }
+  }, [rpc, projectId]);
+  useEffect(() => {
+    if (open) void load();
+  }, [open, load]);
+  const archiveGoal = async (goalId: string) => {
+    setBusy(goalId);
+    try {
+      await rpc.call("goal_archive", { projectId, runId: goalId });
+      toast.success("Goal archived", {
+        description: "Its done cards were removed from Done and kept in the archive.",
+      });
+      setConfirmArchive(null);
+      await load();
+      onChanged?.();
+    } catch (cause: unknown) {
+      toast.error("Could not archive the Goal", { description: errorMessage(cause) });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const restoreGoal = async (goalId: string) => {
+    setBusy(goalId);
+    try {
+      await rpc.call("archive_restore", { projectId, kind: "goal", archivedId: goalId });
+      toast.success("Goal restored", { description: "Its cards are back on the board." });
+      await load();
+      onChanged?.();
+    } catch (cause: unknown) {
+      toast.error("Could not restore the Goal", { description: errorMessage(cause) });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const row = (view: GoalView, archivedAt: number | null, archivedCards: { archivedId: string; cardId: string; title: string }[]) => {
+    const key = `${archivedAt === null ? "live" : "archived"}:${view.id}`;
+    const isOpen = expanded === key;
+    const finished =
+      view.status === "complete" || view.status === "failed" || view.status === "cancelled";
+    const label = view.origin?.kind === "thread" ? "Run" : "Goal";
+    const acceptance = view.acceptance ?? null;
+    const attempts = view.finalCheckAttempts ?? [];
+    const lastAttempt = attempts.at(-1) ?? null;
+    return (
+      <article key={key} className="rounded-lg border border-border bg-background/60 p-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant={goalStatusBadgeVariant(view.status)} className="shrink-0 font-normal">
+            {statusLabel(view.status)}
+          </Badge>
+          <Badge variant="outline" className="shrink-0 font-normal">
+            {label}
+          </Badge>
+          {view.adoptedChain !== null && view.adoptedChain !== undefined ? (
+            <Badge variant="outline" className="shrink-0 font-normal">
+              Self-verified chain
+            </Badge>
+          ) : null}
+          {archivedAt !== null ? (
+            <Badge variant="secondary" className="shrink-0 font-normal">
+              Archived {new Date(archivedAt).toLocaleString()}
+            </Badge>
+          ) : null}
+          <span className="font-mono text-[11px] text-muted-foreground">{view.id}</span>
+          <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
+            {view.progress.green}/{view.progress.total} cards
+          </span>
+        </div>
+        <p className="mt-1 font-medium leading-5 text-foreground">{view.objective}</p>
+        <p className="mt-0.5 text-[11px] text-muted-foreground">
+          Created {new Date(view.createdAt).toLocaleString()} · Updated {new Date(view.updatedAt).toLocaleString()}
+        </p>
+        {acceptance !== null ? (
+          <p className="mt-1 text-muted-foreground">
+            Acceptance: {acceptance.state}
+            {acceptance.comment ? ` — ${acceptance.comment}` : ""}
+            {acceptance.reasons.length > 0 ? ` (${acceptance.reasons.join("; ")})` : ""}
+          </p>
+        ) : null}
+        {view.error !== null && view.error !== "" ? (
+          <p className="mt-1 text-destructive">{view.error}</p>
+        ) : null}
+        {view.adoptedChain !== null && view.adoptedChain !== undefined ? (
+          <p className="mt-1 text-muted-foreground">
+            Adopted existing Kanvas cards (no planner): cards advance automatically with worker
+            self-checks, then the Goal stops once for result acceptance
+            {attempts.length > 0 && lastAttempt?.command === null
+              ? "; no shell final check configured"
+              : "; final verification command runs after every card is green"}.
+          </p>
+        ) : null}
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-6 px-2 text-[11px]"
+            onClick={() => setExpanded(isOpen ? null : key)}
+          >
+            {isOpen ? "Hide evidence" : "Inspect evidence"}
+          </Button>
+          {onOpenBoard !== undefined && view.cards.length > 0 ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => {
+                onOpenBoard(view.cards[0]?.id ?? null);
+                onOpenChange(false);
+              }}
+            >
+              Open on board
+            </Button>
+          ) : null}
+          {archivedAt === null && finished ? (
+            confirmArchive === view.id ? (
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  className="h-6 px-2 text-[11px]"
+                  disabled={busy === view.id}
+                  onClick={() => void archiveGoal(view.id)}
+                >
+                  Confirm archive
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={() => setConfirmArchive(null)}
+                >
+                  Cancel
+                </Button>
+              </>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[11px]"
+                disabled={busy === view.id}
+                onClick={() => setConfirmArchive(view.id)}
+              >
+                Archive Goal
+              </Button>
+            )
+          ) : null}
+          {archivedAt !== null ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-[11px]"
+              disabled={busy === view.id}
+              onClick={() => void restoreGoal(view.id)}
+            >
+              Restore Goal
+            </Button>
+          ) : null}
+        </div>
+        {isOpen ? (
+          <div className="mt-2 flex flex-col gap-2 border-t border-border pt-2 text-muted-foreground">
+            <div>
+              <p className="font-medium text-foreground">Cards ({view.cards.length})</p>
+              <ul className="mt-1 flex flex-col gap-1">
+                {view.cards.map((card) => (
+                  <li key={card.id} className="break-words">
+                    <span className="font-mono">{card.id}</span> {card.title} — {card.status}
+                    {card.proof === "judged" ? " (judged)" : ""}
+                    {card.lastError ? <span className="text-destructive"> · {card.lastError}</span> : null}
+                    {card.review ? (
+                      <span> · review {card.review.verdict}: {card.review.summary}
+                        {card.review.citations.length > 0 ? ` (${card.review.citations.join(", ")})` : ""}
+                      </span>
+                    ) : null}
+                    {card.evidence ? (
+                      <pre className="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-muted/40 p-1.5 font-mono text-[11px]">
+                        {card.evidence}
+                      </pre>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+            {archivedCards.length > 0 ? (
+              <div>
+                <p className="font-medium text-foreground">Archived cards off the board</p>
+                <p className="mt-0.5">
+                  {archivedCards.map((card) => `${card.cardId} ${card.title}`).join(" · ")}
+                </p>
+              </div>
+            ) : null}
+            <div>
+              <p className="font-medium text-foreground">Final check evidence</p>
+              {attempts.length === 0 ? (
+                <p className="mt-0.5">No final check was recorded for this {label}.</p>
+              ) : (
+                <ul className="mt-1 flex flex-col gap-1">
+                  {attempts.slice(-3).map((attempt, index) => (
+                    <li key={`${attempt.at}-${index}`} className="break-words">
+                      {new Date(attempt.at).toLocaleString()} — {attempt.ok ? "ok" : "failed"}: {attempt.summary}
+                      {attempt.command ? ` (${attempt.command})` : ""}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </article>
+    );
+  };
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Goals history</DialogTitle>
+          <DialogDescription>
+            Every Run and Goal for this project, including finished and archived ones. Expand a row for
+            card evidence, acceptance and final-check results.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex max-h-[60vh] flex-col gap-2 overflow-y-auto pr-1">
+          {loading ? (
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Icon name="Loader" aria-hidden className="size-3.5 animate-spin" />
+              Loading Goals…
+            </div>
+          ) : runs.length === 0 && archived.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No Runs or Goals for this project yet.</p>
+          ) : (
+            <>
+              {runs.map((view) => row(view, null, []))}
+              {archived.map((item) => row(item.goal, item.archivedAt, item.cards))}
+            </>
+          )}
+        </div>
+        <DialogFooter>
+          <Button type="button" size="sm" variant="ghost" onClick={() => onOpenChange(false)}>
+            Close
+          </Button>
+          <Button type="button" size="sm" variant="outline" disabled={loading} onClick={() => void load()}>
+            Refresh
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => void }) {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectComment, setRejectComment] = useState("");
   const [acceptOpen, setAcceptOpen] = useState(false);
   const [acceptComment, setAcceptComment] = useState("");
+  const [acceptResultOpen, setAcceptResultOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [sendBackOpen, setSendBackOpen] = useState(false);
+  const [sendBackComment, setSendBackComment] = useState("");
   const [followUpsBusy, setFollowUpsBusy] = useState(false);
+  const [followUpsOpen, setFollowUpsOpen] = useState(false);
+  const [fixOpen, setFixOpen] = useState(false);
+  const [fixInstruction, setFixInstruction] = useState("");
+  const [fixBusy, setFixBusy] = useState(false);
   const g = goal.goal;
   if (g === null) return null;
   const busy = goal.acting !== null;
   const escalated = g.cards.reduce((total, card) => total + (card.teamEscalations?.length ?? 0), 0);
   const proposeFollowUps = () => {
     setFollowUpsBusy(true);
+    setFollowUpsOpen(false);
     void rpc.call("run_followups", { runId: g.id }).then(
       (result) => {
         setFollowUpsBusy(false);
@@ -357,10 +845,83 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
     );
   };
   const blocked = g.status === "blocked" ? g.cards.filter((card) => card.status === "blocked").length : 0;
+  const allCardsGreen = g.cards.length > 0 && g.cards.every((card) => card.status === "green");
+  const blockedKind =
+    g.blockedKind ??
+    (blocked > 0 ? "card" : g.status === "blocked" && allCardsGreen ? "final_check" : null);
+  const showFinalPanel =
+    g.status === "blocked" &&
+    (blockedKind === "final_check" ||
+      blockedKind === "protected_file" ||
+      (blocked === 0 && allCardsGreen));
+  const finalAttempts = g.finalCheckAttempts ?? [];
+  const latestFailure =
+    [...finalAttempts].reverse().find((attempt) => !attempt.ok) ?? null;
+  const failureCountSame =
+    latestFailure === null
+      ? 0
+      : finalAttempts.filter(
+          (attempt) =>
+            !attempt.ok &&
+            attempt.summary === latestFailure.summary &&
+            attempt.location === latestFailure.location,
+        ).length;
+  const passedBeforeFinal = latestFailure !== null && finalAttempts.some((attempt) => attempt.ok);
+  const latestFixThread = (g.fixThreads ?? []).at(-1) ?? null;
+  const copyText = (text: string, label: string) => {
+    void navigator.clipboard.writeText(text).then(
+      () => toast.success(`${label} copied`),
+      () => toast.error(`Could not copy ${label.toLowerCase()}`),
+    );
+  };
   const current = g.cards.find(
     (card) => card.status === "running" || card.status === "awaiting_review",
   );
   const threadRun = g.origin?.kind === "thread";
+  const label = threadRun ? "Run" : "Goal";
+  const awaitingAcceptance = g.status === "awaiting_acceptance";
+  const acceptanceReasons = g.acceptance?.reasons ?? [];
+  const reviewBacklog = g.cards.flatMap((card) =>
+    (card.review?.backlog ?? []).map((item) => ({ card, item })),
+  );
+  const latestPassingFinal = [...finalAttempts].reverse().find((attempt) => attempt.ok) ?? null;
+  const evidenceList = (
+    <div className="mt-1 flex flex-col gap-1 text-muted-foreground">
+      <ul className="flex flex-col gap-0.5">
+        {g.cards.map((card) => (
+          <li key={card.id} className="break-words">
+            <span className="font-mono">{card.id}</span> {card.title} — {card.status}
+            {card.proof === "judged" ? " (judged)" : ""}
+          </li>
+        ))}
+      </ul>
+      {finalAttempts.length > 0 ? (
+        <span>
+          {label} final check: {latestPassingFinal?.summary ?? finalAttempts.at(-1)?.summary}
+          {latestPassingFinal !== null
+            ? ` (${(latestPassingFinal.durationMs / 1000).toFixed(1)}s)`
+            : ""}
+        </span>
+      ) : (
+        <span>No final check command was configured; per-card verification is the evidence.</span>
+      )}
+      {reviewBacklog.length > 0 ? (
+        <div>
+          <span className="font-medium text-foreground">
+            Unresolved review findings (non-blocking):
+          </span>
+          <ul className="list-disc pl-4">
+            {reviewBacklog.map(({ card, item }, index) => (
+              <li key={`${card.id}-${index}`} className="break-words">
+                [{item.severity}] {item.lens}
+                {item.file ? ` ${item.file}` : ""}: {item.summary}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </div>
+  );
   const variant =
     g.status === "blocked" || g.status === "failed"
       ? "destructive"
@@ -373,6 +934,20 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
     if (error !== null) toast.error(failTitle, { description: error });
   };
 
+  const switched = goal.runs.filter((item) => item.status !== "queued");
+  const tabs =
+    switched.length === 0 || !switched.some((item) => item.id === g.id)
+      ? [g, ...switched]
+      : switched;
+  const multi = tabs.length > 1;
+  const pendingPlans = tabs.filter(
+    (item) => item.id !== g.id && item.status === "awaiting_approval",
+  );
+  const errors = [
+    showFinalPanel ? null : g.error,
+    g.boardError != null ? `Kanvas sync failed: ${g.boardError}` : null,
+  ].filter((value): value is string => value !== null && value !== undefined && value !== "");
+
   return (
     <>
     <div
@@ -380,18 +955,74 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
       role="status"
       aria-live="polite"
       tabIndex={-1}
-      className="flex shrink-0 flex-wrap items-center gap-2 scroll-mt-2 border-b border-border bg-card px-3 py-1.5 text-xs focus:outline-none md:px-4"
+      className="flex shrink-0 flex-wrap items-center gap-1.5 scroll-mt-2 border-b border-border bg-card px-3 py-1.5 text-xs focus:outline-none md:px-4"
     >
       <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-muted text-muted-foreground">
         <Icon name="Target" aria-hidden className="size-3.5" />
       </span>
-      <span className="shrink-0 font-medium text-foreground">{threadRun ? "Run" : "Goal"}</span>
-      <span className="min-w-0 max-w-[300px] truncate text-foreground" title={g.objective}>
-        {g.objective}
-      </span>
-      <Badge variant={variant} className="shrink-0 font-normal">
-        {statusLabel(g.status)}
-      </Badge>
+      <div
+        role={multi ? "tablist" : undefined}
+        aria-label={multi ? "Active goals" : undefined}
+        className="flex min-w-0 flex-wrap items-center gap-1"
+      >
+        {tabs.map((item) => {
+          const selected = item.id === g.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role={multi ? "tab" : undefined}
+              aria-selected={multi ? selected : undefined}
+              title={item.objective}
+              onClick={() => {
+                if (item.id !== g.id) goal.select(item.id);
+              }}
+              className={`flex min-w-0 max-w-[min(320px,60vw)] items-center gap-1.5 rounded-md px-2 py-0.5 text-left transition-colors ${
+                multi
+                  ? selected
+                    ? "border border-primary bg-background text-foreground shadow-sm"
+                    : "border border-border bg-transparent text-muted-foreground hover:bg-background/70"
+                  : "border border-transparent bg-transparent text-foreground"
+              }`}
+            >
+              <span className={`size-1.5 shrink-0 rounded-full ${goalStatusDotClass(item.status)}`} aria-hidden />
+              <span className="min-w-0 max-w-[200px] truncate">{item.objective}</span>
+              <Badge variant={goalStatusBadgeVariant(item.status)} className="shrink-0 font-normal">
+                {statusLabel(item.status)}
+              </Badge>
+              <span className="shrink-0 tabular-nums text-muted-foreground">
+                {item.progress.green}/{item.progress.total}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {goal.queued.length > 0 ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-1 border-l border-border pl-2">
+          <span className="shrink-0 text-muted-foreground">Queued ({goal.queued.length})</span>
+          {goal.queued.map((item) => (
+            <span
+              key={item.id}
+              className="flex min-w-0 max-w-[220px] items-center gap-1 rounded-md border border-dashed border-border bg-muted/30 px-2 py-0.5"
+            >
+              <span className="truncate" title={item.objective}>
+                {item.objective}
+              </span>
+              <button
+                type="button"
+                aria-label={`Remove queued goal: ${item.objective}`}
+                disabled={busy}
+                className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
+                onClick={() =>
+                  void run(goal.cancelQueued(item.id), "Could not remove the queued goal")
+                }
+              >
+                <Icon name="X" aria-hidden className="size-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      ) : null}
       {threadRun ? (
         <>
           <Badge variant="outline" className="shrink-0 font-normal">
@@ -413,29 +1044,17 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
           ) : null}
         </>
       ) : null}
-      <span className="shrink-0 tabular-nums text-muted-foreground">
-        {g.progress.green}/{g.progress.total} verified
-      </span>
       {blocked > 0 ? (
         <Badge variant="outline" className="shrink-0 border-destructive/50 font-normal text-destructive">
           {blocked} blocked
         </Badge>
       ) : null}
       {current !== undefined ? (
-        <span className="hidden min-w-0 truncate text-muted-foreground lg:inline" title={current.title}>
+        <span className="hidden min-w-0 max-w-[220px] truncate text-muted-foreground xl:inline" title={current.title}>
           {current.id} · {current.title}
         </span>
       ) : g.status === "planning" && g.error === null ? (
         <span className="hidden text-muted-foreground lg:inline">Waiting for planner…</span>
-      ) : null}
-      {g.error !== null ? (
-        <span
-          role="alert"
-          className="min-w-0 max-w-[280px] truncate text-destructive"
-          title={g.error}
-        >
-          {g.error}
-        </span>
       ) : null}
       {escalated > 0 ? (
         <Badge
@@ -446,17 +1065,30 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
           {escalated} escalated
         </Badge>
       ) : null}
-      {g.boardError != null ? (
-        <span
-          role="alert"
-          className="min-w-0 max-w-[280px] truncate text-destructive"
-          title={g.boardError}
-        >
-          Kanvas sync failed: {g.boardError}
-        </span>
-      ) : null}
-
       <span className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="h-7 gap-1.5 rounded-md px-2 text-xs"
+          onClick={() => setHistoryOpen(true)}
+        >
+          <Icon name="FileText" aria-hidden className="size-3.5" />
+          History
+        </Button>
+        {pendingPlans.length > 0 ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+            disabled={busy}
+            onClick={() => goal.select(pendingPlans[0].id)}
+          >
+            <Icon name="FileText" aria-hidden className="size-3.5" />
+            Review next plan ({pendingPlans.length})
+          </Button>
+        ) : null}
         {g.status === "awaiting_approval" ? (
           <Button
             type="button"
@@ -480,6 +1112,49 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
           >
             <Icon name="RotateCcw" aria-hidden className="size-3.5" />
             Re-plan
+          </Button>
+        ) : null}
+        {awaitingAcceptance ? (
+          <>
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+              disabled={busy}
+              onClick={() => setAcceptResultOpen(true)}
+            >
+              <Icon name="Check" aria-hidden className="size-3.5" />
+              Accept result
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+              disabled={busy}
+              onClick={() => {
+                setSendBackComment("");
+                setSendBackOpen(true);
+              }}
+            >
+              <Icon name="RotateCcw" aria-hidden className="size-3.5" />
+              Send back…
+            </Button>
+          </>
+        ) : g.status === "complete" ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+            disabled={busy}
+            onClick={() => {
+              setSendBackComment("");
+              setSendBackOpen(true);
+            }}
+          >
+            <Icon name="RotateCcw" aria-hidden className="size-3.5" />
+            Send back…
           </Button>
         ) : null}
         {g.status === "running" ? (
@@ -548,26 +1223,55 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             size="sm"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
-            onClick={() => void run(goal.retryBlocked(), "Could not retry the blocked card")}
+            onClick={() =>
+              void run(
+                goal.retryBlocked(),
+                showFinalPanel
+                  ? "Could not run the final check again"
+                  : blockedKind === "unreachable"
+                    ? "Could not retry the blocked goal"
+                    : "Could not retry the blocked card",
+              )
+            }
           >
             <Icon name="RotateCcw" aria-hidden className="size-3.5" />
-            Retry blocked
+            {showFinalPanel
+              ? "Run final check again"
+              : blockedKind === "unreachable"
+                ? "Retry blocked goal"
+                : "Retry blocked card"}
           </Button>
         ) : null}
-        {g.status === "complete" || g.status === "blocked" || g.status === "failed" ? (
+        {g.status === "blocked" ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+            disabled={busy || fixBusy}
+            onClick={() => {
+              setFixInstruction("");
+              setFixOpen(true);
+            }}
+          >
+            <Icon name={fixBusy ? "Loader" : "Plus"} aria-hidden className={`size-3.5 ${fixBusy ? "animate-spin" : ""}`} />
+            Request fix
+          </Button>
+        ) : null}
+        {g.status === "complete" || g.status === "awaiting_acceptance" || g.status === "blocked" || g.status === "failed" ? (
           <Button
             type="button"
             size="sm"
             variant="outline"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy || followUpsBusy}
-            onClick={proposeFollowUps}
+            onClick={() => setFollowUpsOpen(true)}
           >
             <Icon name={followUpsBusy ? "Loader" : "Plus"} aria-hidden className={`size-3.5 ${followUpsBusy ? "animate-spin" : ""}`} />
             Propose follow-ups
           </Button>
         ) : null}
-        {g.status === "complete" || g.status === "failed" || g.status === "cancelled" ? (
+        {g.status === "complete" || g.status === "awaiting_acceptance" || g.status === "failed" || g.status === "cancelled" ? (
           <Button
             type="button"
             size="sm"
@@ -594,6 +1298,242 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
         )}
       </span>
     </div>
+    {g.baselineRefreshNotice ? (
+      <div className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-1 text-xs text-muted-foreground md:px-4">
+        <Icon name="Info" aria-hidden className="size-3.5 shrink-0" />
+        <span className="min-w-0 flex-1 truncate" title={g.baselineRefreshNotice.paths.join(", ")}>
+          Protected baseline refreshed ({g.baselineRefreshNotice.paths.length} file
+          {g.baselineRefreshNotice.paths.length === 1 ? "" : "s"}) because another Goal changed them
+          {g.baselineRefreshNotice.paths.length > 0
+            ? `: ${g.baselineRefreshNotice.paths.slice(0, 3).join(", ")}${g.baselineRefreshNotice.paths.length > 3 ? "…" : ""}`
+            : ""}
+        </span>
+      </div>
+    ) : null}
+    {awaitingAcceptance ? (
+      <div className="flex shrink-0 flex-col gap-1.5 border-b border-amber-500/30 bg-amber-500/[0.06] px-3 py-2 text-xs md:px-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Icon name="Info" aria-hidden className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span className="font-medium text-foreground">
+            {label} result ready for your acceptance · {g.progress.green}/{g.progress.total} cards verified
+          </span>
+          {latestPassingFinal !== null ? (
+            <Badge variant="outline" className="shrink-0 font-normal">
+              Final check passed
+            </Badge>
+          ) : finalAttempts.length === 0 ? (
+            <Badge variant="outline" className="shrink-0 font-normal">
+              No final check command
+            </Badge>
+          ) : null}
+        </div>
+        {acceptanceReasons.length > 0 ? (
+          <div className="flex flex-col gap-0.5">
+            <span className="font-medium text-foreground">Why this needs you</span>
+            <ul className="list-disc pl-4 text-muted-foreground">
+              {acceptanceReasons.map((reason) => (
+                <li key={reason} className="break-words">
+                  {reason}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {g.doneWhen !== "" ? (
+          <span className="break-words text-muted-foreground">
+            <span className="font-medium text-foreground">Done when:</span> {g.doneWhen}
+          </span>
+        ) : null}
+        <details className="min-w-0">
+          <summary className="cursor-pointer select-none text-foreground/80">
+            Evidence · {g.cards.length} card{g.cards.length === 1 ? "" : "s"}
+            {reviewBacklog.length > 0
+              ? ` · ${reviewBacklog.length} review finding${reviewBacklog.length === 1 ? "" : "s"}`
+              : ""}
+          </summary>
+          {evidenceList}
+        </details>
+      </div>
+    ) : null}
+    {g.status === "complete" && g.cards.length > 0 ? (
+      <details className="shrink-0 border-b border-border bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground md:px-4">
+        <summary className="cursor-pointer select-none">
+          Result evidence · {g.progress.green}/{g.progress.total} cards verified
+          {reviewBacklog.length > 0
+            ? ` · ${reviewBacklog.length} review finding${reviewBacklog.length === 1 ? "" : "s"}`
+            : ""}
+        </summary>
+        {evidenceList}
+      </details>
+    ) : null}
+    {showFinalPanel ? (
+      <div className="flex shrink-0 flex-col gap-1.5 border-b border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive md:px-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Icon name="AlertTriangle" aria-hidden className="size-3.5 shrink-0" />
+          <span className="font-medium">
+            {blockedKind === "protected_file"
+              ? "Protected files changed during final verification"
+              : "Final check failed"}{" "}
+            · {g.progress.green}/{g.progress.total} cards green
+          </span>
+          {passedBeforeFinal ? (
+            <Badge variant="outline" className="shrink-0 font-normal">
+              Passed before in this Goal
+            </Badge>
+          ) : null}
+          {failureCountSame > 1 ? (
+            <Badge variant="outline" className="shrink-0 border-destructive/40 font-normal text-destructive">
+              Failed {failureCountSame}x at the same point
+            </Badge>
+          ) : null}
+          {latestFailure?.looksFlaky ? (
+            <Badge
+              variant="outline"
+              className="shrink-0 border-amber-500/50 font-normal text-amber-600 dark:text-amber-400"
+            >
+              Looks flaky (timeout)
+            </Badge>
+          ) : null}
+          {latestFixThread ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-6 gap-1 rounded-md px-1.5 text-xs text-foreground"
+              onClick={() => navigate.toThread(latestFixThread.threadId, { split: true })}
+            >
+              <Icon name="ExternalLink" aria-hidden className="size-3" />
+              Open fix thread
+            </Button>
+          ) : null}
+        </div>
+        {latestFailure ? (
+          <div className="flex flex-col gap-1 text-destructive">
+            <div className="flex flex-wrap items-center gap-2">
+              {latestFailure.command !== null ? (
+                <>
+                  <code className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-foreground">
+                    {latestFailure.command}
+                  </code>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 gap-1 rounded-md px-1.5 text-xs"
+                    onClick={() => copyText(latestFailure.command ?? "", "Command")}
+                  >
+                    <Icon name="Copy" aria-hidden className="size-3" />
+                    Copy command
+                  </Button>
+                </>
+              ) : null}
+              {latestFailure.exitCode !== null ? <span>exit {latestFailure.exitCode}</span> : null}
+              <span>{(latestFailure.durationMs / 1000).toFixed(1)}s</span>
+              {latestFailure.location !== null ? (
+                <code className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-foreground">
+                  {latestFailure.location}
+                </code>
+              ) : null}
+            </div>
+            <span role="alert" className="min-w-0 break-words">
+              {latestFailure.summary}
+            </span>
+          </div>
+        ) : (
+          <span role="alert" className="min-w-0 break-words">{g.error}</span>
+        )}
+        {latestFailure?.output ? (
+          <details className="min-w-0">
+            <summary className="flex cursor-pointer items-center gap-2 text-foreground/80 select-none">
+              <span>Show full output</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 gap-1 rounded-md px-1.5 text-xs"
+                onClick={(event) => {
+                  event.preventDefault();
+                  copyText(latestFailure.output, "Output");
+                }}
+              >
+                <Icon name="Copy" aria-hidden className="size-3" />
+                Copy output
+              </Button>
+            </summary>
+            <pre className="mt-1 max-h-64 overflow-auto rounded-md border border-border bg-background/80 p-2 font-mono text-[11px] whitespace-pre-wrap text-foreground">
+              {latestFailure.output}
+            </pre>
+          </details>
+        ) : null}
+        {finalAttempts.length > 0 ? (
+          <details className="min-w-0">
+            <summary className="cursor-pointer text-foreground/80 select-none">
+              Attempt history ({finalAttempts.length})
+            </summary>
+            <ul className="mt-1 flex flex-col gap-0.5 text-foreground">
+              {[...finalAttempts].reverse().map((attempt) => (
+                <li key={`${attempt.at}-${attempt.summary}`} className="flex flex-wrap items-center gap-2">
+                  <span className={attempt.ok ? "text-emerald-600" : "text-destructive"}>
+                    {attempt.ok ? "passed" : "failed"}
+                  </span>
+                  <span>{new Date(attempt.at).toLocaleString()}</span>
+                  <span>{(attempt.durationMs / 1000).toFixed(1)}s</span>
+                  {attempt.exitCode !== null ? <span>exit {attempt.exitCode}</span> : null}
+                  <span className="min-w-0 break-words text-muted-foreground">
+                    {attempt.command ?? ""} {attempt.summary}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
+      </div>
+    ) : null}
+    {errors.length > 0 ? (
+      <div className="flex shrink-0 items-center gap-2 border-b border-border bg-destructive/5 px-3 py-1 text-xs text-destructive md:px-4">
+        <Icon name="AlertTriangle" aria-hidden className="size-3.5 shrink-0" />
+        <span role="alert" className="min-w-0 flex-1 truncate" title={errors.join(" · ")}>
+          {errors.join(" · ")}
+        </span>
+      </div>
+    ) : null}
+    <Dialog
+      open={followUpsOpen}
+      onOpenChange={(open) => {
+        if (!followUpsBusy) setFollowUpsOpen(open);
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Propose follow-up cards?</DialogTitle>
+          <DialogDescription>
+            This batch-creates proposed follow-up cards on Kanvas from the review backlog, blocked
+            cards or failure notes. They stay proposed until you approve each one on the board; nothing
+            runs automatically.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={followUpsBusy}
+            onClick={() => setFollowUpsOpen(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={followUpsBusy}
+            onClick={proposeFollowUps}
+          >
+            <Icon name={followUpsBusy ? "Loader" : "Plus"} aria-hidden className={`size-3.5 ${followUpsBusy ? "animate-spin" : ""}`} />
+            {followUpsBusy ? "Proposing…" : "Propose follow-ups"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
     <Dialog
       open={rejectOpen}
       onOpenChange={(open) => {
@@ -702,6 +1642,192 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    <Dialog
+      open={acceptResultOpen}
+      onOpenChange={(open) => {
+        if (!busy) setAcceptResultOpen(open);
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Accept this {label} result?</DialogTitle>
+          <DialogDescription>
+            {g.progress.green}/{g.progress.total} cards are verified
+            {latestPassingFinal !== null ? " and the final check passed" : ""}.
+            {acceptanceReasons.length > 0
+              ? ` Flagged for your review: ${acceptanceReasons.join("; ")}.`
+              : ""}{" "}
+            Accepting records that you reviewed the result evidence.
+          </DialogDescription>
+        </DialogHeader>
+        {g.doneWhen !== "" ? (
+          <p className="rounded-md border border-border bg-muted/30 p-2 text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">Done when:</span> {g.doneWhen}
+          </p>
+        ) : null}
+        <DialogFooter>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => setAcceptResultOpen(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy}
+            onClick={() => {
+              void goal.acceptResult().then((error) => {
+                if (error !== null) {
+                  toast.error(`Could not accept the ${label.toLowerCase()} result`, {
+                    description: error,
+                  });
+                  return;
+                }
+                setAcceptResultOpen(false);
+              });
+            }}
+          >
+            Accept result
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    <Dialog
+      open={sendBackOpen}
+      onOpenChange={(open) => {
+        if (!busy) setSendBackOpen(open);
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Send this {label} result back?</DialogTitle>
+          <DialogDescription>
+            The {label.toLowerCase()} reopens for a revised plan from the planner with your feedback.
+            Your feedback is required and recorded; nothing new runs until you approve the revised
+            plan.
+          </DialogDescription>
+        </DialogHeader>
+        <Textarea
+          rows={4}
+          value={sendBackComment}
+          onChange={(event) => setSendBackComment(event.target.value)}
+          placeholder="Required: what should change or be fixed?"
+          className="text-xs"
+        />
+        <DialogFooter>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => setSendBackOpen(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            disabled={busy || sendBackComment.trim() === ""}
+            onClick={() => {
+              void goal.sendBack(sendBackComment.trim()).then((error) => {
+                if (error !== null) {
+                  toast.error("Could not send the result back", { description: error });
+                  return;
+                }
+                setSendBackOpen(false);
+              });
+            }}
+          >
+            Send back for changes
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    <Dialog
+      open={fixOpen}
+      onOpenChange={(open) => {
+        if (!fixBusy) setFixOpen(open);
+      }}
+    >
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Request a fix worker?</DialogTitle>
+          <DialogDescription>
+            Spawns a worker thread focused on the current failure. The Goal stays blocked with all
+            green cards preserved; when the fix lands, run the final check again.
+          </DialogDescription>
+        </DialogHeader>
+        {latestFailure ? (
+          <p className="rounded-md border border-border bg-muted/30 p-2 text-xs text-muted-foreground">
+            {latestFailure.command !== null ? <code className="font-mono">{latestFailure.command}</code> : null}{" "}
+            {latestFailure.location !== null ? <code className="font-mono">{latestFailure.location}</code> : null}
+            <br />
+            {latestFailure.summary}
+          </p>
+        ) : g.error ? (
+          <p className="rounded-md border border-border bg-muted/30 p-2 text-xs text-muted-foreground">{g.error}</p>
+        ) : null}
+        <Textarea
+          rows={3}
+          value={fixInstruction}
+          onChange={(event) => setFixInstruction(event.target.value)}
+          placeholder="Optional: extra guidance for the fix worker"
+          className="text-xs"
+        />
+        <DialogFooter>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={fixBusy}
+            onClick={() => setFixOpen(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={fixBusy}
+            onClick={() => {
+              setFixBusy(true);
+              const instruction = fixInstruction.trim();
+              void rpc
+                .call("run_request_fix", {
+                  runId: g.id,
+                  ...(instruction === "" ? {} : { instruction }),
+                })
+                .then(
+                  (result) => {
+                    setFixBusy(false);
+                    setFixOpen(false);
+                    toast.success("Fix worker started", { description: result.threadId });
+                    void goal.refresh();
+                    navigate.toThread(result.threadId, { split: true });
+                  },
+                  (cause: unknown) => {
+                    setFixBusy(false);
+                    toast.error("Could not start fix worker", { description: errorMessage(cause) });
+                  },
+                );
+            }}
+          >
+            <Icon name="Plus" aria-hidden className="size-3.5" />
+            Start fix worker
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    <GoalsHistoryDialog
+      projectId={g.projectId}
+      open={historyOpen}
+      onOpenChange={setHistoryOpen}
+      onChanged={() => void goal.refresh()}
+    />
   </>
   );
 }
@@ -736,10 +1862,12 @@ function DecisionAdviceRow({
   advice,
   currentKey,
   mapOk,
+  compact = false,
 }: {
   advice: ReturnType<typeof useDecisionAdvice>;
   currentKey: string;
   mapOk: (result: DecisionResult) => { tone: "success" | "neutral" | "warning"; title: string; hint: string } | null;
+  compact?: boolean;
 }) {
   const state = advice.state;
   if (state.status === "idle") return null;
@@ -757,6 +1885,22 @@ function DecisionAdviceRow({
   }
   const ok = mapOk(state.result);
   if (ok === null) return null;
+  if (compact) {
+    return (
+      <details className="group shrink-0 rounded-md border border-border bg-muted/20 px-3 py-1.5 text-xs">
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 [&::-webkit-details-marker]:hidden">
+          <Icon
+            name={ok.tone === "success" ? "CircleCheck" : "AlertTriangle"}
+            aria-hidden
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+          <span className="min-w-0 truncate font-medium text-foreground">{ok.title}</span>
+          <span className="ml-auto shrink-0 text-muted-foreground">why</span>
+        </summary>
+        <p className="mt-1 pl-5 text-muted-foreground">{ok.hint}</p>
+      </details>
+    );
+  }
   return (
     <div
       className={`rounded-lg border px-3 py-2 text-xs ${
@@ -797,59 +1941,79 @@ function useSharedDod(enabled: boolean) {
 function DoneDefinitionCard({ dod, isDefault }: { dod: string; isDefault?: boolean }) {
   const text = dod.trim();
   return (
-    <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs">
-      <div className="grid gap-2 sm:grid-cols-2">
-        <div className="flex gap-2">
-          <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-background text-muted-foreground">
-            <Icon name="Check" aria-hidden className="size-3.5" />
-          </span>
-          <div className="min-w-0">
-            <p className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
-              Definition of Done
-              <Badge variant="secondary" className="font-normal">
-                Shared · applied automatically
-              </Badge>
-            </p>
-            <p className="mt-0.5 leading-relaxed text-muted-foreground">
-              Project quality baseline from plugin settings; added to the planner and every worker.
-            </p>
-          </div>
+    <details className="group shrink-0 rounded-md border border-border bg-muted/20 px-3 py-1.5 text-xs">
+      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
+        <Icon name="ChevronDown" aria-hidden className="size-3.5 shrink-0 transition-transform group-open:rotate-180" />
+        <span className="font-medium text-foreground">Done criteria</span>
+        <span>Shared Definition of Done · planner drafts for acceptance criteria</span>
+      </summary>
+      <div className="grid gap-3 pb-1 pl-5 pt-2 sm:grid-cols-2">
+        <div className="min-w-0">
+          <p className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+            Definition of Done
+            <Badge variant="secondary" className="font-normal">
+              Shared · applied automatically
+            </Badge>
+          </p>
+          <p className="mt-0.5 leading-relaxed text-muted-foreground">
+            Quality baseline from plugin settings for the planner and every worker.
+          </p>
+          {text === "" ? null : (
+            <details className="mt-1.5">
+              <summary className="cursor-pointer select-none text-[11px] font-medium text-muted-foreground hover:text-foreground">
+                View shared Definition of Done
+                {isDefault === true ? " (built-in default)" : isDefault === false ? " (configured)" : ""}
+              </summary>
+              <p className="mt-1 whitespace-pre-wrap leading-relaxed text-muted-foreground">{text}</p>
+            </details>
+          )}
         </div>
-        <div className="flex gap-2">
-          <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-background text-muted-foreground">
-            <Icon name="FileText" aria-hidden className="size-3.5" />
-          </span>
-          <div className="min-w-0">
-            <p className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
-              Acceptance criteria
-              <Badge variant="outline" className="font-normal">
-                Planner drafts · you approve
-              </Badge>
-            </p>
-            <p className="mt-0.5 leading-relaxed text-muted-foreground">
-              Task-specific checks per card plus the final verification command, on top of the shared baseline.
-            </p>
-          </div>
+        <div className="min-w-0">
+          <p className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+            Acceptance criteria
+            <Badge variant="outline" className="font-normal">
+              Planner drafts · you approve
+            </Badge>
+          </p>
+          <p className="mt-0.5 leading-relaxed text-muted-foreground">
+            Task-specific checks per card plus the final verification command.
+          </p>
         </div>
       </div>
-      {text === "" ? null : (
-        <details className="mt-2">
-          <summary className="cursor-pointer select-none text-[11px] font-medium text-muted-foreground hover:text-foreground">
-            View shared Definition of Done
-            {isDefault === true ? " (built-in default)" : isDefault === false ? " (configured)" : ""}
-          </summary>
-          <p className="mt-1 whitespace-pre-wrap leading-relaxed text-muted-foreground">{text}</p>
-        </details>
-      )}
-    </div>
+    </details>
   );
 }
 
 export function GoalCreateDialog({ goal }: { goal: GoalState }) {
   const [inputs, setInputs] = useState<GoalInputValues>(() => emptyGoalInputs());
+  const [startMode, setStartMode] = useState<GoalStartMode>("queue");
+  const [reviewPolicy, setReviewPolicy] = useState<"" | "commands-only" | "lenses">("");
+  const [autonomy, setAutonomy] = useState<"" | "auto" | "supervised">("");
+  const [defaults, setDefaults] = useState<{ reviewPolicy: string; autonomy: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const busy = goal.acting === "create";
+  const hasActive = goal.runs.some((item) => item.status !== "queued");
   const rpc = useRpc<typeof rpcContract>();
+  useEffect(() => {
+    if (!goal.createOpen) return;
+    setStartMode("queue");
+    setReviewPolicy("");
+    setAutonomy("");
+    let cancelled = false;
+    void rpc.call("config_get", null).then((result) => {
+      if (!cancelled) {
+        setDefaults({
+          reviewPolicy: result.values.goalReviewPolicy,
+          autonomy: result.values.goalAutonomy,
+        });
+      }
+    }).catch(() => {
+      // Settings unavailable: keep generic Default labels.
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [goal.createOpen, rpc]);
   const { config } = useDecisionConfig();
   const sharedDod = useSharedDod(goal.createOpen);
   const invalid = validateGoalInputs(inputs);
@@ -862,7 +2026,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
     normalized.planInput !== "",
   ]);
   const advice = useDecisionAdvice({
-    enabled: goal.createOpen && config?.configured === true && normalized.objective.length >= 3,
+    enabled: goal.createOpen && config?.configured === true && invalid === null,
     key: adviceKey,
     delay: config?.debounceMs ?? 300,
     run: () =>
@@ -879,7 +2043,10 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
       return;
     }
     setError(null);
-    const failure = await goal.create(inputs);
+    const failure = await goal.create(inputs, hasActive ? startMode : "queue", {
+      ...(reviewPolicy === "" ? {} : { reviewPolicy }),
+      ...(autonomy === "" ? {} : { autonomy }),
+    });
     if (failure !== null) {
       setError(failure);
       return;
@@ -902,6 +2069,8 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
             Start from an objective and, optionally, paste a detailed plan/spec or attach text files.
             The planner verifies that starting material against the repo, proposes cards and
             Definition of Done for your review, and the runner executes them only after you approve.
+            When another Goal is already in setup or running, choose whether this one queues behind
+            the current plan or starts planning in parallel.
           </DialogDescription>
         </DialogHeader>
         <form
@@ -917,6 +2086,112 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
             disabled={busy}
             onChange={(patch) => setInputs((previous) => ({ ...previous, ...patch }))}
           />
+          {hasActive ? (
+            <fieldset className="grid gap-1.5">
+              <legend className="text-xs font-medium text-foreground">When should it start?</legend>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  aria-pressed={startMode === "queue"}
+                  disabled={busy}
+                  onClick={() => setStartMode("queue")}
+                  className={`flex flex-col gap-0.5 rounded-lg border p-2.5 text-left text-xs transition-colors disabled:opacity-60 ${
+                    startMode === "queue"
+                      ? "border-primary bg-primary/5 text-foreground"
+                      : "border-border bg-background text-muted-foreground hover:bg-muted/40"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <Icon name="FileText" aria-hidden className="size-3.5 shrink-0" />
+                    Queue after current setup
+                  </span>
+                  <span className="leading-relaxed text-muted-foreground">
+                    Waits for the plan currently in setup to be approved. Tasks already running keep going.
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={startMode === "parallel"}
+                  disabled={busy}
+                  onClick={() => setStartMode("parallel")}
+                  className={`flex flex-col gap-0.5 rounded-lg border p-2.5 text-left text-xs transition-colors disabled:opacity-60 ${
+                    startMode === "parallel"
+                      ? "border-primary bg-primary/5 text-foreground"
+                      : "border-border bg-background text-muted-foreground hover:bg-muted/40"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <Icon name="Play" aria-hidden className="size-3.5 shrink-0" />
+                    Start planning now
+                  </span>
+                  <span className="leading-relaxed text-muted-foreground">
+                    Plans alongside other Goals. Cards still execute one worker at a time on the shared repo.
+                  </span>
+                </button>
+              </div>
+            </fieldset>
+          ) : null}
+          <details className="rounded-lg border border-border bg-muted/20 px-3 py-2 text-xs">
+            <summary className="cursor-pointer select-none font-medium text-foreground">
+              Advanced options
+            </summary>
+            <div className="mt-2.5 grid gap-2.5">
+              <div className="grid gap-1">
+                <span className="font-medium text-foreground">Review policy</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {([
+                    ["", defaults === null ? "Default (settings)" : `Default (${defaults.reviewPolicy === "lenses" ? "fresh lenses" : "commands only"})`],
+                    ["commands-only", "Commands only"],
+                    ["lenses", "Fresh lenses per card"],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value === "" ? "default" : value}
+                      type="button"
+                      aria-pressed={reviewPolicy === value}
+                      disabled={busy}
+                      onClick={() => setReviewPolicy(value)}
+                      className={`rounded-md border px-2 py-1 text-[11px] transition-colors disabled:opacity-60 ${
+                        reviewPolicy === value
+                          ? "border-primary bg-primary/5 text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:bg-muted/40"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="grid gap-1">
+                <span className="font-medium text-foreground">Autonomy</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {([
+                    ["", defaults === null ? "Default (settings)" : `Default (${defaults.autonomy})`],
+                    ["auto", "Auto"],
+                    ["supervised", "Supervised (accept each card)"],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value === "" ? "default" : value}
+                      type="button"
+                      aria-pressed={autonomy === value}
+                      disabled={busy}
+                      onClick={() => setAutonomy(value)}
+                      className={`rounded-md border px-2 py-1 text-[11px] transition-colors disabled:opacity-60 ${
+                        autonomy === value
+                          ? "border-primary bg-primary/5 text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:bg-muted/40"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <p className="leading-relaxed text-muted-foreground">
+                Overrides apply only to this Goal. Both origins use the same runner, plan schema,
+                verification and review code; defaults come from Orchestrate settings.
+              </p>
+            </div>
+          </details>
           {config?.configured === true && goal.createOpen ? (
             <DecisionAdviceRow advice={advice} currentKey={adviceKey} mapOk={goalAdviceText} />
           ) : null}
@@ -993,6 +2268,11 @@ function GoalPlanDialog({
   const busy = goal.acting !== null;
   const awaiting = g !== null && g.status === "awaiting_approval";
   const threadRun = g?.origin?.kind === "thread";
+  const waiting = goal.runs.filter((item) => item.status === "awaiting_approval");
+  const queue =
+    g === null || waiting.some((item) => item.id === g.id) ? waiting : [g, ...waiting];
+  const queuePosition = g === null ? 0 : queue.findIndex((item) => item.id === g.id) + 1;
+  const nextQueueGoal = queue.length > 1 ? queue[queuePosition % queue.length] : null;
   const runWord = threadRun ? "Run" : "goal";
   const rpc = useRpc<typeof rpcContract>();
   const { config } = useDecisionConfig();
@@ -1022,11 +2302,7 @@ function GoalPlanDialog({
   const approve = async (): Promise<void> => {
     setError(null);
     const failure = await goal.approve();
-    if (failure !== null) {
-      setError(failure);
-      return;
-    }
-    onOpenChange(false);
+    if (failure !== null) setError(failure);
   };
 
   const canRequestChanges = annotations.length > 0 || comment.trim() !== "";
@@ -1076,19 +2352,52 @@ function GoalPlanDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>{threadRun ? "Review Run plan" : "Review goal plan"}</DialogTitle>
-          <DialogDescription>
-            Approving promotes the proposed draft cards on the Kanvas board and starts the runner.
-            Annotate specific passages or leave a general comment to send the plan back{" "}
-            {threadRun ? "to this thread to re-plan" : "to a fresh planner"}.
-            {g?.planVersion ? ` Plan version ${g.planVersion} · generation ${g.planGeneration ?? 1}.` : ""}
+      <DialogContent className="flex max-h-[90vh] max-w-3xl flex-col gap-2.5 overflow-hidden p-5">
+        <DialogHeader className="shrink-0 space-y-1">
+          <DialogTitle className="grid gap-1">
+            <span className="flex flex-wrap items-center gap-2 pr-6">
+              <span>{threadRun ? "Review Run plan" : "Review goal plan"}</span>
+              {queue.length > 1 ? (
+                <Badge variant="secondary" className="font-normal">
+                  {queuePosition} of {queue.length} awaiting approval
+                </Badge>
+              ) : null}
+              {g ? (
+                <Badge variant="outline" className="font-normal">
+                  {g.reviewPolicy ?? "commands-only"} review
+                </Badge>
+              ) : null}
+              {g?.autonomy ? (
+                <Badge variant="outline" className="font-normal">
+                  {g.autonomy}
+                </Badge>
+              ) : null}
+              {g?.planVersion ? (
+                <span
+                  className="text-[11px] font-normal text-muted-foreground"
+                  title={`Plan version ${g.planVersion} · generation ${g.planGeneration ?? 1}`}
+                >
+                  gen {g.planGeneration ?? 1}
+                </span>
+              ) : null}
+            </span>
+            {g ? (
+              <span
+                className="line-clamp-2 text-sm font-normal leading-5 text-foreground"
+                title={g.objective}
+              >
+                {g.objective}
+              </span>
+            ) : null}
+          </DialogTitle>
+          <DialogDescription className="text-xs leading-4 text-muted-foreground">
+            Approve to promote the draft cards and start the runner · Request changes re-plans.
+            {queue.length > 1 && awaiting ? " Next pending plan opens after approval." : ""}
           </DialogDescription>
         </DialogHeader>
         <DoneDefinitionCard dod={g?.definitionOfDone ?? ""} />
         {editingInputs ? (
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto rounded-md border border-border p-3">
             <div>
               <p className="text-sm font-medium">Edit {runWord} inputs and re-plan</p>
               <p className="text-xs leading-relaxed text-muted-foreground">
@@ -1131,6 +2440,7 @@ function GoalPlanDialog({
                 size="sm"
                 className="h-8 gap-1.5 rounded-lg text-xs"
                 disabled={busy || !canSaveInputs}
+                aria-busy={busy || undefined}
                 onClick={() => void saveInputs()}
               >
                 <Icon name={busy ? "Loader" : "RotateCcw"} aria-hidden className={`size-3.5 ${busy ? "animate-spin" : ""}`} />
@@ -1144,39 +2454,57 @@ function GoalPlanDialog({
         ) : (
           <>
             {config?.configured === true && open && awaiting ? (
-              <DecisionAdviceRow advice={advice} currentKey={planKey} mapOk={goalPlanAdviceText} />
+              <DecisionAdviceRow advice={advice} currentKey={planKey} mapOk={goalPlanAdviceText} compact />
             ) : null}
             <AnnotatedPlan
               plan={g?.planMarkdown ?? ""}
               annotations={annotations}
               onAnnotationsChange={setAnnotations}
               disabled={busy}
-              className="h-[min(52vh,34rem)]"
+              className="min-h-[10rem] flex-1"
             />
-            <PlanReviewResponse
+            <div className="shrink-0 border-t border-border pt-2">
+              <PlanReviewResponse
               comment={comment}
               onCommentChange={setComment}
               busy={busy}
+              pending={goal.acting === "approve" ? "approve" : goal.acting === "changes" ? "changes" : null}
               error={error}
-              cancelLabel="Close"
+              cancelLabel={queue.length > 1 ? "Decide later" : "Close"}
               onCancel={() => onOpenChange(false)}
               extraActions={
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={startEditingInputs}
-                >
-                  <Icon name="Pencil" aria-hidden className="size-3.5" />
-                  Edit inputs
-                </Button>
+                <>
+                  {nextQueueGoal !== null ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => goal.select(nextQueueGoal.id)}
+                    >
+                      <Icon name="ArrowRight" aria-hidden className="size-3.5" />
+                      Next plan
+                    </Button>
+                  ) : null}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={startEditingInputs}
+                  >
+                    <Icon name="Pencil" aria-hidden className="size-3.5" />
+                    Edit inputs
+                  </Button>
+                </>
               }
-              onRequestChanges={requestChanges}
-              requestDisabled={!canRequestChanges}
-              onApprove={approve}
-              approveLabel="Approve & run"
-            />
+                onRequestChanges={requestChanges}
+                requestDisabled={!canRequestChanges}
+                onApprove={approve}
+                approveLabel="Approve & run"
+                className="rounded-none border-0 p-0"
+              />
+            </div>
           </>
         )}
       </DialogContent>
@@ -1185,22 +2513,21 @@ function GoalPlanDialog({
 }
 
 export function GoalLayer({ goal }: { goal: GoalState }) {
-  const [planOpen, setPlanOpen] = useState(false);
   const status = goal.goal?.status ?? null;
   const goalId = goal.goal?.id ?? null;
 
   useEffect(() => {
-    if (status === "awaiting_approval") setPlanOpen(true);
-    else setPlanOpen(false);
-  }, [status, goalId]);
+    if (status === "awaiting_approval") goal.setPlanOpen(true);
+    else goal.setPlanOpen(false);
+  }, [status, goalId, goal.setPlanOpen]);
 
   return (
     <>
       {goal.loaded && goal.goal !== null ? (
-        <GoalBar goal={goal} onReviewPlan={() => setPlanOpen(true)} />
+        <GoalBar goal={goal} onReviewPlan={() => goal.setPlanOpen(true)} />
       ) : null}
       <GoalCreateDialog goal={goal} />
-      <GoalPlanDialog goal={goal} open={planOpen} onOpenChange={setPlanOpen} />
+      <GoalPlanDialog goal={goal} open={goal.planOpen} onOpenChange={goal.setPlanOpen} />
     </>
   );
 }

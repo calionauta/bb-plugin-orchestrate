@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import { buildKanvasHtml } from "../lib/kanvas-html.ts";
-import { boardTasks, kanvasTaskWaitingSince, parseBoard } from "../lib/kanvas.ts";
+import { boardTasks, kanvasTaskWaitingSince, parseBoard, planKanvasChain } from "../lib/kanvas.ts";
 
 const upstream = readFileSync(fileURLToPath(new URL("../assets/kanvas.html", import.meta.url)), "utf8");
 
@@ -130,6 +130,7 @@ test("kanvas_todo reads the project's default source board", async () => {
     tasks: [
       { id: "G-01", title: "Todo card", state: "todo" },
       { id: "G-02", title: "Doing card", state: "doing" },
+      { id: "G-03", title: "Proposal card", state: "proposed" },
     ],
     groups: [],
   });
@@ -137,6 +138,51 @@ test("kanvas_todo reads the project's default source board", async () => {
   assert.equal(result.initialized, true);
   assert.equal(result.boardPath, "/repo/kanvas.json");
   assert.deepEqual(result.tasks, [{ id: "G-01", title: "Todo card" }]);
+  assert.deepEqual(result.proposed, [{ id: "G-03", title: "Proposal card" }]);
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_approve_tasks approves proposals and refuses non-proposals", async () => {
+  const { harness, files } = await setup({
+    tasks: [
+      { id: "G-01", title: "Proposal", state: "proposed" },
+      { id: "G-02", title: "Doing card", state: "doing" },
+      { id: "G-03", title: "Second proposal", state: "proposed" },
+    ],
+    groups: [],
+  });
+  await assert.rejects(
+    harness.behavior.callRpc("kanvas_approve_tasks", {
+      projectId: "p1",
+      taskIds: ["G-01", "G-02"],
+    }),
+    /not proposed — cannot approve/,
+  );
+  assert.equal(
+    JSON.parse(files.get("/repo/kanvas.json")).tasks.find((task) => task.id === "G-01").state,
+    "proposed",
+  );
+  const result = await harness.behavior.callRpc("kanvas_approve_tasks", {
+    projectId: "p1",
+    taskIds: ["G-01", "G-03"],
+  });
+  assert.equal(result.approved, 2);
+  const board = JSON.parse(files.get("/repo/kanvas.json"));
+  assert.equal(board.tasks.find((task) => task.id === "G-01").state, "todo");
+  assert.equal(board.tasks.find((task) => task.id === "G-03").state, "todo");
+  const again = await harness.behavior.callRpc("kanvas_approve_tasks", {
+    projectId: "p1",
+    taskIds: ["G-01"],
+  });
+  assert.equal(again.approved, 0);
+  await assert.rejects(
+    harness.behavior.callRpc("kanvas_approve_tasks", { projectId: "p1", taskIds: ["G-02"] }),
+    /not proposed — cannot approve/,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc("kanvas_approve_tasks", { projectId: "p1", taskIds: ["MISSING"] }),
+    /was not found/,
+  );
   await harness.lifecycle.dispose();
 });
 
@@ -212,7 +258,13 @@ test("kanvas_run_card refuses a card that is not todo", async () => {
 test("kanvas_todo reports an uninitialized project instead of failing", async () => {
   const { harness } = await setup(null);
   const result = await harness.behavior.callRpc("kanvas_todo", { projectId: "p1" });
-  assert.deepEqual(result, { initialized: false, boardPath: "/repo/kanvas.json", tasks: [] });
+  assert.deepEqual(result, {
+    initialized: false,
+    boardPath: "/repo/kanvas.json",
+    tasks: [],
+    proposed: [],
+    done: [],
+  });
   await harness.lifecycle.dispose();
 });
 
@@ -268,6 +320,49 @@ test("kanvas_overview aggregates active tasks across projects without failing on
   assert.equal(byId.p4.initialized, true);
   assert.match(byId.p4.error, /not valid JSON/);
   assert.deepEqual(byId.p4.tasks, []);
+  const filtered = await harness.behavior.callRpc("kanvas_overview", { projectId: "p2" });
+  assert.deepEqual(filtered.projects.map((project) => project.id), ["p2"]);
+  assert.deepEqual(filtered.needs.map((need) => need.id), ["B-01"]);
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_complete_tasks marks review cards done and refuses other states atomically", async () => {
+  const { harness, files } = await setup({
+    tasks: [
+      { id: "G-01", title: "Review card", state: "review" },
+      { id: "G-02", title: "Proposal", state: "proposed" },
+      { id: "G-03", title: "Second review", state: "review" },
+    ],
+    groups: [],
+  });
+  await assert.rejects(
+    harness.behavior.callRpc("kanvas_complete_tasks", {
+      projectId: "p1",
+      taskIds: ["G-01", "G-02"],
+    }),
+    /not in review — cannot mark done/,
+  );
+  assert.equal(
+    JSON.parse(files.get("/repo/kanvas.json")).tasks.find((task) => task.id === "G-01").state,
+    "review",
+  );
+  const result = await harness.behavior.callRpc("kanvas_complete_tasks", {
+    projectId: "p1",
+    taskIds: ["G-01", "G-03"],
+  });
+  assert.equal(result.completed, 2);
+  const board = JSON.parse(files.get("/repo/kanvas.json"));
+  assert.equal(board.tasks.find((task) => task.id === "G-01").state, "done");
+  assert.equal(board.tasks.find((task) => task.id === "G-03").state, "done");
+  const again = await harness.behavior.callRpc("kanvas_complete_tasks", {
+    projectId: "p1",
+    taskIds: ["G-01"],
+  });
+  assert.equal(again.completed, 0);
+  await assert.rejects(
+    harness.behavior.callRpc("kanvas_complete_tasks", { projectId: "p1", taskIds: ["G-02"] }),
+    /not in review — cannot mark done/,
+  );
   await harness.lifecycle.dispose();
 });
 
@@ -352,4 +447,89 @@ test("kanvasTaskWaitingSince picks proposal creation time and last review activi
   assert.equal(kanvasTaskWaitingSince(board, "NV-2"), Date.parse("2026-01-05T00:00:00.000Z"));
   assert.equal(kanvasTaskWaitingSince(board, "NV-3"), null);
   assert.equal(kanvasTaskWaitingSince(board, "missing"), null);
+});
+
+test("planKanvasChain reuses a ready root plus transitive dependents and skips done dependents", () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [{ id: "KA", name: "Feature" }],
+    tasks: [
+      { id: "KA-01", title: "Root", state: "todo", deps: [] },
+      { id: "KA-02", title: "Dependent", state: "todo", deps: ["KA-01"] },
+      { id: "KA-03", title: "Done dependent", state: "done", deps: ["KA-02"] },
+      { id: "KA-04", title: "After done", state: "todo", deps: ["KA-03", "KA-00"] },
+      { id: "KA-00", title: "Done external", state: "done", deps: [] },
+      { id: "ZZ-01", title: "Unrelated doing", state: "doing", deps: [] },
+    ],
+  };
+  const result = planKanvasChain(board, ["ka-01"]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.roots, ["KA-01"]);
+  assert.deepEqual(result.cards.map((card) => card.id), ["KA-01", "KA-02", "KA-04"]);
+  assert.deepEqual(result.cards.map((card) => card.chainDeps), [[], ["KA-01"], []]);
+  assert.deepEqual(result.skippedDone, ["KA-03"]);
+
+  const twoRoots = planKanvasChain(board, ["KA-01", "KA-04"]);
+  assert.equal(twoRoots.ok, true);
+  assert.deepEqual(twoRoots.cards.map((card) => card.id).sort(), ["KA-01", "KA-02", "KA-04"]);
+  const order = twoRoots.cards.map((card) => card.id);
+  assert.ok(order.indexOf("KA-01") < order.indexOf("KA-02"), "dependency order is preserved");
+});
+
+test("planKanvasChain rejects invalid chains with specific issues", () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [
+      { id: "A-01", title: "Proposed", state: "proposed" },
+      { id: "A-02", title: "Doing", state: "doing" },
+      { id: "A-03", title: "Blocked root", state: "todo", deps: ["A-02"] },
+      { id: "A-04", title: "Good root", state: "todo" },
+      { id: "A-05", title: "Review dependent", state: "review", deps: ["A-04"] },
+      { id: "A-06", title: "Active worker root", state: "todo", started: { at: "2026-01-01T00:00:00.000Z" } },
+      { id: "B-01", title: "Ready root", state: "todo" },
+      { id: "B-02", title: "Unmet external dep", state: "todo", deps: ["B-01", "B-07"] },
+      { id: "B-07", title: "Todo external", state: "todo" },
+      { id: "C-01", title: "Cycle root", state: "todo" },
+      { id: "C-02", title: "Cycle A", state: "todo", deps: ["C-01", "C-03"] },
+      { id: "C-03", title: "Cycle B", state: "todo", deps: ["C-02"] },
+    ],
+  };
+  const codes = (ids) => planKanvasChain(board, ids).issues.map((issue) => issue.code);
+  assert.ok(codes(["A-01"]).includes("card_not_ready"));
+  assert.ok(codes(["A-02"]).includes("card_not_ready"));
+  assert.ok(codes(["A-03"]).includes("root_unmet_deps"));
+  assert.ok(codes(["A-04"]).includes("dependent_not_ready"));
+  assert.ok(codes(["A-06"]).includes("card_active_worker"));
+  assert.ok(codes(["MISSING"]).includes("card_not_found"));
+  assert.ok(codes(["B-01"]).includes("external_dep_unmet"));
+  const cycle = planKanvasChain(board, ["C-01"]);
+  assert.equal(cycle.ok, false);
+  assert.ok(cycle.issues.some((issue) => issue.code === "dependency_cycle"));
+  assert.equal(planKanvasChain(board, []).ok, false);
+});
+
+test("UI wiring exposes chain adoption, Goals history, archive and cited Mark done", () => {
+  const kanvasPage = readFileSync(fileURLToPath(new URL("../components/kanvas-page.tsx", import.meta.url)), "utf8");
+  const goalUi = readFileSync(fileURLToPath(new URL("../components/goal-ui.tsx", import.meta.url)), "utf8");
+  for (const needle of [
+    "ChainAdoptDialog",
+    "kanvas_chain_preview",
+    "kanvas_adopt_chain",
+    "Run chain as Goal",
+    "ArchiveDoneDialog",
+    "kanvas_archive_cards",
+    "archive_restore",
+    "Mark done with a citation",
+    "Accept with citation",
+    'rpc.call("run_accept"',
+    "need.judged === true",
+  ]) {
+    assert.ok(kanvasPage.includes(needle), `kanvas-page.tsx is missing ${needle}`);
+  }
+  for (const needle of ["GoalsHistoryDialog", "goal_archive", "archive_restore", "Goals history", "History"]) {
+    assert.ok(goalUi.includes(needle), `goal-ui.tsx is missing ${needle}`);
+  }
 });

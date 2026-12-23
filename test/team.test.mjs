@@ -22,7 +22,7 @@ test("task kinds normalize to routed slugs and generic lenses are preserved", ()
   assert.equal(normalizeTaskKind("Data_Migration"), "data-migration");
   assert.equal(normalizeTaskKind("!!!"), "");
   const routes = normalizeTaskRoutes([
-    { kind: "ui", stage: "worker-ui", lenses: ["ui", "security", "security"], escalateStage: "worker-escalated" },
+    { kind: "ui", description: "  Visible UI changes  ", stage: "worker-ui", lenses: ["ui", "security", "security"], escalateStage: "worker-escalated" },
     { kind: "UI", stage: "ignored", ui: false, escalateStage: "" },
     { kind: "", stage: "worker", ui: false, escalateStage: "" },
     { kind: "data", stage: "", ui: false, escalateStage: "" },
@@ -32,6 +32,7 @@ test("task kinds normalize to routed slugs and generic lenses are preserved", ()
   assert.equal(routes.length, 4, "duplicate kinds stay visible to validation; invalid tasks are dropped");
   assert.deepEqual(routes[0], {
     kind: "ui",
+    description: "Visible UI changes",
     stage: "worker-ui",
     lenses: ["security"],
     uiLens: "always",
@@ -43,7 +44,7 @@ test("task kinds normalize to routed slugs and generic lenses are preserved", ()
   assert.equal(routes[1].kind, "ui");
   assert.equal(routes[1].stage, "ignored");
   assert.equal(routes[1].uiLens, "auto");
-  assert.deepEqual(routes[2], { kind: "docs", stage: "worker-docs", lenses: [], uiLens: "always", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" });
+  assert.deepEqual(routes[2], { kind: "docs", description: "", stage: "worker-docs", lenses: [], uiLens: "always", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" });
   assert.deepEqual(routes[3].lenses, []);
   assert.equal(routes[3].uiLens, "auto");
   assert.equal(taskUsesUiLens({ ui: true, kind: "ui" }, routes[1]), true, "auto follows task.ui");

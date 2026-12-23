@@ -39,6 +39,9 @@ export function checkEvidenceText(
   results: CommandResult[],
   header = "Goal verification passed",
 ): string {
+  if (results.length === 0) {
+    return `${header}: no shell commands configured; judged criteria wait for a cited human acceptance.`.slice(0, 4000);
+  }
   const lines = [`${header} (${results.length} check(s)):`];
   for (const result of results) {
     lines.push(`- \`${result.command}\` — exit ${result.exitCode}`);
@@ -120,7 +123,11 @@ export type ProtectedFileIo = {
   read: (path: string) => Promise<{ content: string; contentEncoding: "utf8" | "base64" } | null>;
   write: (path: string, content: string, contentEncoding: "utf8" | "base64") => Promise<void>;
   remove: (path: string) => Promise<void>;
+  /** Files under a directory, project-relative, when the protected path is a directory. */
+  list?: (path: string) => Promise<{ files: string[]; truncated: boolean }>;
 };
+
+export const PROTECTED_DIR_MAX_FILES = 200;
 
 export class ProtectedFileError extends Error {
   code: string;
@@ -136,31 +143,56 @@ export class ProtectedFileError extends Error {
 const bytesOf = (content: string, encoding: "utf8" | "base64"): Buffer =>
   encoding === "base64" ? Buffer.from(content, "base64") : Buffer.from(content, "utf8");
 
+function protectedReadError(path: string, error: unknown): ProtectedFileError {
+  return new ProtectedFileError(
+    `Protected path "${path}" could not be read as a regular file: ${errorText(error)}. Protected paths must be explicit files or directories relative to the project root.`,
+    "goal_protected_not_file",
+    "Protected paths must be files or directories of files relative to the project root.",
+  );
+}
+
 export async function snapshotProtectedFiles(
   io: ProtectedFileIo,
   paths: string[],
   maxBytes: number,
 ): Promise<ProtectedFileSnapshot[]> {
   const snapshots: ProtectedFileSnapshot[] = [];
-  for (const path of paths) {
+  const snapshot = async (path: string): Promise<void> => {
     let file: { content: string; contentEncoding: "utf8" | "base64" } | null;
     try {
       file = await io.read(path);
     } catch (error) {
-      throw new ProtectedFileError(
-        `Protected path "${path}" could not be read as a regular file: ${errorText(error)}`,
-        "goal_protected_not_file",
-        "Protected paths must be files relative to the project root, not directories.",
-      );
+      if (io.list === undefined) throw protectedReadError(path, error);
+      let listed: { files: string[]; truncated: boolean };
+      try {
+        listed = await io.list(path);
+      } catch {
+        throw protectedReadError(path, error);
+      }
+      if (listed.files.length === 0 && !listed.truncated) {
+        if (!/directory|EISDIR/i.test(errorText(error))) throw protectedReadError(path, error);
+        throw new ProtectedFileError(
+          `Protected path "${path}" is an empty directory; protect explicit files instead.`,
+          "goal_protected_empty_directory",
+        );
+      }
+      if (listed.truncated || listed.files.length > PROTECTED_DIR_MAX_FILES) {
+        throw new ProtectedFileError(
+          `Protected directory "${path}" has more than ${PROTECTED_DIR_MAX_FILES} files; protect explicit files instead.`,
+          "goal_protected_too_many_files",
+        );
+      }
+      for (const nested of [...listed.files].sort()) await snapshot(nested);
+      return;
     }
     if (file === null) {
       snapshots.push({ path, sha256: null, content: null, contentEncoding: null });
-      continue;
+      return;
     }
     const bytes = bytesOf(file.content, file.contentEncoding);
     if (bytes.length > maxBytes) {
       throw new ProtectedFileError(
-        `Protected path "${path}" is ${bytes.length} bytes; protected files must be at most ${maxBytes} bytes so the runner can restore them.`,
+        `Protected path "${path}" is ${bytes.length} bytes; protected files must be at most ${maxBytes} bytes so the runner can restore them. Remove it from protectedPaths or protect a smaller explicit file instead.`,
         "goal_protected_too_large",
       );
     }
@@ -170,15 +202,38 @@ export async function snapshotProtectedFiles(
       content: file.content,
       contentEncoding: file.contentEncoding,
     });
-  }
+  };
+  for (const path of paths) await snapshot(path);
   return snapshots;
 }
 
 export async function guardProtectedFiles(
   io: ProtectedFileIo,
   guards: ProtectedFileSnapshot[],
+  directories: string[] = [],
 ): Promise<string | null> {
   const failures: string[] = [];
+  if (io.list !== undefined && directories.length > 0) {
+    const known = new Set(guards.map((guard) => guard.path));
+    for (const directory of directories) {
+      let listed: { files: string[]; truncated: boolean };
+      try {
+        listed = await io.list(directory);
+      } catch (error) {
+        failures.push(`Could not check protected directory ${directory}: ${errorText(error)}`);
+        continue;
+      }
+      for (const file of listed.files) {
+        if (known.has(file)) continue;
+        try {
+          await io.remove(file);
+          failures.push(`Protected path ${file} was created inside protected directory ${directory}; removed it because it did not exist when the plan was approved.`);
+        } catch (error) {
+          failures.push(`Protected path ${file} was created inside protected directory ${directory} and could not be removed: ${errorText(error)}`);
+        }
+      }
+    }
+  }
   for (const guard of guards) {
     let currentSha: string | null = null;
     try {

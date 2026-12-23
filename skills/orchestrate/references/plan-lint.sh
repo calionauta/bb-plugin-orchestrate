@@ -46,5 +46,5 @@ jq -e '
 ' "$packet" >/dev/null || fail "dependency cycle in tasks"
 jq -e '((.protectedPaths // []) | type == "array") and all((.protectedPaths // [])[];
   type == "string" and length > 0 and (startswith("/") | not) and (contains("..") | not) and (test("[*?\\[\\]{}]") | not)
-)' "$packet" >/dev/null || fail "protectedPaths must be relative explicit files"
+)' "$packet" >/dev/null || fail "protectedPaths must be relative explicit paths (files or directories)"
 echo "plan-lint: ok"

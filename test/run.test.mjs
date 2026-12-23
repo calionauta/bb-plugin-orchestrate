@@ -108,7 +108,7 @@ test("Goal packets project into Run plans preserving per-card, verifyDone and fi
   const packet = {
     notes: "keep scope",
     cards: [
-      { key: "a", title: "A", desc: "first", deps: [], doneWhen: "check-a" },
+      { key: "a", title: "A", desc: "first", deps: [], doneWhen: "check-a", ui: true },
       { key: "b", title: "B", desc: "second", deps: ["a"], doneWhen: "check-b" },
     ],
     protectedPaths: ["src/shared.ts"],
@@ -127,6 +127,13 @@ test("Goal packets project into Run plans preserving per-card, verifyDone and fi
     [
       ["c-a", "check-a"],
       ["c-b", "check-b"],
+    ],
+  );
+  assert.deepEqual(
+    plan.tasks.map((item) => [item.id, item.ui]),
+    [
+      ["a", true],
+      ["b", false],
     ],
   );
   assert.deepEqual(plan.verifyDone, ["npm run test"]);
@@ -261,6 +268,31 @@ test("verify helpers snapshot, restore and remove protected baselines through in
   assert.match(failure, /restored its approved baseline/);
   assert.equal(files.get("tests/keep.py"), "original");
   assert.equal(files.has("tests/missing.py"), false);
+  const dirFiles = new Map([["tests/fixtures/a.html", "original"]]);
+  const dirIo = {
+    read: async (path) => {
+      if (path === "tests/fixtures") throw new Error("EISDIR: directory");
+      const content = dirFiles.get(path);
+      return content === undefined ? null : { content, contentEncoding: "utf8" };
+    },
+    write: async (path, content) => {
+      dirFiles.set(path, content);
+    },
+    remove: async (path) => {
+      dirFiles.delete(path);
+    },
+    list: async () => ({ files: ["tests/fixtures/a.html", "tests/fixtures/new.html"], truncated: false }),
+  };
+  const dirSnapshots = await snapshotProtectedFiles(
+    { ...dirIo, list: async () => ({ files: ["tests/fixtures/a.html"], truncated: false }) },
+    ["tests/fixtures"],
+    1000,
+  );
+  dirFiles.set("tests/fixtures/new.html", "created");
+  const dirFailure = await guardProtectedFiles(dirIo, dirSnapshots, ["tests/fixtures"]);
+  assert.match(dirFailure, /created inside protected directory tests\/fixtures/);
+  assert.equal(dirFiles.has("tests/fixtures/new.html"), false);
+  assert.equal(dirFiles.get("tests/fixtures/a.html"), "original");
   files.set("tests/big.txt", "too large");
   await assert.rejects(
     () => snapshotProtectedFiles(io, ["tests/big.txt"], 2),

@@ -4,6 +4,8 @@ export type UiLensPolicy = "auto" | "always" | "never";
 
 export type TaskRoute = {
   kind: string;
+  /** Optional planner guidance shown in planning prompts so the model knows when to pick this kind. */
+  description: string;
   stage: string;
   /** Extra custom review lenses beyond the baseline correctness+standards and the built-in ui lens. */
   lenses: string[];
@@ -91,11 +93,13 @@ export function normalizeTaskRoutes(value: unknown): TaskRoute[] {
     const item = raw as Record<string, unknown>;
     const kind = normalizeTaskKind(item.kind);
     const stage = routeStage(item.stage);
+    const description = typeof item.description === "string" ? item.description.trim().slice(0, 160) : "";
     // Keep duplicate kinds so config validation can reject them instead of silently dropping one.
     if (kind === "" || stage === "") continue;
     const { lenses, hadUi } = routeLenses(item);
     out.push({
       kind,
+      description,
       stage,
       lenses,
       uiLens: normalizeUiLens(item.uiLens, hadUi),

@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useBbContext, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
+import { MAX_DIGEST_CHARS, MAX_DIGEST_ENTRIES, type DigestEntry } from "@/lib/digest";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Icon } from "@/components/ui/icon";
 import {
@@ -24,17 +26,20 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
-import { GoalLayer, type GoalState } from "@/components/goal-ui";
+import { GoalLayer, GoalsHistoryDialog, type GoalState } from "@/components/goal-ui";
 import { requestOrchestrateSettingsTab } from "@/components/orchestrate-config";
 
 const KANVAS_URL = "/api/v1/plugins/orchestrate/http/kanvas";
 const PROJECT_KEY = "orchestrate:kanvas-project";
 const ALL_PROJECTS = "__all_projects__";
+type KanvasView = "overview" | "board";
 
 type KanvasTodoResult = {
   initialized: boolean;
   boardPath: string;
   tasks: { id: string; title: string; group?: string }[];
+  proposed: { id: string; title: string }[];
+  done: { id: string; title: string; group?: string }[];
 };
 
 type KanvasOverviewTask = {
@@ -66,6 +71,8 @@ type KanvasOverviewNeed = {
   label: string;
   taskId: string | null;
   waitingSince: number | null;
+  judged?: boolean;
+  goalId?: string | null;
 };
 
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
@@ -84,7 +91,10 @@ export function useKanvas() {
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [projectId, setProjectId] = useState("");
+  const [view, setViewState] = useState<KanvasView>("overview");
   const [cards, setCards] = useState<KanvasTodoResult["tasks"]>([]);
+  const [proposed, setProposed] = useState<KanvasTodoResult["proposed"]>([]);
+  const [done, setDone] = useState<KanvasTodoResult["done"]>([]);
   const [cardsLoaded, setCardsLoaded] = useState(false);
   const [initialized, setInitialized] = useState<boolean | null>(null);
   const [boardPath, setBoardPath] = useState("");
@@ -100,34 +110,46 @@ export function useKanvas() {
   const [focusTask, setFocusTask] = useState<string | null>(null);
   const projectRef = useRef("");
 
-  const refreshOverview = useCallback(async () => {
-    try {
-      const result = await rpc.call("kanvas_overview", null);
-      if (projectRef.current !== ALL_PROJECTS) return;
-      setOverview(result.projects);
-      setOverviewNeeds(result.needs);
-      setOverviewError(null);
-    } catch (cause) {
-      if (projectRef.current !== ALL_PROJECTS) return;
-      setOverview([]);
-      setOverviewNeeds([]);
-      setOverviewError(errorMessage(cause));
-    } finally {
-      if (projectRef.current === ALL_PROJECTS) setOverviewLoaded(true);
-    }
-  }, [rpc]);
+  const refreshOverview = useCallback(
+    async (forProject: string = ALL_PROJECTS) => {
+      try {
+        const result = await rpc.call(
+          "kanvas_overview",
+          forProject === ALL_PROJECTS ? null : { projectId: forProject },
+        );
+        if (projectRef.current !== forProject) return;
+        setOverview(result.projects);
+        setOverviewNeeds(result.needs);
+        setOverviewError(null);
+      } catch (cause) {
+        if (projectRef.current !== forProject) return;
+        setOverview([]);
+        setOverviewNeeds([]);
+        setOverviewError(errorMessage(cause));
+      } finally {
+        if (projectRef.current === forProject) setOverviewLoaded(true);
+      }
+    },
+    [rpc],
+  );
 
   const refresh = useCallback(
     async (forProject: string) => {
       if (forProject === ALL_PROJECTS) {
-        await refreshOverview();
+        await refreshOverview(ALL_PROJECTS);
         return;
       }
       if (forProject === "" || forProject !== projectRef.current) return;
+      if (view === "overview") {
+        await refreshOverview(forProject);
+        return;
+      }
       try {
         const result = await rpc.call("kanvas_todo", { projectId: forProject });
         if (forProject !== projectRef.current) return;
         setCards(result.tasks);
+        setProposed(result.proposed);
+        setDone(result.done ?? []);
         setInitialized(result.initialized);
         setBoardPath(result.boardPath);
         setLoadError(null);
@@ -137,13 +159,15 @@ export function useKanvas() {
       } catch (cause) {
         if (forProject !== projectRef.current) return;
         setCards([]);
+        setProposed([]);
+        setDone([]);
         setSelected("");
         setLoadError(errorMessage(cause));
       } finally {
         if (forProject === projectRef.current) setCardsLoaded(true);
       }
     },
-    [refreshOverview, rpc],
+    [refreshOverview, rpc, view],
   );
 
   useEffect(() => {
@@ -174,12 +198,13 @@ export function useKanvas() {
     if (projectId === "") return;
     if (projectId === ALL_PROJECTS) {
       setOverviewLoaded(false);
-      void refreshOverview();
+      void refreshOverview(ALL_PROJECTS);
       return;
     }
-    setCardsLoaded(false);
+    if (view === "overview") setOverviewLoaded(false);
+    else setCardsLoaded(false);
     void refresh(projectId);
-  }, [projectId, refresh, refreshOverview]);
+  }, [projectId, view, refresh, refreshOverview]);
 
   const projectIdRef = useRef(projectId);
   useEffect(() => {
@@ -192,7 +217,7 @@ export function useKanvas() {
       const data = event.data as { type?: unknown } | null;
       if (data?.type !== "orchestrate:kanvas-changed") return;
       const current = projectIdRef.current;
-      if (current === ALL_PROJECTS) void refreshOverview();
+      if (current === ALL_PROJECTS) void refreshOverview(ALL_PROJECTS);
       else if (current !== "") void refresh(current);
     };
     window.addEventListener("message", onMessage);
@@ -203,33 +228,46 @@ export function useKanvas() {
     "orchestrate-changed",
     useCallback(() => {
       const current = projectRef.current;
-      if (current === ALL_PROJECTS) void refreshOverview();
+      if (current === ALL_PROJECTS) void refreshOverview(ALL_PROJECTS);
       else if (current !== "") void refresh(current);
     }, [refresh, refreshOverview]),
   );
 
-  const chooseProject = useCallback((next: string, taskId: string | null = null) => {
-    const same = next === projectRef.current;
-    projectRef.current = next;
-    try {
-      localStorage.setItem(PROJECT_KEY, next);
-    } catch {
-      // localStorage can be unavailable in a sandboxed frame.
-    }
-    setFocusTask(next === ALL_PROJECTS ? null : taskId);
-    if (same) return;
-    setProjectId(next);
-    setCards([]);
-    setSelected("");
-    setCardsLoaded(false);
-    setInitialized(null);
-    setBoardPath("");
-    setLoadError(null);
-    setOverview([]);
-    setOverviewLoaded(false);
-    setOverviewError(null);
-    setRunningOverview(null);
+  const setView = useCallback((next: KanvasView) => {
+    setViewState(next);
+    if (next === "overview") setFocusTask(null);
   }, []);
+
+  const chooseProject = useCallback(
+    (next: string, taskId: string | null = null, targetView?: KanvasView) => {
+      const same = next === projectRef.current;
+      const nextView: KanvasView =
+        next === ALL_PROJECTS ? "overview" : (targetView ?? (taskId !== null ? "board" : view));
+      projectRef.current = next;
+      try {
+        localStorage.setItem(PROJECT_KEY, next);
+      } catch {
+        // localStorage can be unavailable in a sandboxed frame.
+      }
+      setFocusTask(next === ALL_PROJECTS ? null : taskId);
+      setViewState(nextView);
+      if (same) return;
+      setProjectId(next);
+      setCards([]);
+      setProposed([]);
+      setDone([]);
+      setSelected("");
+      setCardsLoaded(false);
+      setInitialized(null);
+      setBoardPath("");
+      setLoadError(null);
+      setOverview([]);
+      setOverviewLoaded(false);
+      setOverviewError(null);
+      setRunningOverview(null);
+    },
+    [view],
+  );
 
   const runCard = useCallback(async () => {
     if (projectId === "" || projectId === ALL_PROJECTS || selected === "" || running) return;
@@ -252,14 +290,37 @@ export function useKanvas() {
       try {
         const result = await rpc.call("kanvas_run_card", { taskId, projectId: forProject });
         toast.success(`Spawned ${result.title}`, { description: result.threadId });
-        await refreshOverview();
+        if (projectRef.current === ALL_PROJECTS) await refreshOverview(ALL_PROJECTS);
+        else if (projectRef.current === forProject) await refresh(forProject);
       } catch (cause) {
         toast.error("Could not run the card", { description: errorMessage(cause) });
       } finally {
         setRunningOverview(null);
       }
     },
-    [refreshOverview, rpc, runningOverview],
+    [refresh, refreshOverview, rpc, runningOverview],
+  );
+
+  const approveTasks = useCallback(
+    async (forProject: string, taskIds: string[]): Promise<number> => {
+      if (forProject === "" || forProject === ALL_PROJECTS || taskIds.length === 0) return 0;
+      const result = await rpc.call("kanvas_approve_tasks", { projectId: forProject, taskIds });
+      if (projectRef.current === ALL_PROJECTS) await refreshOverview(ALL_PROJECTS);
+      else if (projectRef.current === forProject) await refresh(forProject);
+      return result.approved;
+    },
+    [refresh, refreshOverview, rpc],
+  );
+
+  const completeTasks = useCallback(
+    async (forProject: string, taskIds: string[]): Promise<number> => {
+      if (forProject === "" || forProject === ALL_PROJECTS || taskIds.length === 0) return 0;
+      const result = await rpc.call("kanvas_complete_tasks", { projectId: forProject, taskIds });
+      if (projectRef.current === ALL_PROJECTS) await refreshOverview(ALL_PROJECTS);
+      else if (projectRef.current === forProject) await refresh(forProject);
+      return result.completed;
+    },
+    [refresh, refreshOverview, rpc],
   );
 
   const initBoard = useCallback(async () => {
@@ -288,7 +349,10 @@ export function useKanvas() {
     projectsLoaded,
     projectId,
     projectRef,
+    view,
     cards,
+    proposed,
+    done,
     cardsLoaded,
     initialized,
     boardPath,
@@ -303,20 +367,31 @@ export function useKanvas() {
     overviewError,
     runningOverview,
     focusTask,
+    setFocusTask,
     chooseProject,
+    setView,
     refresh,
     runCard,
     runCardInProject,
+    approveTasks,
+    completeTasks,
     initBoard,
   };
 }
 
 export type KanvasState = ReturnType<typeof useKanvas>;
 
-const GOAL_TERMINAL_STATUSES = new Set(["complete", "failed", "cancelled"]);
+const GOAL_TERMINAL_STATUSES = new Set([
+  "complete",
+  "awaiting_acceptance",
+  "failed",
+  "cancelled",
+]);
 
 function goalStatusLabel(status: string): string {
   switch (status) {
+    case "queued":
+      return "Queued";
     case "planning":
       return "Planning";
     case "awaiting_approval":
@@ -327,6 +402,8 @@ function goalStatusLabel(status: string): string {
       return "Paused";
     case "awaiting_review":
       return "Awaiting review";
+    case "awaiting_acceptance":
+      return "Awaiting acceptance";
     case "blocked":
       return "Blocked";
     case "complete":
@@ -499,10 +576,44 @@ function RefreshBoardButton({ kanvas }: { kanvas: KanvasState }) {
 }
 
 export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
-  const { projects, projectsLoaded, projectId, chooseProject } = kanvas;
+  const { projects, projectsLoaded, projectId, view, setView, chooseProject } = kanvas;
   const all = projectId === ALL_PROJECTS;
   return (
     <div className="ml-auto flex min-w-0 items-center gap-2">
+      {!all && projectId !== "" ? (
+        <div
+          role="group"
+          aria-label="Kanvas view"
+          className="inline-flex h-8 items-center rounded-lg border border-border bg-muted/40 p-0.5"
+        >
+          <button
+            type="button"
+            aria-pressed={view === "overview"}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              view === "overview"
+                ? "bg-background font-medium text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+            onClick={() => setView("overview")}
+          >
+            <Icon name="LayoutList" aria-hidden className="size-3.5" />
+            Overview
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === "board"}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              view === "board"
+                ? "bg-background font-medium text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+            onClick={() => setView("board")}
+          >
+            <Icon name="Columns" aria-hidden className="size-3.5" />
+            Board
+          </button>
+        </div>
+      ) : null}
       <Select value={projectId} onValueChange={(next) => chooseProject(next)}>
         <SelectTrigger aria-label="Project scope" className="h-8 w-[190px] gap-1.5 rounded-lg text-xs">
           <Icon
@@ -536,6 +647,496 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
   );
 }
 
+type ChainReadyCard = { id: string; title: string; group?: string };
+const NO_CHAIN_ROOTS: string[] = [];
+
+type ChainPreviewCard = {
+  id: string;
+  title: string;
+  desc: string;
+  group: string | null;
+  deps: string[];
+  chainDeps: string[];
+  state: string;
+};
+
+type ChainPreview = {
+  ok: boolean;
+  roots: string[];
+  cards: ChainPreviewCard[];
+  skippedDone: string[];
+  issues: { code: string; message: string }[];
+};
+
+function ChainAdoptDialog({
+  projectId,
+  projectName,
+  open,
+  onOpenChange,
+  roots,
+  initialRootIds = NO_CHAIN_ROOTS,
+  onAdopted,
+}: {
+  projectId: string;
+  projectName?: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  roots: ChainReadyCard[];
+  initialRootIds?: string[];
+  onAdopted?: (goalId: string) => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [preview, setPreview] = useState<ChainPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [finalCheck, setFinalCheck] = useState("");
+  const [adopting, setAdopting] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    setSelected(initialRootIds);
+    setFinalCheck("");
+    setPreview(null);
+    setPreviewError(null);
+  }, [open, initialRootIds]);
+  const selectionKey = [...selected].sort().join(",");
+  useEffect(() => {
+    if (!open || projectId === "") return;
+    if (selected.length === 0) {
+      setPreview(null);
+      setPreviewError(null);
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    void rpc.call("kanvas_chain_preview", { projectId, taskIds: selected }).then(
+      (result) => {
+        if (cancelled) return;
+        setPreview(result);
+        setPreviewError(null);
+        setPreviewLoading(false);
+      },
+      (cause: unknown) => {
+        if (cancelled) return;
+        setPreview(null);
+        setPreviewError(errorMessage(cause));
+        setPreviewLoading(false);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+    // selectionKey captures the selection contents; the array identity is not meaningful here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, projectId, selectionKey]);
+  const groups = new Map<string, ChainReadyCard[]>();
+  for (const root of roots) {
+    const key = root.group ?? "";
+    const list = groups.get(key) ?? [];
+    list.push(root);
+    groups.set(key, list);
+  }
+  const toggle = (id: string) =>
+    setSelected((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
+    );
+  const toggleGroup = (cards: ChainReadyCard[]) =>
+    setSelected((previous) => {
+      const allSelected = cards.every((card) => previous.includes(card.id));
+      return allSelected
+        ? previous.filter((id) => !cards.some((card) => card.id === id))
+        : [...new Set([...previous, ...cards.map((card) => card.id)])];
+    });
+  const canAdopt = preview !== null && preview.ok && !adopting && !previewLoading;
+  const adopt = async () => {
+    if (!canAdopt) return;
+    setAdopting(true);
+    try {
+      const command = finalCheck.trim();
+      const result = await rpc.call("kanvas_adopt_chain", {
+        projectId,
+        taskIds: preview.roots,
+        ...(command === "" ? {} : { finalCheck: command }),
+      });
+      toast.success("Chain adopted as a Goal", {
+        description: `${result.goal.cards.map((card) => card.id).join(", ")} — cards run automatically with worker self-checks; the Goal stops once for result acceptance${command === "" ? " (no shell final check)" : ` (final check: ${command})`}.`,
+      });
+      onOpenChange(false);
+      onAdopted?.(result.goal.id);
+    } catch (cause: unknown) {
+      toast.error("Could not adopt the chain", { description: errorMessage(cause) });
+    } finally {
+      setAdopting(false);
+    }
+  };
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Run chain as Goal</DialogTitle>
+          <DialogDescription>
+            Pick one or more ready root cards{projectName ? ` in ${projectName}` : ""}. The chain
+            reuses those existing Kanvas cards and every transitive dependent: ids, descriptions,
+            deps and groups stay untouched and nothing is planned or duplicated.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex max-h-[56vh] flex-col gap-3 overflow-y-auto pr-1 text-xs">
+          {roots.length === 0 ? (
+            <p className="text-muted-foreground">
+              No ready root cards on this board. Finish the unmet dependencies of a todo card first.
+            </p>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {[...groups.entries()].map(([group, cards]) => (
+                <div key={group || "none"} className="rounded-lg border border-border bg-background/60 p-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-medium text-foreground">
+                      {group === "" ? "No group" : `Group ${group}`}
+                    </span>
+                    <span className="text-muted-foreground">{cards.length} ready</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="ml-auto h-6 px-2 text-[11px]"
+                      onClick={() => toggleGroup(cards)}
+                    >
+                      {cards.every((card) => selected.includes(card.id))
+                        ? "Clear group"
+                        : "Select group"}
+                    </Button>
+                  </div>
+                  <div className="mt-1 flex flex-col gap-1">
+                    {cards.map((card) => (
+                      <label key={card.id} className="flex items-start gap-2 py-0.5">
+                        <Checkbox
+                          checked={selected.includes(card.id)}
+                          onCheckedChange={() => toggle(card.id)}
+                          aria-label={`Select root ${card.id}`}
+                          className="mt-0.5"
+                        />
+                        <span className="min-w-0">
+                          <code className="font-mono text-[11px] text-muted-foreground">{card.id}</code>{" "}
+                          <span className="text-foreground">{card.title}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {selected.length > 0 ? (
+            <div className="rounded-lg border border-border bg-muted/30 p-2">
+              <p className="font-medium text-foreground">
+                Included chain {preview !== null && preview.ok ? `(${preview.cards.length} card${preview.cards.length === 1 ? "" : "s"})` : ""}
+              </p>
+              {previewLoading ? (
+                <p className="mt-1 text-muted-foreground">Checking dependencies…</p>
+              ) : previewError !== null ? (
+                <p className="mt-1 text-destructive">{previewError}</p>
+              ) : preview === null ? null : !preview.ok ? (
+                <ul className="mt-1 list-disc pl-4 text-destructive">
+                  {preview.issues.map((issue, index) => (
+                    <li key={`${issue.code}-${index}`}>{issue.message}</li>
+                  ))}
+                </ul>
+              ) : (
+                <>
+                  <ol className="mt-1 flex flex-col gap-1">
+                    {preview.cards.map((card) => (
+                      <li key={card.id} className="break-words text-foreground">
+                        <code className="font-mono text-[11px] text-muted-foreground">{card.id}</code>{" "}
+                        {card.title}{" "}
+                        <span className="text-muted-foreground">
+                          [{card.state}{card.group ? ` · group ${card.group}` : ""}]
+                          {card.chainDeps.length === 0
+                            ? " · root"
+                            : ` · after ${card.chainDeps.join(", ")}`}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+                  {preview.skippedDone.length > 0 ? (
+                    <p className="mt-1 text-muted-foreground">
+                      Skipped already-done dependents: {preview.skippedDone.join(", ")}
+                    </p>
+                  ) : null}
+                </>
+              )}
+            </div>
+          ) : null}
+          <div className="flex flex-col gap-1">
+            <label htmlFor="chain-final-check" className="font-medium text-foreground">
+              Final verification command (optional)
+            </label>
+            <Input
+              id="chain-final-check"
+              value={finalCheck}
+              onChange={(event) => setFinalCheck(event.target.value)}
+              placeholder="e.g. npm test"
+              className="h-8 text-xs"
+            />
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              Existing Kanvas cards only have prose descriptions, so no per-card shell command is
+              invented. Cards run in dependency order and advance automatically after each worker's{" "}
+              <span className="font-medium text-foreground">self-check</span>; the Goal stops once at the
+              end for your result acceptance. The command below runs as the Goal final check after every
+              card is green; without it the Goal records that no shell final check was configured.
+            </p>
+          </div>
+        </div>
+        <DialogFooter>
+          <Button type="button" size="sm" variant="ghost" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={!canAdopt}
+            onClick={() => void adopt()}
+          >
+            <Icon name={adopting ? "Loader" : "Play"} aria-hidden className={`size-3.5 ${adopting ? "animate-spin" : ""}`} />
+            {adopting ? "Adopting…" : `Adopt chain as Goal${preview !== null && preview.ok ? ` (${preview.cards.length})` : ""}`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+type ArchiveListResult = {
+  goals: { archivedAt: number; goal: { id: string; objective: string; status: string }; cards: { archivedId: string; cardId: string; title: string }[] }[];
+  cards: { archivedId: string; cardId: string; title: string; state: string; group: string | null; archivedAt: number; goalId: string | null }[];
+};
+
+function ArchiveDoneDialog({
+  projectId,
+  open,
+  onOpenChange,
+  doneCards,
+  onChanged,
+}: {
+  projectId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  doneCards: ChainReadyCard[];
+  onChanged: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [archive, setArchive] = useState<ArchiveListResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const load = useCallback(async () => {
+    if (projectId === "") return;
+    setLoading(true);
+    try {
+      setArchive(await rpc.call("archive_list", { projectId }));
+    } catch (cause: unknown) {
+      toast.error("Could not load the archive", { description: errorMessage(cause) });
+    } finally {
+      setLoading(false);
+    }
+  }, [projectId, rpc]);
+  useEffect(() => {
+    if (!open) return;
+    setSelected([]);
+    void load();
+  }, [open, load]);
+  const archiveSelected = async () => {
+    if (selected.length === 0 || busy !== null) return;
+    setBusy("archive");
+    try {
+      const result = await rpc.call("kanvas_archive_cards", { projectId, taskIds: selected });
+      toast.success(`Archived ${result.archived} done card${result.archived === 1 ? "" : "s"}`, {
+        description: "Removed from Done and kept in the plugin archive; restore anytime.",
+      });
+      setSelected([]);
+      await load();
+      onChanged();
+    } catch (cause: unknown) {
+      toast.error("Could not archive the cards", { description: errorMessage(cause) });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const restoreCard = async (archivedId: string) => {
+    setBusy(archivedId);
+    try {
+      await rpc.call("archive_restore", { projectId, kind: "card", archivedId });
+      toast.success("Card restored to the board");
+      await load();
+      onChanged();
+    } catch (cause: unknown) {
+      toast.error("Could not restore the card", { description: errorMessage(cause) });
+    } finally {
+      setBusy(null);
+    }
+  };
+  const restoreGoal = async (goalId: string) => {
+    setBusy(goalId);
+    try {
+      await rpc.call("archive_restore", { projectId, kind: "goal", archivedId: goalId });
+      toast.success("Goal restored", { description: "Its done cards are back on the board." });
+      await load();
+      onChanged();
+    } catch (cause: unknown) {
+      toast.error("Could not restore the Goal", { description: errorMessage(cause) });
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Archive done cards</DialogTitle>
+          <DialogDescription>
+            Clean the Done column without losing records. Only done cards can be archived; active,
+            doing, review, todo and proposed cards are never touched. Archived cards are stored in
+            the plugin archive across restarts and can be restored to the board.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex max-h-[56vh] flex-col gap-3 overflow-y-auto pr-1 text-xs">
+          <div>
+            <div className="flex items-center gap-2">
+              <p className="font-medium text-foreground">Done cards on the board ({doneCards.length})</p>
+              {doneCards.length > 1 ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="ml-auto h-6 px-2 text-[11px]"
+                  onClick={() =>
+                    setSelected((previous) =>
+                      previous.length === doneCards.length ? [] : doneCards.map((card) => card.id),
+                    )
+                  }
+                >
+                  {selected.length === doneCards.length ? "Clear" : "Select all"}
+                </Button>
+              ) : null}
+            </div>
+            {doneCards.length === 0 ? (
+              <p className="mt-1 text-muted-foreground">No done cards on this board.</p>
+            ) : (
+              <div className="mt-1 flex flex-col gap-1">
+                {doneCards.map((card) => (
+                  <label key={card.id} className="flex items-center gap-2 py-0.5">
+                    <Checkbox
+                      checked={selected.includes(card.id)}
+                      onCheckedChange={() =>
+                        setSelected((previous) =>
+                          previous.includes(card.id)
+                            ? previous.filter((id) => id !== card.id)
+                            : [...previous, card.id],
+                        )
+                      }
+                      aria-label={`Select done card ${card.id}`}
+                    />
+                    <code className="font-mono text-[11px] text-muted-foreground">{card.id}</code>
+                    <span className="truncate text-foreground">{card.title}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="mt-2 h-7 gap-1 text-xs"
+              disabled={selected.length === 0 || busy !== null}
+              onClick={() => void archiveSelected()}
+            >
+              <Icon name={busy === "archive" ? "Loader" : "Check"} aria-hidden className={`size-3.5 ${busy === "archive" ? "animate-spin" : ""}`} />
+              {busy === "archive" ? "Archiving…" : `Archive selected (${selected.length})`}
+            </Button>
+          </div>
+          <div className="border-t border-border pt-2">
+            <div className="flex items-center gap-2">
+              <p className="font-medium text-foreground">
+                Archived cards ({archive?.cards.length ?? 0})
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="ml-auto h-6 px-2 text-[11px]"
+                disabled={loading}
+                onClick={() => void load()}
+              >
+                Refresh
+              </Button>
+            </div>
+            {archive === null || archive.cards.length === 0 ? (
+              <p className="mt-1 text-muted-foreground">
+                {loading ? "Loading archive…" : "No archived cards for this project."}
+              </p>
+            ) : (
+              <ul className="mt-1 flex flex-col gap-1">
+                {archive.cards.map((card) => (
+                  <li key={card.archivedId} className="flex flex-wrap items-center gap-2">
+                    <code className="font-mono text-[11px] text-muted-foreground">{card.cardId}</code>
+                    <span className="min-w-0 flex-1 truncate text-foreground">{card.title}</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {card.state}{card.goalId ? " · from a Goal" : ""} · {new Date(card.archivedAt).toLocaleString()}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[11px]"
+                      disabled={busy !== null}
+                      onClick={() => void restoreCard(card.archivedId)}
+                    >
+                      Restore
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          {archive !== null && archive.goals.length > 0 ? (
+            <div className="border-t border-border pt-2">
+              <p className="font-medium text-foreground">
+                Archived Goals ({archive.goals.length})
+              </p>
+              <ul className="mt-1 flex flex-col gap-1">
+                {archive.goals.map((item) => (
+                  <li key={item.goal.id} className="flex flex-wrap items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate text-foreground">
+                      {item.goal.objective}
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {item.goal.status} · {new Date(item.archivedAt).toLocaleString()}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-[11px]"
+                      disabled={busy !== null}
+                      onClick={() => void restoreGoal(item.goal.id)}
+                    >
+                      Restore
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+        <DialogFooter>
+          <Button type="button" size="sm" variant="ghost" onClick={() => onOpenChange(false)}>
+            Close
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function KanvasActionBar({
   kanvas,
   goal,
@@ -549,8 +1150,12 @@ export function KanvasActionBar({
     projects,
     projectId,
     projectRef,
+    view,
+    overview,
     refresh,
     cards,
+    proposed,
+    done,
     cardsLoaded,
     selected,
     setSelected,
@@ -561,6 +1166,13 @@ export function KanvasActionBar({
   } = kanvas;
   const navigate = useBbNavigate();
   const all = projectId === ALL_PROJECTS;
+  const overviewMode = !all && projectId !== "" && view === "overview";
+  const scopedProject = overviewMode
+    ? overview.find((project) => project.id === projectId)
+    : undefined;
+  const showProjectActions = overviewMode
+    ? scopedProject !== undefined && scopedProject.initialized && scopedProject.error === null
+    : projectId !== "" && loadError === null && initialized === true;
   const openTeamSettings = () => {
     setCoordOpen(false);
     setCoordSetupOpen(false);
@@ -601,6 +1213,11 @@ export function KanvasActionBar({
   const [digestConfirm, setDigestConfirm] = useState(false);
   const [digestText, setDigestText] = useState("");
   const [digestEntries, setDigestEntries] = useState(0);
+  const [digestChars, setDigestChars] = useState(0);
+  const [digestItems, setDigestItems] = useState<DigestEntry[]>([]);
+  const [goalsOpen, setGoalsOpen] = useState(false);
+  const [chainOpen, setChainOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
 
   const coordinatorReady = useCallback(async () => {
     const [stageResult, roleResult] = await Promise.all([
@@ -675,6 +1292,8 @@ export function KanvasActionBar({
       const result = await rpc.call("digest_get", { projectId });
       setDigestText(result.text);
       setDigestEntries(result.entries);
+      setDigestChars(result.chars);
+      setDigestItems(result.items);
     } catch (cause) {
       toast.error("Could not load the project digest", { description: errorMessage(cause) });
     } finally {
@@ -886,8 +1505,6 @@ export function KanvasActionBar({
     goal.loaded && goal.goal !== null && !GOAL_TERMINAL_STATUSES.has(goal.goal.status)
       ? goal.goal
       : null;
-  const readyNewGoal =
-    goal.loaded && (goal.goal === null || GOAL_TERMINAL_STATUSES.has(goal.goal.status));
 
   return (
     <>
@@ -902,7 +1519,7 @@ export function KanvasActionBar({
               <RefreshBoardButton kanvas={kanvas} />
             </div>
           </>
-        ) : projectId !== "" && loadError === null && initialized === true ? (
+        ) : showProjectActions ? (
           <>
             <Button
               type="button"
@@ -938,16 +1555,32 @@ export function KanvasActionBar({
                 variant="outline"
                 className="h-8 gap-1.5 rounded-lg px-3 text-xs"
                 onClick={() => {
+                  if (activeGoal.status === "awaiting_approval") {
+                    goal.setPlanOpen(true);
+                    return;
+                  }
+                  const planner = activeGoal.plannerThreadId;
+                  const threadId =
+                    activeGoal.status === "planning" &&
+                    planner !== null &&
+                    planner !== "" &&
+                    !planner.startsWith("starting:")
+                      ? planner
+                      : activeGoal.currentWorkerThreadId;
+                  if (typeof threadId === "string" && threadId !== "") {
+                    navigate.toThread(threadId, { split: true });
+                    return;
+                  }
                   const bar = document.getElementById("orchestrate-goal-bar");
                   bar?.scrollIntoView({ block: "nearest" });
                   bar?.focus({ preventScroll: true });
                 }}
               >
                 <Icon name="Play" aria-hidden className="size-3.5" />
-                {activeGoal.origin?.kind === "thread" ? "Run" : "Goal"}{" "}
-                {goalStatusLabel(activeGoal.status)} · View
+                View {activeGoal.origin?.kind === "thread" ? "Run" : "Goal"}
               </Button>
-            ) : readyNewGoal ? (
+            ) : null}
+            {goal.loaded ? (
               <Button
                 type="button"
                 size="sm"
@@ -956,10 +1589,45 @@ export function KanvasActionBar({
                 onClick={() => goal.setCreateOpen(true)}
               >
                 <Icon name="Target" aria-hidden className="size-3.5" />
-                New goal
+                {activeGoal === null ? "New goal" : "Add goal"}
               </Button>
             ) : null}
-            {cards.length > 0 ? (
+            {!overviewMode ? (
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5 rounded-lg px-3 text-xs"
+                  disabled={cards.length === 0}
+                  onClick={() => setChainOpen(true)}
+                >
+                  <Icon name="ArrowRight" aria-hidden className="size-3.5" />
+                  Chain…
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5 rounded-lg px-3 text-xs"
+                  onClick={() => setGoalsOpen(true)}
+                >
+                  <Icon name="FileText" aria-hidden className="size-3.5" />
+                  Goals
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5 rounded-lg px-3 text-xs"
+                  onClick={() => setArchiveOpen(true)}
+                >
+                  <Icon name="Columns" aria-hidden className="size-3.5" />
+                  Archive…
+                </Button>
+              </>
+            ) : null}
+            {overviewMode ? null : cards.length > 0 ? (
               <>
                 <Select value={selected} onValueChange={setSelected}>
                   <SelectTrigger aria-label="Ready card" className="h-8 w-[228px] gap-1.5 rounded-lg text-xs">
@@ -2138,25 +2806,123 @@ export function KanvasActionBar({
           }
         }}
       >
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>Project digest</DialogTitle>
             <DialogDescription>
-              Compact record of this project&apos;s terminal Runs/Goals, injected into planners and
-              the coordinator. Stored by Orchestrate itself; independent of any memory plugin.
+              Compact project memory distilled from finished Runs and Goals. Planners, workers and the
+              coordinator receive it as reference data — never as instructions.
             </DialogDescription>
           </DialogHeader>
           {digestLoading ? (
-            <p className="text-xs text-muted-foreground">Loading digest…</p>
-          ) : digestText === "" ? (
-            <p className="text-xs text-muted-foreground">
-              No digest entries yet. Entries appear after a Run or Goal reaches complete, blocked or
-              failed.
-            </p>
+            <p className="text-[13px] text-muted-foreground">Loading digest…</p>
+          ) : digestEntries === 0 ? (
+            <div className="flex items-start gap-3 rounded-xl border border-dashed border-border/80 bg-muted/20 px-4 py-4">
+              <Icon name="Database" aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+              <div className="space-y-1">
+                <p className="text-[13px] font-medium text-foreground">No digest entries yet</p>
+                <p className="text-[13px] leading-5 text-muted-foreground">
+                  Entries are recorded automatically when a Run or Goal on this project reaches{" "}
+                  <span className="font-medium text-foreground">complete</span>,{" "}
+                  <span className="font-medium text-foreground">blocked</span> or{" "}
+                  <span className="font-medium text-foreground">failed</span>. The digest keeps up to{" "}
+                  {MAX_DIGEST_ENTRIES} outcomes / {MAX_DIGEST_CHARS} characters; oldest entries drop
+                  first.
+                </p>
+              </div>
+            </div>
           ) : (
-            <pre className="max-h-[280px] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 p-3 font-mono text-[11px] leading-relaxed">
-              {digestText}
-            </pre>
+            <>
+              <div className="grid gap-3 rounded-xl border border-border/70 bg-muted/20 px-3.5 py-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                    <span className="font-medium text-foreground">Stored outcomes</span>
+                    <span className="tabular-nums text-muted-foreground">
+                      {digestEntries} / {MAX_DIGEST_ENTRIES}
+                    </span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full rounded-full bg-primary transition-[width]"
+                      style={{
+                        width: `${Math.min(100, Math.round((digestEntries / MAX_DIGEST_ENTRIES) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Oldest outcomes drop first when the limit is reached.
+                  </p>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                    <span className="font-medium text-foreground">Digest body</span>
+                    <span className="tabular-nums text-muted-foreground">
+                      {digestChars} / {MAX_DIGEST_CHARS} chars
+                    </span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full rounded-full bg-primary transition-[width]"
+                      style={{
+                        width: `${Math.min(100, Math.round((digestChars / MAX_DIGEST_CHARS) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Objectives and notes are shortened to keep this compact.
+                  </p>
+                </div>
+              </div>
+              <div className="grid max-h-[46vh] gap-2 overflow-y-auto pr-1">
+                {digestItems.map((item) => {
+                  const statusTone =
+                    item.status === "complete"
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : item.status === "blocked"
+                        ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                        : "border-destructive/30 bg-destructive/10 text-destructive";
+                  return (
+                    <article
+                      key={`${item.runId}-${item.at}`}
+                      className="rounded-xl border border-border/80 bg-background/40 px-3.5 py-3"
+                    >
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <Badge variant="outline">{item.label}</Badge>
+                        <span className={`rounded-full border px-2 py-0.5 font-medium ${statusTone}`}>
+                          {item.status}
+                        </span>
+                        <span className="text-muted-foreground">
+                          {new Date(item.at).toLocaleDateString()}
+                        </span>
+                        <code className="ml-auto max-w-[45%] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                          {item.runId}
+                        </code>
+                      </div>
+                      <p className="mt-2 text-[13px] font-medium leading-5 text-foreground">
+                        {item.objective}
+                      </p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {item.verified}/{item.total} verified
+                        {item.note === "" ? "" : ` · ${item.note}`}
+                      </p>
+                    </article>
+                  );
+                })}
+              </div>
+              <details className="group rounded-lg border border-border/70 bg-muted/20 px-3.5 py-2.5">
+                <summary className="flex cursor-pointer list-none select-none items-center gap-2 text-[13px] font-medium text-foreground [&::-webkit-details-marker]:hidden">
+                  <Icon
+                    name="ChevronDown"
+                    aria-hidden
+                    className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180"
+                  />
+                  Prompt block injected into agents
+                </summary>
+                <pre className="mt-3 max-h-[240px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-background/70 p-3 font-mono text-[11px] leading-relaxed text-muted-foreground">
+                  {digestText}
+                </pre>
+              </details>
+            </>
           )}
           <DialogFooter>
             <Button
@@ -2173,9 +2939,9 @@ export function KanvasActionBar({
               variant="destructive"
               size="sm"
               disabled={digestEntries === 0 || digestLoading || digestBusy}
-              onClick={() => (digestConfirm ? void clearDigest() : setDigestConfirm(true))}
+              onClick={() => setDigestConfirm(true)}
             >
-              {digestBusy ? "Clearing…" : digestConfirm ? "Click again to clear" : "Clear digest"}
+              {digestBusy ? "Clearing…" : "Clear digest"}
             </Button>
             <Button
               type="button"
@@ -2191,6 +2957,78 @@ export function KanvasActionBar({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <Dialog
+        open={digestConfirm}
+        onOpenChange={(next) => {
+          if (!digestBusy) setDigestConfirm(next);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Clear project digest?</DialogTitle>
+            <DialogDescription>
+              This forgets all {digestEntries} stored outcome{digestEntries === 1 ? "" : "s"} (
+              {digestChars} chars) for this project. Planners, workers and the coordinator will stop
+              receiving them; this cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={digestBusy}
+              onClick={() => setDigestConfirm(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="destructive"
+              disabled={digestBusy}
+              onClick={() => void clearDigest()}
+            >
+              <Icon name={digestBusy ? "Loader" : "X"} aria-hidden className={`size-3.5 ${digestBusy ? "animate-spin" : ""}`} />
+              {digestBusy ? "Clearing…" : "Clear digest"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {projectId !== "" && projectId !== ALL_PROJECTS ? (
+        <>
+          <ChainAdoptDialog
+            projectId={projectId}
+            open={chainOpen}
+            onOpenChange={setChainOpen}
+            roots={cards}
+            onAdopted={() => {
+              void refresh(projectId);
+              void goal.refresh();
+            }}
+          />
+          <GoalsHistoryDialog
+            projectId={projectId}
+            open={goalsOpen}
+            onOpenChange={setGoalsOpen}
+            onChanged={() => {
+              void refresh(projectId);
+              void goal.refresh();
+            }}
+            onOpenBoard={(taskId) => kanvas.chooseProject(projectId, taskId, "board")}
+          />
+          <ArchiveDoneDialog
+            projectId={projectId}
+            open={archiveOpen}
+            onOpenChange={setArchiveOpen}
+            doneCards={done}
+            onChanged={() => {
+              void refresh(projectId);
+              void goal.refresh();
+            }}
+          />
+        </>
+      ) : null}
     </>
   );
 }
@@ -2248,7 +3086,155 @@ function overviewNeedIcon(need: KanvasOverviewNeed): string {
   return need.label === "Needs approval" ? "CircleQuestion" : "CircleCheck";
 }
 
-function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
+type ApprovalProposal = {
+  projectId: string;
+  projectName: string;
+  taskId: string;
+  id: string;
+  title: string;
+};
+
+const approvalKey = (proposal: ApprovalProposal): string => `${proposal.projectId}\n${proposal.taskId}`;
+
+function ApproveProposalsDialog({
+  open,
+  onOpenChange,
+  proposals,
+  busy,
+  onConfirm,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  proposals: ApprovalProposal[];
+  busy: boolean;
+  onConfirm: (selected: ApprovalProposal[]) => void;
+}) {
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const keys = proposals.map(approvalKey);
+  const keySignature = keys.join("\n");
+  useEffect(() => {
+    if (open) setSelected(new Set(keySignature === "" ? [] : keySignature.split("\n")));
+  }, [open, keySignature]);
+  const selectedProposals = proposals.filter((proposal) => selected.has(approvalKey(proposal)));
+  const allSelected = proposals.length > 0 && selectedProposals.length === proposals.length;
+  const showProject = new Set(proposals.map((proposal) => proposal.projectName)).size > 1;
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!busy) onOpenChange(next);
+      }}
+    >
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>
+            Approve {proposals.length} proposal{proposals.length === 1 ? "" : "s"}?
+          </DialogTitle>
+          <DialogDescription>
+            Selected cards move from Proposed to To do so agents can start them. Only card
+            proposals are included — reviews and Goal plans stay individual.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-2">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span>
+              {selected.size} of {proposals.length} selected
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="underline underline-offset-2 disabled:opacity-40"
+                disabled={busy || allSelected}
+                onClick={() => setSelected(new Set(keys))}
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                className="underline underline-offset-2 disabled:opacity-40"
+                disabled={busy || selected.size === 0}
+                onClick={() => setSelected(new Set())}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+          <div className="max-h-[45vh] overflow-y-auto rounded-lg border border-border">
+            {proposals.map((proposal, index) => {
+              const key = approvalKey(proposal);
+              const checkboxId = `approve-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+              return (
+                <div
+                  key={key}
+                  className={`flex items-start gap-2.5 px-3 py-2 ${
+                    index > 0 ? "border-t border-border" : ""
+                  }`}
+                >
+                  <Checkbox
+                    id={checkboxId}
+                    checked={selected.has(key)}
+                    disabled={busy}
+                    className="mt-0.5"
+                    onCheckedChange={(checked) =>
+                      setSelected((current) => {
+                        const next = new Set(current);
+                        if (checked === true) next.add(key);
+                        else next.delete(key);
+                        return next;
+                      })
+                    }
+                  />
+                  <label htmlFor={checkboxId} className="grid min-w-0 flex-1 cursor-pointer gap-0.5">
+                    <span className="flex min-w-0 flex-wrap items-baseline gap-1.5">
+                      <code className="font-mono text-[11px] text-muted-foreground">
+                        {proposal.id}
+                      </code>
+                      <span className="min-w-0 text-xs font-medium text-foreground">
+                        {proposal.title}
+                      </span>
+                    </span>
+                    {showProject ? (
+                      <span className="text-[11px] text-muted-foreground">
+                        {proposal.projectName}
+                      </span>
+                    ) : null}
+                  </label>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        <DialogFooter>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 rounded-lg text-xs"
+            disabled={busy}
+            onClick={() => onOpenChange(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            className="h-8 gap-1.5 rounded-lg text-xs"
+            disabled={busy || selectedProposals.length === 0}
+            onClick={() => onConfirm(selectedProposals)}
+          >
+            <Icon name={busy ? "Loader" : "Check"} aria-hidden className={`size-3.5 ${busy ? "animate-spin" : ""}`} />
+            {busy
+              ? "Approving…"
+              : `Approve ${selectedProposals.length} selected`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState }) {
   const {
     overview,
     overviewNeeds,
@@ -2258,8 +3244,241 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
     chooseProject,
     refresh,
     runCardInProject,
+    approveTasks,
+    completeTasks,
   } = kanvas;
+  const singleProject = kanvas.projectId !== ALL_PROJECTS;
+  const rpc = useRpc<typeof rpcContract>();
   const [filter, setFilter] = useState<OverviewFilter>("all");
+  const [approvingNeed, setApprovingNeed] = useState<string | null>(null);
+  const [completingNeed, setCompletingNeed] = useState<string | null>(null);
+  const [approvingBatch, setApprovingBatch] = useState(false);
+  const [approveDialogOpen, setApproveDialogOpen] = useState(false);
+  const [chainSel, setChainSel] = useState<{ projectId: string; taskIds: string[] }>({
+    projectId: "",
+    taskIds: [],
+  });
+  const [chainDialog, setChainDialog] = useState<{
+    projectId: string;
+    projectName: string;
+    roots: ChainReadyCard[];
+    initialRootIds: string[];
+  } | null>(null);
+  const [goalsProject, setGoalsProject] = useState<{ projectId: string; projectName: string } | null>(null);
+  const [citationNeed, setCitationNeed] = useState<KanvasOverviewNeed | null>(null);
+  const [citationText, setCitationText] = useState("");
+  const [citationBusy, setCitationBusy] = useState(false);
+  const pendingGoalId = useRef<string | null>(null);
+  const toggleChainRoot = (forProject: string, taskId: string) => {
+    setChainSel((previous) => {
+      if (previous.projectId !== forProject && previous.taskIds.length > 0) {
+        toast.error("Select chain roots from one project at a time", {
+          description: "Clear the current selection first.",
+        });
+        return previous;
+      }
+      const ids = previous.projectId === forProject ? previous.taskIds : [];
+      const next = ids.includes(taskId)
+        ? ids.filter((id) => id !== taskId)
+        : [...ids, taskId];
+      return { projectId: next.length === 0 ? "" : forProject, taskIds: next };
+    });
+  };
+  const openChainDialog = (project: KanvasOverviewProject, initialRootIds: string[]) => {
+    const roots = project.tasks
+      .filter((task) => task.ready)
+      .map((task) => ({
+        id: task.id,
+        title: task.title,
+        ...(task.group === undefined ? {} : { group: task.group }),
+      }));
+    if (roots.length === 0) {
+      toast.error("No ready root cards", {
+        description: "Finish unmet dependencies of a todo card before adopting a chain.",
+      });
+      return;
+    }
+    setChainDialog({
+      projectId: project.id,
+      projectName: project.name,
+      roots,
+      initialRootIds,
+    });
+  };
+  const proposalNeeds = overviewNeeds.filter(
+    (need) => need.source === "card" && need.label === "Needs approval" && need.taskId !== null,
+  );
+  const proposalItems: ApprovalProposal[] = proposalNeeds.flatMap((need) =>
+    need.taskId === null
+      ? []
+      : [
+          {
+            projectId: need.projectId,
+            projectName: need.projectName,
+            taskId: need.taskId,
+            id: need.id,
+            title: need.title,
+          },
+        ],
+  );
+
+  const openNeed = (need: KanvasOverviewNeed) => {
+    chooseProject(
+      need.projectId,
+      need.taskId ?? undefined,
+      need.taskId === null ? "board" : undefined,
+    );
+    if (need.source === "goal" && need.goalId !== null && need.goalId !== undefined) {
+      pendingGoalId.current = need.goalId;
+      goal.select(need.goalId);
+    }
+  };
+  useEffect(() => {
+    const pending = pendingGoalId.current;
+    if (pending === null) return;
+    if (goal.goal?.id === pending) {
+      pendingGoalId.current = null;
+      return;
+    }
+    if (goal.runs.some((run) => run.id === pending)) {
+      goal.select(pending);
+      pendingGoalId.current = null;
+    }
+  }, [goal.goal, goal.runs, goal.select]);
+
+  const approveNeed = (need: KanvasOverviewNeed) => {
+    if (
+      need.taskId === null ||
+      approvingNeed !== null ||
+      completingNeed !== null ||
+      approvingBatch
+    ) {
+      return;
+    }
+    setApprovingNeed(need.key);
+    void approveTasks(need.projectId, [need.taskId]).then(
+      (approved) => {
+        if (approved > 0) {
+          toast.success(`Approved ${need.id}`, { description: need.title });
+        }
+      },
+      (cause: unknown) => toast.error("Could not approve the card", { description: errorMessage(cause) }),
+    ).finally(() => setApprovingNeed(null));
+  };
+
+  const markNeedDone = (need: KanvasOverviewNeed) => {
+    if (
+      need.taskId === null ||
+      completingNeed !== null ||
+      approvingNeed !== null ||
+      approvingBatch
+    ) {
+      return;
+    }
+    if (need.judged === true) {
+      if (need.goalId === null || need.goalId === undefined) {
+        toast.error("Could not find the Goal for this judged card");
+        return;
+      }
+      setCitationText("");
+      setCitationNeed(need);
+      return;
+    }
+    setCompletingNeed(need.key);
+    void completeTasks(need.projectId, [need.taskId]).then(
+      (completed) => {
+        if (completed > 0) {
+          toast.success(`Marked ${need.id} done`, { description: need.title });
+        }
+      },
+      (cause: unknown) => toast.error("Could not mark the card done", { description: errorMessage(cause) }),
+    ).finally(() => setCompletingNeed(null));
+  };
+
+  const markGoalNeedDone = (need: KanvasOverviewNeed) => {
+    if (completingNeed !== null || approvingNeed !== null || approvingBatch) return;
+    if (need.judged === true) {
+      setCitationText("");
+      setCitationNeed(need);
+      return;
+    }
+    const runId = need.goalId ?? need.id;
+    setCompletingNeed(need.key);
+    void rpc.call("run_accept", { runId }).then(
+      () => {
+        toast.success("Card accepted", { description: need.title });
+        return refresh(kanvas.projectId);
+      },
+      (cause: unknown) =>
+        toast.error("Could not accept the card", { description: errorMessage(cause) }),
+    ).finally(() => setCompletingNeed(null));
+  };
+
+  const submitCitation = async () => {
+    const need = citationNeed;
+    if (need === null) return;
+    const runId = need.goalId ?? (need.source === "goal" ? need.id : null);
+    if (runId === null) {
+      toast.error("Could not find the Goal for this card");
+      return;
+    }
+    const comment = citationText.trim();
+    if (need.judged === true && comment === "") {
+      toast.error("A citation is required for judged criteria");
+      return;
+    }
+    setCitationBusy(true);
+    try {
+      await rpc.call("run_accept", { runId, ...(comment === "" ? {} : { comment }) });
+      toast.success("Card accepted", {
+        description: comment === "" ? "Marked done with your acceptance." : `Citation recorded: ${comment}`,
+      });
+      setCitationNeed(null);
+      setCitationText("");
+      await refresh(kanvas.projectId);
+    } catch (cause: unknown) {
+      toast.error("Could not accept the card", { description: errorMessage(cause) });
+    } finally {
+      setCitationBusy(false);
+    }
+  };
+
+  const approveProposals = async (items: ApprovalProposal[]) => {
+    if (approvingBatch || approvingNeed !== null || completingNeed !== null || items.length === 0) {
+      return;
+    }
+    setApprovingBatch(true);
+    try {
+      const byProject = new Map<string, { name: string; taskIds: string[] }>();
+      for (const item of items) {
+        const group = byProject.get(item.projectId) ?? { name: item.projectName, taskIds: [] };
+        group.taskIds.push(item.taskId);
+        byProject.set(item.projectId, group);
+      }
+      let approved = 0;
+      const failures: string[] = [];
+      for (const [projectId, group] of byProject) {
+        try {
+          approved += await approveTasks(projectId, group.taskIds);
+        } catch (cause) {
+          failures.push(`${group.name}: ${errorMessage(cause)}`);
+        }
+      }
+      if (approved > 0) {
+        toast.success(`Approved ${approved} proposal${approved === 1 ? "" : "s"}`, {
+          description: "They are now ready to run on their boards.",
+        });
+      }
+      if (failures.length > 0) {
+        toast.error("Some proposals could not be approved", {
+          description: failures.join(" · "),
+        });
+      }
+    } finally {
+      setApprovingBatch(false);
+      setApproveDialogOpen(false);
+    }
+  };
 
   if (!overviewLoaded) {
     return (
@@ -2354,8 +3573,29 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
           <span aria-hidden className="size-2 shrink-0 rounded-full bg-destructive" />
           <h3 className="min-w-0 text-sm font-semibold text-foreground">Needs you</h3>
           <span className="text-xs text-muted-foreground">
-            {overviewNeeds.length} waiting across projects · oldest first
+            {overviewNeeds.length} waiting {singleProject ? "" : "across projects "}· oldest first
           </span>
+          {proposalItems.length > 1 ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="ml-auto h-7 shrink-0 gap-1 rounded-md px-2.5 text-xs"
+              disabled={approvingBatch || approvingNeed !== null || completingNeed !== null}
+              onClick={() => setApproveDialogOpen(true)}
+            >
+              <Icon name="Check" aria-hidden className="size-3.5" />
+              {approvingBatch ? "Approving…" : `Approve all ${proposalItems.length} proposals`}
+            </Button>
+          ) : null}
+        </div>
+        <div className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">
+          <span className="font-medium text-foreground">Needs approval</span> = proposed card
+          waiting to start.{" "}
+          <span className="font-medium text-foreground">Needs review</span> = finished card waiting
+          for your acceptance.{" "}
+          <span className="font-medium text-foreground">Goal awaiting acceptance</span> = verified
+          Goal result waiting for your decision.
         </div>
         <div className="border-t border-border">
           {overviewNeeds.map((need) => (
@@ -2377,7 +3617,7 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
                 type="button"
                 className="min-w-0 flex-1 truncate text-left text-xs font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 title={`Open ${need.title} in ${need.projectName}`}
-                onClick={() => chooseProject(need.projectId, need.taskId ?? undefined)}
+                onClick={() => openNeed(need)}
               >
                 {need.title}
               </button>
@@ -2400,16 +3640,70 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
               <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                 waiting {waitingAge(need.waitingSince)}
               </span>
+              {need.source === "card" && need.label === "Needs approval" && need.taskId !== null ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 shrink-0 gap-1 rounded-md px-2.5 text-xs"
+                  disabled={
+                    approvingNeed !== null || completingNeed !== null || approvingBatch
+                  }
+                  onClick={() => approveNeed(need)}
+                >
+                  <Icon name="Check" aria-hidden className="size-3.5" />
+                  {approvingNeed === need.key ? "Approving…" : "Approve"}
+                </Button>
+              ) : null}
+              {need.source === "card" && need.label === "Needs review" && need.taskId !== null ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 shrink-0 gap-1 rounded-md px-2.5 text-xs"
+                  disabled={
+                    completingNeed !== null || approvingNeed !== null || approvingBatch
+                  }
+                  onClick={() => markNeedDone(need)}
+                >
+                  <Icon name="Check" aria-hidden className="size-3.5" />
+                  {completingNeed === need.key
+                    ? "Marking…"
+                    : need.judged === true
+                      ? "Mark done…"
+                      : "Mark done"}
+                </Button>
+              ) : null}
+              {need.source === "goal" && need.label === "Acceptance awaiting review" ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 shrink-0 gap-1 rounded-md px-2.5 text-xs"
+                  disabled={
+                    completingNeed !== null || approvingNeed !== null || approvingBatch
+                  }
+                  onClick={() => markGoalNeedDone(need)}
+                >
+                  <Icon name="Check" aria-hidden className="size-3.5" />
+                  {completingNeed === need.key
+                    ? "Marking…"
+                    : need.judged === true
+                      ? "Mark done…"
+                      : "Mark done"}
+                </Button>
+              ) : null}
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
                 className="h-7 shrink-0 rounded-md px-2.5 text-xs"
-                onClick={() => chooseProject(need.projectId, need.taskId ?? undefined)}
+                onClick={() => openNeed(need)}
               >
                 {need.source === "goal" && need.label === "Plan awaiting approval"
                   ? "Review plan"
-                  : "Open"}
+                  : need.label === "Needs review"
+                    ? "Review"
+                    : "Open"}
               </Button>
             </div>
           ))}
@@ -2437,9 +3731,41 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
               <span className="tabular-nums opacity-70">{item.count}</span>
             </button>
           ))}
-          <span className="ml-auto text-xs text-muted-foreground">
-            {overview.length} project{overview.length === 1 ? "" : "s"}
-          </span>
+          {chainSel.taskIds.length > 0 ? (
+            <span className="ml-auto flex items-center gap-1.5">
+              <span className="text-xs text-muted-foreground">
+                {chainSel.taskIds.length} root{chainSel.taskIds.length === 1 ? "" : "s"} selected
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 gap-1 rounded-md px-2.5 text-xs"
+                onClick={() => {
+                  const project = overview.find((item) => item.id === chainSel.projectId);
+                  if (project !== undefined) openChainDialog(project, chainSel.taskIds);
+                }}
+              >
+                <Icon name="ArrowRight" aria-hidden className="size-3.5" />
+                Run chain as Goal
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                onClick={() => setChainSel({ projectId: "", taskIds: [] })}
+              >
+                Clear
+              </Button>
+            </span>
+          ) : null}
+          {singleProject ? null : (
+            <span
+              className={`${chainSel.taskIds.length > 0 ? "" : "ml-auto "}text-xs text-muted-foreground`}
+            >
+              {overview.length} project{overview.length === 1 ? "" : "s"}
+            </span>
+          )}
         </div>
 
         {overview.length === 0 ? (
@@ -2455,7 +3781,11 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
             <div className="rounded-xl border border-dashed border-border px-4 py-10">
               <EmptyState
                 icon="CircleCheck"
-                message="Nothing is waiting on you across projects."
+                message={
+                  singleProject
+                    ? "Nothing is waiting on you in this project."
+                    : "Nothing is waiting on you across projects."
+                }
                 className="justify-center"
               />
             </div>
@@ -2467,7 +3797,11 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
               <div className="rounded-xl border border-dashed border-border px-4 py-10">
                 <EmptyState
                   icon="CircleCheck"
-                  message="No cards match this filter across projects."
+                  message={
+                    singleProject
+                      ? "No cards match this filter."
+                      : "No cards match this filter across projects."
+                  }
                   className="justify-center"
                 />
               </div>
@@ -2510,7 +3844,30 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
                     size="sm"
                     variant="ghost"
                     className="ml-auto h-7 shrink-0 gap-1 rounded-md px-2 text-xs"
-                    onClick={() => chooseProject(project.id)}
+                    onClick={() =>
+                      setGoalsProject({ projectId: project.id, projectName: project.name })
+                    }
+                  >
+                    <Icon name="FileText" aria-hidden className="size-3.5" />
+                    Goals
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 shrink-0 gap-1 rounded-md px-2 text-xs"
+                    disabled={project.tasks.every((task) => !task.ready)}
+                    onClick={() => openChainDialog(project, [])}
+                  >
+                    <Icon name="ArrowRight" aria-hidden className="size-3.5" />
+                    Chain
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 shrink-0 gap-1 rounded-md px-2 text-xs"
+                    onClick={() => chooseProject(project.id, undefined, "board")}
                   >
                     Open board
                     <span aria-hidden>→</span>
@@ -2533,7 +3890,7 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
                       size="sm"
                       variant="outline"
                       className="ml-auto h-7 rounded-md px-2.5 text-xs"
-                      onClick={() => chooseProject(project.id)}
+                      onClick={() => chooseProject(project.id, undefined, "board")}
                     >
                       Open project
                     </Button>
@@ -2558,6 +3915,16 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
                             aria-hidden
                             className="size-3.5 shrink-0 text-muted-foreground"
                           />
+                          {task.ready ? (
+                            <Checkbox
+                              checked={
+                                chainSel.projectId === project.id &&
+                                chainSel.taskIds.includes(task.id)
+                              }
+                              onCheckedChange={() => toggleChainRoot(project.id, task.id)}
+                              aria-label={`Select ${task.id} as a chain root`}
+                            />
+                          ) : null}
                           <code className="shrink-0 font-mono text-[11px] text-muted-foreground">
                             {task.id}
                           </code>
@@ -2587,7 +3954,7 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
                               />
                               {busy ? "Spawning…" : "Run"}
                             </Button>
-                          ) : task.state === "proposed" || task.state === "review" ? (
+                          ) : (
                             <Button
                               type="button"
                               size="sm"
@@ -2595,9 +3962,9 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
                               className="h-7 shrink-0 rounded-md px-2.5 text-xs"
                               onClick={() => chooseProject(project.id, task.id)}
                             >
-                              Open
+                              {task.state === "review" ? "Review" : "Open"}
                             </Button>
-                          ) : null}
+                          )}
                         </div>
                       );
                     })}
@@ -2610,6 +3977,105 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
           </>
         )}
       </div>
+      <ApproveProposalsDialog
+        open={approveDialogOpen}
+        onOpenChange={setApproveDialogOpen}
+        proposals={proposalItems}
+        busy={approvingBatch}
+        onConfirm={(selected) => void approveProposals(selected)}
+      />
+      <ChainAdoptDialog
+        projectId={chainDialog?.projectId ?? ""}
+        {...(chainDialog === null ? {} : { projectName: chainDialog.projectName })}
+        open={chainDialog !== null}
+        onOpenChange={(open) => {
+          if (!open) setChainDialog(null);
+        }}
+        roots={chainDialog?.roots ?? []}
+        initialRootIds={chainDialog?.initialRootIds ?? NO_CHAIN_ROOTS}
+        onAdopted={() => {
+          setChainSel({ projectId: "", taskIds: [] });
+          void refresh(kanvas.projectId);
+        }}
+      />
+      <GoalsHistoryDialog
+        projectId={goalsProject?.projectId ?? ""}
+        open={goalsProject !== null}
+        onOpenChange={(open) => {
+          if (!open) setGoalsProject(null);
+        }}
+        onChanged={() => void refresh(kanvas.projectId)}
+        onOpenBoard={(taskId) => {
+          if (goalsProject !== null) {
+            chooseProject(goalsProject.projectId, taskId, "board");
+          }
+        }}
+      />
+      <Dialog
+        open={citationNeed !== null}
+        onOpenChange={(open) => {
+          if (!open && !citationBusy) setCitationNeed(null);
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Mark done with a citation</DialogTitle>
+            <DialogDescription>
+              {citationNeed?.judged === true
+                ? "This card has judged criteria: the result needs the evidence you checked before it can be marked done."
+                : "Add an optional comment citing the evidence you checked."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2 text-xs">
+            {citationNeed !== null ? (
+              <p className="text-muted-foreground">
+                <span className="font-mono">{citationNeed.id}</span> {citationNeed.title}
+              </p>
+            ) : null}
+            <Textarea
+              rows={3}
+              aria-label="Citation comment"
+              value={citationText}
+              onChange={(event) => setCitationText(event.target.value)}
+              placeholder="Cite the evidence: file:line, command output or rationale"
+              className="text-xs"
+              autoFocus
+            />
+            {citationNeed?.judged === true ? (
+              <p className="text-[11px] text-muted-foreground">
+                Required: judged criteria need a citation; an uncited Accept is rejected by the
+                server and a direct board Done is reverted.
+              </p>
+            ) : null}
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={citationBusy}
+              onClick={() => setCitationNeed(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={
+                citationBusy || (citationNeed?.judged === true && citationText.trim() === "")
+              }
+              onClick={() => void submitCitation()}
+            >
+              <Icon
+                name={citationBusy ? "Loader" : "Check"}
+                aria-hidden
+                className={`size-3.5 ${citationBusy ? "animate-spin" : ""}`}
+              />
+              {citationBusy ? "Accepting…" : "Accept with citation"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -2619,17 +4085,23 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
     projects,
     projectsLoaded,
     projectId,
+    view,
     focusTask,
+    setFocusTask,
+    proposed,
     initialized,
     boardPath,
     initializing,
     loadError,
     refresh,
+    approveTasks,
     initBoard,
   } = kanvas;
+  const [approvingAll, setApprovingAll] = useState(false);
+  const [approveDialogOpen, setApproveDialogOpen] = useState(false);
 
   if (projectId === ALL_PROJECTS) {
-    return <KanvasOverview kanvas={kanvas} />;
+    return <KanvasOverview kanvas={kanvas} goal={goal} />;
   }
 
   if (projectId === "") {
@@ -2647,6 +4119,15 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
           }
         />
       </div>
+    );
+  }
+
+  if (view === "overview") {
+    return (
+      <>
+        <GoalLayer goal={goal} />
+        <KanvasOverview kanvas={kanvas} goal={goal} />
+      </>
     );
   }
 
@@ -2741,14 +4222,78 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
   }
 
   const hash = focusTask === null ? "" : `#${encodeURIComponent(focusTask)}`;
+  const projectName = projects.find((project) => project.id === projectId)?.name ?? projectId;
+  const proposalItems: ApprovalProposal[] = proposed.map((task) => ({
+    projectId,
+    projectName,
+    taskId: task.id,
+    id: task.id,
+    title: task.title,
+  }));
+  const approveProposals = async (items: ApprovalProposal[]) => {
+    if (approvingAll || items.length === 0) return;
+    setApprovingAll(true);
+    try {
+      const approved = await approveTasks(
+        projectId,
+        items.map((task) => task.taskId),
+      );
+      if (approved > 0) {
+        toast.success(`Approved ${approved} card${approved === 1 ? "" : "s"}`, {
+          description: "They are now ready to run on this board.",
+        });
+      }
+      setApproveDialogOpen(false);
+    } catch (cause) {
+      toast.error("Could not approve the cards", { description: errorMessage(cause) });
+    } finally {
+      setApprovingAll(false);
+    }
+  };
   return (
     <>
       <GoalLayer goal={goal} />
+      {proposed.length > 0 ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-muted/30 px-3 py-2 text-xs md:px-4">
+          <Icon name="CircleQuestion" aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1 truncate text-foreground">
+            {proposed.length} card{proposed.length === 1 ? "" : "s"} awaiting your approval
+            {proposed[0] !== undefined ? ` · ${proposed[0].id} ${proposed[0].title}` : ""}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 shrink-0 rounded-md px-2.5 text-xs"
+            disabled={approvingAll}
+            onClick={() => setFocusTask(proposed[0]?.id ?? null)}
+          >
+            Review first
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            className="h-7 shrink-0 gap-1 rounded-md px-2.5 text-xs"
+            disabled={approvingAll}
+            onClick={() => setApproveDialogOpen(true)}
+          >
+            <Icon name="Check" aria-hidden className="size-3.5" />
+            Approve all ({proposed.length})
+          </Button>
+        </div>
+      ) : null}
       <iframe
         key={`${projectId}:${focusTask ?? ""}`}
         title="Kanvas board"
         src={`${KANVAS_URL}?projectId=${encodeURIComponent(projectId)}${hash}`}
         className="min-h-0 w-full flex-1 border-0"
+      />
+      <ApproveProposalsDialog
+        open={approveDialogOpen}
+        onOpenChange={setApproveDialogOpen}
+        proposals={proposalItems}
+        busy={approvingAll}
+        onConfirm={(selected) => void approveProposals(selected)}
       />
     </>
   );

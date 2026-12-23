@@ -205,14 +205,214 @@ export function materializeCards(
   return { prefix, ids };
 }
 
+export type KanvasChainCard = {
+  id: string;
+  title: string;
+  desc: string;
+  group: string | null;
+  deps: string[];
+  chainDeps: string[];
+  state: string;
+};
+
+export type KanvasChainIssue = { code: string; message: string };
+
+export type KanvasChainPlan = {
+  ok: boolean;
+  roots: string[];
+  cards: KanvasChainCard[];
+  skippedDone: string[];
+  issues: KanvasChainIssue[];
+};
+
+/**
+ * A chain is a root card plus its transitive dependents on the same board. Plan it without
+ * mutating anything: root cards must be ready todo cards, chain cards must be todo, every other
+ * dependency must already be done, and done dependents are skipped (but still traversed) so
+ * adopting a chain never re-runs finished work or duplicates cards.
+ */
+export function planKanvasChain(
+  board: Record<string, unknown>,
+  rootIds: string[],
+  opts: { maxCards?: number } = {},
+): KanvasChainPlan {
+  const maxCards = opts.maxCards ?? 40;
+  const tasks = Array.isArray(board.tasks) ? (board.tasks as Array<Record<string, unknown>>) : [];
+  const make = (task: Record<string, unknown>): { id: string; state: string; deps: string[] } => ({
+    id: String(task.id ?? ""),
+    state: String(task.state ?? ""),
+    deps: Array.isArray(task.deps) ? task.deps.map((dep) => String(dep)) : [],
+  });
+  const byUpper = new Map<string, Record<string, unknown>>();
+  for (const task of tasks) byUpper.set(String(task.id ?? "").toUpperCase(), task);
+  const issues: KanvasChainIssue[] = [];
+  const seenIssue = new Set<string>();
+  const issue = (code: string, message: string): void => {
+    const key = `${code}\n${message}`;
+    if (seenIssue.has(key)) return;
+    seenIssue.add(key);
+    issues.push({ code, message });
+  };
+  const startedOn = (task: Record<string, unknown>): boolean =>
+    task.started !== undefined && task.started !== null && typeof task.started === "object";
+
+  const roots: string[] = [];
+  const rootSeen = new Set<string>();
+  for (const raw of rootIds) {
+    const wanted = raw.trim().toUpperCase();
+    if (wanted === "" || rootSeen.has(wanted)) continue;
+    rootSeen.add(wanted);
+    const task = byUpper.get(wanted);
+    if (task === undefined) {
+      issue("card_not_found", `Kanvas card ${raw.trim()} was not found on this board.`);
+      continue;
+    }
+    const { id, state, deps } = make(task);
+    roots.push(id);
+    if (state !== "todo") {
+      issue("card_not_ready", `Kanvas card ${id} is ${state || "unknown"}; only todo cards can be adopted as roots.`);
+      continue;
+    }
+    if (startedOn(task)) {
+      issue(
+        "card_active_worker",
+        `Kanvas card ${id} has an active card worker (started); wait for it or stop it before adopting the chain.`,
+      );
+    }
+    const unmet = deps.filter((dep) => byUpper.get(dep.toUpperCase())?.state !== "done");
+    if (unmet.length > 0) {
+      issue(
+        "root_unmet_deps",
+        `Kanvas card ${id} is not ready: unmet dependencies ${unmet.join(", ")}.`,
+      );
+    }
+  }
+  if (rootIds.filter((id) => id.trim() !== "").length === 0) {
+    issue("no_roots", "Select at least one ready root card.");
+  }
+  const dependents = new Map<string, string[]>();
+  for (const task of tasks) {
+    const { id, deps } = make(task);
+    for (const dep of deps) {
+      const list = dependents.get(dep.toUpperCase()) ?? [];
+      list.push(id);
+      dependents.set(dep.toUpperCase(), list);
+    }
+  }
+  const inChain = new Map<string, Record<string, unknown>>();
+  const skippedDone: string[] = [];
+  const visited = new Set<string>();
+  const queue = roots.map((id) => id.toUpperCase());
+  for (const root of roots) {
+    const task = byUpper.get(root.toUpperCase());
+    if (task !== undefined && task.state === "todo") inChain.set(root.toUpperCase(), task);
+  }
+  while (queue.length > 0) {
+    const current = queue.shift() as string;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    for (const dependentId of dependents.get(current) ?? []) {
+      const upper = dependentId.toUpperCase();
+      const task = byUpper.get(upper);
+      if (task === undefined) continue;
+      const { id, state } = make(task);
+      if (state === "done") {
+        if (!skippedDone.includes(id)) skippedDone.push(id);
+        queue.push(upper);
+        continue;
+      }
+      if (state === "todo") {
+        if (!inChain.has(upper)) inChain.set(upper, task);
+        queue.push(upper);
+        continue;
+      }
+      issue(
+        "dependent_not_ready",
+        `Kanvas card ${id} is ${state || "unknown"} and depends on the chain; finish or stop it before adopting (only todo/done dependents can join a chain).`,
+      );
+      queue.push(upper);
+    }
+  }
+
+  const chainById = new Map<string, KanvasChainCard>();
+  for (const [upper, task] of inChain) {
+    const { id, state, deps } = make(task);
+    if (startedOn(task)) {
+      issue(
+        "card_active_worker",
+        `Kanvas card ${id} has an active card worker (started); wait for it or stop it before adopting the chain.`,
+      );
+    }
+    const chainDeps: string[] = [];
+    for (const dep of deps) {
+      const depUpper = dep.toUpperCase();
+      const depTask = byUpper.get(depUpper);
+      if (inChain.has(depUpper)) {
+        chainDeps.push(String(depTask?.id ?? dep));
+        continue;
+      }
+      if (depTask === undefined) {
+        issue("external_dep_missing", `Kanvas card ${id} depends on missing card ${dep}; fix the board before adopting.`);
+      } else if (depTask.state !== "done") {
+        issue(
+          "external_dep_unmet",
+          `Kanvas card ${id} depends on ${String(depTask.id)} (${String(depTask.state ?? "unknown")}), which is outside the chain and not done.`,
+        );
+      }
+    }
+    chainById.set(upper, {
+      id,
+      title: String(task.title ?? ""),
+      desc: String(task.desc ?? ""),
+      group: task.group === undefined || task.group === null || task.group === "" ? null : String(task.group),
+      deps,
+      chainDeps,
+      state,
+    });
+  }
+  if (chainById.size > maxCards) {
+    issue("chain_too_large", `The chain has ${chainById.size} cards; a Goal supports at most ${maxCards} cards.`);
+  }
+
+  // Topological order (dependencies first) so plan task order matches the board dependency order.
+  const ordered: KanvasChainCard[] = [];
+  const color = new Map<string, 1 | 2>();
+  const cycle: string[] = [];
+  const visit = (upper: string, trail: string[]): void => {
+    const state = color.get(upper);
+    if (state === 2) return;
+    if (state === 1) {
+      if (cycle.length === 0) cycle.push(...trail, upper);
+      return;
+    }
+    color.set(upper, 1);
+    const card = chainById.get(upper);
+    if (card !== undefined) {
+      for (const dep of card.chainDeps) visit(dep.toUpperCase(), [...trail, upper]);
+      ordered.push(card);
+    }
+    color.set(upper, 2);
+  };
+  for (const upper of chainById.keys()) visit(upper, []);
+  if (cycle.length > 0) {
+    issue(
+      "dependency_cycle",
+      `Dependency cycle among chain cards: ${cycle.map((upper) => chainById.get(upper)?.id ?? upper).join(" -> ")}.`,
+    );
+  }
+
+  return { ok: issues.length === 0, roots, cards: ordered, skippedDone, issues };
+}
+
 /** Run card status → Kanvas state projection (Kanvas has no blocked state). */
-export function kanvasStateForCard(status: string, leaf: boolean): "todo" | "doing" | "review" | "done" {
+export function kanvasStateForCard(status: string): "todo" | "doing" | "review" | "done" {
   switch (status) {
     case "running":
+      return "doing";
     case "awaiting_review":
-      return status === "awaiting_review" ? "review" : "doing";
+      return "review";
     case "green":
-      return leaf ? "review" : "done";
+      return "done";
     default:
       return "todo";
   }

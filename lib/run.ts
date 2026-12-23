@@ -140,7 +140,7 @@ export function normalizeProtectedPath(raw: string): string {
     throw new Error(`protected path "${raw}" must be a normalized file path`);
   }
   if (/[*?[\]{}]/.test(path)) {
-    throw new Error(`protected path "${raw}" must be an explicit file, not a glob`);
+    throw new Error(`protected path "${raw}" must be an explicit path, not a glob`);
   }
   return path;
 }
@@ -396,7 +396,7 @@ export function finalChecksFrom(doneWhen: string, verifyDone: string[]): string[
 export function goalPacketToPlan(args: {
   packet: {
     notes?: string;
-    cards: Array<{ key: string; title: string; desc: string; deps: string[]; doneWhen: string; kind?: string }>;
+    cards: Array<{ key: string; title: string; desc: string; deps: string[]; doneWhen: string; kind?: string; ui?: boolean }>;
     protectedPaths?: string[];
     verifyDone?: string[];
   };
@@ -420,7 +420,7 @@ export function goalPacketToPlan(args: {
       files: [],
       constraints: "",
       criteriaIds: [criterionId],
-      ui: false,
+      ui: card.ui === true,
       kind: normalizeTaskKind(card.kind),
       deps: card.deps,
       protectedPaths: [],

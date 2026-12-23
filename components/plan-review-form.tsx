@@ -7,7 +7,7 @@ import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport
 import type { PlanReviewAnnotation } from "@/lib/plan-editor";
 import { planReviewFeedbackPayload } from "@/lib/plan-editor";
 import { AnnotatedPlan } from "./plan-annotations";
-import { PlanReviewResponse } from "./plan-review-response";
+import { PlanReviewResponse, type PlanReviewPending } from "./plan-review-response";
 
 export { PlanBody, splitMermaid } from "./plan-annotations";
 
@@ -28,7 +28,8 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
   const isCompactViewport = useIsCompactViewport();
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
   const [comment, setComment] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<PlanReviewPending | null>(null);
+  const busy = pending !== null;
   const [error, setError] = useState<string | null>(null);
   const [maximized, setMaximized] = useState(false);
   const submittingRef = useRef(false);
@@ -73,18 +74,18 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     else rootRef.current?.querySelector<HTMLElement>('[data-testid="plan-view"]')?.focus();
   }, [busy, error]);
 
-  const answer = async (value: JsonValue) => {
+  const answer = async (value: JsonValue, action: PlanReviewPending) => {
     if (submittingRef.current) return;
     submittingRef.current = true;
     captureFocusAfterError();
-    setBusy(true);
+    setPending(action);
     setError(null);
     try {
       await submit(value);
       setMaximized(false);
     } catch (cause) {
       setError(errorMessage(cause));
-      setBusy(false);
+      setPending(null);
       submittingRef.current = false;
     }
   };
@@ -93,21 +94,21 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
     if (submittingRef.current) return;
     submittingRef.current = true;
     captureFocusAfterError();
-    setBusy(true);
+    setPending("cancel");
     setError(null);
     try {
       await cancel();
       setMaximized(false);
     } catch (cause) {
       setError(errorMessage(cause));
-      setBusy(false);
+      setPending(null);
       submittingRef.current = false;
     }
   };
 
-  const approve = () => answer({ verdict: "approved" });
+  const approve = () => answer({ verdict: "approved" }, "approve");
   const requestChanges = () => {
-    void answer({ verdict: "changes_requested", ...planReviewFeedbackPayload(annotations, comment) });
+    void answer({ verdict: "changes_requested", ...planReviewFeedbackPayload(annotations, comment) }, "changes");
   };
   const canRequestChanges = annotations.length > 0 || comment.trim() !== "";
 
@@ -178,6 +179,7 @@ export function PlanReviewForm({ interaction, submit, cancel }: PluginPendingInt
         comment={comment}
         onCommentChange={setComment}
         busy={busy}
+        pending={pending}
         error={error}
         onCancel={closeAndCancel}
         onRequestChanges={requestChanges}

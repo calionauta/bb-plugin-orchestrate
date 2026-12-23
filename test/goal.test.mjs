@@ -20,7 +20,8 @@ import {
   renderPromptTemplate,
 } from "../lib/prompts.ts";
 import {
-  goalCardIsLeaf,
+  goalAcceptanceIsStale,
+  goalAcceptanceReasons,
   goalReadyCard,
   goalSummary,
   goalView,
@@ -58,6 +59,24 @@ async function approveGoalRpc(harness, projectId = "p1") {
     planVersion: current.planVersion,
     planGeneration: current.planGeneration,
   });
+}
+
+async function approveRun(harness, runId) {
+  const current = (await harness.behavior.callRpc("run_get", { runId })).run;
+  return harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: current.planVersion,
+    planGeneration: current.planGeneration,
+  });
+}
+
+async function submitPacket(env, plannerThreadId, goalId, cards, extra = {}) {
+  const res = await env.harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, cards, extra),
+    { threadId: plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  return JSON.parse(res);
 }
 
 async function waitForWorker(harness, runId, threadId) {
@@ -103,7 +122,7 @@ async function patchConfig(harness, patch) {
 test("goal packets project into the unified RunPlan and validate like Runs", () => {
   assert.throws(() => normalizeProtectedPath("/etc/passwd"), /relative to the project root/);
   assert.throws(() => normalizeProtectedPath("../secret"), /must not leave the project root/);
-  assert.throws(() => normalizeProtectedPath("tests/*.py"), /explicit file/);
+  assert.throws(() => normalizeProtectedPath("tests/*.py"), /explicit path/);
   assert.throws(() => normalizeProtectedPath("tests/"), /normalized file path/);
   assert.throws(() => normalizeProtectedPath("tests//a.py"), /normalized file path/);
   assert.throws(() => normalizeProtectedPath("tests/./a.py"), /normalized file path/);
@@ -234,10 +253,71 @@ test("goal packets project into the unified RunPlan and validate like Runs", () 
     provenance: { config: { source: "default" } },
     boardError: null,
   };
-  assert.equal(goalCardIsLeaf(goal, "a"), false);
-  assert.equal(goalCardIsLeaf(goal, "b"), true);
+  assert.deepEqual(goalAcceptanceReasons(goal), []);
   assert.equal(goalReadyCard(goal).key, "a");
   assert.deepEqual(goalView(goal).progress, { total: 2, pending: 2, running: 0, green: 0, blocked: 0 });
+});
+
+test("goalAcceptanceReasons gates only auto Goals with residual risk and stale acceptance fails closed", () => {
+  const base = {
+    id: "goal-1",
+    projectId: "p1",
+    objective: "Ship",
+    doneWhen: "",
+    limits: "",
+    definitionOfDone: "d",
+    status: "awaiting_acceptance",
+    error: null,
+    plannerThreadId: null,
+    planMarkdown: null,
+    plan: null,
+    previousPlanMarkdown: null,
+    plannerFeedback: null,
+    packet: null,
+    cards: [],
+    protectedFiles: [],
+    finalChecks: [],
+    finalCheckAttempts: [],
+    baselineRefreshNotice: null,
+    fixThreads: [],
+    currentWorkerThreadId: null,
+    origin: { kind: "board" },
+    reviewPolicy: "lenses",
+    lane: "full",
+    autonomy: "auto",
+    planGeneration: 1,
+    planVersion: null,
+    approval: null,
+    provenance: { config: { source: "default" } },
+    boardError: null,
+  };
+  assert.deepEqual(goalAcceptanceReasons(base), [], "clean lenses without findings complete directly");
+  const finding = { lens: "ui", severity: "medium", file: "src/a.ts", summary: "Spacing polish" };
+  const gated = { ...base, cards: [{ review: { backlog: [finding] } }] };
+  assert.deepEqual(goalAcceptanceReasons(gated), [
+    "Independent review lenses left 1 non-blocking finding pending your decision",
+  ]);
+  assert.deepEqual(goalAcceptanceReasons({ ...gated, autonomy: "supervised" }), [], "supervised gates per card");
+  assert.deepEqual(goalAcceptanceReasons({ ...base, reviewPolicy: "commands-only", baselineRefreshNotice: { at: 1, files: ["a"] } }), [
+    "Protected baseline files changed during the run",
+  ]);
+  assert.deepEqual(
+    goalAcceptanceReasons({
+      ...base,
+      acceptance: { state: "changes_requested", requestedAt: 1, decidedAt: 2, comment: "fix", finalCheckAt: 5, reasons: [] },
+    }),
+    ["You sent this result back for changes"],
+  );
+  const pending = { state: "pending", requestedAt: 1, decidedAt: null, comment: null, finalCheckAt: 10, reasons: [] };
+  assert.equal(
+    goalAcceptanceIsStale({ finalCheckAttempts: [{ at: 9, ok: false }, { at: 10, ok: true }] }, pending),
+    false,
+  );
+  assert.equal(
+    goalAcceptanceIsStale({ finalCheckAttempts: [{ at: 10, ok: true }, { at: 11, ok: true }] }, pending),
+    true,
+  );
+  assert.equal(goalAcceptanceIsStale({ finalCheckAttempts: [] }, pending), true);
 });
 
 test("goalSummary reports blocked cards only while the run is actionable", () => {
@@ -376,6 +456,10 @@ async function setup({
       files: {
         read: async ({ path }) => {
           if (hooks.readFailures.has(path)) throw new Error(hooks.readFailures.get(path));
+          const prefix = path.endsWith("/") ? path : `${path}/`;
+          if ([...files.keys()].some((file) => file.startsWith(prefix))) {
+            throw new Error(`HTTP 400: Path is a directory, not a file: ${path}`);
+          }
           const content = files.get(path);
           if (content === undefined) throw new Error(`HTTP 404: Path does not exist: ${path}`);
           return {
@@ -405,6 +489,17 @@ async function setup({
           if (!files.has(path)) throw new Error(`HTTP 404: Path does not exist: ${path}`);
           files.delete(path);
           return { outcome: "removed", path };
+        },
+        list: async ({ path, limit }) => {
+          const prefix = path.endsWith("/") ? path : `${path}/`;
+          const all = [...files.keys()]
+            .filter((file) => file.startsWith(prefix))
+            .sort()
+            .map((file) => {
+              const nested = file.slice(prefix.length);
+              return { name: nested.slice(nested.lastIndexOf("/") + 1), path: nested };
+            });
+          return { files: all.slice(0, limit ?? all.length), truncated: all.length > (limit ?? all.length) };
         },
       },
       threads: {
@@ -593,10 +688,17 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   const plannerId = created.goal.plannerThreadId;
   assert.equal(plannerId, "th_1");
 
-  await assert.rejects(
-    harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Another" }),
-    /already planning/,
-  );
+  const queuedSecond = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Another",
+  });
+  assert.equal(queuedSecond.goal.status, "queued");
+  assert.equal(spawnCalls.length, 1);
+  const withQueue = await harness.behavior.callRpc("run_get", { projectId: "p1" });
+  assert.equal(withQueue.run.id, goalId);
+  assert.deepEqual(withQueue.queued.map((item) => item.id), [queuedSecond.goal.id]);
+  await harness.behavior.callRpc("run_clear", { runId: queuedSecond.goal.id });
+  assert.equal((await harness.behavior.callRpc("run_get", { projectId: "p1" })).queued.length, 0);
 
   const submitted = await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
@@ -694,7 +796,7 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   const finalA = boardTasks().find((task) => task.id === cardA.id);
   const finalB = boardTasks().find((task) => task.id === cardB.id);
   assert.equal(finalA.state, "done");
-  assert.equal(finalB.state, "review");
+  assert.equal(finalB.state, "done");
   assert.match(finalB.notes.at(-1).text, /Goal verification passed/);
   assert.match(finalB.notes.at(-1).text, /check-b/);
 
@@ -757,7 +859,7 @@ test("goal protects files, retries twice, blocks, continues independent cards, a
     async () => (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status === "blocked",
     "goal blocked after independent card",
   );
-  assert.equal(boardTasks().find((task) => task.id === cardD.id).state, "review");
+  assert.equal(boardTasks().find((task) => task.id === cardD.id).state, "done");
   const blockedGoal = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
   assert.match(blockedGoal.error, /Card .* is blocked/);
 
@@ -785,7 +887,7 @@ test("goal protects files, retries twice, blocks, continues independent cards, a
   assert.equal(retryCard.attemptsLog?.length, 1);
   assert.equal(retryCard.attemptsLog?.[0]?.attempt, 1);
   assert.equal(retryCard.attemptsLog?.[0]?.outcome, "passed");
-  assert.equal(boardTasks().find((task) => task.id === cardC.id).state, "review");
+  assert.equal(boardTasks().find((task) => task.id === cardC.id).state, "done");
   assert.ok(commands.some((entry) => entry.command === "check-d"));
   await harness.lifecycle.dispose();
 });
@@ -883,6 +985,154 @@ test("goal pause stops the worker, resume starts a fresh card attempt, stop canc
   assert.equal(stopped.goal.status, "cancelled");
   assert.deepEqual(await harness.behavior.callRpc("goal_clear", { projectId: "p1" }), { cleared: true });
   assert.equal(next.goal.status, "planning");
+  await harness.lifecycle.dispose();
+});
+
+test("queued Goals wait for the current Goal's setup, not for its task execution", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, settle, boardTasks } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+
+  const first = await rpc("goal_create", { projectId: "p1", objective: "First goal" });
+  const second = await rpc("goal_create", { projectId: "p1", objective: "Second goal" });
+  assert.equal(first.goal.status, "planning");
+  assert.equal(second.goal.status, "queued", "queue mode waits while the first plan is in setup");
+  assert.equal(second.goal.plannerThreadId, null);
+  assert.equal(spawnCalls.length, 1);
+  assert.equal((await rpc("goal_get", { projectId: "p1" })).goal.id, first.goal.id);
+
+  const third = await rpc("goal_create", { projectId: "p1", objective: "Third goal" });
+  assert.equal(third.goal.status, "queued");
+  const state = await rpc("run_get", { projectId: "p1" });
+  assert.deepEqual(state.queued.map((item) => item.objective), ["Second goal", "Third goal"]);
+
+  await rpc("run_clear", { runId: third.goal.id });
+  assert.deepEqual(
+    (await rpc("run_get", { projectId: "p1" })).queued.map((item) => item.objective),
+    ["Second goal"],
+  );
+
+  // First submits its plan: setup is still open (awaiting approval), so Second stays queued.
+  await submitPacket(env, first.goal.plannerThreadId, first.goal.id, [
+    { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+  ]);
+  assert.equal((await rpc("run_get", { runId: second.goal.id })).run.status, "queued");
+  assert.equal(spawnCalls.length, 1);
+
+  // Approving First completes its setup: Second starts planning while First is still running its cards.
+  await approveRun(harness, first.goal.id);
+  await waitFor(
+    async () => (await rpc("run_get", { runId: second.goal.id })).run.status === "planning",
+    "queued goal promoted on approval",
+  );
+  assert.equal((await rpc("run_get", { runId: first.goal.id })).run.status, "running");
+  assert.ok(
+    spawnCalls.some(
+      (call) =>
+        call.pluginMetadata.orchestrateGoalId === second.goal.id &&
+        call.pluginMetadata.orchestrateRole === "plan",
+    ),
+    "second goal planner spawned",
+  );
+
+  // A queue created while Second is in setup still waits behind it.
+  const fourth = await rpc("goal_create", { projectId: "p1", objective: "Fourth goal" });
+  assert.equal(fourth.goal.status, "queued");
+
+  // Cancelling Second frees the setup slot; Fourth is promoted while First keeps running.
+  await rpc("run_cancel", { runId: second.goal.id });
+  await waitFor(
+    async () => (await rpc("run_get", { runId: fourth.goal.id })).run.status === "planning",
+    "next queued goal promoted",
+  );
+  assert.equal((await rpc("run_get", { runId: first.goal.id })).run.status, "running");
+  assert.ok(boardTasks().every((task) => task.id !== undefined));
+  const worker = await waitFor(
+    async () => (await rpc("run_get", { runId: first.goal.id })).run.currentWorkerThreadId,
+    "first goal worker spawned",
+  );
+  await settle(worker, "completed", { lastAssistantText: "A done" });
+  await rpc("run_cancel", { runId: fourth.goal.id });
+  await harness.lifecycle.dispose();
+});
+
+test("parallel Goals plan and approve together while cards execute one worker at a time", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, settle } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+
+  const first = await rpc("goal_create", {
+    projectId: "p1",
+    objective: "Parallel one",
+    startMode: "parallel",
+  });
+  const second = await rpc("goal_create", {
+    projectId: "p1",
+    objective: "Parallel two",
+    startMode: "parallel",
+  });
+  assert.equal(first.goal.status, "planning");
+  assert.equal(second.goal.status, "planning");
+  assert.equal(spawnCalls.length, 2);
+  assert.equal(spawnCalls[1].pluginMetadata.orchestrateGoalId, second.goal.id);
+
+  const queued = await rpc("goal_create", { projectId: "p1", objective: "Queued behind both" });
+  assert.equal(queued.goal.startMode, "queue");
+  assert.equal(queued.goal.status, "queued", "queue waits for all goals still in setup");
+
+  await submitPacket(env, first.goal.plannerThreadId, first.goal.id, [
+    { key: "a", title: "A", desc: "Do A", deps: [], doneWhen: "check-a" },
+  ], { verifyDone: ["check-final-one"] });
+  await submitPacket(env, second.goal.plannerThreadId, second.goal.id, [
+    { key: "b", title: "B", desc: "Do B", deps: [], doneWhen: "check-b" },
+  ], { verifyDone: ["check-final-two"] });
+
+  await approveRun(harness, first.goal.id);
+  await approveRun(harness, second.goal.id);
+  await waitFor(
+    async () => (await rpc("run_get", { runId: queued.goal.id })).run.status === "planning",
+    "queued goal starts planning once both setups are complete",
+  );
+
+  const activeRuns = (await rpc("run_get", { projectId: "p1" })).runs;
+  assert.equal(activeRuns.filter((run) => run.id === first.goal.id || run.id === second.goal.id).length, 2);
+  assert.equal(activeRuns.find((run) => run.id === queued.goal.id)?.status, "planning");
+
+  // Both approved goals are running, but only one worker is ever in flight.
+  const finished = new Set();
+  const handled = new Set();
+  await waitFor(async () => {
+    for (const goalId of [first.goal.id, second.goal.id]) {
+      const run = (await rpc("run_get", { runId: goalId })).run;
+      if (run.status === "complete") finished.add(goalId);
+      const worker = run.currentWorkerThreadId;
+      if (
+        run.status === "running" &&
+        worker !== null &&
+        worker !== undefined &&
+        !worker.startsWith("starting:") &&
+        !handled.has(`${goalId}:${worker}`)
+      ) {
+        const others = await Promise.all(
+          [first.goal.id, second.goal.id]
+            .filter((id) => id !== goalId)
+            .map(async (id) => (await rpc("run_get", { runId: id })).run),
+        );
+        const inFlight = others.filter(
+          (other) =>
+            other.currentWorkerThreadId !== null &&
+            other.currentWorkerThreadId !== undefined &&
+            !other.currentWorkerThreadId.startsWith("starting:"),
+        );
+        assert.equal(inFlight.length, 0, "one worker at a time across goals");
+        handled.add(`${goalId}:${worker}`);
+        await settle(worker, "completed", { lastAssistantText: `${goalId} done` });
+      }
+    }
+    return finished.size === 2;
+  }, "both parallel goals complete sequentially", 8000);
+  assert.equal(finished.size, 2);
+  await rpc("run_cancel", { runId: queued.goal.id });
   await harness.lifecycle.dispose();
 });
 
@@ -1282,7 +1532,10 @@ test("goal final check failure blocks the goal and retry reruns final checks", a
   );
   await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnCalls.length === 2, "worker F spawn");
-  queueCommand("check-final", { exitCode: 1, output: "final failed" });
+  queueCommand("check-final", {
+    exitCode: 1,
+    output: "not ok 1 - smoke\n  location: '/repo/tests/e2e.test.mjs:942:5'\ntimeout aguardando transição",
+  });
   await settle("th_2", "completed", { lastAssistantText: "F done" });
   const blocked = await waitFor(async () => {
     const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
@@ -1291,14 +1544,34 @@ test("goal final check failure blocks the goal and retry reruns final checks", a
   assert.match(blocked.error, /Final check failed:.*check-final.*exited 1/s);
   assert.equal(blocked.progress.green, 1);
   assert.equal(blocked.cards[0].status, "green");
+  assert.equal(blocked.blockedKind, "final_check");
+  assert.equal(blocked.finalCheckAttempts.length, 1);
+  assert.equal(blocked.finalCheckAttempts[0].ok, false);
+  assert.equal(blocked.finalCheckAttempts[0].command, "check-final");
+  assert.equal(blocked.finalCheckAttempts[0].exitCode, 1);
+  assert.equal(blocked.finalCheckAttempts[0].summary, "smoke");
+  assert.equal(blocked.finalCheckAttempts[0].location, "tests/e2e.test.mjs:942:5");
+  assert.equal(blocked.finalCheckAttempts[0].looksFlaky, true);
+  assert.match(blocked.finalCheckAttempts[0].output, /timeout aguardando/);
+
+  const fix = await harness.behavior.callRpc("run_request_fix", {
+    runId: goalId,
+    instruction: "fix the flaky transition",
+  });
+  assert.ok(fix.threadId.startsWith("th_"));
+  assert.equal(fix.run.fixThreads.length, 1);
+  assert.equal(fix.run.fixThreads[0].threadId, fix.threadId);
 
   queueCommand("check-final", { exitCode: 0, output: "final ok" });
   await harness.behavior.callRpc("goal_retry_blocked", { projectId: "p1" });
-  await waitFor(
-    async () => (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status === "complete",
-    "goal complete after final retry",
-  );
-  assert.equal(spawnCalls.length, 2);
+  const completed = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete after final retry");
+  assert.equal(spawnCalls.length, 3);
+  assert.equal(completed.blockedKind, null);
+  assert.equal(completed.finalCheckAttempts.length, 2);
+  assert.equal(completed.finalCheckAttempts[1].ok, true);
   await harness.lifecycle.dispose();
 });
 
@@ -1353,6 +1626,8 @@ test("goal rejects unsafe protected paths and retries board write conflicts", as
     );
     if (packetError !== undefined) {
       await assert.rejects(call, packetError);
+      const after = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+      assert.equal(after.status, "planning", "rejected packet leaves the goal planning");
     } else {
       await call;
       await assert.rejects(
@@ -1371,9 +1646,37 @@ test("goal rejects unsafe protected paths and retries board write conflicts", as
   await tryGoal(["kanvas.json"], undefined, /Kanvas board itself/);
   await tryGoal(["tests/"], undefined, /normalized file path/);
   hooks.readFailures.set("/repo/tests/dir", "EISDIR: illegal operation on a directory");
-  await tryGoal(["tests/dir"], /could not be read as a regular file/);
+  await tryGoal(["tests/dir"], undefined, /empty directory/);
   hooks.readFailures.clear();
-  await tryGoal(["big.txt"], /at most 200000 bytes/);
+  await tryGoal(["big.txt"], undefined, /at most 200000 bytes/);
+
+  // A rejected protected path does not strand the Goal: correcting the packet lets approval proceed.
+  const recovered = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Protected recovery",
+  });
+  const recoveredPacket = (protectedPaths) =>
+    packet(
+      recovered.goal.id,
+      [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+      { protectedPaths },
+    );
+  const ctx = {
+    threadId: recovered.goal.plannerThreadId,
+    projectId: "p1",
+    signal: new AbortController().signal,
+  };
+  await assert.rejects(
+    harness.behavior.callAgentTool("orchestrate_goal_packet", recoveredPacket(["big.txt"]), ctx),
+    /at most 200000 bytes/,
+  );
+  assert.equal((await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status, "planning");
+  await harness.behavior.callAgentTool("orchestrate_goal_packet", recoveredPacket(["tests/legit.txt"]), ctx);
+  assert.equal((await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status, "awaiting_approval");
+  await approveGoalRpc(harness, "p1");
+  assert.equal((await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status, "running");
+  await harness.behavior.callRpc("goal_stop", { projectId: "p1" });
+  await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
 
   // Five conflicts fail approval cleanly; a later approval retries and succeeds.
   const draft = await openGoalWithPacket(env, { objective: "Board conflicts", doneWhen: undefined });
@@ -1388,11 +1691,138 @@ test("goal rejects unsafe protected paths and retries board write conflicts", as
   assert.equal(env.boardTasks().find((task) => task.id === conflictTaskId).state, "proposed");
   hooks.boardWriteConflicts = 2;
   await approveGoalRpc(harness, "p1");
-  assert.equal(env.boardTasks().find((task) => task.id === conflictTaskId).state, "todo");
+  assert.ok(["todo", "doing"].includes(env.boardTasks().find((task) => task.id === conflictTaskId).state));
   await harness.behavior.callRpc("goal_stop", { projectId: "p1" });
   await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
   await harness.lifecycle.dispose();
   assert.ok(draft.goalId);
+});
+
+test("goal approval snapshots every file under a protected directory", async () => {
+  const env = await setup({
+    files: {
+      "/repo/tests/fixtures/a.html": "a\n",
+      "/repo/tests/fixtures/nested/b.html": "b\n",
+    },
+  });
+  const { harness } = env;
+  await openGoalWithPacket(env, {
+    objective: "Protect fixture directory",
+    protectedPaths: ["tests/fixtures"],
+    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+  });
+  await approveGoalRpc(harness, "p1");
+  const goal = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(goal.status, "running");
+  const stored = (await env.api.storage.kv.get("runs"))[goal.id];
+  assert.deepEqual(
+    stored.protectedFiles.map((file) => ({ path: file.path, content: file.content })).sort((a, b) => a.path.localeCompare(b.path)),
+    [
+      { path: "tests/fixtures/a.html", content: null },
+      { path: "tests/fixtures/nested/b.html", content: null },
+    ],
+  );
+  const rows = env.api.storage
+    .database()
+    .prepare("SELECT path, content FROM protected_snapshots WHERE goal_id = ?")
+    .all(goal.id);
+  assert.deepEqual(
+    rows.map((row) => ({ path: row.path, content: row.content })).sort((a, b) => a.path.localeCompare(b.path)),
+    [
+      { path: "tests/fixtures/a.html", content: "a\n" },
+      { path: "tests/fixtures/nested/b.html", content: "b\n" },
+    ],
+  );
+  await harness.behavior.callRpc("goal_stop", { projectId: "p1" });
+  await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
+  await harness.lifecycle.dispose();
+});
+
+test("goal approval keeps protected snapshot contents out of kv", async () => {
+  const big = "x".repeat(180_000);
+  const env = await setup({
+    files: {
+      "/repo/tests/fixtures/a.html": big,
+      "/repo/tests/fixtures/b.html": big,
+    },
+  });
+  const { harness } = env;
+  await openGoalWithPacket(env, {
+    objective: "Large protected directory",
+    protectedPaths: ["tests/fixtures"],
+    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+  });
+  await approveGoalRpc(harness, "p1");
+  const goal = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(goal.status, "running");
+  const rows = env.api.storage
+    .database()
+    .prepare("SELECT path, content FROM protected_snapshots WHERE goal_id = ?")
+    .all(goal.id);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every((row) => row.content === big));
+  await harness.behavior.callRpc("goal_stop", { projectId: "p1" });
+  await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
+  assert.equal(
+    env.api.storage.database().prepare("SELECT COUNT(*) AS n FROM protected_snapshots WHERE goal_id = ?").get(goal.id).n,
+    0,
+  );
+  await harness.lifecycle.dispose();
+});
+
+test("large Goal state lives in SQLite instead of overflowing the kv limit and survives reload", async () => {
+  const env = await setup();
+  const cards = Array.from({ length: 25 }, (_, index) => ({
+    key: `card-${index + 1}`,
+    title: `Card ${index + 1}`,
+    desc: "x".repeat(4000),
+    deps: [],
+    doneWhen: "check-a",
+  }));
+  const { goalId } = await openGoalWithPacket(env, { objective: "Large plan state", cards });
+  const kv = await env.api.storage.kv.get("runs");
+  assert.equal(kv.storedInSqlite, true);
+  assert.ok(kv.bytes > 200000);
+  const row = env.api.storage.database().prepare("SELECT payload FROM goal_runs WHERE id = 1").get();
+  assert.ok(row.payload.length > 200000);
+  assert.equal(JSON.parse(row.payload)[goalId].plan.tasks.length, 25);
+  const { harness: restarted } = await env.harness.lifecycle.reload(plugin);
+  const goal = await waitFor(async () => {
+    const run = (await restarted.behavior.callRpc("run_get", { runId: goalId })).run;
+    return run && run.status === "awaiting_approval" ? run : null;
+  }, "large goal restored from SQLite");
+  assert.equal(goal.plan.tasks.length, 25);
+  await restarted.lifecycle.dispose();
+});
+
+test("startup promotes queued Goals when the active Goal is paused and no setup is running", async () => {
+  const env = await setup();
+  const first = await env.harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Paused active goal" });
+  const second = await env.harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Queued behind active" });
+  assert.equal(second.goal.status, "queued");
+  const runs = await env.api.storage.kv.get("runs");
+  runs[first.goal.id].status = "paused";
+  runs[first.goal.id].error = "Goal interrupted by a plugin restart; resume to continue.";
+  runs[first.goal.id].plannerThreadId = null;
+  runs[first.goal.id].currentWorkerThreadId = null;
+  await env.api.storage.kv.set("runs", runs);
+  const { harness: restarted } = await env.harness.lifecycle.reload(plugin);
+  const waiting = await waitFor(async () => {
+    const run = (await restarted.behavior.callRpc("run_get", { runId: second.goal.id })).run;
+    return run && run.status === "planning" ? run : null;
+  }, "queued goal starts planning after reload");
+  assert.equal(waiting.status, "planning");
+  assert.ok(
+    env.spawnCalls.some(
+      (call) =>
+        call.pluginMetadata.orchestrateGoalId === second.goal.id &&
+        call.pluginMetadata.orchestrateRole === "plan",
+    ),
+  );
+  const paused = (await restarted.behavior.callRpc("run_get", { runId: first.goal.id })).run;
+  assert.equal(paused.status, "paused");
+  assert.match(paused.error, /plugin restart/);
+  await restarted.lifecycle.dispose();
 });
 
 test("goal approval restores draft card fields edited on Kanvas before approval", async () => {
@@ -2160,21 +2590,21 @@ test("task routes are injected into plan prompts and exposed through routes/ledg
   const { harness } = env;
   await patchConfig(harness, {
     reviewLenses: [{ name: "security", prompt: "Review changed code for security defects and report each with file and evidence." }],
-    taskRoutes: [{ kind: "ui", stage: "worker", lenses: ["security"], uiLens: "always", escalateStage: "", reviewStage: "" }],
+    taskRoutes: [{ kind: "ui", description: "Changes visible UI components or flows", stage: "worker", lenses: ["security"], uiLens: "always", escalateStage: "", reviewStage: "" }],
   });
 
   const prompts = await harness.behavior.runCli(["prompts", "--json"], {});
   assert.equal(prompts.exitCode, 0, prompts.stderr);
   const parsed = JSON.parse(prompts.stdout);
   assert.match(parsed.plan, /Configured task kinds/);
-  assert.match(parsed.plan, /ui -> stage worker \(\+ review lenses: security; ui lens: always\)/);
-  assert.match(parsed.litePlan, /ui -> stage worker \(\+ review lenses: security; ui lens: always\)/);
+  assert.match(parsed.plan, /ui \(Changes visible UI components or flows\) -> stage worker \(\+ review lenses: security; ui lens: always\)/);
+  assert.match(parsed.litePlan, /ui \(Changes visible UI components or flows\) -> stage worker \(\+ review lenses: security; ui lens: always\)/);
 
   const routes = await harness.behavior.runCli(["routes", "--json"], {});
   assert.equal(routes.exitCode, 0, routes.stderr);
   const parsedRoutes = JSON.parse(routes.stdout);
   assert.deepEqual(parsedRoutes, [
-    { kind: "ui", stage: "worker", lenses: ["security"], uiLens: "always", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" },
+    { kind: "ui", description: "Changes visible UI components or flows", stage: "worker", lenses: ["security"], uiLens: "always", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" },
   ]);
 
   const lenses = await harness.behavior.runCli(["lenses", "--json"], {});
@@ -2506,10 +2936,7 @@ test("thread-origin Run lifecycle: gates, lint, runner execution, supervised acc
   // A Kanvas sync failure is visible on the Run view without blocking execution.
   await harness.behavior.callRpc("run_clear", { runId });
   const clearedTask = boardTasks().find((task) => task.id === runTask.id);
-  assert.ok(
-    clearedTask.notes.some((note) => /^Superseded:/.test(note.text)),
-    "clearing a Run marks its non-done cards Superseded",
-  );
+  assert.equal(clearedTask.state, "done", "accepted cards finish as done, not leaf review");
   const secondRaw = await harness.behavior.callAgentTool(
     "orchestrate_run",
     { objective: "Board drift run", lane: "lite", autonomy: "auto" },
@@ -2631,7 +3058,7 @@ test("failed draft board sync does not leak an auto downgrade into the planning 
 
 test("Run lint downgrades auto without commands to supervised with a reason, lane/state locks hold, and judged criteria pause for review", async () => {
   const env = await setup();
-  const { harness, spawnCalls, sendCalls, settle, boardTasks } = env;
+  const { harness, spawnCalls, sendCalls, settle, boardTasks, files } = env;
   const ctx = { threadId: "thr_lint", projectId: "p1", signal: new AbortController().signal };
   const judgedPlanFields = {
     tasks: [
@@ -2737,6 +3164,25 @@ test("Run lint downgrades auto without commands to supervised with a reason, lan
   assert.equal(task.state, "review");
   assert.match(task.notes.at(-1).text, /Judged criteria awaiting human acceptance/);
   assert.match(task.notes.at(-1).text, /\[C1\] Looks right/);
+
+  // Inline Mark done cannot silently bypass a judged acceptance citation.
+  await assert.rejects(
+    harness.behavior.callRpc("kanvas_complete_tasks", { projectId: "p1", taskIds: [task.id] }),
+    /judged criteria: mark it done by accepting with a citation/,
+  );
+  assert.equal(boardTasks().find((item) => item.id === task.id).state, "review");
+  const beforeDirect = files.get("/repo/kanvas.json");
+  const directBoard = JSON.parse(beforeDirect);
+  directBoard.tasks.find((item) => item.id === task.id).state = "done";
+  const directResponse = await harness.fetchHttp("PUT", "/board?projectId=p1", {
+    headers: { "content-type": "application/json", "if-match": sha(beforeDirect) },
+    body: JSON.stringify(directBoard, null, 2) + "\n",
+  });
+  assert.equal(directResponse.status, 200);
+  assert.equal(boardTasks().find((item) => item.id === task.id).state, "review");
+  assert.ok(
+    boardTasks().find((item) => item.id === task.id).notes.some((note) => /Marked done without a citation/.test(note.text)),
+  );
 
   await assert.rejects(
     () => harness.behavior.callRpc("thread_topology_set", { threadId: "thr_lint", lane: "full", notify: false }),
@@ -3723,7 +4169,7 @@ test("T8: an 8-task / 11-criterion verify-only Run plans, reviews, verifies and 
   const groupTasks = boardTasks().filter((task) => task.group === group.id);
   assert.equal(groupTasks.length, 8);
   assert.equal(groupTasks.find((task) => task.title === "Task 1").state, "done");
-  assert.equal(groupTasks.find((task) => task.title === "Task 8").state, "review");
+  assert.equal(groupTasks.find((task) => task.title === "Task 8").state, "done");
 });
 
 test("thread Run provenance keeps per-question choices and run_get exposes card threadId and evidence", async () => {
@@ -4063,7 +4509,7 @@ test("legacy goal packets migrate into RunPlan idempotently, keep draft IDs and 
   assert.equal(approved.goal.cards[0].id, "LB-01");
   const boardState = JSON.parse(env.files.get("/repo/kanvas.json"));
   assert.deepEqual(boardState.tasks.map((task) => task.id), ["LB-01"]);
-  assert.equal(boardState.tasks[0].state, "todo");
+  assert.ok(["todo", "doing"].includes(boardState.tasks[0].state));
   assert.equal(boardState.tasks[0].yolo, true);
 
   // A legacy packet with no recorded drafts materializes once at approval.
@@ -4081,7 +4527,7 @@ test("legacy goal packets migrate into RunPlan idempotently, keep draft IDs and 
   assert.ok(matrixGroup);
   const matrixTasks = board2.tasks.filter((task) => task.group === matrixGroup.id);
   assert.equal(matrixTasks.length, 1);
-  assert.equal(matrixTasks[0].state, "todo");
+  assert.ok(["todo", "doing"].includes(matrixTasks[0].state));
   await r2.behavior.callRpc("goal_stop", { projectId: "p2" });
   await r2.lifecycle.dispose();
 });
@@ -4137,6 +4583,77 @@ test("board Goals with reviewPolicy lenses require review evidence and use the s
   assert.equal(done.progress.green, 1);
   assert.equal(done.cards[0].review.verdict, "passed");
   await r.lifecycle.dispose();
+});
+
+test("Goal creation applies config origin defaults and per-goal review/autonomy overrides", async () => {
+  const env = await setup({ settings: { goalReviewPolicy: "lenses", goalAutonomy: "supervised" } });
+  const created = (
+    await env.harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Uses config defaults" })
+  ).goal;
+  assert.equal(created.reviewPolicy, "lenses");
+  assert.equal(created.autonomy, "supervised");
+  const overridden = (
+    await env.harness.behavior.callRpc("goal_create", {
+      projectId: "p1",
+      objective: "Overrides defaults",
+      startMode: "parallel",
+      reviewPolicy: "commands-only",
+      autonomy: "auto",
+    })
+  ).goal;
+  assert.equal(overridden.reviewPolicy, "commands-only");
+  assert.equal(overridden.autonomy, "auto");
+  await env.harness.lifecycle.dispose();
+
+  const threadEnv = await setup({ settings: { runReviewPolicy: "commands-only", runAutonomy: "auto" } });
+  const run = (
+    await threadEnv.harness.behavior.callRpc("run_create", {
+      projectId: "p1",
+      objective: "Thread run defaults",
+      originThreadId: "th_owner",
+    })
+  ).run;
+  assert.equal(run.reviewPolicy, "commands-only");
+  assert.equal(run.autonomy, "auto");
+  await threadEnv.harness.lifecycle.dispose();
+});
+
+test("board Goals with reviewPolicy lenses use the runner-owned digest handoff like thread Runs", async () => {
+  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: false } });
+  const { harness, spawnCalls, sendCalls, queueCommand, settle } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const created = (
+    await rpc("goal_create", { projectId: "p1", objective: "Digest board lenses", reviewPolicy: "lenses" })
+  ).goal;
+  await waitFor(() => spawnCalls.length === 1, "planner spawn");
+  await submitPacket(env, "th_1", created.id, [
+    { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+  ]);
+  const pending = (await rpc("run_get", { runId: created.id })).run;
+  await rpc("run_approve", {
+    runId: created.id,
+    planVersion: pending.planVersion,
+    planGeneration: pending.planGeneration,
+  });
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  const workerId = "th_2";
+  assert.match(spawnCalls[1].prompt, /Review handoff \(runner-owned digest\)/);
+  queueCommand("check-a");
+  await settle(workerId, "completed", { lastAssistantText: "Done" });
+  await waitFor(
+    () => sendCalls.some((call) => call.threadId === workerId && /runner-owned digest/.test(call.input[0].text)),
+    "digest handoff sent to board Goal worker",
+  );
+  const saved = await recordRunReview(harness, { projectId: "p1", signal: new AbortController().signal }, created.id, workerId, "a");
+  assert.equal(saved.saved, true);
+  queueCommand("check-a");
+  await settle(workerId, "completed", { lastAssistantText: "Reviewed" });
+  const done = await waitFor(async () => {
+    const run = (await rpc("run_get", { runId: created.id })).run;
+    return run.status === "complete" ? run : null;
+  }, "board digest goal complete");
+  assert.equal(done.cards[0].review.verdict, "passed");
+  await harness.lifecycle.dispose();
 });
 
 test("startup derives plan-only migrations, normalizes legacy cards, and leaves malformed packets untouched", async () => {
@@ -5227,6 +5744,644 @@ test("plugin reload during a fresh review handoff clears pendingReview so resume
     return res.run.status === "awaiting_review" ? res.run : null;
   }, "Run awaits acceptance after reload review recovery");
   await reloaded.lifecycle.dispose();
+});
+
+test("auto Goal with review backlog finishes cards done and awaits Goal-level acceptance", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, queueCommand, settle, boardTasks } = env;
+  const ctx = { projectId: "p1", signal: new AbortController().signal };
+  const created = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Lenses with follow-up finding",
+    reviewPolicy: "lenses",
+    autonomy: "auto",
+  });
+  const goalId = created.goal.id;
+  await submitPacket(
+    env,
+    created.goal.plannerThreadId,
+    goalId,
+    [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+  );
+  assert.equal((await approveGoalRpc(harness, "p1")).goal.status, "running");
+  await waitFor(() => spawnCalls.length === 2, "lenses worker spawn");
+  const workerId = "th_2";
+  const saved = await recordRunReview(harness, ctx, goalId, workerId, "a", {
+    backlog: [{ lens: "standards", severity: "medium", file: "src/a.ts", summary: "Naming polish" }],
+  });
+  assert.equal(saved.saved, true);
+  queueCommand("check-a");
+  await settle(workerId, "completed", { lastAssistantText: "Done with finding noted" });
+
+  const awaiting = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "goal awaits acceptance");
+  assert.equal(awaiting.acceptance.state, "pending");
+  assert.deepEqual(awaiting.acceptance.reasons, [
+    "Independent review lenses left 1 non-blocking finding pending your decision",
+  ]);
+  assert.equal(awaiting.acceptance.finalCheckAt, awaiting.finalCheckAttempts.at(-1).at);
+  assert.equal(boardTasks()[0].state, "done", "verified card is done, not leaf review");
+  const overview = await harness.behavior.callRpc("kanvas_overview", null);
+  const need = overview.needs.find((item) => item.key === `goal:${goalId}`);
+  assert.equal(need.label, "Goal awaiting acceptance");
+  assert.equal(need.taskId, null);
+
+  const accepted = await harness.behavior.callRpc("run_accept_result", { runId: goalId, comment: "Looks good" });
+  assert.equal(accepted.run.status, "complete");
+  assert.equal(accepted.run.acceptance.state, "accepted");
+  assert.equal(accepted.run.acceptance.comment, "Looks good");
+  assert.ok(accepted.run.acceptanceHistory.some((entry) => entry.state === "accepted"));
+  await assert.rejects(
+    harness.behavior.callRpc("run_accept_result", { runId: goalId }),
+    /not awaiting acceptance/,
+  );
+  await harness.lifecycle.dispose();
+});
+
+test("Send back on a completed Goal requires feedback, records it, and reopens planning for a revised plan", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, queueCommand, settle, boardTasks } = env;
+  const { goalId } = await openGoalWithPacket(env, {
+    objective: "Ship the fixed flow",
+    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+  });
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "initial worker spawn");
+  queueCommand("check-a");
+  await waitForWorker(harness, goalId, "th_2");
+  await settle("th_2", "completed", { lastAssistantText: "Done" });
+  const complete = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal completes without a gate");
+  assert.equal(complete.acceptance, null);
+  assert.equal(boardTasks()[0].state, "done");
+
+  await assert.rejects(
+    harness.behavior.callRpc("run_send_back", { runId: goalId, comment: "   " }),
+    /Send back needs feedback/,
+  );
+  const sent = await harness.behavior.callRpc("run_send_back", {
+    runId: goalId,
+    comment: "Edge case X still breaks",
+  });
+  assert.equal(sent.run.status, "planning");
+  assert.equal(sent.run.planGeneration, 2);
+  assert.equal(sent.run.acceptance.state, "changes_requested");
+  assert.equal(sent.run.acceptance.comment, "Edge case X still breaks");
+  assert.ok(sent.run.acceptanceHistory.some((entry) => entry.state === "changes_requested"));
+  assert.match(sent.run.plannerFeedback, /Edge case X still breaks/);
+  assert.match(sent.run.previousPlanMarkdown, /Card A/);
+  assert.equal(spawnCalls.length, 3);
+  assert.match(spawnCalls[2].prompt, /Edge case X still breaks/);
+  assert.match(spawnCalls[2].prompt, /Previous plan:/);
+
+  const replanPlanner = sent.run.plannerThreadId;
+  await submitPacket(env, replanPlanner, goalId, [
+    { key: "b", title: "Fix edge case X", desc: "Fix edge case X", deps: [], doneWhen: "check-a" },
+  ]);
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 4, "revised worker spawn");
+  queueCommand("check-a");
+  await waitForWorker(harness, goalId, "th_4");
+  await settle("th_4", "completed", { lastAssistantText: "Edge case fixed" });
+  const reAwaiting = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "sent-back goal awaits acceptance again");
+  assert.deepEqual(reAwaiting.acceptance.reasons, ["You sent this result back for changes"]);
+  assert.ok(boardTasks().every((task) => task.state === "done"));
+  const accepted = await harness.behavior.callRpc("run_accept_result", { runId: goalId });
+  assert.equal(accepted.run.status, "complete");
+  assert.equal(accepted.run.acceptance.state, "accepted");
+  assert.equal(accepted.run.acceptance.comment, null);
+  await harness.lifecycle.dispose();
+});
+
+test("inline Mark done from Kanvas accepts an awaiting_review card and resumes the Goal", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, queueCommand, settle, boardTasks } = env;
+  const created = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Supervised card accepted on the board",
+    autonomy: "supervised",
+  });
+  const goalId = created.goal.id;
+  await submitPacket(env, created.goal.plannerThreadId, goalId, [
+    { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+  ]);
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "supervised worker spawn");
+  queueCommand("check-a");
+  await waitForWorker(harness, goalId, "th_2");
+  await settle("th_2", "completed", { lastAssistantText: "Done" });
+  const review = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_review" ? res.goal : null;
+  }, "goal awaits card review");
+  assert.equal(review.cards[0].status, "awaiting_review");
+  assert.equal(boardTasks()[0].state, "review");
+
+  const cardId = review.cards[0].id;
+  await harness.behavior.callRpc("kanvas_complete_tasks", { projectId: "p1", taskIds: [cardId] });
+  const done = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "board Mark done accepts the card and completes the Goal");
+  assert.equal(done.cards[0].status, "green");
+  assert.equal(boardTasks()[0].state, "done");
+  await harness.lifecycle.dispose();
+});
+
+test("adopting a Kanvas chain runs existing cards as a self-verified Goal with cited acceptance and a real final check", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [
+      { id: "KA", name: "Feature chain" },
+      { id: "ZZ", name: "Other" },
+    ],
+    tasks: [
+      { id: "KA-01", title: "Root card", desc: "Implement parser", state: "todo", group: "KA", deps: [], notes: [] },
+      { id: "KA-02", title: "Wire parser", desc: "Wire it", state: "todo", group: "KA", deps: ["KA-01"], notes: [] },
+      { id: "KA-03", title: "Already done", desc: "Done", state: "done", group: "KA", deps: ["KA-02"], notes: [] },
+      { id: "KA-04", title: "Use parser", desc: "Use it", state: "todo", group: "KA", deps: ["KA-03", "KA-00"], notes: [] },
+      { id: "KA-00", title: "Finished dep", desc: "Done dep", state: "done", group: "KA", deps: [], notes: [] },
+      { id: "ZZ-01", title: "Unrelated doing", desc: "", state: "doing", group: "ZZ", deps: [], notes: [] },
+    ],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls, commands, settle, boardTasks, boardGroups, files } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+
+  const preview = await rpc("kanvas_chain_preview", { projectId: "p1", taskIds: ["KA-01"] });
+  assert.equal(preview.ok, true);
+  assert.deepEqual(preview.roots, ["KA-01"]);
+  assert.deepEqual(preview.cards.map((card) => card.id), ["KA-01", "KA-02", "KA-04"]);
+  assert.deepEqual(preview.cards.map((card) => card.chainDeps), [[], ["KA-01"], []]);
+  assert.deepEqual(preview.skippedDone, ["KA-03"]);
+
+  const groupsBefore = JSON.stringify(boardGroups());
+  const adopted = await rpc("kanvas_adopt_chain", {
+    projectId: "p1",
+    taskIds: ["KA-01"],
+    finalCheck: "check-final",
+  });
+  const goalId = adopted.goal.id;
+  assert.equal(adopted.goal.status, "running");
+  assert.deepEqual(adopted.goal.adoptedChain, {
+    roots: ["KA-01"],
+    cards: ["KA-01", "KA-02", "KA-04"],
+  });
+  assert.deepEqual(adopted.goal.cards.map((card) => card.id), ["KA-01", "KA-02", "KA-04"]);
+  assert.ok(adopted.goal.cards.every((card) => card.proof === "judged"));
+  assert.equal(adopted.goal.cards[1].title, "Wire parser");
+  assert.equal(adopted.goal.plan.tasks[1].deps.join(","), "KA-01");
+  assert.ok(adopted.goal.plan.tasks.every((task) => task.criteriaIds.length === 1));
+  assert.deepEqual(
+    adopted.goal.plan.criteria.map((criterion) => criterion.command ?? null),
+    [null, null, null],
+  );
+  // Existing cards, ids, descriptions, deps and groups stay untouched; nothing was materialized.
+  assert.equal(JSON.stringify(boardGroups()), groupsBefore);
+  assert.equal(boardTasks().length, 6);
+  assert.equal(boardTasks().find((task) => task.id === "KA-01").desc, "Implement parser");
+  assert.deepEqual(boardTasks().find((task) => task.id === "KA-02").deps, ["KA-01"]);
+  assert.equal(boardTasks().find((task) => task.id === "KA-01").state, "todo");
+  assert.deepEqual((await rpc("run_list", { projectId: "p1" })).runs.map((run) => run.id), [goalId]);
+
+  // Conflicting adoption of the same chain is rejected while the Goal owns the cards.
+  await assert.rejects(
+    rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["KA-01"] }),
+    /conflicts with active Goal/,
+  );
+
+  // Only a worker spawns; no planner thread runs for an adopted chain.
+  await waitFor(() => spawnCalls.length === 1, "chain worker spawn");
+  assert.equal(spawnCalls[0].pluginMetadata.orchestrateRole, "worker");
+  await waitForWorker(harness, goalId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Root done" });
+  // The first card advances automatically with worker self-verification; no per-card human gate.
+  await waitFor(() => spawnCalls.length === 2, "second chain worker spawn");
+  const firstGreen = await rpc("goal_get", { projectId: "p1" });
+  assert.equal(firstGreen.goal.status, "running");
+  assert.equal(firstGreen.goal.cards[0].status, "green");
+  assert.match(firstGreen.goal.cards[0].evidence ?? "", /Self-reported by worker; no shell command configured/);
+  const firstDone = boardTasks().find((task) => task.id === "KA-01");
+  assert.equal(firstDone.state, "done");
+  assert.ok(firstDone.notes.some((note) => /Adopted Kanvas chain card self-verified/.test(note.text)));
+  await waitForWorker(harness, goalId, "th_2");
+  await settle("th_2", "completed", { lastAssistantText: "Wire done" });
+  await waitFor(() => spawnCalls.length === 3, "third chain worker spawn");
+  await waitForWorker(harness, goalId, "th_3");
+  await settle("th_3", "completed", { lastAssistantText: "Use done" });
+
+  // All cards run automatically; the Goal stops once for result acceptance.
+  const awaiting = await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "chain Goal awaits one result acceptance");
+  assert.ok(awaiting.cards.every((card) => card.status === "green"));
+  assert.match(awaiting.acceptance.reasons.join(" "), /Adopted Kanvas chain cards were self-verified/);
+  assert.ok(commands.some((entry) => entry.command === "check-final"));
+  assert.equal(awaiting.finalCheckAttempts.at(-1).ok, true);
+  assert.equal(awaiting.finalCheckAttempts.at(-1).summary, "Final checks passed");
+  assert.equal(boardTasks().find((task) => task.id === "KA-04").state, "done");
+  assert.equal(boardTasks().find((task) => task.id === "KA-03").state, "done");
+  assert.equal(boardTasks().find((task) => task.id === "ZZ-01").state, "doing");
+  assert.equal(boardTasks().find((task) => task.id === "KA-00").state, "done");
+
+  const accepted = await rpc("run_accept_result", { runId: goalId, comment: "Chain result checked" });
+  assert.equal(accepted.run.status, "complete");
+  assert.equal(accepted.run.adoptedChain.cards.length, 3);
+  await harness.lifecycle.dispose();
+});
+
+test("adopting a chain without a final check records no-shell-check evidence honestly", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [{ id: "S-01", title: "Solo root", desc: "Prose only", state: "todo", deps: [], notes: [] }],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls, settle, boardTasks } = env;
+  const admitted = await harness.behavior.callRpc("kanvas_adopt_chain", {
+    projectId: "p1",
+    taskIds: ["s-01"],
+  });
+  const goalId = admitted.goal.id;
+  assert.deepEqual(admitted.goal.finalCheckAttempts, []);
+  await waitFor(() => spawnCalls.length === 1, "worker spawn");
+  await waitForWorker(harness, goalId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Done" });
+  const awaiting = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "solo chain awaits one result acceptance");
+  assert.equal(
+    awaiting.finalCheckAttempts.at(-1).summary,
+    "No shell final check configured (adopted cards self-verified; awaiting human acceptance)",
+  );
+  assert.equal(awaiting.finalCheckAttempts.at(-1).exitCode, null);
+  assert.equal(boardTasks().find((task) => task.id === "S-01").state, "done");
+  const accepted = await harness.behavior.callRpc("run_accept_result", { runId: goalId });
+  assert.equal(accepted.run.status, "complete");
+  await harness.lifecycle.dispose();
+});
+
+test("chain adoption rejects invalid chains with clear errors and changes nothing", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [
+      { id: "A-01", title: "Proposed", state: "proposed" },
+      { id: "A-02", title: "Doing", state: "doing" },
+      { id: "A-03", title: "Blocked root", state: "todo", deps: ["A-02"] },
+      { id: "A-04", title: "Good root", state: "todo" },
+      { id: "A-05", title: "Review dependent", state: "review", deps: ["A-04"] },
+      { id: "A-06", title: "Active worker root", state: "todo", started: { at: "2026-01-01T00:00:00.000Z" } },
+      { id: "B-01", title: "Ready root", state: "todo" },
+      { id: "B-02", title: "External dep", state: "todo", deps: ["B-01", "B-07"] },
+      { id: "B-07", title: "Todo external", state: "todo" },
+      { id: "C-01", title: "Cycle root", state: "todo" },
+      { id: "C-02", title: "Cycle A", state: "todo", deps: ["C-01", "C-03"] },
+      { id: "C-03", title: "Cycle B", state: "todo", deps: ["C-02"] },
+      { id: "V-01", title: "Valid root", state: "todo" },
+    ],
+  };
+  const env = await setup({ board });
+  const { harness, files } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const before = files.get("/repo/kanvas.json");
+
+  const issuesFor = async (taskIds) =>
+    (await rpc("kanvas_chain_preview", { projectId: "p1", taskIds })).issues.map((issue) => issue.code);
+  assert.ok((await rpc("kanvas_chain_preview", { projectId: "p1", taskIds: ["A-01"] })).issues.some((issue) => /proposed/.test(issue.message)));
+  assert.ok((await issuesFor(["A-02"])).includes("card_not_ready"));
+  assert.ok((await issuesFor(["A-03"])).includes("root_unmet_deps"));
+  assert.ok((await issuesFor(["A-04"])).includes("dependent_not_ready"));
+  assert.ok((await issuesFor(["A-06"])).includes("card_active_worker"));
+  assert.ok((await issuesFor(["B-01"])).includes("external_dep_unmet"));
+  assert.ok((await issuesFor(["C-01"])).includes("dependency_cycle"));
+  assert.ok((await issuesFor(["MISSING"])).includes("card_not_found"));
+
+  await assert.rejects(
+    rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["A-01"] }),
+    /cannot be adopted.*proposed/,
+  );
+  await assert.rejects(
+    rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["A-02"] }),
+    /cannot be adopted.*doing/,
+  );
+  assert.equal((await rpc("goal_get", { projectId: "p1" })).goal, null);
+  assert.equal(files.get("/repo/kanvas.json"), before);
+
+  const adopted = await rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["V-01"] });
+  assert.equal(adopted.goal.status, "running");
+  await assert.rejects(
+    rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["V-01"] }),
+    /conflicts with active Goal/,
+  );
+  await rpc("run_cancel", { runId: adopted.goal.id });
+  await harness.lifecycle.dispose();
+});
+
+test("an adopted chain queues behind Goal setup, starts without a planner, and survives a reload", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [
+      { id: "CH-01", title: "Chain root", desc: "Root", state: "todo", deps: [] },
+      { id: "CH-02", title: "Chain child", desc: "Child", state: "todo", deps: ["CH-01"] },
+    ],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+
+  const first = await rpc("goal_create", { projectId: "p1", objective: "Setup goal first" });
+  assert.equal(first.goal.status, "planning");
+  assert.equal(spawnCalls.length, 1);
+
+  const adopted = await rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["CH-01"] });
+  const chainId = adopted.goal.id;
+  assert.equal(adopted.goal.status, "queued");
+  assert.equal(adopted.goal.plannerThreadId, null);
+  assert.equal(spawnCalls.length, 1, "no planner spawns for a queued adopted chain");
+  assert.deepEqual(adopted.goal.adoptedChain, { roots: ["CH-01"], cards: ["CH-01", "CH-02"] });
+
+  await rpc("run_cancel", { runId: first.goal.id });
+  await waitFor(async () => {
+    const res = await rpc("run_get", { runId: chainId });
+    return res.run && res.run.status === "running" ? res.run : null;
+  }, "queued chain promoted to running");
+  assert.equal(
+    spawnCalls.filter((call) => call.pluginMetadata?.orchestrateRole === "plan").length,
+    1,
+    "the adopted chain never spawns a planner",
+  );
+  await waitFor(
+    () =>
+      spawnCalls.some(
+        (call) =>
+          call.pluginMetadata?.orchestrateGoalId === chainId &&
+          call.pluginMetadata?.orchestrateRole === "worker",
+      ),
+    "chain worker spawn",
+  );
+  await waitForWorker(harness, chainId, "th_2");
+
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  const recovered = await waitFor(async () => {
+    const res = await reloaded.behavior.callRpc("run_get", { runId: chainId });
+    return res.run && res.run.status === "paused" ? res.run : null;
+  }, "adopted chain pauses on reload");
+  assert.deepEqual(recovered.adoptedChain, { roots: ["CH-01"], cards: ["CH-01", "CH-02"] });
+  assert.match(recovered.error, /plugin restart/);
+  await reloaded.behavior.callRpc("run_resume", { runId: chainId });
+  await waitFor(() => spawnCalls.length === 3, "worker respawn after reload");
+  await waitForWorker(reloaded, chainId, "th_3");
+  await reloaded.behavior.callRpc("run_cancel", { runId: chainId });
+  await reloaded.lifecycle.dispose();
+});
+
+test("a queued adopted chain blocks instead of running when the board chain changed", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [
+      { id: "Q-01", title: "Chain root", desc: "Root", state: "todo", deps: [] },
+      { id: "Q-02", title: "Chain child", desc: "Child", state: "todo", deps: ["Q-01"] },
+    ],
+  };
+  const env = await setup({ board });
+  const { harness, files } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const first = await rpc("goal_create", { projectId: "p1", objective: "Setup goal first" });
+  const adopted = await rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["Q-01"] });
+  assert.equal(adopted.goal.status, "queued");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const later = await rpc("goal_create", { projectId: "p1", objective: "Later queued goal" });
+  assert.equal(later.goal.status, "queued");
+
+  const before = files.get("/repo/kanvas.json");
+  const changed = JSON.parse(before);
+  changed.tasks.find((task) => task.id === "Q-02").state = "doing";
+  const response = await harness.fetchHttp("PUT", "/board?projectId=p1", {
+    headers: { "content-type": "application/json", "if-match": sha(before) },
+    body: JSON.stringify(changed, null, 2) + "\n",
+  });
+  assert.equal(response.status, 200);
+
+  await rpc("run_cancel", { runId: first.goal.id });
+  const blocked = await waitFor(async () => {
+    const res = await rpc("run_get", { runId: adopted.goal.id });
+    return res.run && res.run.status === "blocked" ? res.run : null;
+  }, "queued chain blocks when the board changed");
+  assert.match(blocked.error, /Adopted Kanvas chain cannot start/);
+  assert.equal(blocked.blockedKind, "card");
+  assert.equal(JSON.parse(files.get("/repo/kanvas.json")).tasks.find((task) => task.id === "Q-01").state, "todo");
+  const promoted = await waitFor(async () => {
+    const res = await rpc("run_get", { runId: later.goal.id });
+    return res.run && res.run.status === "planning" ? res.run : null;
+  }, "next queued goal is promoted after the blocked chain");
+  assert.equal(promoted.id, later.goal.id);
+  await harness.lifecycle.dispose();
+});
+
+test("finished Goals and done cards archive durably, are listed for history, and restore", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [{ id: "D", name: "Done stuff" }],
+    tasks: [
+      { id: "D-01", title: "Old done card", desc: "Old", state: "done", group: "D", deps: [], notes: [] },
+      { id: "D-02", title: "Todo card", desc: "Todo", state: "todo", group: "D", deps: [], notes: [] },
+    ],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls, settle, files } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const boardTasks = () => JSON.parse(files.get("/repo/kanvas.json")).tasks;
+
+  const created = await rpc("goal_create", { projectId: "p1", objective: "Archive me" });
+  const goalId = created.goal.id;
+  await assert.rejects(
+    rpc("goal_archive", { projectId: "p1", runId: goalId }),
+    /only finished Goals/,
+  );
+  await submitPacket(env, created.goal.plannerThreadId, goalId, [
+    { key: "z", title: "Card Z", desc: "Do Z", deps: [], doneWhen: "check-z" },
+  ]);
+  const approved = await approveGoalRpc(harness, "p1");
+  const cardId = approved.goal.cards[0].id;
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  await waitForWorker(harness, goalId, "th_2");
+  await settle("th_2", "completed", { lastAssistantText: "Z done" });
+  await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal completes");
+  assert.equal(boardTasks().find((task) => task.id === cardId).state, "done");
+
+  const listed = await rpc("run_list", { projectId: "p1" });
+  assert.ok(listed.runs.some((run) => run.id === goalId && run.status === "complete"));
+
+  assert.deepEqual(await rpc("kanvas_archive_cards", { projectId: "p1", taskIds: ["D-01"] }), { archived: 1 });
+  await assert.rejects(
+    rpc("kanvas_archive_cards", { projectId: "p1", taskIds: ["D-02"] }),
+    /is todo, not done/,
+  );
+  assert.equal(boardTasks().some((task) => task.id === "D-01"), false);
+  const archiveAfterCard = await rpc("archive_list", { projectId: "p1" });
+  assert.equal(archiveAfterCard.cards.length, 1);
+  assert.equal(archiveAfterCard.cards[0].cardId, "D-01");
+  const standaloneArchivedId = archiveAfterCard.cards[0].archivedId;
+
+  const archived = await rpc("goal_archive", { projectId: "p1", runId: goalId });
+  assert.deepEqual(archived, { archived: true, cards: 1, boardMissing: false });
+  assert.equal(boardTasks().some((task) => task.id === cardId), false);
+  assert.equal((await rpc("run_list", { projectId: "p1" })).runs.length, 0);
+  const archiveAfterGoal = await rpc("archive_list", { projectId: "p1" });
+  assert.equal(archiveAfterGoal.goals.length, 1);
+  assert.equal(archiveAfterGoal.goals[0].goal.id, goalId);
+  assert.equal(archiveAfterGoal.goals[0].goal.status, "complete");
+  assert.equal(archiveAfterGoal.goals[0].cards.length, 1);
+
+  // Archive survives a plugin reload (SQLite-backed).
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  const durable = await reloaded.behavior.callRpc("archive_list", { projectId: "p1" });
+  assert.equal(durable.goals.length, 1);
+  assert.equal(durable.cards.length, 2);
+
+  const restoredGoal = await reloaded.behavior.callRpc("archive_restore", {
+    projectId: "p1",
+    kind: "goal",
+    archivedId: goalId,
+  });
+  assert.equal(restoredGoal.restored, true);
+  assert.equal(restoredGoal.cards, 1);
+  assert.equal(restoredGoal.goal.status, "complete");
+  assert.equal(boardTasks().find((task) => task.id === cardId).state, "done");
+  assert.ok(
+    (await reloaded.behavior.callRpc("run_list", { projectId: "p1" })).runs.some((run) => run.id === goalId),
+  );
+
+  const restoredCard = await reloaded.behavior.callRpc("archive_restore", {
+    projectId: "p1",
+    kind: "card",
+    archivedId: standaloneArchivedId,
+  });
+  assert.equal(restoredCard.restored, true);
+  assert.equal(restoredCard.cards, 1);
+  assert.equal(restoredCard.goal, null);
+  assert.equal(boardTasks().find((task) => task.id === "D-01").state, "done");
+  assert.equal((await reloaded.behavior.callRpc("archive_list", { projectId: "p1" })).cards.length, 0);
+
+  // A cancelled (empty) Goal can be archived and restored even when the board file is missing.
+  const cancelled = await reloaded.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Cancelled setup",
+  });
+  await reloaded.behavior.callRpc("run_cancel", { runId: cancelled.goal.id });
+  // Archive a done card again so the missing-board restore rejection has a real archived card.
+  await reloaded.behavior.callRpc("kanvas_archive_cards", { projectId: "p1", taskIds: ["D-01"] });
+  files.delete("/repo/kanvas.json");
+  await assert.rejects(
+    reloaded.behavior.callRpc("kanvas_archive_cards", { projectId: "p1", taskIds: ["D-02"] }),
+    /No kanvas\.json|Kanvas board not found/,
+  );
+  const missingBoard = await reloaded.behavior.callRpc("goal_archive", {
+    projectId: "p1",
+    runId: cancelled.goal.id,
+  });
+  assert.deepEqual(missingBoard, { archived: true, cards: 0, boardMissing: true });
+  const restoredEmptyGoal = await reloaded.behavior.callRpc("archive_restore", {
+    projectId: "p1",
+    kind: "goal",
+    archivedId: cancelled.goal.id,
+  });
+  assert.equal(restoredEmptyGoal.restored, true);
+  assert.equal(restoredEmptyGoal.cards, 0);
+  assert.equal(restoredEmptyGoal.goal.status, "cancelled");
+  const archivedCardRow = (await reloaded.behavior.callRpc("archive_list", { projectId: "p1" })).cards.find(
+    (card) => card.cardId === "D-01",
+  );
+  assert.ok(archivedCardRow);
+  await assert.rejects(
+    reloaded.behavior.callRpc("archive_restore", {
+      projectId: "p1",
+      kind: "card",
+      archivedId: archivedCardRow.archivedId,
+    }),
+    /Kanvas board not found/,
+  );
+  assert.ok(
+    (await reloaded.behavior.callRpc("archive_list", { projectId: "p1" })).cards.some(
+      (card) => card.archivedId === archivedCardRow.archivedId,
+    ),
+    "failed restore keeps the archived card record",
+  );
+  await reloaded.lifecycle.dispose();
+});
+
+test("archiving a cancelled Goal archives only its done cards and leaves non-done cards on the board", async () => {
+  const board = { kanvas: 1, title: "Repo", groups: [{ id: "ARC", name: "Archive" }], tasks: [] };
+  const env = await setup({ board });
+  const { harness, spawnCalls, settle, boardTasks } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const created = await rpc("goal_create", { projectId: "p1", objective: "Stopped goal" });
+  const goalId = created.goal.id;
+  await submitPacket(env, created.goal.plannerThreadId, goalId, [
+    { key: "one", title: "First done", desc: "First", deps: [], doneWhen: "check-one" },
+    { key: "two", title: "Second todo", desc: "Second", deps: ["one"], doneWhen: "check-two" },
+  ]);
+  const approved = await approveGoalRpc(harness, "p1");
+  const [firstId, secondId] = approved.goal.cards.map((card) => card.id);
+  await waitFor(() => spawnCalls.length === 2, "first worker spawn");
+  await waitForWorker(harness, goalId, "th_2");
+  await settle("th_2", "completed", { lastAssistantText: "First done" });
+  await waitFor(() => spawnCalls.length === 3, "second worker spawn");
+  await waitForWorker(harness, goalId, "th_3");
+  assert.equal(boardTasks().find((task) => task.id === firstId).state, "done");
+  assert.equal(boardTasks().find((task) => task.id === secondId).state, "doing");
+  await assert.rejects(
+    rpc("kanvas_archive_cards", { projectId: "p1", taskIds: [firstId] }),
+    /still owned by an active Goal/,
+  );
+  const stopped = await rpc("goal_stop", { projectId: "p1" });
+  assert.equal(stopped.goal.status, "cancelled");
+  assert.equal(boardTasks().find((task) => task.id === firstId).state, "done");
+  assert.equal(boardTasks().find((task) => task.id === secondId).state, "todo");
+
+  const archived = await rpc("goal_archive", { projectId: "p1", runId: goalId });
+  assert.deepEqual(archived, { archived: true, cards: 1, boardMissing: false });
+  assert.equal(boardTasks().some((task) => task.id === firstId), false);
+  const remainingSecond = boardTasks().find((task) => task.id === secondId);
+  assert.equal(remainingSecond.state, "todo");
+  assert.deepEqual(remainingSecond.deps ?? [], []);
+  assert.ok(
+    remainingSecond.notes.some((note) =>
+      note.text.includes(`Archived completed dependency ${firstId} (treated as satisfied).`),
+    ),
+  );
+  const listed = await rpc("archive_list", { projectId: "p1" });
+  assert.equal(listed.goals.length, 1);
+  assert.deepEqual(listed.goals[0].cards.map((card) => card.cardId), [firstId]);
+
+  const restored = await rpc("archive_restore", { projectId: "p1", kind: "goal", archivedId: goalId });
+  assert.equal(restored.restored, true);
+  assert.equal(restored.cards, 1);
+  assert.equal(restored.goal.status, "cancelled");
+  assert.equal(boardTasks().find((task) => task.id === firstId).state, "done");
+  assert.equal(boardTasks().find((task) => task.id === secondId).state, "todo");
+  await harness.lifecycle.dispose();
 });
 
 test("needs badge and thread plan badges follow plans awaiting approval", async () => {
