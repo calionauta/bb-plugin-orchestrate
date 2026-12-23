@@ -64,6 +64,7 @@ export function useGoal(projectId: string) {
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedId;
   const planActingRef = useRef(false);
+  const barActingRef = useRef(false);
 
   const applyRun = useCallback((updated: GoalView) => {
     setGoal(updated);
@@ -266,6 +267,8 @@ export function useGoal(projectId: string) {
     ): GoalActionResult => {
       const runId = goalRef.current?.id;
       if (runId === undefined) return "No active run";
+      if (barActingRef.current) return null;
+      barActingRef.current = true;
       setActing(label);
       try {
         const result = await rpc.call(method, { runId });
@@ -275,6 +278,7 @@ export function useGoal(projectId: string) {
       } catch (cause) {
         return errorMessage(cause);
       } finally {
+        barActingRef.current = false;
         setActing(null);
       }
     },
@@ -1164,10 +1168,15 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             variant="outline"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
+            aria-busy={goal.acting === "pause" || undefined}
             onClick={() => void run(goal.pause(), "Could not pause the run")}
           >
-            <Icon name="Pause" aria-hidden className="size-3.5" />
-            Pause
+            <Icon
+              name={goal.acting === "pause" ? "Loader" : "Pause"}
+              aria-hidden
+              className={`size-3.5 ${goal.acting === "pause" ? "animate-spin" : ""}`}
+            />
+            {goal.acting === "pause" ? "Pausing…" : "Pause"}
           </Button>
         ) : null}
         {g.status === "awaiting_review" ? (
@@ -1211,10 +1220,15 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             size="sm"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
+            aria-busy={goal.acting === "resume" || undefined}
             onClick={() => void run(goal.resume(), "Could not resume the run")}
           >
-            <Icon name="Play" aria-hidden className="size-3.5" />
-            Resume
+            <Icon
+              name={goal.acting === "resume" ? "Loader" : "Play"}
+              aria-hidden
+              className={`size-3.5 ${goal.acting === "resume" ? "animate-spin" : ""}`}
+            />
+            {goal.acting === "resume" ? "Resuming…" : "Resume"}
           </Button>
         ) : null}
         {g.status === "blocked" ? (
@@ -1234,12 +1248,18 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
               )
             }
           >
-            <Icon name="RotateCcw" aria-hidden className="size-3.5" />
-            {showFinalPanel
-              ? "Run final check again"
-              : blockedKind === "unreachable"
-                ? "Retry blocked goal"
-                : "Retry blocked card"}
+            <Icon
+              name={goal.acting === "retry" ? "Loader" : "RotateCcw"}
+              aria-hidden
+              className={`size-3.5 ${goal.acting === "retry" ? "animate-spin" : ""}`}
+            />
+            {goal.acting === "retry"
+              ? "Retrying…"
+              : showFinalPanel
+                ? "Run final check again"
+                : blockedKind === "unreachable"
+                  ? "Retry blocked goal"
+                  : "Retry blocked card"}
           </Button>
         ) : null}
         {g.status === "blocked" ? (
@@ -1290,10 +1310,15 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             variant="ghost"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs text-muted-foreground"
             disabled={busy}
+            aria-busy={goal.acting === "stop" || undefined}
             onClick={() => void run(goal.stop(), "Could not stop the run")}
           >
-            <Icon name="Square" aria-hidden className="size-3" />
-            Stop
+            <Icon
+              name={goal.acting === "stop" ? "Loader" : "Square"}
+              aria-hidden
+              className={`size-3 ${goal.acting === "stop" ? "animate-spin" : ""}`}
+            />
+            {goal.acting === "stop" ? "Stopping…" : "Stop"}
           </Button>
         )}
       </span>
