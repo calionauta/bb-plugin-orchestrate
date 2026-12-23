@@ -234,9 +234,12 @@ export type KanvasChainPlan = {
 export function planKanvasChain(
   board: Record<string, unknown>,
   rootIds: string[],
-  opts: { maxCards?: number } = {},
+  opts: { maxCards?: number; activeCardIds?: Iterable<string> } = {},
 ): KanvasChainPlan {
   const maxCards = opts.maxCards ?? 40;
+  const activeCardIds = new Set(
+    Array.from(opts.activeCardIds ?? [], (id) => String(id).trim().toUpperCase()),
+  );
   const tasks = Array.isArray(board.tasks) ? (board.tasks as Array<Record<string, unknown>>) : [];
   const make = (task: Record<string, unknown>): { id: string; state: string; deps: string[] } => ({
     id: String(task.id ?? ""),
@@ -254,7 +257,8 @@ export function planKanvasChain(
     issues.push({ code, message });
   };
   const startedOn = (task: Record<string, unknown>): boolean =>
-    task.started !== undefined && task.started !== null && typeof task.started === "object";
+    (task.started !== undefined && task.started !== null && typeof task.started === "object") ||
+    activeCardIds.has(String(task.id ?? "").trim().toUpperCase());
 
   const roots: string[] = [];
   const rootSeen = new Set<string>();

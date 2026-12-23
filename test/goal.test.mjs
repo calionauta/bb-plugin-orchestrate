@@ -6023,6 +6023,54 @@ test("adopting a Kanvas chain runs existing cards as a self-verified Goal with c
   await harness.lifecycle.dispose();
 });
 
+test("active single-card workers and active Goal ownership block duplicate chain/card work", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [
+      { id: "A-01", title: "Root", desc: "Implement root", state: "todo", group: "A", deps: [], notes: [] },
+      { id: "A-02", title: "Next", desc: "Depends on root", state: "todo", group: "A", deps: ["A-01"], notes: [] },
+    ],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls, settle } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+
+  const run = await rpc("kanvas_run_card", { projectId: "p1", taskId: "A-01" });
+  assert.equal(run.threadId, "th_1");
+  assert.equal(env.boardTasks().find((task) => task.id === "A-01").started.threadId, "th_1");
+  const blockedPreview = await rpc("kanvas_chain_preview", { projectId: "p1", taskIds: ["A-01"] });
+  assert.equal(blockedPreview.ok, false);
+  assert.ok(blockedPreview.issues.some((item) => item.code === "card_active_worker"));
+  await assert.rejects(
+    rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["A-01"] }),
+    /active card worker/,
+  );
+
+  // Settling the single-card worker clears its worker claim; the same card can now be adopted.
+  await settle("th_1", "completed", { lastAssistantText: "Done" });
+  await waitFor(() => env.boardTasks().find((task) => task.id === "A-01").started === undefined, "single-card claim release");
+  const readyPreview = await rpc("kanvas_chain_preview", { projectId: "p1", taskIds: ["A-01"] });
+  assert.equal(readyPreview.ok, true);
+  const adopted = await rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["A-01"] });
+  await waitFor(() => spawnCalls.length === 2, "adopted chain worker spawn");
+  await assert.rejects(
+    rpc("kanvas_run_card", { projectId: "p1", taskId: "A-01" }),
+    /owned by active Goal/,
+  );
+  await assert.rejects(
+    rpc("kanvas_adopt_chain", { projectId: "p1", taskIds: ["A-01"] }),
+    /conflicts with active Goal/,
+  );
+  const conflictPreview = await rpc("kanvas_chain_preview", { projectId: "p1", taskIds: ["A-01"] });
+  assert.equal(conflictPreview.ok, false);
+  assert.ok(conflictPreview.issues.some((item) => item.code === "chain_conflict"));
+  assert.equal(adopted.goal.adoptedChain.cards.length, 2);
+  await rpc("goal_stop", { projectId: "p1" });
+  await harness.lifecycle.dispose();
+});
+
 test("adopting a chain without a final check records no-shell-check evidence honestly", async () => {
   const board = {
     kanvas: 1,
@@ -6405,6 +6453,7 @@ test("archiving a cancelled Goal archives only its done cards and leaves non-don
   assert.equal(restored.goal.status, "cancelled");
   assert.equal(boardTasks().find((task) => task.id === firstId).state, "done");
   assert.equal(boardTasks().find((task) => task.id === secondId).state, "todo");
+  assert.deepEqual(boardTasks().find((task) => task.id === secondId).deps, [firstId]);
   await harness.lifecycle.dispose();
 });
 

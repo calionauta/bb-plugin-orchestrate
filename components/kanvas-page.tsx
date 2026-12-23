@@ -4019,7 +4019,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
       >
         <DialogContent className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>Mark done with a citation</DialogTitle>
+            <DialogTitle>{citationNeed?.judged === true ? "Mark done with a citation" : "Mark card done"}</DialogTitle>
             <DialogDescription>
               {citationNeed?.judged === true
                 ? "This card has judged criteria: the result needs the evidence you checked before it can be marked done."
@@ -4071,7 +4071,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                 aria-hidden
                 className={`size-3.5 ${citationBusy ? "animate-spin" : ""}`}
               />
-              {citationBusy ? "Accepting…" : "Accept with citation"}
+              {citationBusy ? "Accepting…" : citationNeed?.judged === true ? "Accept with citation" : "Mark done"}
             </Button>
           </DialogFooter>
         </DialogContent>

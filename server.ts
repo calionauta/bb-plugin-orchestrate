@@ -3064,7 +3064,43 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   const WATCH_HOLD_MS = 25_000;
-  const spawnedCards = new Map<string, string>();
+  type SpawnedCardClaim = { threadId: string; location: BoardLocation; cardId: string };
+  const spawnedCards = new Map<string, SpawnedCardClaim>();
+
+  async function releaseSpawnedCardClaims(threadId: string): Promise<void> {
+    const claims = [...spawnedCards.entries()].filter(([, claim]) => claim.threadId === threadId);
+    if (claims.length === 0) return;
+    for (const [key] of claims) spawnedCards.delete(key);
+    for (const [, claim] of claims) {
+      try {
+        const { board } = await readBoardAt(claim.location);
+        const task = boardTaskObject(board, claim.cardId);
+        const started = task?.started;
+        if (
+          task === undefined ||
+          started === null ||
+          typeof started !== "object" ||
+          (started as Record<string, unknown>).threadId !== threadId
+        ) {
+          continue;
+        }
+        await mutateGoalBoard(claim.location, (fresh) => {
+          const freshTask = boardTaskObject(fresh, claim.cardId);
+          if (freshTask === undefined) return;
+          const current = freshTask.started;
+          if (
+            current !== null &&
+            typeof current === "object" &&
+            (current as Record<string, unknown>).threadId === threadId
+          ) {
+            delete freshTask.started;
+          }
+        });
+      } catch (error) {
+        bb.log.warn(`could not release spawned card claim for ${claim.cardId}: ${errorText(error)}`);
+      }
+    }
+  }
 
   async function readPluginAsset(name: string): Promise<string> {
     let lastError: unknown;
@@ -3587,6 +3623,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- settle handler ---------------------------------------------------
   async function handleSettled(event: PluginThreadSettledEvent): Promise<void> {
+    await releaseSpawnedCardClaims(event.thread.id);
     clearCoordinatorRunPoliciesForThread(event.thread.id);
     if (await handleGoalSettled(event)) return;
     const cfg = await getConfig();
@@ -3794,6 +3831,7 @@ export default async function plugin(bb: BbPluginApi) {
         "CREATE TABLE IF NOT EXISTS goal_runs_backup (key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS archive_goals (goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload TEXT NOT NULL, archived_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS archive_cards (archived_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, board_path TEXT NOT NULL, goal_id TEXT, card_id TEXT NOT NULL, payload TEXT NOT NULL, archived_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS archive_deps (project_id TEXT NOT NULL, archived_card_id TEXT NOT NULL, dependent_card_id TEXT NOT NULL, archived_at INTEGER NOT NULL, PRIMARY KEY (project_id, archived_card_id, dependent_card_id))",
       ]);
       stateDbReady = true;
     }
@@ -7930,6 +7968,50 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return null;
   }
 
+  function activeCardWorkerIds(location: BoardLocation): Set<string> {
+    const prefix = `${location.hostId ?? ""}|${location.path}:`;
+    const ids = new Set<string>();
+    for (const key of spawnedCards.keys()) {
+      if (key.startsWith(prefix)) ids.add(key.slice(prefix.length).trim().toUpperCase());
+    }
+    return ids;
+  }
+
+  function activeGoalChainConflict(projectId: string, ids: Set<string>): string | null {
+    for (const goal of Object.values(goals)) {
+      if (goal.projectId !== projectId || goalIsTerminal(goal.status)) continue;
+      const overlap = goal.cards
+        .filter((card) => ids.has(card.id.toUpperCase()))
+        .map((card) => card.id);
+      if (overlap.length > 0) {
+        return `Kanvas chain conflicts with active ${runLabel(goal)} ${goal.id} (${goal.status}), which already owns ${overlap.join(", ")}. Finish or stop it first.`;
+      }
+    }
+    return null;
+  }
+
+  function chainPreviewFor(
+    projectId: string,
+    location: BoardLocation,
+    board: Record<string, unknown>,
+    taskIds: string[],
+  ): KanvasChainPlan {
+    const plan = planKanvasChain(board, taskIds, {
+      activeCardIds: activeCardWorkerIds(location),
+    });
+    const ids = new Set<string>([
+      ...taskIds.map((id) => String(id).trim().toUpperCase()),
+      ...plan.cards.map((card) => card.id.toUpperCase()),
+    ]);
+    const conflict = activeGoalChainConflict(projectId, ids);
+    if (conflict === null) return plan;
+    return {
+      ...plan,
+      ok: false,
+      issues: [...plan.issues, { code: "chain_conflict", message: conflict }],
+    };
+  }
+
   function chainObjective(chain: KanvasChainPlan): string {
     const [first, ...rest] = chain.cards;
     const head = first === undefined ? "Kanvas chain" : `${first.id}: ${first.title}`;
@@ -7963,35 +8045,25 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const startMode = args.startMode ?? "queue";
     const definitionOfDone = (await sharedDefinitionOfDone()).text;
-    const chainConflict = (projectId: string, ids: Set<string>): string | null => {
-      for (const goal of Object.values(goals)) {
-        if (goal.projectId !== projectId || goalIsTerminal(goal.status)) continue;
-        const overlap = goal.cards
-          .filter((card) => ids.has(card.id.toUpperCase()))
-          .map((card) => card.id);
-        if (overlap.length > 0) {
-          return `Kanvas chain conflicts with active ${runLabel(goal)} ${goal.id} (${goal.status}), which already owns ${overlap.join(", ")}. Finish or stop it first.`;
-        }
-      }
-      return null;
-    };
     const created = await enqueue(async () => {
       const location = await boardLocation(args.projectId);
       const { board } = await readBoardAt(location);
       const requested = new Set(
         args.taskIds.map((id) => String(id).trim().toUpperCase()).filter((id) => id !== ""),
       );
-      const rootConflict = chainConflict(args.projectId, requested);
+      const rootConflict = activeGoalChainConflict(args.projectId, requested);
       if (rootConflict !== null) {
         throw new PluginCliError(rootConflict, { code: "chain_conflict" });
       }
-      const chain = planKanvasChain(board, args.taskIds);
+      const chain = planKanvasChain(board, args.taskIds, {
+        activeCardIds: activeCardWorkerIds(location),
+      });
       if (!chain.ok) {
         throw new PluginCliError(`Kanvas chain cannot be adopted: ${chainIssuesMessage(chain)}`, {
           code: chain.issues[0]?.code ?? "chain_invalid",
         });
       }
-      const chainConflictText = chainConflict(
+      const chainConflictText = activeGoalChainConflict(
         args.projectId,
         new Set(chain.cards.map((card) => card.id.toUpperCase())),
       );
@@ -8208,6 +8280,17 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             task,
             `Archived completed dependency ${removed.join(", ")} (treated as satisfied).`,
           );
+          const dependentId = String(task.id ?? "");
+          const deleteDepRow = stateDb().prepare(
+            "DELETE FROM archive_deps WHERE project_id = ? AND archived_card_id = ? AND dependent_card_id = ?",
+          );
+          const insertDepRow = stateDb().prepare(
+            "INSERT OR REPLACE INTO archive_deps (project_id, archived_card_id, dependent_card_id, archived_at) VALUES (?, ?, ?, ?)",
+          );
+          for (const dep of removed) {
+            deleteDepRow.run(projectId, dep, dependentId);
+            insertDepRow.run(projectId, dep, dependentId, archivedAt);
+          }
         }
         board.tasks = tasks.filter(
           (task) => !targetIds.has(String(task.id ?? "").toUpperCase()),
@@ -8219,8 +8302,53 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       for (const archivedId of inserted) {
         stateDb().prepare("DELETE FROM archive_cards WHERE archived_id = ?").run(archivedId);
       }
+      const cleanupDeps = stateDb().prepare(
+        "DELETE FROM archive_deps WHERE project_id = ? AND archived_card_id = ?",
+      );
+      for (const id of cardIds) cleanupDeps.run(projectId, id);
       throw error;
     }
+  }
+
+  async function restoreArchivedDeps(
+    projectId: string,
+    restoredCardIds: string[],
+    location: BoardLocation,
+  ): Promise<number> {
+    const restored = new Set(restoredCardIds.map((id) => id.toUpperCase()));
+    if (restored.size === 0) return 0;
+    const rows = stateDb()
+      .prepare("SELECT archived_card_id, dependent_card_id FROM archive_deps WHERE project_id = ?")
+      .all(projectId) as Array<{ archived_card_id: string; dependent_card_id: string }>;
+    const relevant = rows.filter(
+      (row) =>
+        restored.has(row.archived_card_id.toUpperCase()) ||
+        restored.has(row.dependent_card_id.toUpperCase()),
+    );
+    if (relevant.length === 0) return 0;
+    let restoredEdges: Array<{ archived_card_id: string; dependent_card_id: string }> = [];
+    await mutateGoalBoard(location, (board) => {
+      restoredEdges = [];
+      for (const row of relevant) {
+        const dependency = boardTaskObject(board, row.archived_card_id);
+        const dependent = boardTaskObject(board, row.dependent_card_id);
+        if (dependency === undefined || dependent === undefined) continue;
+        const depId = String(dependency.id ?? row.archived_card_id);
+        const currentDeps = Array.isArray(dependent.deps) ? (dependent.deps as unknown[]) : [];
+        if (!currentDeps.some((dep) => String(dep).toUpperCase() === depId.toUpperCase())) {
+          dependent.deps = [...currentDeps, depId];
+          addBoardTaskNote(dependent, `Restored dependency ${depId}.`);
+        }
+        restoredEdges.push(row);
+      }
+    });
+    const deleteRow = stateDb().prepare(
+      "DELETE FROM archive_deps WHERE project_id = ? AND archived_card_id = ? AND dependent_card_id = ?",
+    );
+    for (const row of restoredEdges) {
+      deleteRow.run(projectId, row.archived_card_id, row.dependent_card_id);
+    }
+    return restoredEdges.length;
   }
 
   async function archiveGoalRecord(
@@ -8424,6 +8552,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         if (!Array.isArray(board.tasks)) board.tasks = [];
         (board.tasks as Array<Record<string, unknown>>).push(task);
       });
+      await restoreArchivedDeps(projectId, [row.card_id], location);
       stateDb().prepare("DELETE FROM archive_cards WHERE archived_id = ?").run(archivedId);
       bb.realtime.publish(CHANGED, { at: Date.now() });
       return { restored: true, cards: 1, goal: null };
@@ -8485,6 +8614,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         for (const payload of payloads) tasks.push(payload);
       });
       restoredCards = cardRows.length;
+      await restoreArchivedDeps(projectId, cardRows.map((row) => row.card_id), location);
     }
     await enqueue(async () => {
       goals[snapshot.id] = { ...snapshot, protectedFiles: snapshot.protectedFiles.map((file) => ({ ...file, content: null })) };
@@ -9894,7 +10024,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     kanvas_chain_preview: async ({ projectId, taskIds }) => {
       const location = await boardLocation(projectId);
       const { board } = await readBoardAt(location);
-      return planKanvasChain(board, taskIds);
+      return chainPreviewFor(projectId, location, board, taskIds);
     },
     kanvas_adopt_chain: async ({ projectId, taskIds, finalCheck, limits, startMode }) => {
       const goal = await adoptKanvasChain({
@@ -9926,8 +10056,22 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const wanted = taskId.toLowerCase();
       const task = boardTasks(board).find((item) => item.id.toLowerCase() === wanted);
       if (task === undefined) throw new Error(`Kanvas card ${taskId} was not found in ${location.path}.`);
+      const owner = projectActiveGoals(projectId).find((goal) =>
+        goal.cards.some((card) => card.id.toLowerCase() === wanted),
+      );
+      if (owner !== undefined) {
+        throw new Error(
+          `Kanvas card ${task.id} is owned by active ${runLabel(owner)} ${owner.id} (${owner.status}) — use the ${runLabel(owner)} bar or pause/stop it instead of spawning a separate card worker.`,
+        );
+      }
       if (task.state !== "todo") {
         throw new Error(`Kanvas card ${task.id} is ${task.state}, not todo — refusing to spawn.`);
+      }
+      const started = (task as Record<string, unknown>).started;
+      if (started !== null && started !== undefined && typeof started === "object") {
+        throw new Error(
+          `Kanvas card ${task.id} already has an active card worker claim (started) — wait for it or clear the started claim before spawning another worker.`,
+        );
       }
       const unmet = kanvasUnmetDeps(board, task);
       if (unmet.length > 0) {
@@ -9938,7 +10082,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const key = `${location.hostId ?? ""}|${location.path}:${task.id}`;
       const existing = spawnedCards.get(key);
       if (existing !== undefined) {
-        throw new Error(`Kanvas card ${task.id} already has thread ${existing} — refusing to spawn a second one.`);
+        throw new Error(`Kanvas card ${task.id} already has thread ${existing.threadId} — refusing to spawn a second one.`);
       }
       let stage = "worker";
       if (task.kind !== undefined && task.kind !== "") {
@@ -9969,7 +10113,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         extraMetadata: { kanvasCardId: task.id },
         location,
       });
-      spawnedCards.set(key, thread.threadId);
+      spawnedCards.set(key, { threadId: thread.threadId, location, cardId: task.id });
+      try {
+        await mutateGoalBoard(location, (fresh) => {
+          const freshTask = boardTaskObject(fresh, task.id);
+          if (freshTask === undefined || freshTask.state !== "todo") return;
+          freshTask.started = {
+            at: new Date().toISOString(),
+            by: "orchestrate",
+            threadId: thread.threadId,
+          };
+        });
+      } catch (error) {
+        bb.log.warn(`could not record spawned card claim for ${task.id}: ${errorText(error)}`);
+      }
       return { threadId: thread.threadId, title };
     },
     goal_get: async ({ projectId }) => {
