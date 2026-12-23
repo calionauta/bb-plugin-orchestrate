@@ -7056,7 +7056,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         method: "notifications.send",
         input: {
           title: `${runLabel(run)} plan awaiting approval`,
-          body: run.objective.slice(0, 180),
+          body: `${run.objective.slice(0, 130)} — review and approve it in Orchestrate.`,
           ...(threadId !== null ? { threadId } : {}),
         },
         outputSchema: z.object({

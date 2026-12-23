@@ -50,10 +50,18 @@ export function useOrchestrateNeedsBadge() {
     previousConnection.current = connection;
   }, [connection, load]);
   if (badge === null || badge.count <= 0) return null;
+  const label =
+    badge.count === 1 && badge.plans === 1
+      ? "1 plan awaiting your approval"
+      : badge.plans > 0
+        ? `${badge.count} items awaiting you · ${badge.plans} plan${badge.plans === 1 ? "" : "s"} to approve`
+        : badge.count === 1
+          ? "1 item awaiting you"
+          : `${badge.count} items awaiting you`;
   return {
     count: badge.count,
     tone: badge.plans > 0 ? ("warning" as const) : ("neutral" as const),
-    label: badge.count === 1 ? "1 item awaiting you" : `${badge.count} items awaiting you`,
+    label,
   };
 }
 
@@ -76,7 +84,7 @@ export function ThreadPlanApprovalBadge({
   if (data?.[thread.id]?.awaitingApproval !== true) return null;
   return (
     <span
-      className="rounded-sm bg-amber-500/15 px-1 text-[10px] font-medium text-amber-700 dark:text-amber-400"
+      className="inline-flex items-center rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-px text-[10px] font-medium leading-4 text-amber-800 dark:text-amber-300"
       title="Plan awaiting your approval"
     >
       Plan approval

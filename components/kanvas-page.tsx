@@ -2381,7 +2381,17 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
               >
                 {need.title}
               </button>
-              <span className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground">
+              <span
+                className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                  need.label === "Plan awaiting approval" || need.label === "Needs approval"
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                    : need.label === "Needs review" ||
+                        need.label === "Goal awaiting acceptance" ||
+                        need.label === "Acceptance awaiting review"
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "border-border bg-muted text-foreground"
+                }`}
+              >
                 {need.label}
               </span>
               <span className="shrink-0 truncate text-[11px] text-muted-foreground">
@@ -2397,7 +2407,9 @@ function KanvasOverview({ kanvas }: { kanvas: KanvasState }) {
                 className="h-7 shrink-0 rounded-md px-2.5 text-xs"
                 onClick={() => chooseProject(need.projectId, need.taskId ?? undefined)}
               >
-                Open
+                {need.source === "goal" && need.label === "Plan awaiting approval"
+                  ? "Review plan"
+                  : "Open"}
               </Button>
             </div>
           ))}
