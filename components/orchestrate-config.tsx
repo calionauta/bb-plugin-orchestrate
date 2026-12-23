@@ -187,6 +187,11 @@ let requestedSettingsTab: SettingsTabRequest | null = null;
 let focusSeq = 0;
 
 /** `focus` is the DOM id of a Flow section (e.g. `flow-stage-plan`) to scroll to. */
+const REVIEW_POLICY_HELP =
+  "lenses runs a fresh runner-owned review workflow per card; commands-only relies on the verified checks.";
+const AUTONOMY_HELP =
+  "supervised pauses each card for human acceptance; auto requires a deterministic check for every criterion.";
+
 export function requestOrchestrateSettingsTab(tab: OrchestrateConfigTab, focus?: string): void {
   requestedSettingsTab = { tab, focus };
   if (typeof window !== "undefined") {
@@ -694,13 +699,14 @@ export function OrchestrateConfig() {
                 </h4>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
                   Planning, shaping and plan review stay in the origin thread. These defaults apply
-                  when Run creation omits the option.
+                  when Run creation omits the option (shipped defaults: fresh review lenses,
+                  supervised).
                 </p>
               </div>
               <div className="grid gap-4 md:grid-cols-2">
                 <Field
                   label="Review policy"
-                  description="lenses runs a fresh review workflow per card; commands-only trusts verified checks."
+                  description={REVIEW_POLICY_HELP}
                 >
                   <Select
                     value={draft.runReviewPolicy}
@@ -719,7 +725,7 @@ export function OrchestrateConfig() {
                 </Field>
                 <Field
                   label="Autonomy"
-                  description="supervised pauses for human acceptance on judged criteria; auto requires deterministic checks."
+                  description={AUTONOMY_HELP}
                 >
                   <Select
                     value={draft.runAutonomy}
@@ -745,13 +751,14 @@ export function OrchestrateConfig() {
                 </h4>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
                   The plugin spawns a planner thread that submits a plan packet for your approval;
-                  these defaults can be overridden per Goal in Advanced options.
+                  these defaults can be overridden per Goal in Advanced options (shipped defaults:
+                  commands only, auto).
                 </p>
               </div>
               <div className="grid gap-4 md:grid-cols-2">
                 <Field
                   label="Review policy"
-                  description="lenses uses the same runner-owned review workflow and handoff as a thread Run."
+                  description={REVIEW_POLICY_HELP}
                 >
                   <Select
                     value={draft.goalReviewPolicy}
@@ -770,7 +777,7 @@ export function OrchestrateConfig() {
                 </Field>
                 <Field
                   label="Autonomy"
-                  description="supervised pauses each card for human acceptance."
+                  description={AUTONOMY_HELP}
                 >
                   <Select
                     value={draft.goalAutonomy}
