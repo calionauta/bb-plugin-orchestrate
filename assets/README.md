@@ -7,6 +7,6 @@ retrieved 2026-12-16): sha256 `b653aaf527a5…` (kanvas.py), `e9f8f5b8a6b1…` (
 `bbStore` at request time (it fails fast if either anchor is missing). Re-vendoring a newer upstream
 file only needs that script to still match its two anchors.
 
-`kanvas.py` and `SKILL.md` are written verbatim by the Kanvas tab's **Create Kanvas board**
+`kanvas.py` and `SKILL.md` are written verbatim by the Kanvas page's **Create Kanvas board**
 (`kanvas_init` RPC) into a project's `.agents/skills/kanvas/` (and `SKILL.md` into
 `.claude/skills/kanvas/`), matching `kanvas init`; `kanvas.html` is written there unpatched.

@@ -14,6 +14,7 @@ import {
   REVIEW_LENS_NAME,
 } from "@/lib/team";
 import { DecisionStatus } from "@/components/decision-status";
+import { OrchestrationFlowSettings } from "@/components/flow-settings";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -111,31 +112,48 @@ function Toggle({
 
 const withDefaults = (values: Partial<OrchestrateConfig>): OrchestrateConfig => ({ ...CONFIG_DEFAULTS, ...values });
 
-export type OrchestrateConfigTab = "general" | "team" | "decision" | "prompts";
+export type OrchestrateConfigTab = "general" | "team" | "flow" | "decision" | "prompts";
 const SETTINGS_TAB_EVENT = "orchestrate:settings-tab";
-let requestedSettingsTab: OrchestrateConfigTab | null = null;
+type SettingsTabRequest = { tab: OrchestrateConfigTab; focus?: string };
+let requestedSettingsTab: SettingsTabRequest | null = null;
+let focusSeq = 0;
 
-export function requestOrchestrateSettingsTab(tab: OrchestrateConfigTab): void {
-  requestedSettingsTab = tab;
+/** `focus` is the DOM id of a Flow section (e.g. `flow-stage-plan`) to scroll to. */
+export function requestOrchestrateSettingsTab(tab: OrchestrateConfigTab, focus?: string): void {
+  requestedSettingsTab = { tab, focus };
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(SETTINGS_TAB_EVENT, { detail: tab }));
+    window.dispatchEvent(new CustomEvent(SETTINGS_TAB_EVENT, { detail: requestedSettingsTab }));
   }
 }
 
-function consumeRequestedSettingsTab(): OrchestrateConfigTab {
-  const tab = requestedSettingsTab ?? "general";
-  requestedSettingsTab = null;
-  return tab;
+/** Read without clearing: StrictMode runs state initializers twice. */
+function readRequestedSettingsTab(): SettingsTabRequest {
+  return requestedSettingsTab ?? { tab: "general" };
 }
 
 export function OrchestrateConfig() {
   const rpc = useRpc<typeof rpcContract>();
-  const [settingsTab, setSettingsTab] = useState<OrchestrateConfigTab>(consumeRequestedSettingsTab);
+  const [initialRequest] = useState<SettingsTabRequest>(readRequestedSettingsTab);
+  const [settingsTab, setSettingsTab] = useState<OrchestrateConfigTab>(initialRequest.tab);
+  const [flowScroll, setFlowScroll] = useState<{ id: string; at: number } | null>(
+    initialRequest.focus === undefined ? null : { id: initialRequest.focus, at: 0 },
+  );
   useEffect(() => {
+    requestedSettingsTab = null;
     const onTab = (event: Event) => {
-      const next = (event as CustomEvent<OrchestrateConfigTab>).detail;
-      if (next === "general" || next === "team" || next === "decision" || next === "prompts") {
-        setSettingsTab(next);
+      requestedSettingsTab = null;
+      const request = (event as CustomEvent<SettingsTabRequest>).detail;
+      if (
+        request.tab === "general" ||
+        request.tab === "team" ||
+        request.tab === "flow" ||
+        request.tab === "decision" ||
+        request.tab === "prompts"
+      ) {
+        setSettingsTab(request.tab);
+      }
+      if (request.focus !== undefined) {
+        setFlowScroll({ id: request.focus, at: (focusSeq += 1) });
       }
     };
     window.addEventListener(SETTINGS_TAB_EVENT, onTab);
@@ -496,6 +514,7 @@ export function OrchestrateConfig() {
         <TabsList className="h-auto flex-wrap justify-start">
           <TabsTrigger value="general">General</TabsTrigger>
           <TabsTrigger value="team">Team</TabsTrigger>
+          <TabsTrigger value="flow">Flow</TabsTrigger>
           <TabsTrigger value="decision">Decision model</TabsTrigger>
           <TabsTrigger value="prompts">Prompts</TabsTrigger>
         </TabsList>
@@ -969,7 +988,7 @@ export function OrchestrateConfig() {
               </div>
             )}
             <p className="text-xs leading-relaxed text-muted-foreground">
-              Stages must be bound to a role; add an extra stage in the Flow tab&apos;s Stages section
+              Stages must be bound to a role; add an extra stage in the Flow settings tab&apos;s Stages section
               (or <code className="font-mono">bb orchestrate stage-set &lt;stage&gt; &lt;role&gt;</code>)
               before routing to it. Observed pass/fail, rejections and duration feed the capability
               ledger — it never changes routing automatically.
@@ -1099,6 +1118,10 @@ export function OrchestrateConfig() {
               </div>
             )}
           </section>
+        </TabsContent>
+
+        <TabsContent value="flow" className="space-y-4">
+          <OrchestrationFlowSettings scrollTo={flowScroll} />
         </TabsContent>
 
         <TabsContent value="decision" className="space-y-4">

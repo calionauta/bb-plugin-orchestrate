@@ -12,7 +12,7 @@ import { OrchestrateConfig } from "@/components/orchestrate-config";
 import { ThreadTopologyRow } from "@/components/thread-topology";
 
 export default definePluginApp((app) => {
-  // One sidebar page: the Kanvas board (default tab) and the orchestration flow, roles and watchdog.
+  // One sidebar page: the Kanvas board. Flow, roles and stages live in Settings.
   app.slots.navPanel({
     id: "orchestration",
     title: "Orchestrate",
