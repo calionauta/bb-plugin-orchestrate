@@ -690,7 +690,7 @@ export function OrchestrateConfig() {
           <SettingsSection
             icon="Target"
             title="Origin defaults"
-            description="Defaults when a Run or Goal is created without an override. Both origins share the same runner, RunPlan schema, verification and review code. Structural differences: /orchestrate plans interactively in the origin thread (full structured workflow or lite), while a Kanvas Goal spawns a single-pass planner thread and asks for approval in the Goal dialog."
+            description="Defaults when a Run or Goal is created without an override. Both origins share the same runner, RunPlan schema, verification and review code. Structural differences: /orchestrate plans interactively in the origin thread (full structured workflow or lite, chosen per Run), while a Kanvas Goal spawns a single-pass planner thread (Goal planner prompt at the plan stage role) and asks for approval in the Goal dialog. Review policy and autonomy are post-plan verification and acceptance gates — they do not choose the planning type. Providers, models and reasoning come from the Flow stage bindings: planner = plan stage, card worker = worker stage or the task kind's route stage, review/verify/acceptance = their stages."
           >
             <div className="space-y-3">
               <div>

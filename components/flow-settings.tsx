@@ -26,6 +26,7 @@ type StageMeta = {
   title: string;
   lane: StageLane;
   summary: string;
+  prompt?: string;
 };
 
 const STAGE_ORDER = [
@@ -50,6 +51,7 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "plan",
     summary:
       "Optional long-lived project manager thread: turns the human's direction into proposed Goals and cards awaiting Approve/Dismiss in the Coordinator dialog, then reports status. Outside the Run pipeline — it proposes and never starts work, approves plans or accepts work.",
+    prompt: "Prompt: Project coordinator (Prompts → Goal & Kanban)",
   },
   shape: {
     order: 1,
@@ -57,6 +59,7 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "plan",
     summary:
       "Read-only draft of the scope, blocking questions, assumptions, acceptance criteria and interface brief. Runs inside a BB workflow.",
+    prompt: "Prompt: Shape (Prompts → Workflow)",
   },
   plan: {
     order: 2,
@@ -64,6 +67,8 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "plan",
     summary:
       "Drafts the task map; one independent critic in the same workflow reviews the shaping and the plan together. Runs inside a BB workflow.",
+    prompt:
+      "Prompts: Plan + Plan critique in the full lane; the lite lane runs Lite plan at this same stage role (Prompts → Workflow)",
   },
   interface: {
     order: 3,
@@ -71,6 +76,7 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "plan",
     summary:
       "Only when the work needs a new interface direction: proposals, a hybrid and a contrast brief for the human to pick.",
+    prompt: "Prompts: Interface proposal, Interface hybrid, Interface contrast (Prompts → Workflow)",
   },
   "plan-review": {
     order: 4,
@@ -78,6 +84,7 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "plan",
     summary:
       "Deterministic lint always; a fresh reviewer runs only for risky, large or interface-changing plans. Runs as one workflow agent.",
+    prompt: "Prompt: Plan review (Prompts → Workflow)",
   },
   worker: {
     order: 5,
@@ -85,6 +92,8 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "worker",
     summary:
       "A spawned pi thread implements one task (or the whole lite scope), runs checks, then starts the review workflow.",
+    prompt:
+      "Prompts: Worker (Run & Goal) and Worker retry; the role's instructions are prepended (Prompts → Goal & Kanban)",
   },
   review: {
     order: 6,
@@ -92,6 +101,7 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "worker",
     summary:
       "Fresh lenses on the worker's change — correctness, coding standards and UI — with batched finding verification and acceptance checks.",
+    prompt: "Prompts: Review: correctness, coding standards, UI (Prompts → Review)",
   },
   "review-delta": {
     order: 7,
@@ -99,6 +109,7 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "worker",
     summary:
       "Localized re-review after fixes: only affected lenses that found real issues, driven by the runner digest and round cap.",
+    prompt: "Prompts: same review lens prompts (Prompts → Review)",
   },
   verify: {
     order: 8,
@@ -106,6 +117,7 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "worker",
     summary:
       "Bats evidence from lens findings and the runner verification digest; low reasoning by default, no repository scans.",
+    prompt: "Prompt: Review: refute findings (Prompts → Review)",
   },
   acceptance: {
     order: 9,
@@ -113,6 +125,7 @@ const STAGE_META: Record<string, StageMeta> = {
     lane: "worker",
     summary:
       "Judges judged criteria and the shared Definition of Done from the runner digest; command-backed criteria are proven by exit codes.",
+    prompt: "Prompt: Review: acceptance criteria (Prompts → Review)",
   },
 };
 
@@ -703,6 +716,9 @@ function PipelineSection() {
               </code>
             </div>
             <p className="text-xs leading-relaxed text-muted-foreground">{meta.summary}</p>
+            {meta.prompt === undefined ? null : (
+              <p className="text-xs leading-snug text-muted-foreground/80">{meta.prompt}</p>
+            )}
           </div>
         </div>
 
@@ -807,7 +823,8 @@ function PipelineSection() {
         }
       >
         Roles are reusable provider/model/reasoning profiles; each numbered stage runs the role
-        bound to it. Steps 1–4 judge the plan before implementation; steps 5–9 judge the
+        bound to it, and each stage names the prompt it uses (edit them in the Prompts tab).
+        Steps 1–4 judge the plan before implementation; steps 5–9 judge the
         worker&apos;s output. The coordinator stage runs a project conversation outside a Run and
         can be started from the Kanvas page; it proposes Goals and cards that you approve or
         dismiss in the Coordinator dialog, and starts nothing on its own.
@@ -956,7 +973,7 @@ type AutoFollowMetricsView = {
   };
 };
 
-/** POC bounded auto-follow policy + evidence metrics (Phase 0 shadow + Phase 1). */
+/** Bounded auto-follow policy and evidence metrics. */
 function AutoFollowSection() {
   const rpc = useRpc<typeof rpcContract>();
   const [policy, setPolicy] = useState<AutoFollowPolicyView | null>(null);
@@ -1060,7 +1077,7 @@ function AutoFollowSection() {
     <section aria-labelledby="flow-autofollow" className="grid gap-3">
       <SectionHeading
         id="flow-autofollow"
-        title="Auto-follow (POC)"
+        title="Auto-follow"
         actions={
           <>
             <Button

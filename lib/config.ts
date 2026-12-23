@@ -325,7 +325,7 @@ export const PROMPT_FIELDS: Array<{
   { key: "shapePrompt", label: "Shape", group: "Workflow", description: "Shape workflow agent; request, Definition of Done and challenge are appended by the workflow." },
   { key: "planPrompt", label: "Plan", group: "Workflow", description: "Plan workflow planner; context is appended before this prompt." },
   { key: "planCritiquePrompt", label: "Plan critique", group: "Workflow", description: "Plan workflow critic reviewing shaping and plan together." },
-  { key: "litePlanPrompt", label: "Lite plan", group: "Workflow", description: "Single shape+plan agent for the lite lane." },
+  { key: "litePlanPrompt", label: "Lite plan (lite lane)", group: "Workflow", description: "Single shape+plan agent for the lite lane, run at the plan stage role; replaces Shape, Plan, Plan critique and Plan review." },
   { key: "planReviewPrompt", label: "Plan review", group: "Workflow", description: "Fresh plan reviewer run before implementation." },
   { key: "interfaceProposalPrompt", label: "Interface proposal", group: "Workflow", description: "One interface alternative proposal. Context and the assigned archetype are appended by the workflow." },
   { key: "interfaceHybridPrompt", label: "Interface hybrid", group: "Workflow", description: "Composition of the interface proposals into a hybrid option." },

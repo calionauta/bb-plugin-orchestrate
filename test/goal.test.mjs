@@ -5214,7 +5214,7 @@ async function createBlockedParent(env, objective = "Discover blockers", packetE
   return { goalId };
 }
 
-test("auto-follow POC: blocked parent starts one follow-up goal and auto-approves a plan inside the policy", async () => {
+test("auto-follow: blocked parent starts one follow-up goal and auto-approves a plan inside the policy", async () => {
   const env = await setup();
   const { harness, spawnCalls, boardTasks } = env;
   const set = await harness.behavior.callRpc("auto_follow_set", {
@@ -5254,7 +5254,7 @@ test("auto-follow POC: blocked parent starts one follow-up goal and auto-approve
   });
   assert.equal(typeof followUp.autoFollow.deadlineAt, "number");
   assert.equal(spawnCalls.at(-1).pluginMetadata.orchestrateRole, "plan");
-  assert.match(spawnCalls.at(-1).prompt, /## Auto-follow source \(POC policy cap: 2 card\(s\)\)/);
+  assert.match(spawnCalls.at(-1).prompt, /## Auto-follow source \(policy cap: 2 card\(s\)\)/);
   assert.match(spawnCalls.at(-1).prompt, /Fragile card/);
   assert.ok(
     boardTasks().some((task) => task.state === "proposed" && String(task.title ?? "").includes("Fragile card")),
@@ -5280,7 +5280,7 @@ test("auto-follow POC: blocked parent starts one follow-up goal and auto-approve
     return res.goal.id === followUp.id && res.goal.status === "running" ? res.goal : null;
   }, "follow-up auto-approved");
   assert.equal(autoApproved.cards.length, 1);
-  assert.equal(autoApproved.autoFollow.approved.source, "auto-follow-poc");
+  assert.equal(autoApproved.autoFollow.approved.source, "auto-follow");
   assert.deepEqual(autoApproved.autoFollow.approved.policy, autoApproved.autoFollow.policy);
   state = await harness.behavior.callRpc("auto_follow_get", null);
   assert.equal(state.metrics.log.created, 1);
@@ -5291,13 +5291,13 @@ test("auto-follow POC: blocked parent starts one follow-up goal and auto-approve
   assert.ok(
     state.log.some(
       (entry) =>
-        entry.followUpRunId === followUp.id && entry.outcome === "approved" && /auto-follow-poc/.test(entry.detail),
+        entry.followUpRunId === followUp.id && entry.outcome === "approved" && /auto-follow/.test(entry.detail),
     ),
   );
   await harness.lifecycle.dispose();
 });
 
-test("auto-follow POC: plan over the card cap stays for human approval and is logged", async () => {
+test("auto-follow: plan over the card cap stays for human approval and is logged", async () => {
   const env = await setup();
   const { harness } = env;
   await harness.behavior.callRpc("auto_follow_set", {
@@ -5344,7 +5344,7 @@ test("auto-follow POC: plan over the card cap stays for human approval and is lo
 });
 
 
-test("auto-follow POC: kind allowlist and single-attempt cap block on first failure with metrics", async () => {
+test("auto-follow: kind allowlist and single-attempt cap block on first failure with metrics", async () => {
   const env = await setup();
   const { harness, spawnCalls, sendCalls, queueCommand, settle } = env;
   await patchConfig(harness, {
@@ -5424,7 +5424,7 @@ test("auto-follow POC: kind allowlist and single-attempt cap block on first fail
   await harness.lifecycle.dispose();
 });
 
-test("auto-follow POC: time budget stops an auto-approved run and logs time-budget", async () => {
+test("auto-follow: time budget stops an auto-approved run and logs time-budget", async () => {
   const env = await setup();
   const { harness, spawnCalls } = env;
   await harness.behavior.callRpc("auto_follow_set", {
@@ -5480,7 +5480,7 @@ test("auto-follow POC: time budget stops an auto-approved run and logs time-budg
   await harness.lifecycle.dispose();
 });
 
-test("auto-follow POC: time cap is armed during planning and lowered policy tightens it", async () => {
+test("auto-follow: time cap is armed during planning and lowered policy tightens it", async () => {
   const env = await setup();
   const { harness, stopCalls } = env;
   await harness.behavior.callRpc("auto_follow_set", {
@@ -5525,7 +5525,7 @@ test("auto-follow POC: time cap is armed during planning and lowered policy tigh
   await harness.lifecycle.dispose();
 });
 
-test("auto-follow POC: timeout is enforced on human gates and logs before-run caps separately", async () => {
+test("auto-follow: timeout is enforced on human gates and logs before-run caps separately", async () => {
   const env = await setup();
   const { harness } = env;
   await harness.behavior.callRpc("auto_follow_set", {
@@ -5581,7 +5581,7 @@ test("auto-follow POC: timeout is enforced on human gates and logs before-run ca
   await harness.lifecycle.dispose();
 });
 
-test("auto-follow POC: protected paths fail closed when the follow-up plan omits them", async () => {
+test("auto-follow: protected paths fail closed when the follow-up plan omits them", async () => {
   const env = await setup();
   const { harness } = env;
   await harness.behavior.callRpc("auto_follow_set", {

@@ -107,7 +107,7 @@ The decision model is not required: with no API key, Orchestrate behaves exactly
 Open **Settings → Plugins → Orchestrate** for the grouped **Orchestrate settings** screen:
 
 - **General:** watchdog enable, max resume attempts, optional Kanvas board path. Review policy: `reviewMode` (`digest` default, `full` legacy rollback), `reviewRoundCap` (default 2; plus one confirmation round only for blocking findings), `freshWorkerContext` (default on: retry attempts and review rounds get a new worker thread with a structured brief/digest instead of an ever-growing resumed conversation; `false` keeps legacy same-thread resume), `adaptiveReasoning` (default on: start at the configured stage/role level and escalate by evidence), `maxReasoningSteps` (default 2), and the worker budget (`workerTurnBudget` default 60, `workerTimeBudgetMinutes` default 45).
-- **Flow:** the pipeline (both lanes in execution order, each stage with its bound role and inline role selector), the Roles editor (provider/model/reasoning, inherit checkbox, extra instructions), the capability ledger, Auto-follow (POC) policy and the Watchdog watched-thread list; extra stages such as `worker-ui` are added and bound under **Custom stages**.
+- **Flow:** the pipeline (both lanes in execution order, each stage with its bound role, the prompts it uses and an inline role selector), the Roles editor (provider/model/reasoning, inherit checkbox, extra instructions), the capability ledger, Auto-follow policy and the Watchdog watched-thread list; extra stages such as `worker-ui` are added and bound under **Custom stages**.
 - **Team:** task-kind routing rows (kind → worker stage, lenses, UI lens policy, escalation/review/verify/acceptance stages) with inline validation, **Review lenses** (built-in lenses plus custom lens editor) and the follow-up discovery toggle.
 - **Decision model:** System One endpoint/model/API key, threshold, detector toggle, the lane/autonomy inference toggle (visible with the detector and editable when the model is configured), debounce/throttle settings, extra instructions, connection status and **Test decision model**.
 - **Prompts:** subtabs **Goal & Kanban**, **Workflow** and **Review**, each prompt with a confirmed **Reset to default**; **Reset all** is confirmed too and restores every setting/prompt plus removes the stored API key.
@@ -326,7 +326,7 @@ project.
 
 The **Flow** settings tab shows the pipeline (both lanes in execution order, each stage with its bound
 role and inline role selector), the Roles editor (provider/model/reasoning, inherit checkbox,
-extra instructions), the capability ledger, Auto-follow (POC) policy and the Watchdog list.
+extra instructions), the capability ledger, Auto-follow policy and the Watchdog list.
 
 Queue conventions for cards the Run card hands out (from the queue-engineering
 loop): one behavior per card, edge cases in the description, and a `Done when:`

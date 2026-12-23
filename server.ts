@@ -2103,7 +2103,7 @@ export default async function plugin(bb: BbPluginApi) {
   let projectDigest: ProjectDigest = {};
   let projectDigestCleared: DigestCleared = {};
 
-  // Auto-follow POC state: policy + bounded evidence log (never more than 50 entries).
+  // Auto-follow state: policy + bounded evidence log (never more than 50 entries).
   const AUTO_FOLLOW_POLICY_KEY = "auto-follow-policy:v1";
   const AUTO_FOLLOW_LOG_KEY = "auto-follow-log:v1";
   const COORDINATOR_THREADS_KEY = "coordinator-threads:v1";
@@ -5053,7 +5053,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const autoFollowNote =
       autoFollow === null
         ? ""
-        : `\n\n## Auto-follow source (POC policy cap: ${autoFollowCap} card(s))\nFix ONLY these follow-up items from ${autoFollow.parentRunId}; do not add unrelated work${autoFollowKindsNote}${autoFollowBudgetNote}:\n${autoFollow.items.map((item) => `- ${item}`).join("\n")}`;
+        : `\n\n## Auto-follow source (policy cap: ${autoFollowCap} card(s))\nFix ONLY these follow-up items from ${autoFollow.parentRunId}; do not add unrelated work${autoFollowKindsNote}${autoFollowBudgetNote}:\n${autoFollow.items.map((item) => `- ${item}`).join("\n")}`;
     const startingMaterial = startingMaterialPromptBlock({
       planInput: goal.planInput ?? "",
       attachments: goal.attachments ?? [],
@@ -6796,9 +6796,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     startMode?: GoalStartMode;
     /** Coordinator check-in policy: approve the planner's first plan automatically. */
     autoApprovePlan?: boolean;
-    /** POC auto-follow only: replace a blocked parent goal with this follow-up. */
+    /** Auto-follow only: replace a blocked parent goal with this follow-up. */
     supersedeBlockedParent?: string;
-    /** POC auto-follow only: atomically link this child to its parent and verify maxPerRun. */
+    /** Auto-follow only: atomically link this child to its parent and verify maxPerRun. */
     autoFollow?: {
       parentRunId: string;
       maxCards: number;
@@ -6848,7 +6848,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         parent !== undefined && parent.projectId === args.projectId && parent.status === "blocked" ? parent : undefined;
       if (blockedParent !== undefined) {
         blockedParent.status = "cancelled";
-        blockedParent.error = `Superseded by auto-follow POC follow-up for blocked ${runLabel(blockedParent)} ${blockedParent.id}.`;
+        blockedParent.error = `Superseded by auto-follow follow-up for blocked ${runLabel(blockedParent)} ${blockedParent.id}.`;
         blockedParent.updatedAt = Date.now();
       } else if (args.origin.kind === "thread") {
         const existing = activeGoal(args.projectId);
@@ -9467,7 +9467,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (approved !== null) return approved;
     }
     if ((saved.autoFollow ?? null) !== null) {
-      // POC: a follow-up plan inside the policy is auto-approved; anything else stays for the human.
+      // A follow-up plan inside the policy is auto-approved; anything else stays for the human.
       await maybeAutoApproveFollowUp(saved);
       const next = goalById(saved.id) ?? saved;
       if (next.status === "awaiting_approval") await notifyPlanAwaitingApproval(next);
@@ -11912,7 +11912,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }),
         "auto-follow": cliCommand({
           summary:
-            "POC: bounded auto-follow policy (projects, kinds, caps, attempts, time budget), evidence log and metrics; use discoverFollowUps for shadow proposals",
+            "Bounded auto-follow policy (projects, kinds, caps, attempts, time budget), evidence log and metrics; use discoverFollowUps for shadow proposals",
           options: {
             enable: { type: "boolean", description: "Enable auto-follow for the allowlisted projects" },
             disable: { type: "boolean", description: "Disable auto-follow" },
@@ -11923,7 +11923,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             "max-attempts": { type: "string", description: "Max failed verification attempts per card (1..2)" },
             "max-minutes": { type: "string", description: "Wall-clock budget per follow-up goal in minutes" },
             stats: { type: "boolean", description: "Print only the metrics JSON" },
-            "clear-log": { type: "boolean", description: "Clear the POC evidence log" },
+            "clear-log": { type: "boolean", description: "Clear the auto-follow evidence log" },
             ...jsonOption,
           },
           async run(input) {
@@ -13385,7 +13385,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return { ...result, reused: false, replacedStale };
   }
 
-  // ---- auto-follow POC (bounded, opt-in, evidence-logged) --------------
+  const AUTO_FOLLOW_SOURCE = "auto-follow";
+  const LEGACY_AUTO_FOLLOW_SOURCE = "auto-follow-poc";
+  // ---- auto-follow (bounded, opt-in, evidence-logged) ------------------
   async function saveAutoFollowPolicy(patch: Record<string, unknown>): Promise<AutoFollowPolicy> {
     const cleaned = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
     const intFields = [
@@ -13581,8 +13583,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     for (const goal of followGoals) {
       byStatus[goal.status] = (byStatus[goal.status] ?? 0) + 1;
       if (
-        goal.autoFollow?.approved?.source === "auto-follow-poc" ||
-        goal.approval?.source === "auto-follow-poc"
+        goal.autoFollow?.approved?.source === AUTO_FOLLOW_SOURCE ||
+        goal.autoFollow?.approved?.source === LEGACY_AUTO_FOLLOW_SOURCE ||
+        goal.approval?.source === AUTO_FOLLOW_SOURCE ||
+        goal.approval?.source === LEGACY_AUTO_FOLLOW_SOURCE
       ) {
         autoApproved += 1;
       }
@@ -13899,13 +13903,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     try {
       const approvedAt = Date.now();
       const approved = await approveRunInternal(goal.id, {
-        source: "auto-follow-poc",
+        source: AUTO_FOLLOW_SOURCE,
         planVersion: goal.planVersion ?? planVersionOf(plan.tasks),
         planGeneration: goal.planGeneration,
         autoFollowApproved: {
           at: approvedAt,
           cards: plan.tasks.length,
-          source: "auto-follow-poc",
+          source: AUTO_FOLLOW_SOURCE,
           policy: snapshot,
         },
       });
@@ -13914,7 +13918,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         parentRunId: meta.parentRunId,
         projectId: goal.projectId,
         outcome: "approved",
-        detail: `${approved.cards.length} card(s) auto-approved (source auto-follow-poc; policy=${JSON.stringify(snapshot)})`,
+        detail: `${approved.cards.length} card(s) auto-approved (source ${AUTO_FOLLOW_SOURCE}; policy=${JSON.stringify(snapshot)})`,
         followUpRunId: goal.id,
       });
     } catch (error) {

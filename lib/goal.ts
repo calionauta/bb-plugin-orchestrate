@@ -184,7 +184,7 @@ export type GoalAutoFollow = {
   parentRunId: string;
   maxCards: number;
   items: string[];
-  /** Policy snapshot captured when the follow-up Goal was created (POC provenance). */
+  /** Policy snapshot captured when the follow-up Goal was created (creation-time provenance). */
   policy?: {
     kinds: string[];
     maxCards: number;
@@ -286,9 +286,9 @@ export type GoalRecord = {
   approval: RunApproval | null;
   provenance: RunProvenance;
   boardError: string | null;
-  /** Present only on auto-follow POC Goals: parent run, cap and whether the plan was auto-approved. */
+  /** Present only on auto-follow Goals: parent run, cap and whether the plan was auto-approved. */
   autoFollow?: GoalAutoFollow | null;
-  /** Auto-follow POC: ids of follow-up Goals created from this parent. */
+  /** Auto-follow: ids of follow-up Goals created from this parent. */
   autoFollowChildren?: string[];
   /** Coordinator check-in policy: approve the planner's first plan automatically, once. */
   autoApprovePlan?: boolean;

@@ -1,4 +1,4 @@
-// POC: bounded auto-follow. A terminal Run/Goal with follow-up items may start ONE
+// Bounded auto-follow. A terminal Run/Goal with follow-up items may start ONE
 // follow-up Goal under a human-configured policy; its plan is auto-approved only when it
 // stays inside the policy (card cap, kind allowlist, attempts/time budget, no dropped
 // protected paths, no chains).
@@ -192,7 +192,7 @@ export function buildAutoFollowObjective(parent: { id: string }, items: readonly
 
 export function buildAutoFollowLimits(parentId: string, policy: AutoFollowPolicy): string {
   const kinds = policy.kinds.length === 0 ? "any kind" : `kinds ${policy.kinds.join(", ")}`;
-  return `Auto-follow POC for ${parentId}: fix only the listed follow-up items; at most ${policy.maxCards} card(s), ${kinds}, max ${policy.maxAttempts} attempt(s), budget ${policy.maxMinutes} minute(s) and the parent's protected paths; no unrelated work.`;
+  return `Auto-follow for ${parentId}: fix only the listed follow-up items; at most ${policy.maxCards} card(s), ${kinds}, max ${policy.maxAttempts} attempt(s), budget ${policy.maxMinutes} minute(s) and the parent's protected paths; no unrelated work.`;
 }
 
 export type AutoFollowPlanIssue = "max-cards" | "kinds" | "protected-path";
