@@ -58,11 +58,8 @@ export function useOrchestrateNeedsBadge() {
         : badge.count === 1
           ? "1 item awaiting you"
           : `${badge.count} items awaiting you`;
-  return {
-    count: badge.count,
-    tone: badge.plans > 0 ? ("warning" as const) : ("neutral" as const),
-    label,
-  };
+  // Default neutral tone renders in bb's standard badge colors (same as the built-in Tasks panel).
+  return { count: badge.count, label };
 }
 
 // Thread row metadata: marks the thread whose plan is waiting for human approval.
