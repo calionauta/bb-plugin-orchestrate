@@ -1,13 +1,15 @@
 {
   "name": "bb-plugin-orchestrate",
-  "version": "0.13.6-0",
+  "version": "0.13.6",
   "type": "module",
   "keywords": [
     "bb-plugin",
     "orchestration",
     "workflow",
     "kanban",
+    "kanvas",
     "plan-review",
+    "coordinator",
     "agent-workflow"
   ],
   "engines": {
@@ -16,7 +18,7 @@
   },
   "bb": {
     "name": "Orchestrate",
-    "description": "Run multi-stage agent workflows with roles, a topology badge, shared Definition of Done, a Kanvas board, commented plan approval (Mermaid rendered by pele.run) and verified goals.",
+    "description": "Plan with a coordinator, run multi-stage agents, and prove every Kanvas card with real checks.",
     "branding": {
       "icon": "Workflow"
     },
@@ -27,7 +29,8 @@
     "category": "tasks-and-workflows",
     "screenshots": [
       "./screenshots/kanvas-board.jpg",
-      "./screenshots/flow-stages.jpg"
+      "./screenshots/flow-stages.jpg",
+      "./screenshots/coordinator-dialog.jpg"
     ]
   },
   "dependencies": {
