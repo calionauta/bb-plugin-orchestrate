@@ -63,8 +63,7 @@ export function useGoal(projectId: string) {
   runsRef.current = runs;
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedId;
-  const planActingRef = useRef(false);
-  const barActingRef = useRef(false);
+  const actingRef = useRef(false);
 
   const applyRun = useCallback((updated: GoalView) => {
     setGoal(updated);
@@ -149,6 +148,8 @@ export function useGoal(projectId: string) {
       const inputs = normalizeGoalInputs(input);
       const invalid = validateGoalInputs(inputs);
       if (invalid !== null) return invalid;
+      if (actingRef.current) return null;
+      actingRef.current = true;
       setActing("create");
       try {
         const result = await rpc.call("goal_create", {
@@ -175,6 +176,7 @@ export function useGoal(projectId: string) {
       } catch (cause) {
         return errorMessage(cause);
       } finally {
+        actingRef.current = false;
         setActing(null);
       }
     },
@@ -182,7 +184,7 @@ export function useGoal(projectId: string) {
   );
 
   const approve = useCallback(async (): GoalActionResult => {
-    if (planActingRef.current) return null;
+    if (actingRef.current) return null;
     const current = goalRef.current;
     if (current === null) return "No active run";
     const planVersion = current.planVersion ?? undefined;
@@ -190,7 +192,7 @@ export function useGoal(projectId: string) {
     if (planVersion === undefined || planGeneration === undefined) {
       return "This run has no plan awaiting approval.";
     }
-    planActingRef.current = true;
+    actingRef.current = true;
     setActing("approve");
     try {
       const result = await rpc.call("run_approve", {
@@ -214,7 +216,7 @@ export function useGoal(projectId: string) {
     } catch (cause) {
       return errorMessage(cause);
     } finally {
-      planActingRef.current = false;
+      actingRef.current = false;
       setActing(null);
     }
   }, [applyRun, refresh, rpc, select]);
@@ -225,7 +227,7 @@ export function useGoal(projectId: string) {
       annotations?: WirePlanAnnotation[];
       inputs?: GoalInputPatch;
     }): GoalActionResult => {
-      if (planActingRef.current) return null;
+      if (actingRef.current) return null;
       const runId = goalRef.current?.id;
       if (runId === undefined) return "No active run";
       const comment = (change.comment ?? "").trim();
@@ -238,7 +240,7 @@ export function useGoal(projectId: string) {
       if (comment === "" && annotations === undefined && inputs === undefined) {
         return "Add an annotation, a comment, or edit the inputs before requesting changes.";
       }
-      planActingRef.current = true;
+      actingRef.current = true;
       setActing("changes");
       try {
         const result = await rpc.call("run_request_changes", {
@@ -253,7 +255,7 @@ export function useGoal(projectId: string) {
       } catch (cause) {
         return errorMessage(cause);
       } finally {
-        planActingRef.current = false;
+        actingRef.current = false;
         setActing(null);
       }
     },
@@ -267,8 +269,8 @@ export function useGoal(projectId: string) {
     ): GoalActionResult => {
       const runId = goalRef.current?.id;
       if (runId === undefined) return "No active run";
-      if (barActingRef.current) return null;
-      barActingRef.current = true;
+      if (actingRef.current) return null;
+      actingRef.current = true;
       setActing(label);
       try {
         const result = await rpc.call(method, { runId });
@@ -278,7 +280,7 @@ export function useGoal(projectId: string) {
       } catch (cause) {
         return errorMessage(cause);
       } finally {
-        barActingRef.current = false;
+        actingRef.current = false;
         setActing(null);
       }
     },
@@ -288,6 +290,8 @@ export function useGoal(projectId: string) {
   const accept = useCallback(async (comment?: string): GoalActionResult => {
     const runId = goalRef.current?.id;
     if (runId === undefined) return "No active run";
+    if (actingRef.current) return null;
+    actingRef.current = true;
     setActing("accept");
     try {
       const trimmed = (comment ?? "").trim();
@@ -301,6 +305,7 @@ export function useGoal(projectId: string) {
     } catch (cause) {
       return errorMessage(cause);
     } finally {
+      actingRef.current = false;
       setActing(null);
     }
   }, [rpc]);
@@ -309,6 +314,8 @@ export function useGoal(projectId: string) {
     async (comment: string): Promise<GoalActionResult> => {
       const runId = goalRef.current?.id;
       if (runId === undefined) return "No active run";
+      if (actingRef.current) return null;
+      actingRef.current = true;
       setActing("reject");
       try {
         const result = await rpc.call("run_reject", {
@@ -321,6 +328,7 @@ export function useGoal(projectId: string) {
       } catch (cause) {
         return errorMessage(cause);
       } finally {
+        actingRef.current = false;
         setActing(null);
       }
     },
@@ -330,6 +338,8 @@ export function useGoal(projectId: string) {
   const acceptResult = useCallback(async (comment?: string): GoalActionResult => {
     const runId = goalRef.current?.id;
     if (runId === undefined) return "No active run";
+    if (actingRef.current) return null;
+    actingRef.current = true;
     setActing("accept_result");
     try {
       const trimmed = (comment ?? "").trim();
@@ -343,6 +353,7 @@ export function useGoal(projectId: string) {
     } catch (cause) {
       return errorMessage(cause);
     } finally {
+      actingRef.current = false;
       setActing(null);
     }
   }, [applyRun, refresh, rpc]);
@@ -350,6 +361,8 @@ export function useGoal(projectId: string) {
   const sendBack = useCallback(async (comment: string): GoalActionResult => {
     const runId = goalRef.current?.id;
     if (runId === undefined) return "No active run";
+    if (actingRef.current) return null;
+    actingRef.current = true;
     setActing("send_back");
     try {
       const result = await rpc.call("run_send_back", { runId, comment });
@@ -359,6 +372,7 @@ export function useGoal(projectId: string) {
     } catch (cause) {
       return errorMessage(cause);
     } finally {
+      actingRef.current = false;
       setActing(null);
     }
   }, [applyRun, refresh, rpc]);
@@ -366,6 +380,8 @@ export function useGoal(projectId: string) {
   const replan = useCallback(async (): GoalActionResult => {
     const runId = goalRef.current?.id;
     if (runId === undefined) return "No active run";
+    if (actingRef.current) return null;
+    actingRef.current = true;
     setActing("replan");
     try {
       const result = await rpc.call("run_replan", { runId });
@@ -375,6 +391,7 @@ export function useGoal(projectId: string) {
     } catch (cause) {
       return errorMessage(cause);
     } finally {
+      actingRef.current = false;
       setActing(null);
     }
   }, [rpc]);
@@ -382,6 +399,8 @@ export function useGoal(projectId: string) {
   const clear = useCallback(async (): GoalActionResult => {
     const runId = goalRef.current?.id;
     if (runId === undefined) return "No active run";
+    if (actingRef.current) return null;
+    actingRef.current = true;
     setActing("clear");
     try {
       await rpc.call("run_clear", { runId });
@@ -393,12 +412,15 @@ export function useGoal(projectId: string) {
     } catch (cause) {
       return errorMessage(cause);
     } finally {
+      actingRef.current = false;
       setActing(null);
     }
   }, [rpc, refresh]);
 
   const cancelQueued = useCallback(
     async (runId: string): GoalActionResult => {
+      if (actingRef.current) return null;
+      actingRef.current = true;
       setActing(`cancel:${runId}`);
       try {
         await rpc.call("run_clear", { runId });
@@ -407,6 +429,7 @@ export function useGoal(projectId: string) {
       } catch (cause) {
         return errorMessage(cause);
       } finally {
+        actingRef.current = false;
         setActing(null);
       }
     },
@@ -823,6 +846,21 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
   const g = goal.goal;
   if (g === null) return null;
   const busy = goal.acting !== null;
+  const actionLabel = (
+    active: boolean,
+    icon: "Check" | "Pause" | "Play" | "Plus" | "RotateCcw" | "Square" | "X",
+    idle: string,
+    sending: string,
+  ) => (
+    <>
+      <Icon
+        name={active ? "Loader" : icon}
+        aria-hidden
+        className={`size-3.5 ${active ? "animate-spin" : ""}`}
+      />
+      {active ? sending : idle}
+    </>
+  );
   const escalated = g.cards.reduce((total, card) => total + (card.teamEscalations?.length ?? 0), 0);
   const proposeFollowUps = () => {
     setFollowUpsBusy(true);
@@ -1016,12 +1054,17 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
                 type="button"
                 aria-label={`Remove queued goal: ${item.objective}`}
                 disabled={busy}
+                aria-busy={goal.acting === `cancel:${item.id}` || undefined}
                 className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
                 onClick={() =>
                   void run(goal.cancelQueued(item.id), "Could not remove the queued goal")
                 }
               >
-                <Icon name="X" aria-hidden className="size-3" />
+                <Icon
+                  name={goal.acting === `cancel:${item.id}` ? "Loader" : "X"}
+                  aria-hidden
+                  className={`size-3 ${goal.acting === `cancel:${item.id}` ? "animate-spin" : ""}`}
+                />
               </button>
             </span>
           ))}
@@ -1112,10 +1155,10 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             variant="outline"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
+            aria-busy={goal.acting === "replan" || undefined}
             onClick={() => void run(goal.replan(), "Could not replan the Run")}
           >
-            <Icon name="RotateCcw" aria-hidden className="size-3.5" />
-            Re-plan
+            {actionLabel(goal.acting === "replan", "RotateCcw", "Re-plan", "Re-planning…")}
           </Button>
         ) : null}
         {awaitingAcceptance ? (
@@ -1171,12 +1214,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             aria-busy={goal.acting === "pause" || undefined}
             onClick={() => void run(goal.pause(), "Could not pause the run")}
           >
-            <Icon
-              name={goal.acting === "pause" ? "Loader" : "Pause"}
-              aria-hidden
-              className={`size-3.5 ${goal.acting === "pause" ? "animate-spin" : ""}`}
-            />
-            {goal.acting === "pause" ? "Pausing…" : "Pause"}
+            {actionLabel(goal.acting === "pause", "Pause", "Pause", "Pausing…")}
           </Button>
         ) : null}
         {g.status === "awaiting_review" ? (
@@ -1186,6 +1224,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
               size="sm"
               className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
               disabled={busy}
+              aria-busy={goal.acting === "accept" || undefined}
               onClick={() => {
                 if (current !== undefined && cardHasJudgedCriteria(g, current.key, current.proof)) {
                   setAcceptComment("");
@@ -1195,8 +1234,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
                 void run(goal.accept(), "Could not accept the card");
               }}
             >
-              <Icon name="Check" aria-hidden className="size-3.5" />
-              Accept
+              {actionLabel(goal.acting === "accept", "Check", "Accept", "Accepting…")}
             </Button>
             <Button
               type="button"
@@ -1223,12 +1261,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             aria-busy={goal.acting === "resume" || undefined}
             onClick={() => void run(goal.resume(), "Could not resume the run")}
           >
-            <Icon
-              name={goal.acting === "resume" ? "Loader" : "Play"}
-              aria-hidden
-              className={`size-3.5 ${goal.acting === "resume" ? "animate-spin" : ""}`}
-            />
-            {goal.acting === "resume" ? "Resuming…" : "Resume"}
+            {actionLabel(goal.acting === "resume", "Play", "Resume", "Resuming…")}
           </Button>
         ) : null}
         {g.status === "blocked" ? (
@@ -1237,6 +1270,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             size="sm"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
+            aria-busy={goal.acting === "retry" || undefined}
             onClick={() =>
               void run(
                 goal.retryBlocked(),
@@ -1248,18 +1282,16 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
               )
             }
           >
-            <Icon
-              name={goal.acting === "retry" ? "Loader" : "RotateCcw"}
-              aria-hidden
-              className={`size-3.5 ${goal.acting === "retry" ? "animate-spin" : ""}`}
-            />
-            {goal.acting === "retry"
-              ? "Retrying…"
-              : showFinalPanel
+            {actionLabel(
+              goal.acting === "retry",
+              "RotateCcw",
+              showFinalPanel
                 ? "Run final check again"
                 : blockedKind === "unreachable"
                   ? "Retry blocked goal"
-                  : "Retry blocked card"}
+                  : "Retry blocked card",
+              "Retrying…",
+            )}
           </Button>
         ) : null}
         {g.status === "blocked" ? (
@@ -1298,10 +1330,10 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             variant="ghost"
             className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
             disabled={busy}
+            aria-busy={goal.acting === "clear" || undefined}
             onClick={() => void run(goal.clear(), "Could not dismiss the run")}
           >
-            <Icon name="X" aria-hidden className="size-3.5" />
-            Dismiss
+            {actionLabel(goal.acting === "clear", "X", "Dismiss", "Dismissing…")}
           </Button>
         ) : (
           <Button
@@ -1313,12 +1345,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             aria-busy={goal.acting === "stop" || undefined}
             onClick={() => void run(goal.stop(), "Could not stop the run")}
           >
-            <Icon
-              name={goal.acting === "stop" ? "Loader" : "Square"}
-              aria-hidden
-              className={`size-3 ${goal.acting === "stop" ? "animate-spin" : ""}`}
-            />
-            {goal.acting === "stop" ? "Stopping…" : "Stop"}
+            {actionLabel(goal.acting === "stop", "Square", "Stop", "Stopping…")}
           </Button>
         )}
       </span>
@@ -1595,6 +1622,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             size="sm"
             variant="destructive"
             disabled={busy}
+            aria-busy={goal.acting === "reject" || undefined}
             onClick={() => {
               void goal.reject(rejectComment).then((error) => {
                 if (error !== null) {
@@ -1605,7 +1633,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
               });
             }}
           >
-            Reject card
+            {actionLabel(goal.acting === "reject", "X", "Reject card", "Rejecting…")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1652,6 +1680,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             type="button"
             size="sm"
             disabled={busy || acceptComment.trim() === ""}
+            aria-busy={goal.acting === "accept" || undefined}
             onClick={() => {
               void goal.accept(acceptComment).then((error) => {
                 if (error !== null) {
@@ -1662,7 +1691,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
               });
             }}
           >
-            Accept card
+            {actionLabel(goal.acting === "accept", "Check", "Accept card", "Accepting…")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1704,6 +1733,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             type="button"
             size="sm"
             disabled={busy}
+            aria-busy={goal.acting === "accept_result" || undefined}
             onClick={() => {
               void goal.acceptResult().then((error) => {
                 if (error !== null) {
@@ -1716,7 +1746,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
               });
             }}
           >
-            Accept result
+            {actionLabel(goal.acting === "accept_result", "Check", "Accept result", "Accepting…")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1758,6 +1788,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             size="sm"
             variant="destructive"
             disabled={busy || sendBackComment.trim() === ""}
+            aria-busy={goal.acting === "send_back" || undefined}
             onClick={() => {
               void goal.sendBack(sendBackComment.trim()).then((error) => {
                 if (error !== null) {
@@ -1768,7 +1799,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
               });
             }}
           >
-            Send back for changes
+            {actionLabel(goal.acting === "send_back", "RotateCcw", "Send back for changes", "Sending back…")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1818,6 +1849,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             type="button"
             size="sm"
             disabled={fixBusy}
+            aria-busy={fixBusy || undefined}
             onClick={() => {
               setFixBusy(true);
               const instruction = fixInstruction.trim();
@@ -1841,8 +1873,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
                 );
             }}
           >
-            <Icon name="Plus" aria-hidden className="size-3.5" />
-            Start fix worker
+            {actionLabel(fixBusy, "Plus", "Start fix worker", "Starting…")}
           </Button>
         </DialogFooter>
       </DialogContent>
