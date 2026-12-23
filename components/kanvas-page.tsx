@@ -25,6 +25,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { GoalLayer, type GoalState } from "@/components/goal-ui";
+import { requestOrchestrateSettingsTab } from "@/components/orchestrate-config";
 
 const KANVAS_URL = "/api/v1/plugins/orchestrate/http/kanvas";
 const PROJECT_KEY = "orchestrate:kanvas-project";
@@ -394,6 +395,7 @@ type CoordinatorStateView = {
     planBound: boolean;
     taskKinds: string[];
     unboundTaskKinds: string[];
+    unboundTaskRoutes: { kind: string; stage: string }[];
   };
 };
 
@@ -409,6 +411,13 @@ type CheckinDraft = {
   autoApprovePlan: boolean;
   autonomy: CoordinatorRunAutonomy;
 };
+
+const SETUP_BADGE = {
+  ok: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  warn: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  danger: "border-destructive/30 bg-destructive/10 text-destructive",
+  muted: "border-border bg-muted/50 text-muted-foreground",
+} as const;
 
 const CHECKIN_DAILY_CRON = "0 9 * * *";
 const CHECKIN_DEFAULT_NAME = "Coordinator check-in";
@@ -534,7 +543,7 @@ export function KanvasActionBar({
 }: {
   kanvas: KanvasState;
   goal: GoalState;
-  onOpenFlow: () => void;
+  onOpenFlow: (stage?: string) => void;
 }) {
   const {
     projects,
@@ -552,6 +561,12 @@ export function KanvasActionBar({
   } = kanvas;
   const navigate = useBbNavigate();
   const all = projectId === ALL_PROJECTS;
+  const openTeamSettings = () => {
+    setCoordOpen(false);
+    setCoordSetupOpen(false);
+    requestOrchestrateSettingsTab("team");
+    navigate.experimental_toSettings();
+  };
   const [coordOpen, setCoordOpen] = useState(false);
   const [coordSetupOpen, setCoordSetupOpen] = useState(false);
   const [coordMessage, setCoordMessage] = useState("");
@@ -852,6 +867,21 @@ export function KanvasActionBar({
 
   const checkinCronIssue = checkinDraft === null ? null : cronIssue(checkinDraft.cron);
   const checkinTimezoneOk = checkinDraft === null || timezoneIsValid(checkinDraft.timezone);
+  const coordSetup = coordState?.setup ?? null;
+  const setupIssueCount =
+    coordSetup === null
+      ? 0
+      : Number(!coordSetup.coordinatorBound) +
+        Number(!coordSetup.planBound) +
+        Number(coordSetup.unboundTaskKinds.length > 0);
+  const setupState =
+    coordSetup === null
+      ? { label: "Loading…", className: SETUP_BADGE.muted }
+      : !coordSetup.coordinatorBound
+        ? { label: "Blocked", className: SETUP_BADGE.danger }
+        : setupIssueCount > 0
+          ? { label: "Limited", className: SETUP_BADGE.warn }
+          : { label: "Ready", className: SETUP_BADGE.ok };
   const activeGoal =
     goal.loaded && goal.goal !== null && !GOAL_TERMINAL_STATUSES.has(goal.goal.status)
       ? goal.goal
@@ -991,15 +1021,12 @@ export function KanvasActionBar({
           }
         }}
       >
-        <DialogContent className="max-h-[85vh] max-w-md overflow-y-auto">
+        <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Project coordinator</DialogTitle>
             <DialogDescription>
-              One coordinator thread per project. Each message reuses it while available and seeds
-              a fresh digest, current state and your direction; if it is archived or gone, a new
-              thread starts. The coordinator only proposes work: Goals and cards wait for your
-              approval here. By default plans and card acceptance stay with you; a check-in
-              automation policy can opt into auto-creating Goals and auto-approving their first plan.
+              Proposes Goals and cards from this project&apos;s current state. You approve or
+              dismiss them here, unless a check-in opts into an automation policy.
             </DialogDescription>
           </DialogHeader>
           {coordThread !== null ? (
@@ -1034,85 +1061,322 @@ export function KanvasActionBar({
               ) : null}
             </div>
           ) : null}
-          {coordState?.setup.planBound === false ? (
-            <div className="flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11px] text-foreground">
-              <p className="min-w-0 break-words">
-                <span className="font-medium">Plan stage is not bound.</span> Approving a Goal here
-                will fail to start its planner. Bind the plan stage to a role in Flow.
-              </p>
+          {coordSetup?.planBound === false ? (
+            <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2.5 text-xs">
+              <Icon
+                name="AlertTriangle"
+                aria-hidden
+                className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+              />
+              <div className="min-w-0 flex-1 space-y-1 leading-5">
+                <p className="text-[13px] font-medium text-foreground">Plan stage is not bound</p>
+                <p className="text-muted-foreground">
+                  <span className="font-medium text-foreground">Still works:</span> coordinator
+                  chat and card proposals.
+                </p>
+                <p className="text-muted-foreground">
+                  <span className="font-medium text-foreground">Needs Plan:</span> approving Goal
+                  proposals and auto-create Goal check-ins.
+                </p>
+              </div>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-7 shrink-0 px-2 text-[11px]"
+                className="h-8 shrink-0 px-2.5 text-xs"
                 onClick={() => {
                   setCoordOpen(false);
-                  onOpenFlow();
+                  onOpenFlow("plan");
                 }}
               >
-                Open Flow
+                Open Plan
               </Button>
             </div>
           ) : null}
-          {coordState !== null && coordState.setup.unboundTaskKinds.length > 0 ? (
-            <div className="flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-2 text-[11px] text-foreground">
-              <p className="min-w-0 break-words">
-                <span className="font-medium">Some task routes are unbound:</span>{" "}
-                {coordState.setup.unboundTaskKinds.join(", ")}. Cards proposed with those kinds
-                cannot run until their stages are bound in Flow.
-              </p>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-7 shrink-0 px-2 text-[11px]"
-                onClick={() => {
-                  setCoordOpen(false);
-                  onOpenFlow();
-                }}
-              >
-                Open Flow
-              </Button>
+          {coordSetup !== null && coordSetup.unboundTaskKinds.length > 0 ? (
+            <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2.5 text-xs">
+              <Icon
+                name="AlertTriangle"
+                aria-hidden
+                className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+              />
+              <div className="min-w-0 flex-1 space-y-1 leading-5">
+                <p className="text-[13px] font-medium text-foreground">
+                  Task routes need a stage binding
+                </p>
+                <p className="text-muted-foreground">
+                  <span className="font-medium text-foreground">Still works:</span> coordinator chat
+                  and routes whose stages are bound.
+                </p>
+                <p className="text-muted-foreground">
+                  <span className="font-medium text-foreground">Blocked:</span>{" "}
+                  {coordSetup.unboundTaskRoutes.length > 0
+                    ? coordSetup.unboundTaskRoutes
+                        .map((route) => `${route.kind} → ${route.stage}`)
+                        .join(", ")
+                    : coordSetup.unboundTaskKinds.join(", ")}{" "}
+                  — cards with these kinds cannot run until the stage is bound.
+                </p>
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {coordSetup.unboundTaskRoutes.length > 0 ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-8 px-2.5 text-xs"
+                      onClick={() => {
+                        setCoordOpen(false);
+                        onOpenFlow(coordSetup.unboundTaskRoutes[0]?.stage);
+                      }}
+                    >
+                      Open {coordSetup.unboundTaskRoutes[0]?.stage}
+                    </Button>
+                  ) : null}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 px-2.5 text-xs"
+                    onClick={openTeamSettings}
+                  >
+                    Team settings
+                  </Button>
+                </div>
+              </div>
             </div>
           ) : null}
-          <details className="rounded-lg border border-border bg-muted/20 px-2.5 py-2 text-[11px] text-muted-foreground">
-            <summary className="cursor-pointer select-none">Setup &amp; help</summary>
-            <div className="mt-1.5 grid gap-1">
-              <p>
-                <span className="text-foreground">Coordinator stage:</span>{" "}
-                {coordState === null
-                  ? "loading…"
-                  : coordState.setup.coordinatorBound
-                    ? "role bound"
-                    : "not bound — bind it in Flow → Coordination"}
-              </p>
-              <p>
-                <span className="text-foreground">Plan stage:</span>{" "}
-                {coordState === null
-                  ? "loading…"
-                  : coordState.setup.planBound
-                    ? "role bound"
-                    : "not bound — approving a Goal proposal cannot start its planner"}
-              </p>
-              <p>
-                <span className="text-foreground">Task kinds with routes:</span>{" "}
-                {coordState === null
-                  ? "loading…"
-                  : coordState.setup.taskKinds.length === 0
-                    ? "none — cards proposed with taskKind need a route in Team settings"
-                    : coordState.setup.taskKinds.join(", ")}
-                {coordState !== null && coordState.setup.unboundTaskKinds.length > 0 ? (
-                  <span className="text-destructive">
-                    {" "}
-                    (unbound stages: {coordState.setup.unboundTaskKinds.join(", ")})
-                  </span>
-                ) : null}
-              </p>
-              <p>
-                Check-in policies under <span className="text-foreground">Automation policy</span>{" "}
-                can opt into auto-created Goals (and optionally auto-approved plans) only for that
-                schedule; cards and plans without the policy still wait for you.
-              </p>
+          <details className="group rounded-xl border border-border/80 bg-muted/15 px-3 py-2.5 text-xs">
+            <summary className="flex list-none cursor-pointer select-none items-center justify-between gap-2 [&::-webkit-details-marker]:hidden">
+              <span className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+                <Icon
+                  name="ChevronDown"
+                  aria-hidden
+                  className="size-4 shrink-0 -rotate-90 text-muted-foreground transition-transform group-open:rotate-0"
+                />
+                Setup &amp; help
+              </span>
+              <span
+                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none ${setupState.className}`}
+              >
+                {setupState.label}
+              </span>
+            </summary>
+            <div className="mt-3 grid gap-3.5">
+              <div>
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  Setup status
+                </p>
+                <div className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/70 bg-background/60">
+                  <div className="flex items-start gap-2.5 px-3 py-2.5">
+                    <Icon
+                      name={coordSetup?.coordinatorBound ? "CircleCheck" : "AlertTriangle"}
+                      aria-hidden
+                      className={
+                        coordSetup === null
+                          ? "mt-0.5 size-4 shrink-0 text-muted-foreground"
+                          : coordSetup.coordinatorBound
+                            ? "mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                            : "mt-0.5 size-4 shrink-0 text-destructive"
+                      }
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[13px] font-medium leading-5 text-foreground">
+                        Coordinator stage
+                      </p>
+                      <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
+                        {coordSetup === null
+                          ? "Checking…"
+                          : coordSetup.coordinatorBound
+                            ? "Bound — starts coordinator threads and messages."
+                            : "Not bound — required before the coordinator can start."}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 flex-col items-end gap-1.5">
+                      {coordSetup === null ? null : (
+                        <span
+                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none ${
+                            coordSetup.coordinatorBound
+                              ? SETUP_BADGE.ok
+                              : SETUP_BADGE.danger
+                          }`}
+                        >
+                          {coordSetup.coordinatorBound ? "Bound" : "Required"}
+                        </span>
+                      )}
+                      {coordSetup !== null && !coordSetup.coordinatorBound ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-[11px]"
+                          onClick={() => {
+                            setCoordOpen(false);
+                            onOpenFlow("coordinator");
+                          }}
+                        >
+                          Open Coordination
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="flex items-start gap-2.5 px-3 py-2.5">
+                    <Icon
+                      name={coordSetup?.planBound ? "CircleCheck" : "AlertTriangle"}
+                      aria-hidden
+                      className={
+                        coordSetup === null
+                          ? "mt-0.5 size-4 shrink-0 text-muted-foreground"
+                          : coordSetup.planBound
+                            ? "mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                            : "mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+                      }
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[13px] font-medium leading-5 text-foreground">
+                        Plan stage
+                      </p>
+                      <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
+                        {coordSetup === null
+                          ? "Checking…"
+                          : coordSetup.planBound
+                            ? "Bound — runs the planner for approved and auto-created Goals."
+                            : "Not bound — chat and card proposals still work; Goal approval is paused."}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 flex-col items-end gap-1.5">
+                      {coordSetup === null ? null : (
+                        <span
+                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none ${
+                            coordSetup.planBound ? SETUP_BADGE.ok : SETUP_BADGE.warn
+                          }`}
+                        >
+                          {coordSetup.planBound ? "Bound" : "Needed for Goals"}
+                        </span>
+                      )}
+                      {coordSetup !== null && !coordSetup.planBound ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-[11px]"
+                          onClick={() => {
+                            setCoordOpen(false);
+                            onOpenFlow("plan");
+                          }}
+                        >
+                          Open Plan
+                        </Button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="flex items-start gap-2.5 px-3 py-2.5">
+                    <Icon
+                      name={
+                        coordSetup !== null && coordSetup.unboundTaskKinds.length > 0
+                          ? "AlertTriangle"
+                          : coordSetup !== null && coordSetup.taskKinds.length === 0
+                            ? "Info"
+                            : "CircleCheck"
+                      }
+                      aria-hidden
+                      className={
+                        coordSetup !== null && coordSetup.unboundTaskKinds.length > 0
+                          ? "mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+                          : coordSetup !== null && coordSetup.taskKinds.length === 0
+                            ? "mt-0.5 size-4 shrink-0 text-muted-foreground"
+                            : "mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                      }
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[13px] font-medium leading-5 text-foreground">
+                        Task kind routes
+                      </p>
+                      <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
+                        {coordSetup === null
+                          ? "Checking…"
+                          : coordSetup.unboundTaskKinds.length > 0
+                            ? `${coordSetup.unboundTaskRoutes
+                                .map((route) => `${route.kind} → ${route.stage}`)
+                                .join(", ")} — stage unbound; these cards cannot run.`
+                            : coordSetup.taskKinds.length === 0
+                              ? "None configured (optional). Add a route in Team settings when cards need a specific stage."
+                              : `${coordSetup.taskKinds.join(", ")} — routed to bound stages.`}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 flex-col items-end gap-1.5">
+                      {coordSetup === null ? null : (
+                        <span
+                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none ${
+                            coordSetup.unboundTaskKinds.length > 0
+                              ? SETUP_BADGE.warn
+                              : coordSetup.taskKinds.length === 0
+                                ? SETUP_BADGE.muted
+                                : SETUP_BADGE.ok
+                          }`}
+                        >
+                          {coordSetup.unboundTaskKinds.length > 0
+                            ? "Needs binding"
+                            : coordSetup.taskKinds.length === 0
+                              ? "Optional"
+                              : "Routed"}
+                        </span>
+                      )}
+                      {coordSetup === null ? null : (
+                        <div className="flex flex-col items-end gap-1">
+                          {coordSetup.unboundTaskRoutes.length > 0 ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2 text-[11px]"
+                              onClick={() => {
+                                setCoordOpen(false);
+                                onOpenFlow(coordSetup.unboundTaskRoutes[0]?.stage);
+                              }}
+                            >
+                              Open {coordSetup.unboundTaskRoutes[0]?.stage}
+                            </Button>
+                          ) : null}
+                          {coordSetup.unboundTaskKinds.length > 0 ||
+                          coordSetup.taskKinds.length === 0 ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2 text-[11px]"
+                              onClick={openTeamSettings}
+                            >
+                              Team settings
+                            </Button>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div>
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  How it works
+                </p>
+                <dl className="grid grid-cols-[72px_minmax(0,1fr)] gap-x-2.5 gap-y-2 text-xs leading-5">
+                  <dt className="font-medium text-foreground">Thread</dt>
+                  <dd className="text-muted-foreground">
+                    One per project, reused with a fresh digest and state. An archived or missing
+                    thread starts a new one.
+                  </dd>
+                  <dt className="font-medium text-foreground">Proposals</dt>
+                  <dd className="text-muted-foreground">
+                    The coordinator only proposes. Goals and cards wait above for your approval or
+                    dismissal.
+                  </dd>
+                  <dt className="font-medium text-foreground">Automation</dt>
+                  <dd className="text-muted-foreground">
+                    A check-in policy can opt into auto-creating Goals, approving their first plan
+                    and auto-accepting verified cards. Any gate left off waits for you.
+                  </dd>
+                </dl>
+              </div>
             </div>
           </details>
           <div className="grid gap-2">
@@ -1194,24 +1458,34 @@ export function KanvasActionBar({
                           {proposal.text}
                         </p>
                       ) : null}
+                      {proposal.kind === "goal" && coordSetup?.planBound === false ? (
+                        <p className="mt-1 text-[11px] leading-4 text-destructive">
+                          Plan stage is unbound — bind it before approving this Goal.
+                        </p>
+                      ) : null}
                     </div>
-                    <div className="grid shrink-0 justify-items-end gap-1">
+                    <div className="grid shrink-0 justify-items-end gap-1.5">
                       {proposal.kind === "goal" ? (
-                        <select
-                          value={proposalAutonomy[proposal.id] ?? "auto"}
-                          onChange={(event) =>
-                            setProposalAutonomy((current) => ({
-                              ...current,
-                              [proposal.id]: event.target.value as CoordinatorRunAutonomy,
-                            }))
-                          }
-                          aria-label={`Autonomy for ${proposal.title}`}
-                          className="h-7 rounded-md border border-input bg-background px-1.5 text-[10px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                          disabled={proposalBusy !== null}
-                        >
-                          <option value="auto">Auto (accept when checks pass)</option>
-                          <option value="supervised">Supervised (you accept)</option>
-                        </select>
+                        <label className="grid gap-1 text-[11px] text-muted-foreground">
+                          Card acceptance
+                          <select
+                            value={proposalAutonomy[proposal.id] ?? "auto"}
+                            onChange={(event) =>
+                              setProposalAutonomy((current) => ({
+                                ...current,
+                                [proposal.id]: event.target.value as CoordinatorRunAutonomy,
+                              }))
+                            }
+                            aria-label={`Card acceptance for ${proposal.title}`}
+                            className="h-8 max-w-[210px] rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            disabled={
+                              proposalBusy !== null || coordSetup?.planBound === false
+                            }
+                          >
+                            <option value="auto">Auto-accept verified cards</option>
+                            <option value="supervised">Wait for my acceptance</option>
+                          </select>
+                        </label>
                       ) : null}
                       <div className="flex gap-1">
                         <Button
@@ -1228,7 +1502,10 @@ export function KanvasActionBar({
                           type="button"
                           size="sm"
                           className="h-7 px-2 text-[11px]"
-                          disabled={proposalBusy !== null}
+                          disabled={
+                            proposalBusy !== null ||
+                            (proposal.kind === "goal" && coordSetup?.planBound === false)
+                          }
                           onClick={() =>
                             void decideProposal(
                               proposal.id,
@@ -1248,7 +1525,7 @@ export function KanvasActionBar({
               ))}
             </div>
           ) : null}
-          <div className="grid gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+          <div className="grid gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
             <div className="flex items-center justify-between gap-2">
               <p className="font-medium text-foreground">
                 Check-ins ({coordCheckins.length}/{CHECKIN_MAX_COUNT})
@@ -1258,7 +1535,7 @@ export function KanvasActionBar({
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 gap-1.5 px-2 text-[11px]"
+                  className="h-7 gap-1.5 px-2 text-xs"
                   disabled={
                     checkinBusy ||
                     coordState === null ||
@@ -1297,12 +1574,20 @@ export function KanvasActionBar({
                     <p className="mt-1 break-words text-[11px] text-foreground">
                       <span className="text-muted-foreground">Prompt:</span> {checkin.message}
                     </p>
-                    <p className="mt-0.5 break-words text-[10px] text-muted-foreground">
+                    <p className="mt-1 break-words text-[11px] leading-4 text-muted-foreground">
                       Policy:{" "}
                       {checkin.autoCreateGoals
-                        ? `auto-creates Goals (autonomy ${checkin.autonomy}${checkin.autoApprovePlan ? "; auto-approves the planner's first plan" : "; plan still waits for you"})`
+                        ? `auto-creates Goals · ${
+                            checkin.autoApprovePlan
+                              ? "first plan auto-approved"
+                              : "plan waits for you"
+                          } · ${
+                            checkin.autonomy === "auto"
+                              ? "auto-accepts command-verified cards"
+                              : "cards wait for you"
+                          }`
                         : "proposals wait for your approval"}
-                      . Cards always wait for approval.
+                      . Proposed cards always wait for approval.
                     </p>
                     <details className="mt-1 text-[11px]">
                       <summary className="cursor-pointer select-none text-muted-foreground">
@@ -1422,82 +1707,148 @@ export function KanvasActionBar({
                     className="min-h-[60px] text-xs"
                   />
                 </label>
-                <details className="rounded-md border border-border/70 bg-muted/20 px-2 py-1.5 text-[11px] text-muted-foreground">
+                <details className="rounded-lg border border-border/70 bg-muted/15 px-2.5 py-2 text-xs text-muted-foreground">
                   <summary className="cursor-pointer select-none">
-                    Automation policy (optional):{" "}
-                    <span className="text-foreground">
+                    <span className="font-medium text-foreground">Automation policy</span>
+                    {" · "}
+                    <span className="text-[11px]">
                       {checkinDraft.autoCreateGoals
-                        ? `auto-creates Goals${checkinDraft.autoApprovePlan ? ", auto-approves first plan" : ""}`
-                        : "waits for your approval"}
+                        ? `Goals auto-start${
+                            checkinDraft.autoApprovePlan ? " · first plan auto-approved" : ""
+                          }${
+                            checkinDraft.autonomy === "auto"
+                              ? " · verified cards auto-accepted"
+                              : " · cards wait for you"
+                          }`
+                        : "manual approval"}
                     </span>
                   </summary>
-                  <label className="mt-1.5 flex items-start gap-2 text-foreground">
-                    <input
-                      type="checkbox"
-                      className="mt-0.5 size-3.5 accent-foreground"
-                      checked={checkinDraft.autoCreateGoals}
-                      onChange={(event) => {
-                        const checked = event.target.checked;
-                        setCheckinDraft({
-                          ...checkinDraft,
-                          autoCreateGoals: checked,
-                          autoApprovePlan: checked ? checkinDraft.autoApprovePlan : false,
-                        });
-                      }}
-                    />
-                    <span>
-                      Auto-create proposed Goals
-                      <span className="block text-[10px] text-muted-foreground">
-                        Goals proposed in this check-in run start their planner without waiting in
-                        the approval queue. Cards always wait for you.
-                      </span>
-                    </span>
-                  </label>
-                  <label
-                    className={`mt-1.5 flex items-start gap-2 text-foreground ${
-                      checkinDraft.autoCreateGoals ? "" : "opacity-50"
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      className="mt-0.5 size-3.5 accent-foreground"
-                      checked={checkinDraft.autoApprovePlan}
-                      disabled={!checkinDraft.autoCreateGoals}
-                      onChange={(event) =>
-                        setCheckinDraft({ ...checkinDraft, autoApprovePlan: event.target.checked })
-                      }
-                    />
-                    <span>
-                      Auto-approve the planner&apos;s first plan
-                      <span className="block text-[10px] text-muted-foreground">
-                        Workers start as soon as the auto-created Goal&apos;s plan is saved (requires
-                        auto-create Goals). Acceptance still follows the Goal autonomy.
-                      </span>
-                    </span>
-                  </label>
-                  <label className="mt-1.5 flex items-center justify-between gap-2 text-foreground">
-                    <span>Autonomy for auto-created Goals</span>
-                    <select
-                      value={checkinDraft.autonomy}
-                      disabled={!checkinDraft.autoCreateGoals}
-                      onChange={(event) =>
-                        setCheckinDraft({
-                          ...checkinDraft,
-                          autonomy: event.target.value as CoordinatorRunAutonomy,
-                        })
-                      }
-                      className="h-7 rounded-md border border-input bg-background px-1.5 text-[10px] text-foreground disabled:opacity-50"
+                  <p className="mt-2 text-[11px] leading-5">
+                    Applies only to Goals proposed by this check-in. Leave all off to approve
+                    everything yourself.
+                  </p>
+                  <div className="mt-2 grid gap-2">
+                    <label
+                      className={`flex items-start gap-2.5 rounded-md border border-border/70 bg-background/60 px-2.5 py-2 ${
+                        coordSetup?.planBound === false && !checkinDraft.autoCreateGoals
+                          ? "opacity-55"
+                          : ""
+                      }`}
                     >
-                      <option value="auto">Auto (accept when checks pass)</option>
-                      <option value="supervised">Supervised (you accept)</option>
-                    </select>
-                  </label>
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 size-4 shrink-0 accent-foreground"
+                        checked={checkinDraft.autoCreateGoals}
+                        disabled={
+                          coordSetup?.planBound === false && !checkinDraft.autoCreateGoals
+                        }
+                        onChange={(event) => {
+                          const checked = event.target.checked;
+                          setCheckinDraft({
+                            ...checkinDraft,
+                            autoCreateGoals: checked,
+                            autoApprovePlan: checked ? checkinDraft.autoApprovePlan : false,
+                          });
+                        }}
+                      />
+                      <span className="min-w-0">
+                        <span
+                          className={`block text-xs font-medium ${
+                            coordSetup?.planBound === false && !checkinDraft.autoCreateGoals
+                              ? "text-muted-foreground"
+                              : "text-foreground"
+                          }`}
+                        >
+                          1. Auto-create proposed Goals
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-5 text-muted-foreground">
+                          Creates the Goal and starts its planner instead of waiting in the
+                          approval queue. Proposed cards still wait for you.
+                        </span>
+                      </span>
+                    </label>
+                    <label
+                      className={`flex items-start gap-2.5 rounded-md border border-border/70 bg-background/60 px-2.5 py-2 ${
+                        checkinDraft.autoCreateGoals ? "" : "opacity-55"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 size-4 shrink-0 accent-foreground"
+                        checked={checkinDraft.autoApprovePlan}
+                        disabled={
+                          !checkinDraft.autoCreateGoals || coordSetup?.planBound === false
+                        }
+                        onChange={(event) =>
+                          setCheckinDraft({
+                            ...checkinDraft,
+                            autoApprovePlan: event.target.checked,
+                          })
+                        }
+                      />
+                      <span className="min-w-0">
+                        <span className="block text-xs font-medium text-foreground">
+                          2. Auto-approve the first plan
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-5 text-muted-foreground">
+                          Skips plan approval so workers can start as soon as the planner saves its
+                          first plan. Off = you approve the plan first.
+                        </span>
+                      </span>
+                    </label>
+                    <label
+                      className={`flex items-start gap-2.5 rounded-md border border-border/70 bg-background/60 px-2.5 py-2 ${
+                        checkinDraft.autoCreateGoals ? "" : "opacity-55"
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 size-4 shrink-0 accent-foreground"
+                        checked={checkinDraft.autonomy === "auto"}
+                        disabled={
+                          !checkinDraft.autoCreateGoals || coordSetup?.planBound === false
+                        }
+                        onChange={(event) =>
+                          setCheckinDraft({
+                            ...checkinDraft,
+                            autonomy: event.target.checked ? "auto" : "supervised",
+                          })
+                        }
+                      />
+                      <span className="min-w-0">
+                        <span className="block text-xs font-medium text-foreground">
+                          3. Auto-accept completed cards
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-5 text-muted-foreground">
+                          Accepts each card after verification passes, without waiting for you. Off
+                          = every card waits for your acceptance. Auto mode needs a verification
+                          command for every criterion; judged criteria block the card instead.
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+                  {coordSetup?.planBound === false ? (
+                    <p className="mt-2 rounded-md border border-amber-500/35 bg-amber-500/[0.08] px-2.5 py-2 text-[11px] leading-5 text-foreground">
+                      <span className="font-medium">Plan stage is not bound.</span> Auto-create
+                      Goals is unavailable; chat and normal check-ins still work.{" "}
+                      <button
+                        type="button"
+                        className="font-medium underline underline-offset-2"
+                        onClick={() => {
+                          setCoordOpen(false);
+                          onOpenFlow("plan");
+                        }}
+                      >
+                        Open Plan stage
+                      </button>
+                    </p>
+                  ) : null}
                 </details>
                 <div>
-                  <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                  <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                     Exact automation script
                   </p>
-                  <code className="mt-1 block break-all rounded bg-muted/50 p-1.5 font-mono text-[10px] text-foreground">
+                  <code className="mt-1 block break-all rounded bg-muted/50 p-2 font-mono text-[11px] text-foreground">
                     {checkinScript(projectId, checkinDraft.message, checkinDraft)}
                   </code>
                 </div>
@@ -1520,7 +1871,8 @@ export function KanvasActionBar({
                       checkinBusy ||
                       checkinCronIssue !== null ||
                       !checkinTimezoneOk ||
-                      checkinDraft.message.trim() === ""
+                      checkinDraft.message.trim() === "" ||
+                      (coordSetup?.planBound === false && checkinDraft.autoCreateGoals)
                     }
                     onClick={() => void saveCheckin()}
                   >
@@ -1533,7 +1885,7 @@ export function KanvasActionBar({
                 </div>
               </div>
             ) : null}
-            <p className="text-[10px] text-muted-foreground">
+            <p className="text-[11px] leading-4 text-muted-foreground">
               All check-ins message this project&apos;s single coordinator thread. Manage, pause or
               inspect runs of the underlying BB automations in Automations.
             </p>
@@ -1569,56 +1921,188 @@ export function KanvasActionBar({
           if (!coordBusy) setCoordSetupOpen(next);
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>Coordinator needs setup</DialogTitle>
             <DialogDescription>
-              Bind the coordinator stage to a role in Flow → Coordination, save, then come back to
-              start the project coordinator.
+              Bind a role to the Coordinator stage to start a coordinator thread for this project.
             </DialogDescription>
           </DialogHeader>
-          <div className="grid gap-1.5 rounded-lg border border-border bg-muted/20 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+          <div className="grid gap-2.5 text-xs">
             {coordState === null ? (
-              <p>Loading setup status…</p>
+              <p className="rounded-lg border border-border bg-muted/20 px-3 py-2.5 text-muted-foreground">
+                Loading setup status…
+              </p>
             ) : (
-              <>
-                <p>
-                  <span className="font-medium text-foreground">Coordinator role:</span>{" "}
-                  {coordState.setup.coordinatorBound
-                    ? "bound"
-                    : "not bound (required — bind it in Flow → Coordination)"}
-                </p>
-                <p>
-                  <span className="font-medium text-foreground">Plan role:</span>{" "}
-                  {coordState.setup.planBound
-                    ? "bound"
-                    : "not bound (recommended — approved Goal proposals spawn the planner)"}
-                </p>
-                <p>
-                  <span className="font-medium text-foreground">Task kinds with routes:</span>{" "}
-                  {coordState.setup.taskKinds.length === 0
-                    ? "none (optional — cards proposed with taskKind need a route in Team settings)"
-                    : coordState.setup.taskKinds.join(", ")}
-                  {coordState.setup.unboundTaskKinds.length > 0
-                    ? ` (unbound stages: ${coordState.setup.unboundTaskKinds.join(", ")} — bind them in Flow)`
-                    : ""}
-                </p>
-              </>
+              <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/80 bg-background/60">
+                <div className="flex items-start gap-2.5 px-3 py-3">
+                  <Icon
+                    name={coordState.setup.coordinatorBound ? "CircleCheck" : "AlertTriangle"}
+                    aria-hidden
+                    className={
+                      coordState.setup.coordinatorBound
+                        ? "mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                        : "mt-0.5 size-4 shrink-0 text-destructive"
+                    }
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13px] font-medium leading-5 text-foreground">
+                      Coordinator stage
+                    </p>
+                    <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
+                      {coordState.setup.coordinatorBound
+                        ? "Bound — the coordinator can start."
+                        : "Not bound — required before the coordinator can start."}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-col items-end gap-1.5">
+                    <span
+                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none ${
+                        coordState.setup.coordinatorBound
+                          ? SETUP_BADGE.ok
+                          : SETUP_BADGE.danger
+                      }`}
+                    >
+                      {coordState.setup.coordinatorBound ? "Bound" : "Required"}
+                    </span>
+                    {coordState.setup.coordinatorBound ? null : (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 shrink-0 px-2 text-[11px]"
+                        onClick={() => {
+                          setCoordSetupOpen(false);
+                          onOpenFlow("coordinator");
+                        }}
+                      >
+                        Open Coordination
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-start gap-2.5 px-3 py-3">
+                  <Icon
+                    name={coordState.setup.planBound ? "CircleCheck" : "AlertTriangle"}
+                    aria-hidden
+                    className={
+                      coordState.setup.planBound
+                        ? "mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                        : "mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+                    }
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13px] font-medium leading-5 text-foreground">Plan stage</p>
+                    <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
+                      {coordState.setup.planBound
+                        ? "Bound — approved Goals can start planning."
+                        : "Not bound — after setup, chat and card proposals work; Goals cannot be approved until Plan is bound."}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-col items-end gap-1.5">
+                    <span
+                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none ${
+                        coordState.setup.planBound ? SETUP_BADGE.ok : SETUP_BADGE.warn
+                      }`}
+                    >
+                      {coordState.setup.planBound ? "Bound" : "Needed for Goals"}
+                    </span>
+                    {coordState.setup.planBound ? null : (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 shrink-0 px-2 text-[11px]"
+                        onClick={() => {
+                          setCoordSetupOpen(false);
+                          onOpenFlow("plan");
+                        }}
+                      >
+                        Open Plan
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-start gap-2.5 px-3 py-3">
+                  <Icon
+                    name={
+                      coordState.setup.unboundTaskKinds.length > 0
+                        ? "AlertTriangle"
+                        : coordState.setup.taskKinds.length === 0
+                          ? "Info"
+                          : "CircleCheck"
+                    }
+                    aria-hidden
+                    className={
+                      coordState.setup.unboundTaskKinds.length > 0
+                        ? "mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+                        : coordState.setup.taskKinds.length === 0
+                          ? "mt-0.5 size-4 shrink-0 text-muted-foreground"
+                          : "mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                    }
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13px] font-medium leading-5 text-foreground">
+                      Task kind routes
+                    </p>
+                    <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
+                      {coordState.setup.unboundTaskKinds.length > 0
+                        ? `${coordState.setup.unboundTaskRoutes
+                            .map((route) => `${route.kind} → ${route.stage}`)
+                            .join(", ")} — stage unbound; these cards cannot run.`
+                        : coordState.setup.taskKinds.length === 0
+                          ? "Optional — cards with a taskKind need a route in Team settings."
+                          : `${coordState.setup.taskKinds.join(", ")} — routed.`}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 flex-col items-end gap-1.5">
+                    <span
+                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none ${
+                        coordState.setup.unboundTaskKinds.length > 0
+                          ? SETUP_BADGE.warn
+                          : coordState.setup.taskKinds.length === 0
+                            ? SETUP_BADGE.muted
+                            : SETUP_BADGE.ok
+                      }`}
+                    >
+                      {coordState.setup.unboundTaskKinds.length > 0
+                        ? "Needs binding"
+                        : coordState.setup.taskKinds.length === 0
+                          ? "Optional"
+                          : "Routed"}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 shrink-0 px-2 text-[11px]"
+                      onClick={openTeamSettings}
+                    >
+                      Team settings
+                    </Button>
+                  </div>
+                </div>
+              </div>
             )}
           </div>
-          <details className="rounded-lg border border-border bg-muted/20 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
-            <summary className="cursor-pointer select-none">How the coordinator works</summary>
-            <div className="mt-1.5 grid gap-1">
-              <p>
-                Each check-in or message reuses one project coordinator thread with a fresh digest,
-                current state and your direction.
-              </p>
-              <p>
-                It only proposes: Goals and cards wait in the dialog for your approval; approved
-                Goals still need human plan approval unless a check-in policy opts into
-                auto-approval.
-              </p>
-            </div>
+          <details className="group rounded-lg border border-border/80 bg-muted/15 px-3 py-2 text-xs text-muted-foreground">
+            <summary className="flex list-none cursor-pointer select-none items-center gap-1.5 text-[13px] font-medium text-foreground [&::-webkit-details-marker]:hidden">
+              <Icon
+                name="ChevronDown"
+                aria-hidden
+                className="size-4 shrink-0 -rotate-90 text-muted-foreground transition-transform group-open:rotate-0"
+              />
+              How the coordinator works
+            </summary>
+            <dl className="mt-2 grid grid-cols-[68px_minmax(0,1fr)] gap-x-2.5 gap-y-1.5 leading-5">
+              <dt className="font-medium text-foreground">Thread</dt>
+              <dd>One per project, reused with a fresh digest and state.</dd>
+              <dt className="font-medium text-foreground">Proposals</dt>
+              <dd>
+                It only proposes Goals and cards; you approve or dismiss them in the Coordinator
+                dialog.
+              </dd>
+            </dl>
           </details>
           <DialogFooter>
             <Button
@@ -1635,11 +2119,11 @@ export function KanvasActionBar({
               className="gap-1.5"
               onClick={() => {
                 setCoordSetupOpen(false);
-                onOpenFlow();
+                onOpenFlow("coordinator");
               }}
             >
               <Icon name="Workflow" aria-hidden className="size-3.5" />
-              Open Flow
+              Open Coordination
             </Button>
           </DialogFooter>
         </DialogContent>

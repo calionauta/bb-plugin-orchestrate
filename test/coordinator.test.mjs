@@ -1023,6 +1023,86 @@ test("coordinator check-ins are configurable, multiple per project and editable 
   await harness.lifecycle.dispose();
 });
 
+test("coordinator check-in setup gates require the Coordinator stage and Plan for auto-create", async () => {
+  const { harness } = await setup();
+  setBbCliRunnerForTests(async () => ({
+    stdout: JSON.stringify({ id: "auto_1", name: "Check-in" }),
+    stderr: "",
+  }));
+  const input = {
+    projectId: "p1",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    message: "Review the project.",
+    autoCreateGoals: false,
+    autoApprovePlan: false,
+    autonomy: "auto",
+  };
+  try {
+    await harness.behavior.callRpc("stages_save", {
+      bindings: [{ stage: "plan", role: "plan" }],
+    });
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_create", input),
+      /Coordinator stage is not bound/,
+    );
+
+    await harness.behavior.callRpc("stages_save", {
+      bindings: [{ stage: "coordinator", role: "coord" }],
+    });
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_create", {
+        ...input,
+        autoCreateGoals: true,
+      }),
+      /Plan stage bound/,
+    );
+    const created = await harness.behavior.callRpc("coordinator_checkin_create", input);
+    assert.equal(created.checkin.automationId, "auto_1");
+
+    const started = await harness.behavior.runCli(
+      [
+        "coordinator",
+        "--project",
+        "p1",
+        "--message",
+        "Review the project.",
+        "--autoCreateGoals",
+        "--json",
+      ],
+      {},
+    );
+    assert.notEqual(started.exitCode, 0);
+    assert.match(started.stderr, /Plan stage bound/);
+
+    const normal = await harness.behavior.runCli(
+      ["coordinator", "--project", "p1", "--message", "Review the project.", "--json"],
+      {},
+    );
+    assert.equal(normal.exitCode, 0);
+    const threadId = JSON.parse(normal.stdout).threadId;
+    const proposed = JSON.parse(
+      await harness.behavior.callAgentTool(
+        "orchestrate_propose",
+        { kind: "goal", objective: "Improve onboarding", projectId: "p1" },
+        { threadId, projectId: "p1", signal: new AbortController().signal },
+      ),
+    );
+    assert.equal(proposed.created, true);
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_proposal_decide", {
+        projectId: "p1",
+        id: proposed.proposal.id,
+        action: "approve",
+      }),
+      /Plan stage is unbound/,
+    );
+  } finally {
+    setBbCliRunnerForTests(null);
+    await harness.lifecycle.dispose();
+  }
+});
+
 test("coordinator policy token is bound to its coordinator thread and revoked by the next run", async () => {
   const { harness, spawnCalls } = await setup();
   const started = await harness.behavior.runCli(

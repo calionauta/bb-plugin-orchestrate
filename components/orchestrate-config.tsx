@@ -111,8 +111,36 @@ function Toggle({
 
 const withDefaults = (values: Partial<OrchestrateConfig>): OrchestrateConfig => ({ ...CONFIG_DEFAULTS, ...values });
 
+export type OrchestrateConfigTab = "general" | "team" | "decision" | "prompts";
+const SETTINGS_TAB_EVENT = "orchestrate:settings-tab";
+let requestedSettingsTab: OrchestrateConfigTab | null = null;
+
+export function requestOrchestrateSettingsTab(tab: OrchestrateConfigTab): void {
+  requestedSettingsTab = tab;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(SETTINGS_TAB_EVENT, { detail: tab }));
+  }
+}
+
+function consumeRequestedSettingsTab(): OrchestrateConfigTab {
+  const tab = requestedSettingsTab ?? "general";
+  requestedSettingsTab = null;
+  return tab;
+}
+
 export function OrchestrateConfig() {
   const rpc = useRpc<typeof rpcContract>();
+  const [settingsTab, setSettingsTab] = useState<OrchestrateConfigTab>(consumeRequestedSettingsTab);
+  useEffect(() => {
+    const onTab = (event: Event) => {
+      const next = (event as CustomEvent<OrchestrateConfigTab>).detail;
+      if (next === "general" || next === "team" || next === "decision" || next === "prompts") {
+        setSettingsTab(next);
+      }
+    };
+    window.addEventListener(SETTINGS_TAB_EVENT, onTab);
+    return () => window.removeEventListener(SETTINGS_TAB_EVENT, onTab);
+  }, []);
   const [draft, setDraft] = useState<OrchestrateConfig | null>(null);
   const [stageNames, setStageNames] = useState<string[]>([]);
   const [stageRoles, setStageRoles] = useState<Record<string, string>>({});
@@ -461,7 +489,10 @@ export function OrchestrateConfig() {
         </div>
       )}
 
-      <Tabs defaultValue="general">
+      <Tabs
+        value={settingsTab}
+        onValueChange={(value) => setSettingsTab(value as OrchestrateConfigTab)}
+      >
         <TabsList className="h-auto flex-wrap justify-start">
           <TabsTrigger value="general">General</TabsTrigger>
           <TabsTrigger value="team">Team</TabsTrigger>

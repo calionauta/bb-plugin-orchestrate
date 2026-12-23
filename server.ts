@@ -1385,6 +1385,7 @@ export const rpcContract = defineRpcContract({
         planBound: z.boolean(),
         taskKinds: z.array(z.string()),
         unboundTaskKinds: z.array(z.string()),
+        unboundTaskRoutes: z.array(z.object({ kind: z.string(), stage: z.string() })),
       }),
     }),
   },
@@ -10517,6 +10518,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     };
   }
 
+  async function coordinatorSetupState() {
+    const cfg = await getConfig();
+    const unboundTaskRoutes = cfg.taskRoutes
+      .filter((route) => (stages[route.stage]?.role ?? "").trim() === "")
+      .map((route) => ({ kind: route.kind, stage: route.stage }));
+    return {
+      coordinatorBound: stages["coordinator"] !== undefined,
+      planBound: stages["plan"] !== undefined,
+      taskKinds: [...new Set(cfg.taskRoutes.map((route) => route.kind))],
+      unboundTaskKinds: [...new Set(unboundTaskRoutes.map((route) => route.kind))],
+      unboundTaskRoutes,
+    };
+  }
+
   async function coordinatorState(projectId: string) {
     const stored = coordinatorThreads[projectId];
     const thread =
@@ -10533,24 +10548,28 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             usable: await coordinatorThreadUsable(stored),
           };
     const pending = (coordinatorProposals[projectId] ?? []).filter((item) => item.status === "pending");
-    const cfg = await getConfig();
     return {
       thread,
       proposals: pending.map(proposalView),
       checkins: coordinatorCheckins[projectId] ?? [],
-      setup: {
-        coordinatorBound: stages["coordinator"] !== undefined,
-        planBound: stages["plan"] !== undefined,
-        taskKinds: [...new Set(cfg.taskRoutes.map((route) => route.kind))],
-        unboundTaskKinds: [
-          ...new Set(
-            cfg.taskRoutes
-              .filter((route) => (stages[route.stage]?.role ?? "").trim() === "")
-              .map((route) => route.kind),
-          ),
-        ],
-      },
+      setup: await coordinatorSetupState(),
     };
+  }
+
+  async function assertCoordinatorCheckinSetup(policy: CoordinatorRunPolicy): Promise<void> {
+    const setup = await coordinatorSetupState();
+    if (!setup.coordinatorBound) {
+      throw new PluginCliError(
+        "The Coordinator stage is not bound. Bind a role to it in Flow → Pipeline → Coordination before creating check-ins.",
+        { code: "coordinator_unbound", hint: "Open Flow → Coordination, bind a role, save, then retry." },
+      );
+    }
+    if (policy.autoCreateGoals && !setup.planBound) {
+      throw new PluginCliError(
+        "Auto-create Goals needs the Plan stage bound. Bind a role to Plan in Flow → Pipeline, or turn off Auto-create proposed Goals.",
+        { code: "plan_unbound", hint: "Open Flow → Plan stage, bind a role, save, then retry or disable the policy." },
+      );
+    }
   }
 
   async function decideCoordinatorProposal(args: {
@@ -10582,6 +10601,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     let card: { id: string; title: string } | null = null;
     if (args.action === "approve") {
       if (proposal.kind === "goal") {
+        const setup = await coordinatorSetupState();
+        if (!setup.planBound) {
+          throw new PluginCliError(
+            "Cannot approve this Goal while the Plan stage is unbound. Bind a role to Plan in Flow → Pipeline, then approve it.",
+            { code: "plan_unbound", hint: "Open Flow → Pipeline → Plan, bind a role, save, then retry." },
+          );
+        }
         const goal = await createGoal({
           projectId: proposal.projectId,
           objective: proposal.objective ?? "",
@@ -10688,6 +10714,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     } catch (error) {
       throw new PluginCliError(errorText(error), { code: "checkin_invalid" });
     }
+    await assertCoordinatorCheckinSetup(policy);
     let stdout: string;
     try {
       ({ stdout } = await runBbCli(
@@ -10790,6 +10817,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     } catch (error) {
       throw new PluginCliError(errorText(error), { code: "checkin_invalid" });
     }
+    await assertCoordinatorCheckinSetup(policy);
     try {
       await runBbCli(
         automationUpdateArgs({
@@ -10889,6 +10917,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       } catch (error) {
         throw new PluginCliError(errorText(error), { code: "checkin_policy_invalid" });
       }
+    }
+    if (policy !== undefined && policy.autoCreateGoals && stages["plan"] === undefined) {
+      throw new PluginCliError(
+        "This check-in policy needs the Plan stage bound before it can auto-create Goals.",
+        { code: "plan_unbound", hint: "Bind a role to Plan in Flow → Pipeline, or turn off Auto-create Goals." },
+      );
     }
     revokeCoordinatorRunPoliciesForProject(args.projectId);
     let runPolicy: { token: string; policy: CoordinatorRunPolicy } | undefined;

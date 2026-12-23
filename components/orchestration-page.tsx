@@ -686,7 +686,8 @@ function PipelineSection() {
     return (
       <li
         key={stage}
-        className="grid gap-3 px-4 py-3.5 md:grid-cols-[minmax(0,1fr)_240px] md:items-start md:gap-6"
+        id={`flow-stage-${stage}`}
+        className="grid scroll-mt-6 gap-3 px-4 py-3.5 md:grid-cols-[minmax(0,1fr)_240px] md:items-start md:gap-6"
       >
         <div className="flex min-w-0 items-start gap-3">
           {meta.order > 0 ? (
@@ -1566,12 +1567,31 @@ function OrchestrationSections() {
 /** Sidebar page: the Kanvas board and the orchestration flow/roles/stages, behind one header bar. */
 export function OrchestrationPage() {
   const [tab, setTab] = useState("kanvas");
+  const [flowScroll, setFlowScroll] = useState<{ id: string; at: number } | null>(null);
   const kanvas = useKanvas();
   const goal = useGoal(kanvas.projectId);
 
   useEffect(() => {
     if (kanvas.projectId !== "" && goal.goal !== null) void kanvas.refresh(kanvas.projectId);
   }, [goal.goal?.updatedAt, kanvas.projectId, kanvas.refresh]);
+
+  useEffect(() => {
+    if (tab !== "flow" || flowScroll === null) return;
+    const frame = requestAnimationFrame(() => {
+      document
+        .getElementById(flowScroll.id)
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [tab, flowScroll]);
+
+  const openFlow = (stage?: string) => {
+    setTab("flow");
+    setFlowScroll({
+      id: stage === undefined ? "flow-pipeline" : `flow-stage-${stage}`,
+      at: Date.now(),
+    });
+  };
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex h-full min-h-0 flex-1 flex-col">
@@ -1596,7 +1616,7 @@ export function OrchestrationPage() {
           )}
         </div>
         {tab === "kanvas" ? (
-          <KanvasActionBar kanvas={kanvas} goal={goal} onOpenFlow={() => setTab("flow")} />
+          <KanvasActionBar kanvas={kanvas} goal={goal} onOpenFlow={openFlow} />
         ) : null}
       </header>
       <TabsContent value="kanvas" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
