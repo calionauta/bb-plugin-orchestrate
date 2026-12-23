@@ -11,6 +11,7 @@ Turns an outcome into approved Kanvas cards and verified work: roles, stage bind
 - Annotated review: Markdown + Mermaid via pele.run (display-only); select text for highlights, markers, summary overlay, general comment, Approve/Request changes/Cancel; 20 annotations; keyboard/phone/maximize; Goal dialog reuses it with Edit inputs for objective/constraints/material/attachments.
 - Kanvas board: view/create `kanvas.json` (skill files, AGENTS.md if absent), ready cards, Run card; canonical format; Run card routes by `kind`.
 - All-projects overview: Needs you/Ready/Running/Blocked filters, cross-project Needs you queue oldest first, per-project summaries.
+- Approval signals: the Orchestrate sidebar entry carries a badge counting the cross-project Needs you queue (warning tone while a plan or Goal awaits approval), the owning thread shows a **Plan approval** metadata row, and a newly saved awaiting plan sends a bb notification through the `push-notifications` plugin when channels are enabled.
 
 ## Roles, routing, coordination
 - Roles (provider/model/reasoning/instructions) bind shape, plan, interface, plan-review, worker, review, verify, coordinator or custom stages; `inherit` follows the thread tuple; bound instructions shape review/verify/acceptance.

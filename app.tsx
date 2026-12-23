@@ -10,6 +10,11 @@ import { OrchestrateDecisionBanner } from "@/components/decision-composer";
 import { OrchestrateDetectorToggle } from "@/components/detector-toggle";
 import { OrchestrateConfig } from "@/components/orchestrate-config";
 import { ThreadTopologyRow } from "@/components/thread-topology";
+import {
+  ThreadPlanApprovalBadge,
+  useOrchestrateNeedsBadge,
+  useThreadPlanBadges,
+} from "@/components/needs-badge";
 
 export default definePluginApp((app) => {
   // One sidebar page: the Kanvas board. Flow, roles and stages live in Settings.
@@ -19,6 +24,15 @@ export default definePluginApp((app) => {
     icon: "Workflow",
     path: "orchestration",
     component: OrchestrationPage,
+    experimental_useBadge: useOrchestrateNeedsBadge,
+  });
+
+  // Plan-approval marker under the title of the thread whose plan waits for the human.
+  app.slots.experimental_threadRowMetadata({
+    id: "orchestrate-plan-approval",
+    order: 40,
+    useData: useThreadPlanBadges,
+    component: ThreadPlanApprovalBadge,
   });
 
   // Plan review form shown in the thread composer by the orchestrate_plan_review tool.

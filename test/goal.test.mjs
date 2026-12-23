@@ -5228,3 +5228,58 @@ test("plugin reload during a fresh review handoff clears pendingReview so resume
   }, "Run awaits acceptance after reload review recovery");
   await reloaded.lifecycle.dispose();
 });
+
+test("needs badge and thread plan badges follow plans awaiting approval", async () => {
+  const env = await setup();
+  const { harness } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const ctx = { threadId: "thr_origin", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Thread outcome", planInput: "Plan", lane: "full", autonomy: "supervised" },
+    ctx,
+  );
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    {
+      runId,
+      planGeneration: 1,
+      lane: "full",
+      tasks: [
+        {
+          id: "T1",
+          title: "Task one",
+          description: "Change the behavior",
+          files: [],
+          constraints: "",
+          criteriaIds: ["C1"],
+          ui: false,
+          deps: [],
+        },
+      ],
+      criteria: [{ id: "C1", criterion: "Works", verify: "run check-a", command: "check-a" }],
+      protectedPaths: [],
+      verifyDone: [],
+      notes: "",
+    },
+    ctx,
+  );
+  const badge = await rpc("needs_badge", null);
+  assert.equal(badge.plans, 1);
+  assert.ok(badge.count >= 1);
+  assert.deepEqual(await rpc("thread_plan_badges", { keys: ["thr_origin", "thr_other"] }), {
+    thr_origin: { awaitingApproval: true },
+    thr_other: { awaitingApproval: false },
+  });
+  const current = (await rpc("run_get", { runId })).run;
+  await rpc("run_approve", {
+    runId,
+    planVersion: current.planVersion,
+    planGeneration: current.planGeneration,
+  });
+  const after = await rpc("needs_badge", { fresh: true });
+  assert.equal(after.plans, 0);
+  await harness.lifecycle.dispose();
+});

@@ -1096,6 +1096,14 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: z.object({ projects: z.array(z.object({ id: z.string(), name: z.string() })) }),
   },
+  needs_badge: {
+    input: z.object({ fresh: z.boolean().optional() }).nullable(),
+    output: z.object({ count: z.number().int(), plans: z.number().int() }),
+  },
+  thread_plan_badges: {
+    input: z.object({ keys: z.array(z.string()) }),
+    output: z.record(z.string(), z.object({ awaitingApproval: z.boolean() })),
+  },
   kanvas_overview: {
     input: z.null(),
     output: z.object({
@@ -7040,12 +7048,34 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     });
   }
 
+  async function notifyPlanAwaitingApproval(run: GoalRecord): Promise<void> {
+    const threadId = originThreadOf(run) ?? run.plannerThreadId;
+    try {
+      await bb.sdk.plugins.callRpc({
+        pluginId: "push-notifications",
+        method: "notifications.send",
+        input: {
+          title: `${runLabel(run)} plan awaiting approval`,
+          body: run.objective.slice(0, 180),
+          ...(threadId !== null ? { threadId } : {}),
+        },
+        outputSchema: z.object({
+          ok: z.literal(true),
+          channels: z.array(z.enum(["web", "desktop", "mobile"])),
+        }),
+      });
+    } catch (error) {
+      // Notifications are best-effort: the plugin may be disabled or no channel enabled.
+      bb.log.warn(`plan approval notification skipped: ${errorText(error)}`);
+    }
+  }
+
   async function submitThreadPlan(
     runId: string,
     payload: z.infer<typeof runPlanPayloadSchema>,
     threadId: string | null,
   ): Promise<GoalRecord> {
-    return enqueue(async () => {
+    const saved = await enqueue(async () => {
       const current = requireRunById(runId);
       if (current.origin.kind !== "thread") {
         throw new PluginCliError(
@@ -7093,6 +7123,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
+    await notifyPlanAwaitingApproval(saved);
+    return saved;
   }
 
   async function applyRunLaneChange(
@@ -7631,8 +7663,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if ((saved.autoFollow ?? null) !== null) {
       // POC: a follow-up plan inside the policy is auto-approved; anything else stays for the human.
       await maybeAutoApproveFollowUp(saved);
-      return goalById(saved.id) ?? saved;
+      const next = goalById(saved.id) ?? saved;
+      if (next.status === "awaiting_approval") await notifyPlanAwaitingApproval(next);
+      return next;
     }
+    if (saved.status === "awaiting_approval") await notifyPlanAwaitingApproval(saved);
     return saved;
   }
 
@@ -7779,6 +7814,208 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   // ---- RPC (the settings/app UI) ---------------------------------------
+  async function computeKanvasOverview() {
+    const projects = await bb.sdk.projects.list({ includePersonal: false });
+    const cardNeeds: Array<{
+      projectId: string;
+      projectName: string;
+      taskId: string;
+      title: string;
+      label: string;
+      waitingSince: number | null;
+    }> = [];
+    const rows = await Promise.all(
+      projects.map(async ({ id, name }) => {
+        let location: BoardLocation;
+        try {
+          location = await boardLocation(id);
+        } catch (error) {
+          return { id, name, initialized: false, boardPath: "", error: errorText(error), tasks: [] };
+        }
+        try {
+          const { board } = await readBoardAt(location);
+          const goalManagedCards = new Map<string, "approval" | "review">();
+          for (const goal of Object.values(goals)) {
+            if (goal.projectId !== id) continue;
+            if (goal.status === "awaiting_approval") {
+              for (const card of goal.cards) goalManagedCards.set(card.id.toUpperCase(), "approval");
+            } else if (goal.status === "awaiting_review") {
+              for (const card of goal.cards) {
+                if (card.status === "awaiting_review") {
+                  goalManagedCards.set(card.id.toUpperCase(), "review");
+                }
+              }
+            }
+          }
+          const tasks = boardTasks(board)
+            .filter((task) => task.state !== "done" && task.state !== "cancelled")
+            .flatMap((task) => {
+              const managed = goalManagedCards.get(task.id.toUpperCase());
+              if (
+                (managed === "approval" && task.state === "proposed") ||
+                (managed === "review" && task.state === "review")
+              ) {
+                // The active Goal already represents this human gate in `needs`; avoid duplicate rows.
+                return [];
+              }
+              const unmet = kanvasUnmetDeps(board, task);
+              const blocked =
+                task.state === "blocked" || (task.state === "todo" && unmet.length > 0);
+              if (task.state === "proposed" || task.state === "review") {
+                cardNeeds.push({
+                  projectId: id,
+                  projectName: name,
+                  taskId: task.id,
+                  title: task.title,
+                  label: task.state === "proposed" ? "Needs approval" : "Needs review",
+                  waitingSince: kanvasTaskWaitingSince(board, task.id),
+                });
+              }
+              return [
+                {
+                  id: task.id,
+                  title: task.title,
+                  state: task.state,
+                  ...(task.group === undefined ? {} : { group: task.group }),
+                  ...(task.kind === undefined ? {} : { kind: task.kind }),
+                  ready: task.state === "todo" && unmet.length === 0,
+                  blocked,
+                },
+              ];
+            });
+          return {
+            id,
+            name,
+            initialized: true,
+            boardPath: location.path,
+            error: null,
+            tasks,
+          };
+        } catch (error) {
+          if (errorText(error).startsWith("No kanvas.json at ")) {
+            return { id, name, initialized: false, boardPath: location.path, error: null, tasks: [] };
+          }
+          return {
+            id,
+            name,
+            initialized: true,
+            boardPath: location.path,
+            error: errorText(error),
+            tasks: [],
+          };
+        }
+      }),
+    );
+    const projectNames = new Map(projects.map((project) => [project.id, project.name]));
+    type OverviewNeed = {
+      key: string;
+      source: "card" | "goal" | "proposal";
+      id: string;
+      projectId: string;
+      projectName: string;
+      title: string;
+      label: string;
+      taskId: string | null;
+      waitingSince: number | null;
+    };
+    const needs: OverviewNeed[] = cardNeeds.map((need) => ({
+      key: `card:${need.projectId}:${need.taskId}`,
+      source: "card" as const,
+      id: need.taskId,
+      projectId: need.projectId,
+      projectName: need.projectName,
+      title: need.title,
+      label: need.label,
+      taskId: need.taskId,
+      waitingSince: need.waitingSince,
+    }));
+    for (const goal of Object.values(goals)) {
+      const projectName = projectNames.get(goal.projectId);
+      if (projectName === undefined) continue;
+      if (goal.status !== "awaiting_approval" && goal.status !== "awaiting_review") continue;
+      const awaitingCard =
+        goal.status === "awaiting_review"
+          ? goal.cards.find((card) => card.status === "awaiting_review")
+          : undefined;
+      needs.push({
+        key: `goal:${goal.id}`,
+        source: "goal" as const,
+        id: goal.id,
+        projectId: goal.projectId,
+        projectName,
+        title: goal.objective,
+        label:
+          goal.status === "awaiting_approval"
+            ? "Plan awaiting approval"
+            : "Acceptance awaiting review",
+        taskId: awaitingCard?.id ?? null,
+        waitingSince: goal.updatedAt,
+      });
+    }
+    for (const [projectId, proposals] of Object.entries(coordinatorProposals)) {
+      const projectName = projectNames.get(projectId);
+      if (projectName === undefined) continue;
+      for (const proposal of proposals) {
+        if (proposal.status !== "pending") continue;
+        needs.push({
+          key: `proposal:${proposal.id}`,
+          source: "proposal" as const,
+          id: proposal.id,
+          projectId,
+          projectName,
+          title: proposal.title,
+          label: proposal.kind === "goal" ? "Goal proposal" : "Card proposal",
+          taskId: null,
+          waitingSince: proposal.createdAt,
+        });
+      }
+    }
+    needs.sort((a, b) => {
+      const aAt = a.waitingSince ?? Number.POSITIVE_INFINITY;
+      const bAt = b.waitingSince ?? Number.POSITIVE_INFINITY;
+      if (aAt !== bAt) return aAt < bAt ? -1 : 1;
+      return a.projectName.localeCompare(b.projectName) || a.key.localeCompare(b.key);
+    });
+
+    return { projects: rows, needs };
+  }
+
+  // Short-lived cache so every client load does not rescan every project's board.
+  const NEEDS_BADGE_TTL_MS = 2000;
+  const needsBadgeCache: {
+    at: number;
+    value: { count: number; plans: number } | null;
+    inflight: Promise<{ count: number; plans: number }> | null;
+  } = { at: 0, value: null, inflight: null };
+
+  async function computeNeedsBadge(fresh: boolean): Promise<{ count: number; plans: number }> {
+    if (
+      !fresh &&
+      needsBadgeCache.value !== null &&
+      Date.now() - needsBadgeCache.at < NEEDS_BADGE_TTL_MS
+    ) {
+      return needsBadgeCache.value;
+    }
+    if (!fresh && needsBadgeCache.inflight !== null) return needsBadgeCache.inflight;
+    const run = computeKanvasOverview()
+      .then((overview) => {
+        const value = {
+          count: overview.needs.length,
+          plans: overview.needs.filter(
+            (need) => need.source === "goal" && need.label === "Plan awaiting approval",
+          ).length,
+        };
+        needsBadgeCache.value = value;
+        needsBadgeCache.at = Date.now();
+        return value;
+      })
+      .finally(() => {
+        if (needsBadgeCache.inflight === run) needsBadgeCache.inflight = null;
+      });
+    needsBadgeCache.inflight = run;
+    return run;
+  }
+
   bb.rpc.register(rpcContract, {
     config_get: async () => ({
       values: configView(),
@@ -7877,169 +8114,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         name,
       })),
     }),
-    kanvas_overview: async () => {
-      const projects = await bb.sdk.projects.list({ includePersonal: false });
-      const cardNeeds: Array<{
-        projectId: string;
-        projectName: string;
-        taskId: string;
-        title: string;
-        label: string;
-        waitingSince: number | null;
-      }> = [];
-      const rows = await Promise.all(
-        projects.map(async ({ id, name }) => {
-          let location: BoardLocation;
-          try {
-            location = await boardLocation(id);
-          } catch (error) {
-            return { id, name, initialized: false, boardPath: "", error: errorText(error), tasks: [] };
-          }
-          try {
-            const { board } = await readBoardAt(location);
-            const goalManagedCards = new Map<string, "approval" | "review">();
-            for (const goal of Object.values(goals)) {
-              if (goal.projectId !== id) continue;
-              if (goal.status === "awaiting_approval") {
-                for (const card of goal.cards) goalManagedCards.set(card.id.toUpperCase(), "approval");
-              } else if (goal.status === "awaiting_review") {
-                for (const card of goal.cards) {
-                  if (card.status === "awaiting_review") {
-                    goalManagedCards.set(card.id.toUpperCase(), "review");
-                  }
-                }
-              }
-            }
-            const tasks = boardTasks(board)
-              .filter((task) => task.state !== "done" && task.state !== "cancelled")
-              .flatMap((task) => {
-                const managed = goalManagedCards.get(task.id.toUpperCase());
-                if (
-                  (managed === "approval" && task.state === "proposed") ||
-                  (managed === "review" && task.state === "review")
-                ) {
-                  // The active Goal already represents this human gate in `needs`; avoid duplicate rows.
-                  return [];
-                }
-                const unmet = kanvasUnmetDeps(board, task);
-                const blocked =
-                  task.state === "blocked" || (task.state === "todo" && unmet.length > 0);
-                if (task.state === "proposed" || task.state === "review") {
-                  cardNeeds.push({
-                    projectId: id,
-                    projectName: name,
-                    taskId: task.id,
-                    title: task.title,
-                    label: task.state === "proposed" ? "Needs approval" : "Needs review",
-                    waitingSince: kanvasTaskWaitingSince(board, task.id),
-                  });
-                }
-                return [
-                  {
-                    id: task.id,
-                    title: task.title,
-                    state: task.state,
-                    ...(task.group === undefined ? {} : { group: task.group }),
-                    ...(task.kind === undefined ? {} : { kind: task.kind }),
-                    ready: task.state === "todo" && unmet.length === 0,
-                    blocked,
-                  },
-                ];
-              });
-            return {
-              id,
-              name,
-              initialized: true,
-              boardPath: location.path,
-              error: null,
-              tasks,
-            };
-          } catch (error) {
-            if (errorText(error).startsWith("No kanvas.json at ")) {
-              return { id, name, initialized: false, boardPath: location.path, error: null, tasks: [] };
-            }
-            return {
-              id,
-              name,
-              initialized: true,
-              boardPath: location.path,
-              error: errorText(error),
-              tasks: [],
-            };
-          }
-        }),
-      );
-      const projectNames = new Map(projects.map((project) => [project.id, project.name]));
-      type OverviewNeed = {
-        key: string;
-        source: "card" | "goal" | "proposal";
-        id: string;
-        projectId: string;
-        projectName: string;
-        title: string;
-        label: string;
-        taskId: string | null;
-        waitingSince: number | null;
-      };
-      const needs: OverviewNeed[] = cardNeeds.map((need) => ({
-        key: `card:${need.projectId}:${need.taskId}`,
-        source: "card" as const,
-        id: need.taskId,
-        projectId: need.projectId,
-        projectName: need.projectName,
-        title: need.title,
-        label: need.label,
-        taskId: need.taskId,
-        waitingSince: need.waitingSince,
-      }));
-      for (const goal of Object.values(goals)) {
-        const projectName = projectNames.get(goal.projectId);
-        if (projectName === undefined) continue;
-        if (goal.status !== "awaiting_approval" && goal.status !== "awaiting_review") continue;
-        const awaitingCard =
-          goal.status === "awaiting_review"
-            ? goal.cards.find((card) => card.status === "awaiting_review")
-            : undefined;
-        needs.push({
-          key: `goal:${goal.id}`,
-          source: "goal" as const,
-          id: goal.id,
-          projectId: goal.projectId,
-          projectName,
-          title: goal.objective,
-          label:
-            goal.status === "awaiting_approval"
-              ? "Plan awaiting approval"
-              : "Acceptance awaiting review",
-          taskId: awaitingCard?.id ?? null,
-          waitingSince: goal.updatedAt,
-        });
+    kanvas_overview: async () => computeKanvasOverview(),
+    needs_badge: async (input) => computeNeedsBadge(input?.fresh === true),
+    thread_plan_badges: async ({ keys }) => {
+      const awaitingThreads = new Set<string>();
+      for (const run of Object.values(goals)) {
+        if (run.status !== "awaiting_approval") continue;
+        const origin = originThreadOf(run);
+        if (origin !== null) awaitingThreads.add(origin);
+        if (run.plannerThreadId !== null) awaitingThreads.add(run.plannerThreadId);
       }
-      for (const [projectId, proposals] of Object.entries(coordinatorProposals)) {
-        const projectName = projectNames.get(projectId);
-        if (projectName === undefined) continue;
-        for (const proposal of proposals) {
-          if (proposal.status !== "pending") continue;
-          needs.push({
-            key: `proposal:${proposal.id}`,
-            source: "proposal" as const,
-            id: proposal.id,
-            projectId,
-            projectName,
-            title: proposal.title,
-            label: proposal.kind === "goal" ? "Goal proposal" : "Card proposal",
-            taskId: null,
-            waitingSince: proposal.createdAt,
-          });
-        }
+      const badges: Record<string, { awaitingApproval: boolean }> = {};
+      for (const threadId of keys) {
+        badges[threadId] = { awaitingApproval: awaitingThreads.has(threadId) };
       }
-      needs.sort((a, b) => {
-        const aAt = a.waitingSince ?? Number.POSITIVE_INFINITY;
-        const bAt = b.waitingSince ?? Number.POSITIVE_INFINITY;
-        if (aAt !== bAt) return aAt < bAt ? -1 : 1;
-        return a.projectName.localeCompare(b.projectName) || a.key.localeCompare(b.key);
-      });
-      return { projects: rows, needs };
+      return badges;
     },
     kanvas_todo: async ({ projectId }) => {
       const location = await boardLocation(projectId);
