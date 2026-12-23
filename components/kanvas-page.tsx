@@ -882,7 +882,8 @@ function ChainAdoptDialog({
               invented. Cards run in dependency order and advance automatically after each worker's{" "}
               <span className="font-medium text-foreground">self-check</span>; the Goal stops once at the
               end for your result acceptance. The command below runs as the Goal final check after every
-              card is green; without it the Goal records that no shell final check was configured.
+              card is green; enter one shell command (not a description). Without it the Goal records
+              that no shell final check was configured.
             </p>
           </div>
         </div>

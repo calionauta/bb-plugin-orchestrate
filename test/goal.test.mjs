@@ -6511,3 +6511,53 @@ test("needs badge and thread plan badges follow plans awaiting approval", async 
   assert.equal(after.plans, 0);
   await harness.lifecycle.dispose();
 });
+
+test("goal_create rejects invalid shell syntax before starting a planner", async () => {
+  const env = await setup();
+  await assert.rejects(
+    () =>
+      env.harness.behavior.callRpc("goal_create", {
+        projectId: "p1",
+        objective: "Ship feature",
+        doneWhen: "npm test verde e: (1) criterion; (2) another",
+      }),
+    /not a valid shell command/,
+  );
+  assert.equal(env.spawnCalls.length, 0);
+  await env.harness.lifecycle.dispose();
+});
+
+test("goal packet rejects a prose card check before plan approval", async () => {
+  const env = await setup();
+  const created = await env.harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Ship feature",
+  });
+  await assert.rejects(
+    () =>
+      env.harness.behavior.callAgentTool(
+        "orchestrate_goal_packet",
+        packet(created.goal.id, [
+          { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "run tests (1) verde" },
+        ]),
+        { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+      ),
+    /not a valid shell command/,
+  );
+  await assert.rejects(
+    () =>
+      env.harness.behavior.callAgentTool(
+        "orchestrate_goal_packet",
+        packet(
+          created.goal.id,
+          [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "npm test" }],
+          { verifyDone: ["all tests green: (1) works"] },
+        ),
+        { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+      ),
+    /not a valid shell command/,
+  );
+  const current = (await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(current.status, "planning");
+  await env.harness.lifecycle.dispose();
+});

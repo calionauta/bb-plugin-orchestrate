@@ -227,6 +227,7 @@ import {
   type CoordinatorRunPolicy,
 } from "./lib/coordinator.ts";
 import { runBbCli } from "./lib/bb-cli.ts";
+import { shellCommandProblem } from "./lib/shell-command.ts";
 import {
   addDigestEntry,
   digestEntryForGoal,
@@ -6754,6 +6755,31 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return location;
   }
 
+  function invalidShellCommand(label: string, command: string): string | null {
+    const problem = shellCommandProblem(command);
+    if (problem === null) return null;
+    return `${label} is not a valid shell command: ${problem}. Enter one shell command such as \`npm test\`; put acceptance criteria in the goal objective or starting plan/spec.`;
+  }
+
+  function validFinalChecks(commands: string[]): string[] {
+    return commands.filter((command) => shellCommandProblem(command) === null);
+  }
+
+  function planShellProblem(plan: RunPlan): string | null {
+    const label = (prefix: string, command: string): string =>
+      `${prefix} "${command.length > 120 ? `${command.slice(0, 117)}...` : command}"`;
+    for (const criterion of plan.criteria) {
+      const command = criterion.command ?? "";
+      const problem = invalidShellCommand(label("Card check", command.trim()), command);
+      if (problem !== null) return problem;
+    }
+    for (const command of plan.finalChecks) {
+      const problem = invalidShellCommand(label("Final check", command), command);
+      if (problem !== null) return problem;
+    }
+    return null;
+  }
+
   async function createRunRecord(args: {
     projectId: string;
     objective: string;
@@ -6792,6 +6818,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const invalid = validateGoalInputs(inputs);
     if (invalid !== null) {
       throw new PluginCliError(invalid, { code: "goal_invalid_argument" });
+    }
+    const doneWhenProblem = invalidShellCommand("Final verification command", inputs.doneWhen);
+    if (doneWhenProblem !== null) {
+      throw new PluginCliError(doneWhenProblem, { code: "goal_invalid_argument" });
     }
     const { objective, doneWhen, limits, planInput, attachments } = inputs;
     const definitionOfDone = (await sharedDefinitionOfDone()).text;
@@ -7061,7 +7091,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   /** One plan submission path for thread-origin Runs and board Goals. Call inside enqueue. */
   async function storePlanDraft(current: GoalRecord, plan: RunPlan): Promise<void> {
     if (plan.finalChecks.length === 0) {
-      plan.finalChecks = finalChecksFrom(current.doneWhen, plan.verifyDone);
+      plan.finalChecks = validFinalChecks(finalChecksFrom(current.doneWhen, plan.verifyDone));
+    }
+    const commandProblem = planShellProblem(plan);
+    if (commandProblem !== null) {
+      throw new PluginCliError(`Plan rejected: ${commandProblem}`, { code: "plan_invalid" });
     }
     const kindIssue = unroutedKindIssue(plan);
     if (kindIssue !== null) {
@@ -7341,7 +7375,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       current.protectedFiles = protectedFiles;
       storeProtectedSnapshots(current.id, protectedFiles);
       const finalChecks =
-        plan.finalChecks.length > 0 ? plan.finalChecks : finalChecksFrom(current.doneWhen, plan.verifyDone);
+        plan.finalChecks.length > 0
+          ? plan.finalChecks
+          : validFinalChecks(finalChecksFrom(current.doneWhen, plan.verifyDone));
       plan.finalChecks = finalChecks;
       current.finalChecks = finalChecks;
       current.planVersion = planVersion;
@@ -7422,6 +7458,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         const invalid = validateGoalInputs(merged);
         if (invalid !== null) {
           throw new PluginCliError(invalid, { code: "goal_invalid_argument" });
+        }
+        const doneWhenProblem = invalidShellCommand("Final verification command", merged.doneWhen);
+        if (doneWhenProblem !== null) {
+          throw new PluginCliError(doneWhenProblem, { code: "goal_invalid_argument" });
         }
         const patch = diffGoalInputs(beforeInputs, merged);
         if (patch === null) {
@@ -8036,6 +8076,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         `Final verification command must be at most ${GOAL_DONE_WHEN_MAX} characters.`,
         { code: "goal_invalid_argument" },
       );
+    }
+    const finalCheckProblem = invalidShellCommand("Final verification command", finalCheck);
+    if (finalCheckProblem !== null) {
+      throw new PluginCliError(finalCheckProblem, { code: "goal_invalid_argument" });
     }
     const limits = (args.limits ?? "").trim();
     if (limits.length > GOAL_LIMITS_MAX) {
@@ -12770,6 +12814,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ...(args.taskKind === undefined ? {} : { taskKind }),
       now: Date.now(),
     };
+    if (args.kind === "goal" && args.doneWhen !== undefined) {
+      const doneWhenProblem = invalidShellCommand("Final verification command", args.doneWhen);
+      if (doneWhenProblem !== null) {
+        throw new PluginCliError(doneWhenProblem, { code: "proposal_invalid" });
+      }
+    }
     if (args.kind === "goal" && policy?.autoCreateGoals === true) {
       let candidate: CoordinatorProposal;
       try {
@@ -14081,8 +14131,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       const plan = goal.plan;
       if (plan === null) continue;
+      const sanitizedGoalChecks = validFinalChecks(goal.finalChecks);
+      if (sanitizedGoalChecks.length !== goal.finalChecks.length) {
+        bb.log.warn(`dropped ${goal.finalChecks.length - sanitizedGoalChecks.length} invalid shell final check(s) from stored goal ${goal.id}`);
+        goal.finalChecks = sanitizedGoalChecks;
+        changed = true;
+      }
+      const sanitizedPlanChecks = validFinalChecks(plan.finalChecks);
+      if (sanitizedPlanChecks.length !== plan.finalChecks.length) {
+        bb.log.warn(`dropped ${plan.finalChecks.length - sanitizedPlanChecks.length} invalid shell final check(s) from stored goal ${goal.id}`);
+        plan.finalChecks = sanitizedPlanChecks;
+        changed = true;
+      }
       if (plan.finalChecks.length === 0) {
-        const derived = finalChecksFrom(goal.doneWhen, plan.verifyDone);
+        const derived = validFinalChecks(finalChecksFrom(goal.doneWhen, plan.verifyDone));
         if (derived.length > 0) {
           plan.finalChecks = derived;
           changed = true;

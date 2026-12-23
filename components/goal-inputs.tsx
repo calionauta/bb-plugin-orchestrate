@@ -173,8 +173,9 @@ export function GoalInputsFields({
           className="h-8 font-mono text-xs"
         />
         <p className="text-xs leading-relaxed text-muted-foreground">
-          One shell command run from the project root; exit 0 proves the whole goal after every card
-          is green. Per-card acceptance checks are drafted by the planner.
+          One shell command run from the project root (not an acceptance description); exit 0 proves
+          the whole goal after every card is green. Per-card acceptance checks are drafted by the
+          planner. Invalid shell syntax is rejected before the goal starts.
         </p>
       </div>
 
