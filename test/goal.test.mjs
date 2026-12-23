@@ -1608,7 +1608,7 @@ test("goal removes a protected file that did not exist at approval and recovers 
 });
 
 test("goal rejects unsafe protected paths and retries board write conflicts", async () => {
-  const env = await setup({ files: { "/repo/tests/legit.txt": "ok\n", "/repo/big.txt": "x".repeat(200001) } });
+  const env = await setup({ files: { "/repo/tests/legit.txt": "ok\n", "/repo/big.txt": "x".repeat(5_000_001) } });
   const { harness, hooks } = env;
   const tryGoal = async (protectedPaths, approveError, packetError) => {
     const created = await harness.behavior.callRpc("goal_create", {
@@ -1648,7 +1648,7 @@ test("goal rejects unsafe protected paths and retries board write conflicts", as
   hooks.readFailures.set("/repo/tests/dir", "EISDIR: illegal operation on a directory");
   await tryGoal(["tests/dir"], undefined, /empty directory/);
   hooks.readFailures.clear();
-  await tryGoal(["big.txt"], undefined, /at most 200000 bytes/);
+  await tryGoal(["big.txt"], undefined, /at most 5000000 bytes/);
 
   // A rejected protected path does not strand the Goal: correcting the packet lets approval proceed.
   const recovered = await harness.behavior.callRpc("goal_create", {
@@ -1668,7 +1668,7 @@ test("goal rejects unsafe protected paths and retries board write conflicts", as
   };
   await assert.rejects(
     harness.behavior.callAgentTool("orchestrate_goal_packet", recoveredPacket(["big.txt"]), ctx),
-    /at most 200000 bytes/,
+    /at most 5000000 bytes/,
   );
   assert.equal((await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status, "planning");
   await harness.behavior.callAgentTool("orchestrate_goal_packet", recoveredPacket(["tests/legit.txt"]), ctx);
@@ -5996,6 +5996,30 @@ test("adopting a Kanvas chain runs existing cards as a self-verified Goal with c
   const accepted = await rpc("run_accept_result", { runId: goalId, comment: "Chain result checked" });
   assert.equal(accepted.run.status, "complete");
   assert.equal(accepted.run.adoptedChain.cards.length, 3);
+
+  // Sending an adopted chain back reruns the same cards with feedback, without a planner.
+  const sentBack = await rpc("run_send_back", { runId: goalId, comment: "Please tighten KA-02 checks" });
+  assert.equal(sentBack.run.status, "running");
+  assert.ok(sentBack.run.cards.every((card) => card.status === "pending"));
+  await waitFor(() => spawnCalls.length === 4, "adopted chain rerun worker spawn");
+  assert.match(spawnCalls[3].prompt, /Please tighten KA-02 checks/);
+  assert.equal(boardTasks().find((task) => task.id === "KA-01").state, "doing");
+  await waitForWorker(harness, goalId, "th_4");
+  await settle("th_4", "completed", { lastAssistantText: "Rerun root done" });
+  await waitFor(() => spawnCalls.length === 5, "rerun second worker spawn");
+  await waitForWorker(harness, goalId, "th_5");
+  await settle("th_5", "completed", { lastAssistantText: "Rerun second done" });
+  await waitFor(() => spawnCalls.length === 6, "rerun third worker spawn");
+  await waitForWorker(harness, goalId, "th_6");
+  await settle("th_6", "completed", { lastAssistantText: "Rerun third done" });
+  const awaitingAgain = await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "rerun chain awaits result acceptance");
+  assert.equal(awaitingAgain.acceptance.state, "pending");
+  assert.equal(awaitingAgain.acceptanceHistory.some((entry) => entry.state === "changes_requested"), true);
+  assert.equal(spawnCalls.length, 6, "no planner thread spawns for adopted chain send-back");
+  await rpc("run_accept_result", { runId: goalId });
   await harness.lifecycle.dispose();
 });
 

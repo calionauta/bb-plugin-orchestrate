@@ -1851,7 +1851,7 @@ const PREFLIGHT_KEY = "preflightAdvice";
 const PREFLIGHT_TTL_MS = 30 * 60 * 1000;
 const GOAL_MAX_FAILS = 2;
 const GOAL_COMMAND_TIMEOUT_MS = 120_000;
-const GOAL_PROTECTED_MAX_BYTES = 200_000;
+const GOAL_PROTECTED_MAX_BYTES = 5_000_000;
 const GOAL_TERMINAL_STATUSES: GoalStatus[] = ["complete", "failed", "cancelled"];
 
 function normalizeRole(role: Role): Role {
@@ -5454,6 +5454,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const feedback = workerFeedbackError(card.lastError);
     if (feedback !== null) {
       lines.push(`Previous attempt/review feedback to address:\n${feedback}`);
+    }
+    if (
+      run.adoptedChain !== null &&
+      run.adoptedChain !== undefined &&
+      run.acceptance?.state === "changes_requested" &&
+      run.acceptance.comment !== null &&
+      run.acceptance.comment.trim() !== ""
+    ) {
+      lines.push(`Human feedback from sending back the previous result:\n${run.acceptance.comment.trim()}`);
     }
     lines.push(
       "Test value + red proof: add only tests/checks that prove an observable behaviour or a real regression risk; no mock-only or implementation-only tests, and no duplicate proof. Red means the expected assertion fails, not setup/import/syntax; do not add tests with no value.",
@@ -9128,7 +9137,6 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const delivered = current.cards
         .map((card) => `- ${card.id} ${card.title} (${card.status})`)
         .join("\n");
-      await discardDraftPreview(current, "the completed result was sent back for changes.");
       const feedback = [
         "The human reviewed the completed result and requested changes.",
         trimmed,
@@ -9138,6 +9146,44 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ]
         .filter((part) => part !== "")
         .join("\n\n");
+      if (current.adoptedChain !== null && current.adoptedChain !== undefined && current.plan !== null) {
+        // Adopted chains have no planner to reopen; rerun the same Kanvas cards with the feedback.
+        current.status = "running";
+        current.error = null;
+        current.blockedKind = null;
+        current.currentWorkerThreadId = null;
+        current.updatedAt = now;
+        for (const card of current.cards) {
+          card.status = "pending";
+          card.attempts = 0;
+          card.threadId = null;
+          card.lastError = null;
+          card.evidence = null;
+          card.startedAt = null;
+          card.durationMs = null;
+          card.review = null;
+          card.pendingReview = null;
+          card.reviewRounds = 0;
+          card.reviewHistory = [];
+          card.attemptsLog = [];
+          card.teamEscalations = [];
+          card.assignment = null;
+          clearReviewHandoffTimer(current.id, card.key);
+          await updateGoalBoard(current, (board) => {
+            const task = boardTaskObject(board, card.id);
+            if (task === undefined) return;
+            task.state = "todo";
+            delete task.started;
+            addBoardTaskNote(
+              task,
+              `Sent back for changes: ${trimmed}\n\nThe adopted chain will rerun this card with the feedback.`,
+            );
+          }, card.id);
+        }
+        await persistGoals();
+        return { adopted: true as const, goalId: current.id, projectId: current.projectId };
+      }
+      await discardDraftPreview(current, "the completed result was sent back for changes.");
       const oldPlanner = current.plannerThreadId;
       current.previousPlanMarkdown = current.planMarkdown ?? current.previousPlanMarkdown ?? null;
       current.status = "planning";
@@ -9154,6 +9200,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       current.updatedAt = now;
       await persistGoals();
       return {
+        adopted: false as const,
         goalId: current.id,
         projectId: current.projectId,
         oldPlanner,
@@ -9162,6 +9209,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         feedback,
       };
     });
+    if (result.adopted) {
+      requestKick(result.projectId);
+      return requireRunById(result.goalId);
+    }
     if (result.oldPlanner !== null) {
       const oldPlanner = result.oldPlanner;
       void bb.sdk.threads.stop({ threadId: oldPlanner }).catch((error: unknown) => {
