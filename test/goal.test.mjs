@@ -6464,12 +6464,15 @@ test("adopting a chain without a final check records no-shell-check evidence hon
     tasks: [{ id: "S-01", title: "Solo root", desc: "Prose only", state: "todo", deps: [], notes: [] }],
   };
   const env = await setup({ board });
-  const { harness, spawnCalls, settle, boardTasks } = env;
+  const { harness, spawnCalls, settle, boardTasks, commands } = env;
   const admitted = await harness.behavior.callRpc("kanvas_adopt_chain", {
     projectId: "p1",
     taskIds: ["s-01"],
   });
   const goalId = admitted.goal.id;
+  assert.equal(admitted.goal.doneWhen, "");
+  assert.deepEqual(admitted.goal.plan.finalChecks, []);
+  assert.match(admitted.goal.planMarkdown, /Every adopted Kanvas card completes and the Goal result is accepted/);
   assert.deepEqual(admitted.goal.finalCheckAttempts, []);
   await waitFor(() => spawnCalls.length === 1, "worker spawn");
   await waitForWorker(harness, goalId, "th_1");
@@ -6483,10 +6486,98 @@ test("adopting a chain without a final check records no-shell-check evidence hon
     "No shell final check configured (adopted cards self-verified; awaiting human acceptance)",
   );
   assert.equal(awaiting.finalCheckAttempts.at(-1).exitCode, null);
+  assert.equal(awaiting.doneWhen, "");
+  assert.ok(!commands.some((entry) => entry.command.trim() === "Every adopted Kanvas card completes and the Goal result is accepted"));
   assert.equal(boardTasks().find((task) => task.id === "S-01").state, "done");
   const accepted = await harness.behavior.callRpc("run_accept_result", { runId: goalId });
   assert.equal(accepted.run.status, "complete");
   await harness.lifecycle.dispose();
+});
+
+test("adopting a chain with an explicit final check runs it and blocks when it fails", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [{ id: "F-01", title: "Final fail root", desc: "Check failure", state: "todo", deps: [], notes: [] }],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls, settle, queueCommand, commands } = env;
+  const admitted = await harness.behavior.callRpc("kanvas_adopt_chain", {
+    projectId: "p1",
+    taskIds: ["f-01"],
+    finalCheck: "check-adopt-final",
+  });
+  const goalId = admitted.goal.id;
+  assert.equal(admitted.goal.doneWhen, "check-adopt-final");
+  queueCommand("check-adopt-final", { exitCode: 1, output: "adopted final failed" });
+  await waitFor(() => spawnCalls.length === 1, "worker spawn");
+  await waitForWorker(harness, goalId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Done" });
+  const blocked = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "blocked" ? res.goal : null;
+  }, "adopted chain blocked on explicit final check");
+  assert.equal(blocked.blockedKind, "final_check");
+  assert.match(blocked.error, /check-adopt-final/);
+  assert.ok(commands.some((entry) => entry.command === "check-adopt-final"));
+  assert.equal(blocked.finalCheckAttempts.at(-1).command, "check-adopt-final");
+  assert.equal(blocked.finalCheckAttempts.at(-1).exitCode, 1);
+  await harness.lifecycle.dispose();
+});
+
+test("legacy adopted-chain prose doneWhen is migrated and retry clears the block without running it", async () => {
+  const legacyDoneWhen = "Every adopted Kanvas card completes and the Goal result is accepted";
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [{ id: "L-01", title: "Legacy root", desc: "Legacy prose", state: "todo", deps: [], notes: [] }],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls, settle } = env;
+  const admitted = await harness.behavior.callRpc("kanvas_adopt_chain", {
+    projectId: "p1",
+    taskIds: ["l-01"],
+  });
+  const goalId = admitted.goal.id;
+  await waitFor(() => spawnCalls.length === 1, "worker spawn");
+  await waitForWorker(harness, goalId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Done" });
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "chain awaits acceptance before legacy mutation");
+
+  const runs = await env.api.storage.kv.get("runs");
+  const legacy = runs[goalId];
+  legacy.status = "blocked";
+  legacy.blockedKind = "final_check";
+  legacy.error = `Final check failed: ${legacyDoneWhen} exited 127`;
+  legacy.doneWhen = legacyDoneWhen;
+  legacy.finalChecks = [legacyDoneWhen];
+  legacy.plan.finalChecks = [legacyDoneWhen];
+  legacy.planMarkdown = legacy.planMarkdown.replace(
+    "**Planner notes:**",
+    `**Final verification command:** \`${legacyDoneWhen}\`\n\n**Planner notes:**`,
+  );
+  await env.api.storage.kv.set("runs", runs);
+
+  const { harness: restarted, bb: api } = await env.harness.lifecycle.reload(plugin);
+  const migrated = (await api.storage.kv.get("runs"))[goalId];
+  assert.equal(migrated.doneWhen, "");
+  assert.deepEqual(migrated.finalChecks, []);
+  assert.deepEqual(migrated.plan.finalChecks, []);
+  assert.ok(!migrated.planMarkdown.includes(`**Final verification command:** \`${legacyDoneWhen}\``));
+  assert.match(migrated.planMarkdown, /\*\*Done when:\*\* Every adopted Kanvas card completes/);
+  await restarted.behavior.callRpc("goal_retry_blocked", { projectId: "p1" });
+  const recovered = await waitFor(async () => {
+    const res = await restarted.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "legacy blocked chain retried to acceptance gate");
+  assert.match(recovered.finalCheckAttempts.at(-1).summary, /No shell final check configured/);
+  assert.ok(!recovered.finalCheckAttempts.some((attempt) => attempt.command === legacyDoneWhen));
+  await restarted.lifecycle.dispose();
 });
 
 test("chain adoption rejects invalid chains with clear errors and changes nothing", async () => {

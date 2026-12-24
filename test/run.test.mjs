@@ -118,6 +118,11 @@ test("verify-only plans allow files undefined and surface check parking without 
   assert.deepEqual(plan.tasks[0].files, []);
   assert.deepEqual(plan.finalChecks, []);
   assert.deepEqual(finalChecksFrom("", plan.verifyDone), ["check-all"]);
+  assert.deepEqual(
+    finalChecksFrom("Every adopted Kanvas card completes and the Goal result is accepted", []),
+    [],
+    "legacy adopted-chain prose is never a final check",
+  );
   assert.equal(taskProof(plan, "T1"), "observed");
   assert.equal(taskProof(plan, "missing"), "observed");
   assert.equal(taskProof(judgedPlanFixture(), "T1"), "judged");

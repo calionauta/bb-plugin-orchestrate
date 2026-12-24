@@ -11,7 +11,7 @@ Both give planners the same inputs (request, Definition of Done, done-when, limi
 
 ## Delivery and runner
 - Thread Runs and board Goals share record, lifecycle, proof model and protected files. Board Goals default to `queue` (FIFO) or `--start parallel`; approved Goals run cards through one shared worker slot.
-- Runner: restores protected files, runs `doneWhen`, rechecks green cards, retries once, blocks while others continue; final `doneWhen`/`verifyDone`; supervised/judged pauses for Accept/Reject with citations. Kanvas chain adoption runs existing `todo` cards in dependency order with human result acceptance.
+- Runner: restores protected files, runs `doneWhen`, rechecks green cards, retries once, blocks while others continue; final `doneWhen`/`verifyDone`; supervised/judged pauses for Accept/Reject with citations. Kanvas chain adoption runs existing `todo` cards in dependency order with human result acceptance; without `--finalCheck` no command is stored or run, and legacy default-prose `doneWhen` is stripped and migrated.
 - History and archive keep live and archived Runs/Goals with evidence; done cards and finished Goals archive off the board into plugin SQLite and restore with dependencies.
 - Finished-card feed: each card a Goal or Run finishes writes one entry (agent-chosen sentence and type at finish via `orchestrate_feed_entry`, project, time, optional stored screenshot) that survives archive; `GET /feed?projectId=<id>` returns it. The Orchestrate page Feed tab renders it as a timeline grouped by day with a "Since you last looked" split, change-type filter chips, one-line sentence and screenshot thumbnail, opening the worker thread (or the card) per entry.
 
