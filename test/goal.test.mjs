@@ -438,6 +438,7 @@ async function setup({
     failSpawn: null,
     beforeSend: null,
     beforeTerminalCommand: null,
+    stopStuck: null,
     threadStates: new Map(),
     readFailures: new Map(),
     boardWriteConflicts: 0,
@@ -536,6 +537,7 @@ async function setup({
         },
         stop: async (args) => {
           stopCalls.push(args);
+          if (hooks.stopStuck !== null) await hooks.stopStuck(args);
           return makeThreadResponse({ id: args.threadId, providerId: "pi" });
         },
         get: async ({ threadId }) => {
@@ -1532,6 +1534,27 @@ test("goal reload recovery auto-resumes a running worker interrupted by the plug
   // Stale worker settle after reload is ignored.
   await settle(staleWorker, "completed", { lastAssistantText: "ghost" });
   assert.equal((await reloaded.behavior.callRpc("goal_get", { projectId: "p1" })).goal.status, "complete");
+  await reloaded.lifecycle.dispose();
+});
+
+test("plugin reload does not hang on a worker that will not stop: the goal pauses with a resume hint", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, hooks } = env;
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Busy worker reload" });
+  const goalId = created.goal.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [{ key: "r", title: "Card R", desc: "Do R", deps: [], doneWhen: "check-r" }]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn before reload");
+  hooks.stopStuck = () => new Promise(() => {});
+
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  const recovered = await reloaded.behavior.callRpc("goal_get", { projectId: "p1" });
+  assert.equal(recovered.goal.status, "paused");
+  assert.match(recovered.goal.error, /still running after a plugin restart/);
   await reloaded.lifecycle.dispose();
 });
 

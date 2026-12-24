@@ -2121,6 +2121,21 @@ const CHANGED = "orchestrate-changed";
 const ROLES_KEY = "roles";
 const STAGES_KEY = "stages";
 const WATCHED_KEY = "watched";
+/** Cap on waiting for a stale worker to stop during plugin load (bb's load budget is 30 s). */
+const RELOAD_WORKER_STOP_WAIT_MS = 3_000;
+
+/** Resolves true when the work settles in time, false when the wait runs out. */
+async function settleWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([work.then(() => true, () => true), timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 const ORCHESTRATORS_KEY = "orchestrators";
 const GOALS_KEY = "goals";
 const RUNS_KEY = "runs";
@@ -16125,15 +16140,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         let staleStillBusy = false;
         if (!staleThread.startsWith("starting:")) {
           try {
-            await bb.sdk.threads.stop({ threadId: staleThread });
+            // A worker mid-turn can take far longer than the plugin load budget: never await its stop unbounded.
+            const stopped = await settleWithin(bb.sdk.threads.stop({ threadId: staleThread }), RELOAD_WORKER_STOP_WAIT_MS);
+            if (!stopped) staleStillBusy = true;
           } catch {
             // Thread may already be gone.
           }
-          try {
-            const stale = await bb.sdk.threads.get({ threadId: staleThread });
-            staleStillBusy = threadOccupied(stale);
-          } catch {
-            // Missing thread is safe to replace.
+          if (!staleStillBusy) {
+            try {
+              const stale = await bb.sdk.threads.get({ threadId: staleThread });
+              staleStillBusy = threadOccupied(stale);
+            } catch {
+              // Missing thread is safe to replace.
+            }
           }
         }
         if (staleStillBusy) {
