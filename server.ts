@@ -16007,6 +16007,33 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (goal.status === "running" && goal.currentWorkerThreadId !== null) {
         const staleThread = goal.currentWorkerThreadId;
         const card = goal.cards.find((item) => item.status === "running");
+        if (card !== undefined && card.threadId === staleThread) {
+          const pendingReview = card.pendingReview ?? null;
+          // Review evidence already recorded, with its settle lost to the reload: pendingReview
+          // is cleared while this same thread still owns the card.
+          const recordedHandoff = pendingReview === null && card.review?.via === "handoff";
+          if (pendingReview !== null || recordedHandoff) {
+            // Reload during a review handoff: the review thread is waiting on its workflow (or
+            // already recorded evidence). Keep the handoff intact; the timeout covers a lost run.
+            if (pendingReview !== null) {
+              scheduleReviewHandoffTimeout(goal.id, goal.projectId, card.key, pendingReview.at);
+            } else {
+              try {
+                const thread = await bb.sdk.threads.get({ threadId: staleThread }).catch(() => null);
+                if (thread === null || !threadOccupied(thread)) {
+                  await handleGoalSettled({
+                    outcome: "completed",
+                    thread: thread ?? ({ id: staleThread, status: "error" } as Awaited<ReturnType<typeof bb.sdk.threads.get>>),
+                    lastAssistantText: null,
+                  });
+                }
+              } catch (error) {
+                bb.log.warn(`review handoff recovery failed for ${goal.id}: ${errorText(error)}`);
+              }
+            }
+            continue;
+          }
+        }
         if (card !== undefined) {
           card.status = "pending";
           card.threadId = null;

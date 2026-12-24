@@ -1535,6 +1535,100 @@ test("goal reload recovery auto-resumes a running worker interrupted by the plug
   await reloaded.lifecycle.dispose();
 });
 
+async function startFreshReviewRun(env, objective) {
+  const { harness, spawnCalls, queueCommand } = env;
+  const snapshot = ["@@ORCH_SNAPSHOT_BEGIN@@", "@@HEAD@@", "head-fresh", "@@FILES@@", "src/a.ts", "@@DIFFSTAT@@", "1 file changed", "@@DIFF@@", "+const a = 1;", "@@UNTRACKED@@", "", "@@ORCH_SNAPSHOT_END@@"].join("\n");
+  const treeHash = parseWorktreeSnapshot(snapshot).treeHash;
+  queueCommand(worktreeSnapshotCommand(), ...Array.from({ length: 8 }, () => ({ exitCode: 0, output: snapshot })));
+  queueCommand("check-a", ...Array.from({ length: 4 }, () => ({ exitCode: 0, output: "ok" })));
+  const ctx = { threadId: "thr_reload_review_run", projectId: "p1", signal: new AbortController().signal };
+  const createdRaw = await harness.behavior.callAgentTool("orchestrate_run", { objective, lane: "lite", autonomy: "supervised" }, ctx);
+  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
+  const runId = created.run.id;
+  const submittedRaw = await harness.behavior.callAgentTool("orchestrate_run_plan", {
+    runId,
+    planGeneration: 1,
+    lane: "lite",
+    tasks: [{ id: "T1", title: "Fix", description: "Change control", files: ["src/a.ts"], constraints: "", criteriaIds: ["C1"], ui: false, deps: [] }],
+    criteria: [{ id: "C1", criterion: "Control works", verify: "check-ui", command: "check-a" }],
+    protectedPaths: [],
+    verifyDone: [],
+  }, ctx);
+  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
+  await harness.behavior.callRpc("run_approve", { runId, planVersion: submitted.run.planVersion, planGeneration: 1 });
+  await waitFor(() => spawnCalls.length === 1, "initial worker spawn");
+  await waitForWorker(harness, runId, "th_1");
+  await env.settle("th_1", "completed", { lastAssistantText: "Implemented" });
+  await waitFor(() => spawnCalls.length === 2, "fresh review worker spawn");
+  const reviewerThread = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    const card = res.run.cards[0];
+    return card.pendingReview !== undefined && card.pendingReview !== null && card.threadId && card.threadId !== "th_1" ? card.threadId : null;
+  }, "reviewer thread bound");
+  return { runId, ctx, treeHash, reviewerThread };
+}
+
+test("plugin reload replays review evidence recorded just before the restart", async () => {
+  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: true } });
+  const { harness, spawnCalls } = env;
+  const { runId, ctx, treeHash, reviewerThread } = await startFreshReviewRun(env, "Reload after review evidence");
+  await recordRunReview(harness, ctx, runId, reviewerThread, "T1", { treeHash, round: 1 });
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  const awaiting = await waitFor(async () => {
+    const res = await reloaded.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review" ? res.run : null;
+  }, "recorded review replayed on reload");
+  assert.equal(awaiting.cards[0].review.verdict, "passed");
+  assert.equal(spawnCalls.length, 2, "reload must not respawn after replaying review evidence");
+  await reloaded.lifecycle.dispose();
+});
+
+test("plugin reload during a later review round does not replay the previous round's evidence", async () => {
+  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: true } });
+  const { harness, spawnCalls } = env;
+  const { runId, ctx, treeHash, reviewerThread } = await startFreshReviewRun(env, "Reload during delta round");
+  await recordRunReview(harness, ctx, runId, reviewerThread, "T1", {
+    treeHash,
+    round: 1,
+    verdict: "fixed",
+    lenses: [
+      { lens: "correctness", findings: 1, blocking: 1, unverified: [] },
+      { lens: "standards", findings: 0, blocking: 0, unverified: [] },
+    ],
+  });
+  await env.settle(reviewerThread, "completed", { lastAssistantText: "Fixed blocking finding" });
+  await waitFor(() => spawnCalls.length === 3, "delta review round spawns a new reviewer");
+  const round2 = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    const card = res.run.cards[0];
+    return card.pendingReview?.round === 2 && card.review == null && card.reviewRounds === 1 && card.threadId !== reviewerThread ? card : null;
+  }, "round 2 pending with round 1 evidence kept");
+  const round2Reviewer = round2.threadId;
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  await waitFor(async () => {
+    const res = await reloaded.behavior.callRpc("run_get", { runId });
+    return res.run.status === "running" && res.run.cards[0].pendingReview?.round === 2 && res.run.cards[0].threadId === round2Reviewer ? res.run : null;
+  }, "round 2 handoff preserved across reload");
+  assert.equal(spawnCalls.length, 3, "reload must not replay round 1 into another round");
+  await recordRunReview(reloaded, ctx, runId, round2Reviewer, "T1", {
+    treeHash,
+    round: 2,
+    lenses: [{ lens: "correctness", findings: 0, blocking: 0, unverified: [] }],
+  });
+  await reloaded.behavior.emitThreadEvent("experimental_thread.settled", {
+    outcome: "completed",
+    thread: makeThreadResponse({ id: round2Reviewer }),
+    lastAssistantText: "Round 2 clean",
+  });
+  const awaiting = await waitFor(async () => {
+    const res = await reloaded.behavior.callRpc("run_get", { runId });
+    return res.run.status === "awaiting_review" ? res.run : null;
+  }, "run awaits review after the delta round survived reload");
+  assert.equal(awaiting.cards[0].review.round, 2);
+  assert.equal(awaiting.cards[0].review.verdict, "passed");
+  await reloaded.lifecycle.dispose();
+});
+
 test("goal final check failure blocks the goal and retry reruns final checks", async () => {
   const env = await setup();
   const { harness, spawnCalls, queueCommand, settle } = env;
@@ -5692,9 +5786,9 @@ test("auto-follow CLI exposes policy fields and metrics JSON", async () => {
   await harness.lifecycle.dispose();
 });
 
-test("plugin reload during a fresh review handoff clears pendingReview so resume hands off again", async () => {
+test("plugin reload during a fresh review handoff keeps the pending review and its thread", async () => {
   const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: true } });
-  const { harness, spawnCalls, queueCommand, settle } = env;
+  const { harness, spawnCalls, stopCalls, queueCommand, settle } = env;
   const snapshot = ["@@ORCH_SNAPSHOT_BEGIN@@", "@@HEAD@@", "head-reload-review", "@@FILES@@", "src/a.ts", "@@DIFFSTAT@@", "1 file changed", "@@DIFF@@", "+const a = 1;", "@@UNTRACKED@@", "", "@@ORCH_SNAPSHOT_END@@"].join("\n");
   const treeHash = parseWorktreeSnapshot(snapshot).treeHash;
   queueCommand(worktreeSnapshotCommand(), ...Array.from({ length: 8 }, () => ({ exitCode: 0, output: snapshot })));
@@ -5722,26 +5816,17 @@ test("plugin reload during a fresh review handoff clears pendingReview so resume
   assert.equal(beforeReload.run.cards[0].threadId, "th_2");
 
   const { harness: reloaded } = await harness.lifecycle.reload(plugin);
-  await waitFor(() => spawnCalls.length === 3, "worker respawns automatically after reload");
-  const recovered = await reloaded.behavior.callRpc("run_get", { runId });
-  assert.equal(recovered.run.status, "running");
-  assert.equal(recovered.run.cards[0].pendingReview, undefined);
-  const resumedWorker = recovered.run.cards[0].threadId;
-  assert.ok(resumedWorker !== null && resumedWorker !== "th_2");
-  await reloaded.behavior.emitThreadEvent("experimental_thread.settled", {
-    outcome: "completed",
-    thread: makeThreadResponse({ id: resumedWorker }),
-    lastAssistantText: "Re-verified",
-  });
-  await waitFor(() => spawnCalls.length === 4, "fresh review handoff again after resume");
-  assert.match(spawnCalls[3].prompt, /Fresh worker context for review round 1/);
-  const resumedReviewer = (await reloaded.behavior.callRpc("run_get", { runId })).run.cards[0].threadId;
-  assert.ok(resumedReviewer !== null && resumedReviewer !== resumedWorker);
+  await waitFor(async () => {
+    const res = await reloaded.behavior.callRpc("run_get", { runId });
+    return res.run.cards[0].pendingReview?.round === 1 && res.run.cards[0].threadId === "th_2" && res.run.currentWorkerThreadId === "th_2" ? res.run : null;
+  }, "pending review handoff preserved after reload");
+  assert.equal(spawnCalls.length, 2, "reload does not spawn a duplicate worker or reviewer");
+  assert.equal(stopCalls.some((call) => call.threadId === "th_2"), false, "the review thread is not stopped");
   const raw = await reloaded.behavior.callAgentTool("orchestrate_run_review", {
     runId,
     taskKey: "T1",
     verdict: "passed",
-    summary: "No blocking findings after restart recovery.",
+    summary: "No blocking findings after reload.",
     citations: ["src/a.ts:1"],
     treeHash,
     round: 1,
@@ -5750,17 +5835,17 @@ test("plugin reload during a fresh review handoff clears pendingReview so resume
       { lens: "standards", findings: 0, blocking: 0, unverified: [] },
       { lens: "ui", findings: 0, blocking: 0, unverified: [] },
     ],
-  }, { ...ctx, threadId: resumedReviewer });
+  }, { ...ctx, threadId: "th_2" });
   assert.equal(JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw)).run.cards[0].review.verdict, "passed");
   await reloaded.behavior.emitThreadEvent("experimental_thread.settled", {
     outcome: "completed",
-    thread: makeThreadResponse({ id: resumedReviewer }),
+    thread: makeThreadResponse({ id: "th_2" }),
     lastAssistantText: "Review recorded",
   });
   await waitFor(async () => {
     const res = await reloaded.behavior.callRpc("run_get", { runId });
     return res.run.status === "awaiting_review" ? res.run : null;
-  }, "Run awaits acceptance after reload review recovery");
+  }, "Run awaits acceptance after the review handoff survives reload");
   await reloaded.lifecycle.dispose();
 });
 
