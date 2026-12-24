@@ -1265,6 +1265,9 @@ export function KanvasActionBar({
     setProposalAutonomy({});
     setCheckinDraft(null);
     setCheckinRemoveId(null);
+    setCoordRequest((current) =>
+      current !== null && current.projectId !== projectId ? null : current,
+    );
     if (projectId !== "" && projectId !== ALL_PROJECTS) void loadCoordinator(projectId);
   }, [loadCoordinator, projectId]);
 
@@ -1713,6 +1716,137 @@ export function KanvasActionBar({
               dismiss them here, unless a check-in opts into an automation policy.
             </DialogDescription>
           </DialogHeader>
+          {coordState !== null && coordProposals.length > 0 ? (
+            <div className="grid gap-1.5">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                Awaiting your approval ({coordProposals.length})
+              </p>
+              {coordProposals.map((proposal) => (
+                <div
+                  key={proposal.id}
+                  className="rounded-lg border border-border bg-muted/20 px-2.5 py-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase text-muted-foreground">
+                          {proposal.kind === "goal" ? "Goal" : "Card"}
+                        </span>
+                        {proposal.taskKind !== null ? (
+                          <span className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                            {proposal.taskKind}
+                          </span>
+                        ) : null}
+                        <span className="break-words">{proposal.title}</span>
+                      </p>
+                      {proposal.kind === "goal" &&
+                      proposal.objective !== null &&
+                      proposal.objective !== proposal.title ? (
+                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
+                          {proposal.objective}
+                        </p>
+                      ) : null}
+                      {proposal.kind === "goal" && proposal.doneWhen !== null ? (
+                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-foreground">
+                          <span className="text-muted-foreground">Done when:</span>{" "}
+                          {proposal.doneWhen}
+                        </p>
+                      ) : null}
+                      {proposal.kind === "goal" && proposal.limits !== null ? (
+                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-foreground">
+                          <span className="text-muted-foreground">Limits:</span> {proposal.limits}
+                        </p>
+                      ) : null}
+                      {proposal.kind === "goal" &&
+                      proposal.planInput !== null &&
+                      proposal.planInput !== "" ? (
+                        <details className="mt-1 text-[11px]">
+                          <summary className="cursor-pointer select-none text-muted-foreground">
+                            Starting material ({proposal.planInput.length} chars)
+                          </summary>
+                          <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-background/70 p-1.5 font-mono text-[10px] text-foreground">
+                            {proposal.planInput}
+                          </pre>
+                        </details>
+                      ) : null}
+                      {proposal.kind === "card" && proposal.text !== null ? (
+                        <p className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
+                          {proposal.text}
+                        </p>
+                      ) : null}
+                      {proposal.kind === "card" && proposal.deps !== null && proposal.deps.length > 0 ? (
+                        <p className="mt-1 text-[11px] text-foreground">
+                          <span className="text-muted-foreground">Waits for:</span>{" "}
+                          {proposal.deps.join(", ")}
+                        </p>
+                      ) : null}
+                      {proposal.kind === "goal" && coordSetup?.planBound === false ? (
+                        <p className="mt-1 text-[11px] leading-4 text-destructive">
+                          Plan stage is unbound — bind it before approving this Goal.
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="grid shrink-0 justify-items-end gap-1.5">
+                      {proposal.kind === "goal" ? (
+                        <label className="grid gap-1 text-[11px] text-muted-foreground">
+                          Card acceptance
+                          <select
+                            value={proposalAutonomy[proposal.id] ?? "auto"}
+                            onChange={(event) =>
+                              setProposalAutonomy((current) => ({
+                                ...current,
+                                [proposal.id]: event.target.value as CoordinatorRunAutonomy,
+                              }))
+                            }
+                            aria-label={`Card acceptance for ${proposal.title}`}
+                            className="h-8 max-w-[210px] rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            disabled={
+                              proposalBusy !== null || coordSetup?.planBound === false
+                            }
+                          >
+                            <option value="auto">Auto-accept verified cards</option>
+                            <option value="supervised">Wait for my acceptance</option>
+                          </select>
+                        </label>
+                      ) : null}
+                      <div className="flex gap-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-2 text-[11px]"
+                          disabled={proposalBusy !== null}
+                          onClick={() => void decideProposal(proposal.id, "dismiss")}
+                        >
+                          Dismiss
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-7 px-2 text-[11px]"
+                          disabled={
+                            proposalBusy !== null ||
+                            (proposal.kind === "goal" && coordSetup?.planBound === false)
+                          }
+                          onClick={() =>
+                            void decideProposal(
+                              proposal.id,
+                              "approve",
+                              proposal.kind === "goal"
+                                ? (proposalAutonomy[proposal.id] ?? "auto")
+                                : undefined,
+                            )
+                          }
+                        >
+                          Approve
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
           {coordThread !== null ? (
             <div className="flex items-start justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2">
               <div className="min-w-0">
@@ -2084,137 +2218,6 @@ export function KanvasActionBar({
               ))}
             </div>
           </div>
-          {coordState !== null && coordProposals.length > 0 ? (
-            <div className="grid gap-1.5">
-              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                Awaiting your approval ({coordProposals.length})
-              </p>
-              {coordProposals.map((proposal) => (
-                <div
-                  key={proposal.id}
-                  className="rounded-lg border border-border bg-muted/20 px-2.5 py-2"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
-                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium uppercase text-muted-foreground">
-                          {proposal.kind === "goal" ? "Goal" : "Card"}
-                        </span>
-                        {proposal.taskKind !== null ? (
-                          <span className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                            {proposal.taskKind}
-                          </span>
-                        ) : null}
-                        <span className="break-words">{proposal.title}</span>
-                      </p>
-                      {proposal.kind === "goal" &&
-                      proposal.objective !== null &&
-                      proposal.objective !== proposal.title ? (
-                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
-                          {proposal.objective}
-                        </p>
-                      ) : null}
-                      {proposal.kind === "goal" && proposal.doneWhen !== null ? (
-                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-foreground">
-                          <span className="text-muted-foreground">Done when:</span>{" "}
-                          {proposal.doneWhen}
-                        </p>
-                      ) : null}
-                      {proposal.kind === "goal" && proposal.limits !== null ? (
-                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-foreground">
-                          <span className="text-muted-foreground">Limits:</span> {proposal.limits}
-                        </p>
-                      ) : null}
-                      {proposal.kind === "goal" &&
-                      proposal.planInput !== null &&
-                      proposal.planInput !== "" ? (
-                        <details className="mt-1 text-[11px]">
-                          <summary className="cursor-pointer select-none text-muted-foreground">
-                            Starting material ({proposal.planInput.length} chars)
-                          </summary>
-                          <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded bg-background/70 p-1.5 font-mono text-[10px] text-foreground">
-                            {proposal.planInput}
-                          </pre>
-                        </details>
-                      ) : null}
-                      {proposal.kind === "card" && proposal.text !== null ? (
-                        <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
-                          {proposal.text}
-                        </p>
-                      ) : null}
-                      {proposal.kind === "card" && proposal.deps !== null && proposal.deps.length > 0 ? (
-                        <p className="mt-1 text-[11px] text-foreground">
-                          <span className="text-muted-foreground">Waits for:</span>{" "}
-                          {proposal.deps.join(", ")}
-                        </p>
-                      ) : null}
-                      {proposal.kind === "goal" && coordSetup?.planBound === false ? (
-                        <p className="mt-1 text-[11px] leading-4 text-destructive">
-                          Plan stage is unbound — bind it before approving this Goal.
-                        </p>
-                      ) : null}
-                    </div>
-                    <div className="grid shrink-0 justify-items-end gap-1.5">
-                      {proposal.kind === "goal" ? (
-                        <label className="grid gap-1 text-[11px] text-muted-foreground">
-                          Card acceptance
-                          <select
-                            value={proposalAutonomy[proposal.id] ?? "auto"}
-                            onChange={(event) =>
-                              setProposalAutonomy((current) => ({
-                                ...current,
-                                [proposal.id]: event.target.value as CoordinatorRunAutonomy,
-                              }))
-                            }
-                            aria-label={`Card acceptance for ${proposal.title}`}
-                            className="h-8 max-w-[210px] rounded-md border border-input bg-background px-2 text-[11px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                            disabled={
-                              proposalBusy !== null || coordSetup?.planBound === false
-                            }
-                          >
-                            <option value="auto">Auto-accept verified cards</option>
-                            <option value="supervised">Wait for my acceptance</option>
-                          </select>
-                        </label>
-                      ) : null}
-                      <div className="flex gap-1">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          className="h-7 px-2 text-[11px]"
-                          disabled={proposalBusy !== null}
-                          onClick={() => void decideProposal(proposal.id, "dismiss")}
-                        >
-                          Dismiss
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          className="h-7 px-2 text-[11px]"
-                          disabled={
-                            proposalBusy !== null ||
-                            (proposal.kind === "goal" && coordSetup?.planBound === false)
-                          }
-                          onClick={() =>
-                            void decideProposal(
-                              proposal.id,
-                              "approve",
-                              proposal.kind === "goal"
-                                ? (proposalAutonomy[proposal.id] ?? "auto")
-                                : undefined,
-                            )
-                          }
-                        >
-                          Approve
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : null}
           <div className="grid gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
             <div className="flex items-center justify-between gap-2">
               <p className="font-medium text-foreground">
