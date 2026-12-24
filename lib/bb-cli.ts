@@ -1,16 +1,18 @@
-// Thin runner around the bb CLI for the one operation the plugin SDK has no API for:
-// creating/deleting a BB automation. Production spawns the CLI; tests inject a fake.
+// Thin runner around the bb CLI for the operations the plugin SDK has no API for:
+// creating/deleting a BB automation and starting/polling planning workflows. Production
+// spawns the CLI; tests inject a fake.
 import { execFile } from "node:child_process";
 
 export type BbCliResult = { stdout: string; stderr: string };
-export type BbCliRunner = (args: string[], timeoutMs?: number) => Promise<BbCliResult>;
+export type BbCliOptions = { timeoutMs?: number; cwd?: string };
+export type BbCliRunner = (args: string[], timeoutMs?: number, cwd?: string) => Promise<BbCliResult>;
 
-const realRunner: BbCliRunner = (args, timeoutMs = 20_000) =>
+const realRunner: BbCliRunner = (args, timeoutMs = 20_000, cwd) =>
   new Promise((resolve, reject) => {
     execFile(
       process.env.BB_CLI?.trim() || "bb",
       args,
-      { timeout: timeoutMs, maxBuffer: 1 << 20 },
+      { timeout: timeoutMs, maxBuffer: 1 << 20, ...(cwd === undefined ? {} : { cwd }) },
       (error, stdout, stderr) => {
         if (error !== null) {
           const detail = `${stderr || stdout || error.message}`.trim().slice(0, 600);
@@ -29,6 +31,6 @@ export function setBbCliRunnerForTests(next: BbCliRunner | null): void {
   runner = next ?? realRunner;
 }
 
-export function runBbCli(args: string[]): Promise<BbCliResult> {
-  return runner(args);
+export function runBbCli(args: string[], options: BbCliOptions = {}): Promise<BbCliResult> {
+  return runner(args, options.timeoutMs, options.cwd);
 }

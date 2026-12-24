@@ -191,6 +191,8 @@ const REVIEW_POLICY_HELP =
   "lenses runs a fresh runner-owned review workflow per card; commands-only relies on the verified checks.";
 const AUTONOMY_HELP =
   "supervised pauses each card for human acceptance; auto requires a deterministic check for every criterion.";
+const PLANNING_MODE_HELP =
+  "one-shot runs the single-pass planner with self-audit then lint; structured runs staged shape, plan + critic, questions, interface, lint and conditional review.";
 
 export function requestOrchestrateSettingsTab(tab: OrchestrateConfigTab, focus?: string): void {
   requestedSettingsTab = { tab, focus };
@@ -699,11 +701,27 @@ export function OrchestrateConfig() {
                 </h4>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
                   Planning, shaping and plan review stay in the origin thread. These defaults apply
-                  when Run creation omits the option (shipped defaults: fresh review lenses,
+                  when Run creation omits the option (shipped defaults: structured, fresh review lenses,
                   supervised).
                 </p>
               </div>
-              <div className="grid gap-4 md:grid-cols-2">
+              <div className="grid gap-4 md:grid-cols-3">
+                <Field label="Planning mode" description={PLANNING_MODE_HELP}>
+                  <Select
+                    value={draft.runPlanningMode}
+                    onValueChange={(value) =>
+                      update("runPlanningMode", value === "one-shot" ? "one-shot" : "structured")
+                    }
+                  >
+                    <SelectTrigger className="h-9 text-[13px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="structured" className="text-[13px]">Structured</SelectItem>
+                      <SelectItem value="one-shot" className="text-[13px]">One-shot</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
                 <Field
                   label="Review policy"
                   description={REVIEW_POLICY_HELP}
@@ -752,10 +770,26 @@ export function OrchestrateConfig() {
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
                   The plugin spawns a planner thread that submits a plan packet for your approval;
                   these defaults can be overridden per Goal in Advanced options (shipped defaults:
-                  commands only, auto).
+                  one-shot, commands only, auto).
                 </p>
               </div>
-              <div className="grid gap-4 md:grid-cols-2">
+              <div className="grid gap-4 md:grid-cols-3">
+                <Field label="Planning mode" description={PLANNING_MODE_HELP}>
+                  <Select
+                    value={draft.goalPlanningMode}
+                    onValueChange={(value) =>
+                      update("goalPlanningMode", value === "structured" ? "structured" : "one-shot")
+                    }
+                  >
+                    <SelectTrigger className="h-9 text-[13px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="one-shot" className="text-[13px]">One-shot</SelectItem>
+                      <SelectItem value="structured" className="text-[13px]">Structured</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
                 <Field
                   label="Review policy"
                   description={REVIEW_POLICY_HELP}

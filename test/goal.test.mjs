@@ -6729,6 +6729,150 @@ test("per-goal git override commits once at finish and pushes the Goal branch; f
   await harness.lifecycle.dispose();
 });
 
+test("planningMode contract: per-origin defaults, migration defaults and stored-value validation", () => {
+  const migrated = configWithDefaults({});
+  assert.equal(migrated.runPlanningMode, "structured");
+  assert.equal(migrated.goalPlanningMode, "one-shot");
+  assert.equal(configWithDefaults({ runPlanningMode: "one-shot" }).runPlanningMode, "one-shot");
+  assert.equal(
+    configWithDefaults({ goalPlanningMode: "bogus", runPlanningMode: "bogus" }).goalPlanningMode,
+    "one-shot",
+  );
+  assert.equal(
+    configWithDefaults({ goalPlanningMode: "bogus", runPlanningMode: "bogus" }).runPlanningMode,
+    "structured",
+  );
+
+  // Records stored before planningMode existed read as their origin default.
+  const legacy = {
+    id: "goal-legacy",
+    projectId: "p1",
+    objective: "Legacy record",
+    doneWhen: "",
+    limits: "",
+    definitionOfDone: "d",
+    status: "complete",
+    error: null,
+    createdAt: 1,
+    updatedAt: 1,
+    cards: [],
+    plannerThreadId: null,
+    planMarkdown: null,
+    plan: null,
+    reviewPolicy: "commands-only",
+    lane: "full",
+    autonomy: "auto",
+    planGeneration: 1,
+  };
+  assert.equal(goalView({ ...legacy, origin: { kind: "board" } }).planningMode, "one-shot");
+  assert.equal(
+    goalView({ ...legacy, origin: { kind: "thread", threadId: "t1" } }).planningMode,
+    "structured",
+  );
+  assert.equal(
+    goalView({ ...legacy, origin: { kind: "board" }, planningMode: "structured" }).planningMode,
+    "structured",
+  );
+});
+
+test("planningMode plumbing: config defaults, per-Goal/per-Run overrides and CLI", async () => {
+  const env = await setup();
+  const { harness } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const cli = (argv, ctx) => harness.behavior.runCli(argv, ctx);
+
+  const initial = await rpc("config_get", null);
+  assert.equal(initial.values.runPlanningMode, "structured");
+  assert.equal(initial.values.goalPlanningMode, "one-shot");
+  await assert.rejects(
+    rpc("config_save", { values: { ...initial.values, goalPlanningMode: "multi-pass" } }),
+  );
+
+  const saved = await rpc("config_save", {
+    values: { ...initial.values, runPlanningMode: "one-shot", goalPlanningMode: "structured" },
+  });
+  assert.equal(saved.values.runPlanningMode, "one-shot");
+  assert.equal(saved.values.goalPlanningMode, "structured");
+
+  // Board Goal takes goalPlanningMode; a per-Goal override wins.
+  const goal = await rpc("goal_create", { projectId: "p1", objective: "Configured goal mode" });
+  assert.equal(goal.goal.planningMode, "structured");
+  await rpc("goal_stop", { projectId: "p1" });
+  const overridden = await rpc("goal_create", {
+    projectId: "p1",
+    objective: "Overridden goal mode",
+    planningMode: "one-shot",
+  });
+  assert.equal(overridden.goal.planningMode, "one-shot");
+  await rpc("goal_stop", { projectId: "p1" });
+
+  // orchestrate_goal forwards the override.
+  const toolGoal = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_goal",
+      { objective: "Tool goal mode", planningMode: "structured" },
+      { threadId: "thr_mode", projectId: "p1", signal: new AbortController().signal },
+    ),
+  );
+  assert.equal(toolGoal.goal.planningMode, "structured");
+  await rpc("goal_stop", { projectId: "p1" });
+
+  // CLI goal forwards --planningMode and rejects unknown values.
+  const badGoalCli = await cli(["goal", "CLI bad mode", "--planningMode", "multi-pass"], {
+    projectId: "p1",
+  });
+  assert.notEqual(badGoalCli.exitCode, 0);
+  assert.match(badGoalCli.stderr, /one-shot or structured/);
+  const goalCli = await cli(
+    ["goal", "CLI goal mode", "--planningMode", "one-shot", "--json"],
+    { projectId: "p1", threadId: "thr_cli_mode" },
+  );
+  assert.equal(goalCli.exitCode, 0, goalCli.stderr);
+  assert.equal(JSON.parse(goalCli.stdout).planningMode, "one-shot");
+  await rpc("goal_stop", { projectId: "p1" });
+
+  // Thread Run takes runPlanningMode; run_create and orchestrate_run overrides win.
+  const run = await rpc("run_create", {
+    projectId: "p1",
+    objective: "Run default mode",
+    originThreadId: "thr_mode_run",
+  });
+  assert.equal(run.run.planningMode, "one-shot");
+  await rpc("run_cancel", { runId: run.run.id });
+  const overriddenRun = await rpc("run_create", {
+    projectId: "p1",
+    objective: "Run override mode",
+    originThreadId: "thr_mode_run",
+    planningMode: "structured",
+  });
+  assert.equal(overriddenRun.run.planningMode, "structured");
+  await rpc("run_cancel", { runId: overriddenRun.run.id });
+
+  const toolRun = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_run",
+      { objective: "Tool run mode", planningMode: "one-shot" },
+      { threadId: "thr_mode_run2", projectId: "p1", signal: new AbortController().signal },
+    ),
+  );
+  assert.equal(toolRun.run.planningMode, "one-shot");
+  await rpc("run_cancel", { runId: toolRun.run.id });
+
+  const badRunCli = await cli(
+    ["run", "create", "CLI bad run mode", "--planningMode", "multi-pass"],
+    { projectId: "p1", threadId: "thr_cli_mode_run" },
+  );
+  assert.notEqual(badRunCli.exitCode, 0);
+  assert.match(badRunCli.stderr, /one-shot or structured/);
+  const runCli = await cli(
+    ["run", "create", "CLI run mode", "--planningMode", "structured", "--json"],
+    { projectId: "p1", threadId: "thr_cli_mode_run" },
+  );
+  assert.equal(runCli.exitCode, 0, runCli.stderr);
+  assert.equal(JSON.parse(runCli.stdout).run.planningMode, "structured");
+  await harness.lifecycle.dispose();
+});
+
 test("plan approval rejects declared files that overlap another active Goal", async () => {
   const env = await setup();
   const { harness, spawnCalls } = env;

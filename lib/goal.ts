@@ -1,6 +1,7 @@
 // Pure goal helpers shared by the Orchestrate goal runner, RPCs, CLI and tests.
 
 import { createHash } from "node:crypto";
+import { defaultPlanningMode, type PlanningMode } from "./config.ts";
 import type { EscalationRecord } from "./review.ts";
 import type { GoalAttachment } from "./goal-inputs.ts";
 import type { GoalGitState } from "./git-policy.ts";
@@ -281,6 +282,8 @@ export type GoalRecord = {
   reviewPolicy: ReviewPolicy;
   lane: "lite" | "full";
   autonomy: "supervised" | "auto";
+  /** Absent only on records stored before planningMode existed; readers fall back to the origin default. */
+  planningMode?: PlanningMode;
   planGeneration: number;
   plan: RunPlan | null;
   planVersion: string | null;
@@ -360,6 +363,7 @@ export type GoalView = {
   reviewPolicy?: ReviewPolicy;
   lane?: "lite" | "full";
   autonomy?: "supervised" | "auto";
+  planningMode?: PlanningMode;
   planGeneration?: number;
   planVersion?: string | null;
   approval?: RunApproval | null;
@@ -425,6 +429,13 @@ export function goalReadyCard(goal: GoalRecord): GoalCardState | null {
       (card) => card.status === "pending" && card.deps.every((dep) => statusByKey.get(dep) === "green"),
     ) ?? null
   );
+}
+
+/** Recorded planning mode, defaulting legacy records by origin. */
+export function planningModeOf(
+  goal: Pick<GoalRecord, "planningMode" | "origin">,
+): PlanningMode {
+  return goal.planningMode ?? defaultPlanningMode(goal.origin?.kind);
 }
 
 export function goalNeedsFinalChecks(goal: GoalRecord): boolean {
@@ -520,6 +531,7 @@ export function goalView(goal: GoalRecord): GoalView {
     reviewPolicy: goal.reviewPolicy ?? "commands-only",
     lane: goal.lane ?? "full",
     autonomy: goal.autonomy ?? "auto",
+    planningMode: planningModeOf(goal),
     planGeneration: goal.planGeneration ?? 1,
     planVersion: goal.planVersion ?? null,
     approval: goal.approval ?? null,

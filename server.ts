@@ -12,6 +12,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   PluginCliError,
@@ -27,10 +28,12 @@ import {
   CONFIG_DEFAULTS,
   CONFIG_KEYS,
   configWithDefaults,
+  defaultPlanningMode,
   migrateLegacyPromptDefaults,
   WORKFLOW_PROMPT_KEYS,
   type ConfigKey,
   type OrchestrateConfig,
+  type PlanningMode,
 } from "./lib/config.ts";
 import {
   GIT_BASELINE_COMMAND,
@@ -247,6 +250,15 @@ import {
   type CoordinatorRunPolicy,
 } from "./lib/coordinator.ts";
 import { runBbCli } from "./lib/bb-cli.ts";
+import {
+  PlanningRunner,
+  type PlanningExecutor,
+  type PlanningOrigin,
+  type PlanningPromptSnapshot,
+  type PlanningSession,
+  type PlanningStageDescriptor,
+  type PlanningStore,
+} from "./lib/planning.ts";
 import { shellCommandProblem } from "./lib/shell-command.ts";
 import {
   addDigestEntry,
@@ -544,6 +556,91 @@ const reasoningEscalationSchema = z.object({
   at: z.number().optional(),
 });
 const reviewPolicySchema = z.enum(["lenses", "commands-only"]);
+const planningModeSchema = z.enum(["one-shot", "structured"]);
+const planningStageNameSchema = z.enum([
+  "one-shot",
+  "shape",
+  "plan",
+  "critique",
+  "lite-plan",
+  "questions",
+  "interface",
+  "lint",
+  "plan-review",
+  "done",
+]);
+const planningStageRecordSchema = z.object({
+  stage: planningStageNameSchema,
+  generation: z.number(),
+  version: z.number(),
+  attempt: z.number(),
+  status: z.enum(["running", "waiting", "succeeded", "failed", "cancelled", "stale", "skipped"]),
+  workflowRunId: z.string().nullable(),
+  output: z.unknown(),
+  receipt: z.unknown(),
+  error: z.string().nullable(),
+  startedAt: z.number(),
+  finishedAt: z.number().nullable(),
+});
+const planningReceiptSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  generation: z.number(),
+  version: z.number(),
+  at: z.number(),
+  payload: z.record(z.string(), z.unknown()),
+});
+const planningSessionSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  projectRoot: z.string(),
+  origin: z.object({ kind: z.enum(["board", "thread"]), threadId: z.string().nullable() }),
+  targetId: z.string().nullable(),
+  mode: planningModeSchema,
+  lane: runLaneSchema,
+  autonomy: runAutonomySchema,
+  status: z.enum(["running", "waiting", "complete", "failed", "cancelled"]),
+  stage: planningStageNameSchema,
+  waitingFor: z.string().nullable(),
+  generation: z.number(),
+  version: z.number(),
+  request: z.string(),
+  doneWhen: z.string(),
+  limits: z.string(),
+  planInput: z.string(),
+  attachments: z.array(z.object({ name: z.string(), content: z.string() })),
+  definitionOfDone: z.string(),
+  prompts: z.record(z.string(), z.string()),
+  challenge: z.string(),
+  answers: z.array(z.unknown()),
+  shape: z.unknown().nullable(),
+  plan: z.unknown().nullable(),
+  interfaceOutput: z.record(z.string(), z.unknown()).nullable(),
+  interfaceSelection: z.record(z.string(), z.unknown()).nullable(),
+  interfaceReuse: z.record(z.string(), z.unknown()).nullable(),
+  interfaceRepair: z.unknown().nullable(),
+  firstReaction: z.object({ text: z.string(), at: z.number() }).nullable(),
+  lint: z.unknown().nullable(),
+  planReview: z.record(z.string(), z.unknown()).nullable(),
+  planVersion: z.string().nullable(),
+  runPlan: z.unknown().nullable(),
+  receipts: z.array(planningReceiptSchema),
+  stageRecords: z.array(planningStageRecordSchema),
+  inFlight: z
+    .object({
+      stage: planningStageNameSchema,
+      attempt: z.number(),
+      generation: z.number(),
+      version: z.number(),
+      workflowRunId: z.string().nullable(),
+      startedAt: z.number(),
+    })
+    .nullable(),
+  error: z.string().nullable(),
+  replanned: z.boolean(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
 const gitCommitPolicySchema = z.enum(["off", "per-card", "per-goal"]);
 const gitBranchPolicySchema = z.enum(["off", "goal"]);
 const gitPushPolicySchema = z.enum(["off", "branch", "pr"]);
@@ -701,6 +798,7 @@ const runCreateInputSchema = z.object({
   attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
   lane: runLaneSchema.default("full"),
   autonomy: runAutonomySchema.optional(),
+  planningMode: planningModeSchema.optional(),
   provenance: runConfigAdviceSchema.optional(),
   originThreadId: z.string().trim().min(1).max(128).optional(),
 });
@@ -879,6 +977,7 @@ const goalRecordSchema = z.object({
   reviewPolicy: reviewPolicySchema.default("commands-only"),
   lane: runLaneSchema.default("full"),
   autonomy: runAutonomySchema.default("auto"),
+  planningMode: planningModeSchema.optional(),
   planGeneration: z.number().int().min(1).default(1),
   plan: runPlanSchema.nullable().default(null),
   planVersion: z.string().nullable().default(null),
@@ -985,6 +1084,7 @@ const goalViewSchema = z.object({
   reviewPolicy: reviewPolicySchema.optional(),
   lane: runLaneSchema.optional(),
   autonomy: runAutonomySchema.optional(),
+  planningMode: planningModeSchema.optional(),
   planGeneration: z.number().optional(),
   planVersion: z.string().nullable().optional(),
   approval: runApprovalSchema.nullable().optional(),
@@ -1062,8 +1162,10 @@ const configViewSchema = z.object({
   reviewMode: z.enum(["digest", "full"]),
   runReviewPolicy: reviewPolicySchema,
   runAutonomy: runAutonomySchema,
+  runPlanningMode: planningModeSchema,
   goalReviewPolicy: reviewPolicySchema,
   goalAutonomy: runAutonomySchema,
+  goalPlanningMode: planningModeSchema,
   goalGitCommit: gitCommitPolicySchema,
   goalGitBranch: gitBranchPolicySchema,
   goalGitPush: gitPushPolicySchema,
@@ -1412,6 +1514,7 @@ export const rpcContract = defineRpcContract({
       startMode: z.enum(["queue", "parallel"]).optional(),
       reviewPolicy: reviewPolicySchema.optional(),
       autonomy: runAutonomySchema.optional(),
+      planningMode: planningModeSchema.optional(),
       gitCommit: gitCommitPolicySchema.optional(),
       gitBranch: gitBranchPolicySchema.optional(),
       gitPush: gitPushPolicySchema.optional(),
@@ -1850,6 +1953,102 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.object({ advice: preflightAdviceSchema.nullable() }),
   },
+  planning_start: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      projectRoot: z.string().trim().min(1).max(2000).optional(),
+      originKind: z.enum(["board", "thread"]).default("thread"),
+      originThreadId: z.string().trim().max(128).nullable().optional(),
+      targetId: z.string().trim().max(128).nullable().optional(),
+      mode: planningModeSchema.optional(),
+      lane: runLaneSchema.optional(),
+      autonomy: runAutonomySchema.optional(),
+      request: z.string().trim().min(1).max(60000),
+      doneWhen: z.string().max(4000).optional(),
+      limits: z.string().max(4000).optional(),
+      planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
+      attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
+      definitionOfDone: z.string().max(60000).optional(),
+    }),
+    output: z.object({ session: planningSessionSchema }),
+  },
+  planning_get: {
+    input: z.object({ sessionId: z.string().trim().min(1).max(128) }),
+    output: z.object({ session: planningSessionSchema.nullable() }),
+  },
+  planning_list: {
+    input: z.object({ projectId: z.string().trim().min(1).max(128).optional() }),
+    output: z.object({ sessions: z.array(planningSessionSchema) }),
+  },
+  planning_answer_questions: {
+    input: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      answers: z.array(z.unknown()).min(1).max(100),
+    }),
+    output: z.object({ session: planningSessionSchema }),
+  },
+  planning_first_reaction: {
+    input: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      text: z.string().trim().min(1).max(4000),
+    }),
+    output: z.object({ session: planningSessionSchema }),
+  },
+  planning_interface_pick: {
+    input: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      optionId: z.string().trim().min(1).max(64),
+      agreementNote: z.string().max(2000).optional(),
+      agreesWithFirstReaction: z.boolean().optional(),
+    }),
+    output: z.object({ session: planningSessionSchema }),
+  },
+  planning_interface_resolve: {
+    input: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      action: z.enum(["answer", "repair"]),
+      answer: z.string().max(4000).optional(),
+      challenge: z.string().max(4000).optional(),
+      repairIds: z.array(z.string().trim().min(1).max(64)).max(8).optional(),
+    }),
+    output: z.object({ session: planningSessionSchema }),
+  },
+  planning_challenge_interface: {
+    input: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      reason: z.string().trim().min(1).max(4000),
+    }),
+    output: z.object({ session: planningSessionSchema }),
+  },
+  planning_revise: {
+    input: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      feedback: z.string().trim().min(1).max(8000),
+      challenge: z.string().max(8000).optional(),
+      stage: z.enum(["shape", "plan"]).optional(),
+    }),
+    output: z.object({ session: planningSessionSchema }),
+  },
+  planning_cancel: {
+    input: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1).optional(),
+      version: z.number().int().min(1).optional(),
+    }),
+    output: z.object({ session: planningSessionSchema }),
+  },
 });
 
 // ---- plan review ---------------------------------------------------------
@@ -1954,6 +2153,13 @@ function formatRole(role: Role): string {
       ? "inherit (same provider/model/reasoning as the spawning thread)"
       : `${role.providerId}/${role.model} (reasoning ${role.reasoningLevel})`;
   return `${role.name}: ${tuple}${role.instructions !== "" ? ` — ${role.instructions.slice(0, 120)}` : ""}`;
+}
+
+let planningPollIntervalMs = 1500;
+
+/** Test seam: let local planning-runner tests poll workflow status quickly. */
+export function setPlanningPollIntervalForTests(ms: number | null): void {
+  planningPollIntervalMs = ms ?? 1500;
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -3895,6 +4101,10 @@ export default async function plugin(bb: BbPluginApi) {
         "CREATE TABLE IF NOT EXISTS archive_goals (goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload TEXT NOT NULL, archived_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS archive_cards (archived_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, board_path TEXT NOT NULL, goal_id TEXT, card_id TEXT NOT NULL, payload TEXT NOT NULL, archived_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS archive_deps (project_id TEXT NOT NULL, archived_card_id TEXT NOT NULL, dependent_card_id TEXT NOT NULL, archived_at INTEGER NOT NULL, PRIMARY KEY (project_id, archived_card_id, dependent_card_id))",
+        "CREATE TABLE IF NOT EXISTS planning_sessions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, origin_kind TEXT NOT NULL, origin_thread_id TEXT, target_id TEXT, mode TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL, stage TEXT NOT NULL, waiting_for TEXT, generation INTEGER NOT NULL, version INTEGER NOT NULL, workflow_run_id TEXT, error TEXT, payload TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS planning_stage_records (session_id TEXT NOT NULL, stage TEXT NOT NULL, generation INTEGER NOT NULL, version INTEGER NOT NULL, attempt INTEGER NOT NULL, status TEXT NOT NULL, workflow_run_id TEXT, output TEXT, receipt TEXT, error TEXT, started_at INTEGER NOT NULL, finished_at INTEGER, PRIMARY KEY (session_id, stage, generation, attempt))",
+        "CREATE TABLE IF NOT EXISTS planning_receipts (session_id TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, generation INTEGER NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, id))",
+        "CREATE INDEX IF NOT EXISTS planning_sessions_project ON planning_sessions (project_id, created_at)",
       ]);
       stateDbReady = true;
     }
@@ -3922,6 +4132,225 @@ export default async function plugin(bb: BbPluginApi) {
         "INSERT INTO goal_runs_backup (key, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
       )
       .run(source, serialized, Date.now());
+  }
+
+  const planningStore: PlanningStore = {
+    get(id) {
+      const row = stateDb()
+        .prepare("SELECT payload FROM planning_sessions WHERE id = ?")
+        .get(id) as { payload: string } | undefined;
+      return row === undefined ? null : (JSON.parse(row.payload) as PlanningSession);
+    },
+    list(filter) {
+      const rows =
+        filter?.projectId === undefined
+          ? (stateDb()
+              .prepare("SELECT payload FROM planning_sessions ORDER BY created_at ASC")
+              .all() as { payload: string }[])
+          : (stateDb()
+              .prepare("SELECT payload FROM planning_sessions WHERE project_id = ? ORDER BY created_at ASC")
+              .all(filter.projectId) as { payload: string }[]);
+      return rows.map((row) => JSON.parse(row.payload) as PlanningSession);
+    },
+    save(session) {
+      const db = stateDb();
+      const serialized = JSON.stringify(session);
+      const recordValues = session.stageRecords;
+      const receiptValues = session.receipts;
+      db.transaction(() => {
+        db.prepare(
+          "INSERT INTO planning_sessions (id, project_id, origin_kind, origin_thread_id, target_id, mode, lane, status, stage, waiting_for, generation, version, workflow_run_id, error, payload, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, origin_kind = excluded.origin_kind, origin_thread_id = excluded.origin_thread_id, target_id = excluded.target_id, mode = excluded.mode, lane = excluded.lane, status = excluded.status, stage = excluded.stage, waiting_for = excluded.waiting_for, generation = excluded.generation, version = excluded.version, workflow_run_id = excluded.workflow_run_id, error = excluded.error, payload = excluded.payload, updated_at = excluded.updated_at",
+        ).run(
+          session.id,
+          session.projectId,
+          session.origin.kind,
+          session.origin.threadId,
+          session.targetId,
+          session.mode,
+          session.lane,
+          session.status,
+          session.stage,
+          session.waitingFor,
+          session.generation,
+          session.version,
+          session.inFlight?.workflowRunId ?? null,
+          session.error,
+          serialized,
+          session.createdAt,
+          session.updatedAt,
+        );
+        db.prepare("DELETE FROM planning_stage_records WHERE session_id = ?").run(session.id);
+        const insertRecord = db.prepare(
+          "INSERT INTO planning_stage_records (session_id, stage, generation, version, attempt, status, workflow_run_id, output, receipt, error, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        for (const record of recordValues) {
+          insertRecord.run(
+            session.id,
+            record.stage,
+            record.generation,
+            record.version,
+            record.attempt,
+            record.status,
+            record.workflowRunId,
+            record.output === undefined ? null : JSON.stringify(record.output),
+            record.receipt === undefined ? null : JSON.stringify(record.receipt),
+            record.error,
+            record.startedAt,
+            record.finishedAt,
+          );
+        }
+        db.prepare("DELETE FROM planning_receipts WHERE session_id = ?").run(session.id);
+        const insertReceipt = db.prepare(
+          "INSERT INTO planning_receipts (session_id, id, kind, generation, version, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        );
+        for (const receipt of receiptValues) {
+          insertReceipt.run(
+            session.id,
+            receipt.id,
+            receipt.kind,
+            receipt.generation,
+            receipt.version,
+            JSON.stringify(receipt.payload),
+            receipt.at,
+          );
+        }
+      })();
+    },
+  };
+
+  function planningPromptsFromConfig(cfg: OrchestrateConfig): PlanningPromptSnapshot {
+    const prompts: PlanningPromptSnapshot = {};
+    const fields: Array<[keyof PlanningPromptSnapshot, string]> = [
+      ["shape", cfg.shapePrompt],
+      ["plan", cfg.planPrompt],
+      ["planCritique", cfg.planCritiquePrompt],
+      ["litePlan", cfg.litePlanPrompt],
+      ["planReview", cfg.planReviewPrompt],
+      ["interfaceProposal", cfg.interfaceProposalPrompt],
+      ["interfaceHybrid", cfg.interfaceHybridPrompt],
+      ["interfaceContrast", cfg.interfaceContrastPrompt],
+    ];
+    for (const [key, value] of fields) {
+      if (value.trim() !== "") prompts[key] = value;
+    }
+    return prompts;
+  }
+
+  async function readSkillReferenceFile(name: string): Promise<{ text: string; skillDir: string }> {
+    let lastError: unknown = null;
+    for (const base of [
+      new URL("./skills/orchestrate/", import.meta.url),
+      new URL("../skills/orchestrate/", import.meta.url),
+    ]) {
+      try {
+        const text = await readFile(new URL(`references/${name}`, base), "utf8");
+        return { text, skillDir: fileURLToPath(base) };
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw new Error(`skill reference ${name} could not be loaded: ${errorText(lastError)}`);
+  }
+
+  async function planningProjectRoot(projectId: string): Promise<string> {
+    const project = await bb.sdk.projects.get({ projectId });
+    const sources = (project.sources ?? []) as Array<{ path?: unknown; isDefault?: unknown }>;
+    const source = sources.find((item) => item.isDefault === true) ?? sources[0];
+    if (source === undefined || typeof source.path !== "string" || source.path === "") {
+      throw new Error(`Project ${projectId} has no source folder for planning`);
+    }
+    return source.path;
+  }
+
+  const planningExecutor: PlanningExecutor = {
+    async start({ session, descriptor }) {
+      const tuple = await resolveStageHarness(descriptor.stageCandidates, session.origin.threadId);
+      const reference = await readSkillReferenceFile(descriptor.script);
+      const script = reference.text
+        .replaceAll("__PROVIDER__", tuple.providerId)
+        .replaceAll("__MODEL__", tuple.model)
+        .replaceAll("__REASONING__", tuple.reasoningLevel)
+        .replaceAll("__SKILL_DIR__", reference.skillDir);
+      const result = await runBbCli(
+        [
+          "workflows",
+          "run",
+          "--script",
+          script,
+          "--args",
+          JSON.stringify(descriptor.args),
+          "--json",
+        ],
+        { timeoutMs: 30_000, cwd: session.projectRoot },
+      );
+      const parsed = parseCliJson(result.stdout) as { runId?: unknown } | null;
+      if (parsed === null || typeof parsed.runId !== "string" || parsed.runId === "") {
+        throw new Error("bb workflows run did not return a workflow run id");
+      }
+      return { runId: parsed.runId };
+    },
+    async status(runId, session) {
+      const result = await runBbCli(["workflows", "status", runId, "--json"], {
+        timeoutMs: 20_000,
+        cwd: session.projectRoot,
+      });
+      const parsed = parseCliJson(result.stdout) as Record<string, unknown> | null;
+      if (parsed === null) throw new Error(`bb workflows status ${runId} returned no JSON`);
+      const status = typeof parsed.status === "string" ? parsed.status : "unknown";
+      return {
+        status,
+        result: parsed.result,
+        error: typeof parsed.error === "string" ? parsed.error : null,
+      };
+    },
+    async stop(runId, session) {
+      await runBbCli(["workflows", "stop", runId, "--json"], {
+        timeoutMs: 20_000,
+        cwd: session.projectRoot,
+      });
+    },
+  };
+
+  const planningRunner = new PlanningRunner({
+    store: planningStore,
+    executor: planningExecutor,
+    pollIntervalMs: planningPollIntervalMs,
+    log: (message) => bb.log.warn(`planning: ${message}`),
+  });
+
+  async function startPlanningSession(input: {
+    projectId: string;
+    projectRoot?: string;
+    origin: PlanningOrigin;
+    targetId?: string | null;
+    mode?: PlanningMode;
+    lane?: "lite" | "full";
+    autonomy?: "supervised" | "auto";
+    request: string;
+    doneWhen?: string;
+    limits?: string;
+    planInput?: string;
+    attachments?: Array<{ name: string; content: string }>;
+    definitionOfDone?: string;
+  }): Promise<PlanningSession> {
+    const cfg = await getConfig();
+    const projectRoot = input.projectRoot ?? (await planningProjectRoot(input.projectId));
+    return planningRunner.start({
+      projectId: input.projectId,
+      projectRoot,
+      origin: input.origin,
+      targetId: input.targetId ?? null,
+      mode: input.mode ?? "structured",
+      lane: input.lane ?? "full",
+      autonomy: input.autonomy ?? "supervised",
+      request: input.request,
+      doneWhen: input.doneWhen ?? "",
+      limits: input.limits ?? "",
+      planInput: input.planInput ?? "",
+      attachments: input.attachments ?? [],
+      definitionOfDone: input.definitionOfDone ?? cfg.definitionOfDone,
+      prompts: planningPromptsFromConfig(cfg),
+    });
   }
 
   const isRunsKvPointer = (value: unknown): boolean =>
@@ -6662,6 +7091,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return current;
       });
       if (final !== null) {
+        await recordGoalWorktreeNote(final.id);
         notifyGoalOrigin(final, goalSummary(final));
         scheduleFollowUpDiscovery(final);
       }
@@ -6678,7 +7108,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         await persistGoals();
         return current;
       });
-      if (unreachable !== null) scheduleFollowUpDiscovery(unreachable);
+      if (unreachable !== null) {
+        await recordGoalWorktreeNote(unreachable.id);
+        scheduleFollowUpDiscovery(unreachable);
+      }
       return;
     }
 
@@ -7063,6 +7496,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     lane: RunLane;
     autonomy: RunAutonomy;
     reviewPolicy?: ReviewPolicy;
+    planningMode?: PlanningMode;
     provenance: RunProvenance;
     originThreadId?: string | null;
     startMode?: GoalStartMode;
@@ -7204,6 +7638,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           (args.origin.kind === "thread" ? configCache.runReviewPolicy : configCache.goalReviewPolicy),
         lane: args.lane,
         autonomy: args.autonomy,
+        planningMode:
+          args.planningMode ??
+          (args.origin.kind === "thread" ? configCache.runPlanningMode : configCache.goalPlanningMode),
         planGeneration: 1,
         plan: null,
         planVersion: null,
@@ -7242,6 +7679,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     originThreadId?: string | null;
     autonomy?: RunAutonomy;
     reviewPolicy?: ReviewPolicy;
+    planningMode?: PlanningMode;
     autoApprovePlan?: boolean;
     startMode?: GoalStartMode;
     gitCommit?: GoalGitPolicy["commit"];
@@ -7270,6 +7708,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       lane: "full",
       autonomy: args.autonomy ?? configCache.goalAutonomy,
       ...(args.reviewPolicy === undefined ? {} : { reviewPolicy: args.reviewPolicy }),
+      ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
       startMode: args.startMode ?? "queue",
       provenance: { config: { source: "default" } },
       gitPolicy,
@@ -7294,6 +7733,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     originThreadId: string;
     lane?: RunLane;
     autonomy?: RunAutonomy;
+    planningMode?: PlanningMode;
     provenance?: z.infer<typeof runConfigAdviceSchema>;
   }): Promise<GoalRecord> {
     const lane = args.lane ?? "full";
@@ -7325,6 +7765,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       originThreadId: args.originThreadId,
       lane,
       autonomy,
+      ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
       provenance,
     });
   }
@@ -8110,6 +8551,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     for (const accepted of acceptedCards) {
       await commitGoalCardGit(accepted.goalId, accepted.cardKey);
     }
+    for (const item of rejected) await recordGoalWorktreeNote(item.id);
     if (kick) requestKick(projectId);
     if (judgedReverts.length > 0) {
       for (const revert of judgedReverts) {
@@ -8521,6 +8963,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         reviewPolicy: "commands-only",
         lane: "full",
         autonomy: "supervised",
+        planningMode: defaultPlanningMode("board"),
         planGeneration: 1,
         plan,
         planVersion,
@@ -9549,12 +9992,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
+    await recordGoalWorktreeNote(rejected.id);
+    const refreshed = goalById(rejected.id) ?? rejected;
     notifyGoalOrigin(
-      rejected,
-      `${runLabel(rejected)} ${rejected.id}: card ${rejectedCardKey} blocked: rejected at review. Retry blocked in the ${runLabel(rejected)} bar.`,
+      refreshed,
+      `${runLabel(refreshed)} ${refreshed.id}: card ${rejectedCardKey} blocked: rejected at review. Retry blocked in the ${runLabel(refreshed)} bar.`,
     );
-    scheduleFollowUpDiscovery(rejected);
-    return rejected;
+    scheduleFollowUpDiscovery(refreshed);
+    return refreshed;
   }
 
   async function acceptGoalResult(runId: string, comment?: string): Promise<GoalRecord> {
@@ -10228,6 +10673,72 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     preflight_advice_get: async ({ threadId, projectId, text }) => ({
       advice: await lookupPreflightAdvice(threadId, text, projectId),
     }),
+    planning_start: async (args) => ({
+      session: await startPlanningSession({
+        projectId: args.projectId,
+        projectRoot: args.projectRoot,
+        origin: { kind: args.originKind, threadId: args.originThreadId ?? null },
+        targetId: args.targetId ?? null,
+        mode: args.mode,
+        lane: args.lane,
+        autonomy: args.autonomy,
+        request: args.request,
+        doneWhen: args.doneWhen,
+        limits: args.limits,
+        planInput: args.planInput,
+        attachments: args.attachments,
+        definitionOfDone: args.definitionOfDone,
+      }),
+    }),
+    planning_get: async ({ sessionId }) => ({ session: planningRunner.get(sessionId) }),
+    planning_list: async ({ projectId }) => ({ sessions: planningRunner.list(projectId) }),
+    planning_answer_questions: async ({ sessionId, generation, version, answers }) => ({
+      session: await planningRunner.answerQuestions(sessionId, { generation, version, answers }),
+    }),
+    planning_first_reaction: async ({ sessionId, generation, version, text }) => ({
+      session: await planningRunner.recordFirstReaction(sessionId, { generation, version, text }),
+    }),
+    planning_interface_pick: async ({
+      sessionId,
+      generation,
+      version,
+      optionId,
+      agreementNote,
+      agreesWithFirstReaction,
+    }) => ({
+      session: await planningRunner.chooseInterface(sessionId, {
+        generation,
+        version,
+        optionId,
+        agreementNote,
+        agreesWithFirstReaction,
+      }),
+    }),
+    planning_interface_resolve: async ({ sessionId, generation, version, action, answer, challenge, repairIds }) => ({
+      session: await planningRunner.resolveInterface(sessionId, {
+        generation,
+        version,
+        action,
+        answer,
+        challenge,
+        repairIds,
+      }),
+    }),
+    planning_challenge_interface: async ({ sessionId, generation, version, reason }) => ({
+      session: await planningRunner.challengeInterfacePick(sessionId, { generation, version, reason }),
+    }),
+    planning_revise: async ({ sessionId, generation, version, feedback, challenge, stage }) => ({
+      session: await planningRunner.revise(sessionId, {
+        generation,
+        version,
+        feedback,
+        challenge,
+        stage,
+      }),
+    }),
+    planning_cancel: async ({ sessionId, generation, version }) => ({
+      session: await planningRunner.cancel(sessionId, { generation, version }),
+    }),
     decision_goal: async ({ objective, doneWhen, limits }) => {
       const parts: string[] = [];
       if (doneWhen !== undefined && doneWhen.trim() !== "") {
@@ -10502,7 +11013,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const goal = latestGoal(projectId);
       return { goal: goal === undefined ? null : goalView(goal) };
     },
-    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, gitCommit, gitBranch, gitPush }) => ({
+    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush }) => ({
       goal: goalView(
         await createGoal({
           projectId,
@@ -10514,6 +11025,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           ...(startMode === undefined ? {} : { startMode }),
           ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
           ...(autonomy === undefined ? {} : { autonomy }),
+          ...(planningMode === undefined ? {} : { planningMode }),
           ...(gitCommit === undefined ? {} : { gitCommit }),
           ...(gitBranch === undefined ? {} : { gitBranch }),
           ...(gitPush === undefined ? {} : { gitPush }),
@@ -10548,6 +11060,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         originThreadId: args.originThreadId,
         lane: args.lane,
         autonomy: args.autonomy,
+        ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
         ...(args.provenance === undefined ? {} : { provenance: args.provenance }),
       });
       return { run: goalView(run) };
@@ -10926,12 +11439,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       startMode: z.enum(["queue", "parallel"]).default("queue"),
       reviewPolicy: reviewPolicySchema.optional(),
       autonomy: runAutonomySchema.optional(),
+      planningMode: planningModeSchema.optional(),
       gitCommit: gitCommitPolicySchema.optional(),
       gitBranch: gitBranchPolicySchema.optional(),
       gitPush: gitPushPolicySchema.optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, gitCommit, gitBranch, gitPush, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush, projectId }, context) {
       rejectCoordinatorDirectStart(context.threadId, "orchestrate_goal");
       const goal = await createGoal({
         projectId: projectId ?? context.projectId,
@@ -10943,6 +11457,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         startMode,
         ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
         ...(autonomy === undefined ? {} : { autonomy }),
+        ...(planningMode === undefined ? {} : { planningMode }),
         ...(gitCommit === undefined ? {} : { gitCommit }),
         ...(gitBranch === undefined ? {} : { gitBranch }),
         ...(gitPush === undefined ? {} : { gitPush }),
@@ -10967,10 +11482,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
       lane: runLaneSchema.default("full"),
       autonomy: runAutonomySchema.optional(),
+      planningMode: planningModeSchema.optional(),
       provenance: runConfigAdviceSchema.optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, planInput, attachments, lane, autonomy, provenance, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, lane, autonomy, planningMode, provenance, projectId }, context) {
       if (context.threadId === undefined) {
         throw new Error("orchestrate_run must run inside a thread.");
       }
@@ -10985,6 +11501,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         originThreadId: context.threadId,
         lane,
         autonomy,
+        ...(planningMode === undefined ? {} : { planningMode }),
         ...(provenance === undefined ? {} : { provenance }),
       });
       return JSON.stringify({ run: goalView(run) });
@@ -11056,6 +11573,173 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         saved: true,
         message: `Goal plan saved for "${goalShort(goal.objective, 60)}" — awaiting human approval in the Orchestrate Goal bar.`,
         goal: goalView(goal),
+      });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_start",
+    description:
+      "Start a plugin-owned planning session. mode structured runs shape → plan+critic → batched questions → interface when required → deterministic lint → conditional plan review; mode one-shot runs the single-pass planner with self-audit. State, stage outputs, receipts and errors persist in SQLite and survive plugin restarts.",
+    presentation: { label: { pending: "Starting planning session", completed: "Started planning session" } },
+    parameters: z.object({
+      request: z.string().trim().min(1).max(60000),
+      projectId: z.string().trim().min(1).max(128).optional(),
+      originKind: z.enum(["board", "thread"]).default("thread"),
+      originThreadId: z.string().trim().max(128).nullable().optional(),
+      targetId: z.string().trim().max(128).nullable().optional(),
+      mode: planningModeSchema.optional(),
+      lane: runLaneSchema.optional(),
+      autonomy: runAutonomySchema.optional(),
+      doneWhen: z.string().max(4000).optional(),
+      limits: z.string().max(4000).optional(),
+      planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
+      attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
+      definitionOfDone: z.string().max(60000).optional(),
+    }),
+    async execute(input, context) {
+      const projectId = input.projectId ?? context.projectId;
+      if (projectId === undefined || projectId === "") {
+        throw new Error("orchestrate_planning_start needs a projectId or a project context.");
+      }
+      const originThreadId = input.originThreadId ?? context.threadId ?? null;
+      const session = await startPlanningSession({
+        projectId,
+        origin: { kind: input.originKind, threadId: originThreadId },
+        targetId: input.targetId ?? null,
+        mode: input.mode ?? defaultPlanningMode(input.originKind),
+        lane: input.lane,
+        autonomy: input.autonomy,
+        request: input.request,
+        doneWhen: input.doneWhen,
+        limits: input.limits,
+        planInput: input.planInput,
+        attachments: input.attachments,
+        definitionOfDone: input.definitionOfDone,
+      });
+      return JSON.stringify({ session });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_get",
+    description: "Read one persisted planning session (stage, generation, version, outputs, receipts, errors, in-flight workflow).",
+    presentation: { label: { pending: "Reading planning session", completed: "Read planning session" } },
+    parameters: z.object({ sessionId: z.string().trim().min(1).max(128) }),
+    async execute({ sessionId }) {
+      return JSON.stringify({ session: planningRunner.get(sessionId) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_answer_questions",
+    description: "Record the batched answer round for a planning session waiting at the questions gate, then continue to the interface or lint stage.",
+    presentation: { label: { pending: "Recording planning answers", completed: "Recorded planning answers" } },
+    parameters: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      answers: z.array(z.unknown()).min(1).max(100),
+    }),
+    async execute(input) {
+      return JSON.stringify({ session: await planningRunner.answerQuestions(input.sessionId, input) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_first_reaction",
+    description: "Record the decision-maker's first reaction verbatim before any interface proposals are shown.",
+    presentation: { label: { pending: "Recording first reaction", completed: "Recorded first reaction" } },
+    parameters: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      text: z.string().trim().min(1).max(4000),
+    }),
+    async execute(input) {
+      return JSON.stringify({ session: await planningRunner.recordFirstReaction(input.sessionId, input) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_interface_pick",
+    description: "Record the human interface option pick as a selection receipt, then continue to deterministic plan lint.",
+    presentation: { label: { pending: "Recording interface pick", completed: "Recorded interface pick" } },
+    parameters: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      optionId: z.string().trim().min(1).max(64),
+      agreementNote: z.string().max(2000).optional(),
+      agreesWithFirstReaction: z.boolean().optional(),
+    }),
+    async execute(input) {
+      return JSON.stringify({ session: await planningRunner.chooseInterface(input.sessionId, input) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_interface_resolve",
+    description: "Resolve an interface decision gate by answering a human-decision-required/research-needed route or requesting one bounded repair-brief loop.",
+    presentation: { label: { pending: "Resolving interface decision", completed: "Resolved interface decision" } },
+    parameters: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      action: z.enum(["answer", "repair"]),
+      answer: z.string().max(4000).optional(),
+      challenge: z.string().max(4000).optional(),
+      repairIds: z.array(z.string().trim().min(1).max(64)).max(8).optional(),
+    }),
+    async execute(input) {
+      return JSON.stringify({ session: await planningRunner.resolveInterface(input.sessionId, input) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_challenge_interface",
+    description: "Overturn a settled interface pick with a written challenge; re-grounds proposals in a new plan generation.",
+    presentation: { label: { pending: "Challenging interface pick", completed: "Recorded interface challenge" } },
+    parameters: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      reason: z.string().trim().min(1).max(4000),
+    }),
+    async execute(input) {
+      return JSON.stringify({ session: await planningRunner.challengeInterfacePick(input.sessionId, input) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_revise",
+    description: "Revise a planning session (human plan changes or a blocked review): increments generation, invalidates stale workflow output and re-runs from shape or plan.",
+    presentation: { label: { pending: "Revising plan", completed: "Revised plan" } },
+    parameters: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      feedback: z.string().trim().min(1).max(8000),
+      challenge: z.string().max(8000).optional(),
+      stage: z.enum(["shape", "plan"]).optional(),
+    }),
+    async execute(input) {
+      return JSON.stringify({ session: await planningRunner.revise(input.sessionId, input) });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_cancel",
+    description: "Cancel a planning session: invalidates any in-flight workflow output, stops the workflow run and persists the cancelled state.",
+    presentation: { label: { pending: "Cancelling planning session", completed: "Cancelled planning session" } },
+    parameters: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1).optional(),
+      version: z.number().int().min(1).optional(),
+    }),
+    async execute({ sessionId, generation, version }) {
+      return JSON.stringify({
+        session: await planningRunner.cancel(sessionId, { generation, version }),
       });
     },
   });
@@ -11659,6 +12343,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               type: "string",
               description: "Per-goal autonomy override: auto or supervised (default from settings)",
             },
+            planningMode: {
+              type: "string",
+              description:
+                "Per-goal planning mode override: one-shot or structured (default from settings)",
+            },
             gitCommit: {
               type: "string",
               description: "Per-goal git commit policy override: off, per-card or per-goal (default from settings)",
@@ -11720,6 +12409,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 hint: "Use auto or supervised.",
               });
             }
+            const planningModeRaw = input.options.planningMode;
+            const planningMode =
+              planningModeRaw === undefined || planningModeRaw === ""
+                ? undefined
+                : planningModeSchema.safeParse(planningModeRaw).success
+                  ? (planningModeRaw as PlanningMode)
+                  : null;
+            if (planningMode === null) {
+              throw new PluginCliError(`Unknown --planningMode "${String(planningModeRaw)}"`, {
+                code: "goal_invalid_argument",
+                hint: "Use one-shot or structured.",
+              });
+            }
             const parseGitChoice = <T extends string>(
               flag: string,
               raw: unknown,
@@ -11761,6 +12463,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               startMode,
               ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
               ...(autonomy === undefined ? {} : { autonomy }),
+              ...(planningMode === undefined ? {} : { planningMode }),
               ...(gitCommit === undefined ? {} : { gitCommit }),
               ...(gitBranch === undefined ? {} : { gitBranch }),
               ...(gitPush === undefined ? {} : { gitPush }),
@@ -12373,6 +13076,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             thread: { type: "string", description: "Origin thread id (get, create)" },
             lane: { type: "string", description: "lite or full (create/submit/replan); lite, full or direct (lane)" },
             autonomy: { type: "string", description: "supervised or auto for create (default supervised)" },
+            planningMode: {
+              type: "string",
+              description: "one-shot or structured for create (default from settings)",
+            },
             doneWhen: { type: "string", description: "Shell command that proves the whole Run (create)" },
             limits: { type: "string", description: "Constraints / non-goals for create (advisory)" },
             planInput: {
@@ -12444,6 +13151,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                   hint: "Use supervised or auto.",
                 });
               }
+              const planningModeRaw = input.options.planningMode;
+              const planningModeInput =
+                planningModeRaw === undefined || planningModeRaw === ""
+                  ? undefined
+                  : String(planningModeRaw).trim();
+              const parsedPlanningMode =
+                planningModeInput === undefined
+                  ? undefined
+                  : planningModeSchema.safeParse(planningModeInput);
+              if (parsedPlanningMode !== undefined && !parsedPlanningMode.success) {
+                throw new PluginCliError(`Unknown planning mode "${planningModeInput}"`, {
+                  code: "invalid_planning_mode",
+                  hint: "Use one-shot or structured.",
+                });
+              }
               let provenance: z.infer<typeof runConfigAdviceSchema> | undefined;
               const provenanceFile = input.options["provenance-file"];
               if (provenanceFile !== undefined) {
@@ -12459,6 +13181,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 originThreadId,
                 lane: parsedLane.data,
                 autonomy: parsedAutonomy.data,
+                ...(parsedPlanningMode === undefined ? {} : { planningMode: parsedPlanningMode.data }),
                 ...(input.options.doneWhen === undefined
                   ? {}
                   : { doneWhen: String(input.options.doneWhen) }),
@@ -14636,6 +15359,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
     }
     await recordGoalDigests();
+    try {
+      await planningRunner.recover();
+    } catch (error) {
+      bb.log.warn(`planning recovery failed: ${errorText(error)}`);
+    }
     const queuedProjects = new Set(
       Object.values(goals)
         .filter((goal) => goal.status === "queued")
@@ -14688,6 +15416,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   bb.onDispose(() => {
+    planningRunner.dispose();
     for (const timer of autoFollowTimers.values()) clearTimeout(timer);
     autoFollowTimers.clear();
     bb.log.info("disposed");

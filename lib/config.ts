@@ -155,6 +155,18 @@ When a runner evidence digest is provided, command-backed criteria were already 
 Without a digest, run each criterion's verify command or method yourself in the current checkout and read the output; met is true only if you observed it passing; quote the observed output in evidence. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.
 If a shared Definition of Done is given in the context, also judge it with observed evidence and return definitionOfDone {met, evidence}.`;
 
+export type PlanningMode = "one-shot" | "structured";
+export const PLANNING_MODES: readonly PlanningMode[] = ["one-shot", "structured"];
+// Origin defaults that preserve the shipped behaviour: thread Runs plan in-thread (staged
+// shape/plan/critic/review), board Goals run the single-pass planner thread.
+export const DEFAULT_RUN_PLANNING_MODE: PlanningMode = "structured";
+export const DEFAULT_GOAL_PLANNING_MODE: PlanningMode = "one-shot";
+
+/** Migration default for records and settings stored before planningMode existed. */
+export function defaultPlanningMode(originKind: "board" | "thread" | undefined): PlanningMode {
+  return originKind === "thread" ? DEFAULT_RUN_PLANNING_MODE : DEFAULT_GOAL_PLANNING_MODE;
+}
+
 export interface OrchestrateConfig {
   watchdogEnabled: boolean;
   maxResumeAttempts: number;
@@ -192,6 +204,8 @@ export interface OrchestrateConfig {
   runAutonomy: "supervised" | "auto";
   goalReviewPolicy: "lenses" | "commands-only";
   goalAutonomy: "supervised" | "auto";
+  runPlanningMode: PlanningMode;
+  goalPlanningMode: PlanningMode;
   goalGitCommit: GitCommitPolicy;
   goalGitBranch: GitBranchPolicy;
   goalGitPush: GitPushPolicy;
@@ -246,6 +260,8 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   runAutonomy: "supervised",
   goalReviewPolicy: "commands-only",
   goalAutonomy: "auto",
+  runPlanningMode: DEFAULT_RUN_PLANNING_MODE,
+  goalPlanningMode: DEFAULT_GOAL_PLANNING_MODE,
   goalGitCommit: "off",
   goalGitBranch: "off",
   goalGitPush: "off",
@@ -369,6 +385,13 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
         continue;
       }
       if ((key === "runAutonomy" || key === "goalAutonomy") && value !== "supervised" && value !== "auto") {
+        continue;
+      }
+      if (
+        (key === "runPlanningMode" || key === "goalPlanningMode") &&
+        value !== "one-shot" &&
+        value !== "structured"
+      ) {
         continue;
       }
       if (key === "goalGitCommit" && value !== "off" && value !== "per-card" && value !== "per-goal") continue;

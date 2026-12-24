@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import type { rpcContract } from "../server";
 import type { GoalStartMode, GoalView } from "../lib/goal";
 import type { GitBranchPolicy, GitCommitPolicy, GitPushPolicy } from "@/lib/git-policy";
+import type { PlanningMode } from "@/lib/config";
 import { percent } from "@/lib/decision-copy";
 import {
   DecisionErrorNote,
@@ -44,6 +45,7 @@ type GoalActionResult = Promise<string | null>;
 type GoalCreateOverrides = {
   reviewPolicy?: "commands-only" | "lenses";
   autonomy?: "auto" | "supervised";
+  planningMode?: PlanningMode;
   gitCommit?: GitCommitPolicy;
   gitBranch?: GitBranchPolicy;
   gitPush?: GitPushPolicy;
@@ -2142,12 +2144,14 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
   const [startMode, setStartMode] = useState<GoalStartMode>("queue");
   const [reviewPolicy, setReviewPolicy] = useState<"" | "commands-only" | "lenses">("");
   const [autonomy, setAutonomy] = useState<"" | "auto" | "supervised">("");
+  const [planningMode, setPlanningMode] = useState<"" | PlanningMode>("");
   const [gitCommit, setGitCommit] = useState<"" | GitCommitPolicy>("");
   const [gitBranch, setGitBranch] = useState<"" | GitBranchPolicy>("");
   const [gitPush, setGitPush] = useState<"" | GitPushPolicy>("");
   const [defaults, setDefaults] = useState<{
     reviewPolicy: string;
     autonomy: string;
+    planningMode: PlanningMode;
     gitCommit: GitCommitPolicy;
     gitBranch: GitBranchPolicy;
     gitPush: GitPushPolicy;
@@ -2161,6 +2165,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
     setStartMode("queue");
     setReviewPolicy("");
     setAutonomy("");
+    setPlanningMode("");
     setGitCommit("");
     setGitBranch("");
     setGitPush("");
@@ -2170,6 +2175,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
         setDefaults({
           reviewPolicy: result.values.goalReviewPolicy,
           autonomy: result.values.goalAutonomy,
+          planningMode: result.values.goalPlanningMode,
           gitCommit: result.values.goalGitCommit,
           gitBranch: result.values.goalGitBranch,
           gitPush: result.values.goalGitPush,
@@ -2217,6 +2223,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
     const failure = await goal.create(inputs, hasActive ? startMode : "queue", {
       ...(reviewPolicy === "" ? {} : { reviewPolicy }),
       ...(autonomy === "" ? {} : { autonomy }),
+      ...(planningMode === "" ? {} : { planningMode }),
       ...(gitCommit === "" ? {} : { gitCommit }),
       ...(gitBranch === "" ? {} : { gitBranch }),
       ...(gitPush === "" || !prAllowed ? {} : { gitPush }),
@@ -2351,6 +2358,31 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
                       onClick={() => setAutonomy(value)}
                       className={`rounded-md border px-2 py-1 text-[11px] transition-colors disabled:opacity-60 ${
                         autonomy === value
+                          ? "border-primary bg-primary/5 text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:bg-muted/40"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="grid gap-1">
+                <span className="font-medium text-foreground">Planning mode</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {([
+                    ["", defaults === null ? "Default (settings)" : `Default (${defaults.planningMode})`],
+                    ["one-shot", "One-shot"],
+                    ["structured", "Structured"],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value === "" ? "default" : value}
+                      type="button"
+                      aria-pressed={planningMode === value}
+                      disabled={busy}
+                      onClick={() => setPlanningMode(value)}
+                      className={`rounded-md border px-2 py-1 text-[11px] transition-colors disabled:opacity-60 ${
+                        planningMode === value
                           ? "border-primary bg-primary/5 text-foreground"
                           : "border-border bg-background text-muted-foreground hover:bg-muted/40"
                       }`}
