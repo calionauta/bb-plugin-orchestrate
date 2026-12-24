@@ -2125,7 +2125,7 @@ const RUNS_BACKUP_KEY = "runs_backup";
 const PREFLIGHT_KEY = "preflightAdvice";
 const PREFLIGHT_TTL_MS = 30 * 60 * 1000;
 const GOAL_MAX_FAILS = 2;
-const GOAL_COMMAND_TIMEOUT_MS = 120_000;
+const GOAL_COMMAND_TIMEOUT_MS = 600_000; // chained final checks (cold Go build + lint) exceed 2 minutes
 const GOAL_PROTECTED_MAX_BYTES = 5_000_000;
 const GOAL_TERMINAL_STATUSES: GoalStatus[] = ["complete", "failed", "cancelled"];
 
@@ -6245,23 +6245,30 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     try {
       let state = session;
       const deadline = Date.now() + timeoutMs;
+      const readOutput = async (): Promise<string> => {
+        const output = await bb.sdk.terminals.output({
+          terminalId: session.id,
+          tailBytes,
+        });
+        return output.chunks
+          .map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8"))
+          .join("");
+      };
       while (state.status === "starting" || state.status === "running") {
         if (signal?.aborted) throw cancelled();
         if (Date.now() >= deadline) {
-          throw new Error(`command timed out after ${Math.round(timeoutMs / 1000)}s`);
+          const partial = await readOutput().catch(() => "");
+          throw Object.assign(
+            new Error(`Orchestrate stopped the command after ${Math.round(timeoutMs / 1000)}s (timeout limit)`),
+            { output: partial },
+          );
         }
         await waitAbortable(150);
         if (signal?.aborted) throw cancelled();
         state = await bb.sdk.terminals.get({ terminalId: session.id });
       }
       if (signal?.aborted) throw cancelled();
-      const output = await bb.sdk.terminals.output({
-        terminalId: session.id,
-        tailBytes,
-      });
-      const text = output.chunks
-        .map((chunk) => Buffer.from(chunk.dataBase64, "base64").toString("utf8"))
-        .join("");
+      const text = await readOutput();
       if (state.status === "disconnected") {
         throw new Error(`terminal disconnected (${state.closeReason ?? "unknown reason"})`);
       }
@@ -7367,12 +7374,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return `[... truncated ${output.length - FINAL_OUTPUT_MAX} chars ...]\n${output.slice(-FINAL_OUTPUT_MAX)}`;
   }
 
+  const stripAnsi = (text: string): string => text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
+
   function parseFinalFailure(
     command: string | null,
     exitCode: number | null,
     output: string,
     rootPath: string,
   ): { summary: string; location: string | null; looksFlaky: boolean } {
+    output = stripAnsi(output);
     const lines = output.split(/\r?\n/);
     const notOk = lines.find((line) => /^\s*not ok \d+\s*-/.test(line));
     const tapSummary = notOk?.replace(/^\s*not ok \d+\s*-\s*/, "").trim();
@@ -7400,7 +7410,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return {
       summary: summary.slice(0, 300),
       location,
-      looksFlaky: /\b(timeout|timed out|ETIMEDOUT|flaky)\b/i.test(output),
+      // A plugin watchdog kill (exitCode null) is a time budget, not a flaky command.
+      looksFlaky: exitCode !== null && /\b(timeout|timed out|ETIMEDOUT|flaky)\b/i.test(output),
     };
   }
 
@@ -7504,9 +7515,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               finalCancelled = true;
               break;
             }
-            failure = `Final check \`${command}\` could not run: ${errorText(error)}`;
+            const message = errorText(error);
+            const partial = (error as { output?: string } | null)?.output ?? "";
+            failure = `Final check \`${command}\` could not run: ${message}`;
             failureCommand = command;
-            failureOutput = errorText(error);
+            failureOutput = partial.trim() === "" ? message : `${partial.trimEnd()}\n${message}`;
             break;
           }
         }
@@ -7542,7 +7555,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         failure === null
           ? ""
           : capFinalOutput(
-              failureKind === "protected_file" ? failure : failureOutput || failure,
+              stripAnsi(failureKind === "protected_file" ? failure : failureOutput || failure),
             ),
       looksFlaky: failure === null ? false : (parsedFailure?.looksFlaky ?? false),
     };
@@ -7557,7 +7570,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       current.finalCheckAttempts = [...(current.finalCheckAttempts ?? []), attempt].slice(-12);
       current.blockedKind = failure === null ? null : failureKind;
-      current.error = failure === null ? null : `Final check failed: ${failure}`;
+      current.error = failure === null ? null : `Final check failed: ${stripAnsi(failure)}`;
       if (failure === null) {
         const reasons = goalAcceptanceReasons(current);
         if (reasons.length > 0) {

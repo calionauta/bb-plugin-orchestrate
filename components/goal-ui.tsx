@@ -933,6 +933,7 @@ function GoalBar({
             attempt.location === latestFailure.location,
         ).length;
   const passedBeforeFinal = latestFailure !== null && finalAttempts.some((attempt) => attempt.ok);
+  const timedOut = latestFailure !== null && /timeout|timed out/i.test(latestFailure.summary);
   const latestFixThread = (g.fixThreads ?? []).at(-1) ?? null;
   const copyText = (text: string, label: string) => {
     void navigator.clipboard.writeText(text).then(
@@ -1392,127 +1393,160 @@ function GoalBar({
       </details>
     ) : null}
     {showFinalPanel ? (
-      <div className="flex shrink-0 flex-col gap-1.5 border-b border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive md:px-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <Icon name="AlertTriangle" aria-hidden className="size-3.5 shrink-0" />
-          <span className="font-medium">
+      <details className="group shrink-0 border-b border-border bg-destructive/5 px-3 py-1 text-xs md:px-4">
+        <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-0.5 select-none [&::-webkit-details-marker]:hidden">
+          <Icon
+            name="ChevronDown"
+            aria-hidden
+            className="size-3.5 shrink-0 text-muted-foreground transition-transform group-open:rotate-180"
+          />
+          <Icon name="AlertTriangle" aria-hidden className="size-3.5 shrink-0 text-destructive" />
+          <span className="font-medium text-foreground">
             {blockedKind === "protected_file"
               ? "Protected files changed during final verification"
-              : "Final check failed"}{" "}
-            · {g.progress.green}/{g.progress.total} cards green
+              : "Final check failed"}
           </span>
-          {passedBeforeFinal ? (
-            <Badge variant="outline" className="shrink-0 font-normal">
-              Passed before in this Goal
-            </Badge>
+          <span className="shrink-0 text-muted-foreground">
+            {g.progress.green}/{g.progress.total} green
+          </span>
+          {latestFailure !== null ? (
+            <span className="min-w-0 flex-1 truncate text-muted-foreground" title={latestFailure.summary}>
+              {latestFailure.summary}
+            </span>
           ) : null}
-          {failureCountSame > 1 ? (
-            <Badge variant="outline" className="shrink-0 border-destructive/40 font-normal text-destructive">
-              Failed {failureCountSame}x at the same point
-            </Badge>
-          ) : null}
-          {latestFailure?.looksFlaky ? (
-            <Badge
-              variant="outline"
-              className="shrink-0 border-amber-500/50 font-normal text-amber-600 dark:text-amber-400"
-            >
-              Looks flaky (timeout)
-            </Badge>
+        </summary>
+        <div className="flex flex-col gap-2 pt-1.5 pb-1 pl-5">
+          {passedBeforeFinal || failureCountSame > 1 || latestFailure?.looksFlaky || timedOut ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {passedBeforeFinal ? (
+                <Badge variant="outline" className="shrink-0 border-border font-normal text-muted-foreground">
+                  Passed before in this Goal
+                </Badge>
+              ) : null}
+              {failureCountSame > 1 ? (
+                <Badge variant="outline" className="shrink-0 border-destructive/40 font-normal text-destructive">
+                  Failed {failureCountSame}x at the same point
+                </Badge>
+              ) : null}
+              {latestFailure?.looksFlaky ? (
+                <Badge
+                  variant="outline"
+                  className="shrink-0 border-amber-500/50 font-normal text-amber-700 dark:text-amber-400"
+                >
+                  Looks flaky (timeout)
+                </Badge>
+              ) : timedOut ? (
+                <Badge
+                  variant="outline"
+                  className="shrink-0 border-amber-500/50 font-normal text-amber-700 dark:text-amber-400"
+                >
+                  Timed out
+                </Badge>
+              ) : null}
+            </div>
           ) : null}
           {latestFixThread ? (
             <Button
               type="button"
               size="sm"
               variant="ghost"
-              className="h-6 gap-1 rounded-md px-1.5 text-xs text-foreground"
+              className="h-6 w-fit gap-1 rounded-md px-1.5 text-xs text-foreground"
               onClick={() => navigate.toThread(latestFixThread.threadId, { split: true })}
             >
               <Icon name="ExternalLink" aria-hidden className="size-3" />
               Open fix thread
             </Button>
           ) : null}
-        </div>
-        {latestFailure ? (
-          <div className="flex flex-col gap-1 text-destructive">
-            <div className="flex flex-wrap items-center gap-2">
+          {latestFailure ? (
+            <div className="flex flex-col gap-1.5">
+              <span role="alert" className="min-w-0 break-words font-medium text-foreground">
+                {latestFailure.summary}
+              </span>
               {latestFailure.command !== null ? (
-                <>
-                  <code className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-foreground">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <code
+                    className="min-w-0 flex-1 truncate rounded border border-border bg-background px-2 py-1 font-mono text-[11px] text-muted-foreground"
+                    title={latestFailure.command}
+                  >
                     {latestFailure.command}
                   </code>
                   <Button
                     type="button"
                     size="sm"
                     variant="ghost"
-                    className="h-6 gap-1 rounded-md px-1.5 text-xs"
+                    className="h-6 shrink-0 gap-1 rounded-md px-1.5 text-xs text-muted-foreground hover:text-foreground"
                     onClick={() => copyText(latestFailure.command ?? "", "Command")}
                   >
                     <Icon name="Copy" aria-hidden className="size-3" />
-                    Copy command
+                    Copy
                   </Button>
-                </>
+                </div>
               ) : null}
-              {latestFailure.exitCode !== null ? <span>exit {latestFailure.exitCode}</span> : null}
-              <span>{(latestFailure.durationMs / 1000).toFixed(1)}s</span>
-              {latestFailure.location !== null ? (
-                <code className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-foreground">
-                  {latestFailure.location}
-                </code>
-              ) : null}
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                {latestFailure.exitCode !== null ? <span>exit {latestFailure.exitCode}</span> : null}
+                <span>Took {(latestFailure.durationMs / 1000).toFixed(1)}s</span>
+                {latestFailure.location !== null ? (
+                  <code
+                    className="max-w-full truncate rounded bg-background/70 px-1.5 py-0.5 font-mono text-foreground"
+                    title={latestFailure.location}
+                  >
+                    {latestFailure.location}
+                  </code>
+                ) : null}
+              </div>
             </div>
-            <span role="alert" className="min-w-0 break-words">
-              {latestFailure.summary}
-            </span>
-          </div>
-        ) : (
-          <span role="alert" className="min-w-0 break-words">{g.error}</span>
-        )}
-        {latestFailure?.output ? (
-          <details className="min-w-0">
-            <summary className="flex cursor-pointer items-center gap-2 text-foreground/80 select-none">
-              <span>Show full output</span>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-6 gap-1 rounded-md px-1.5 text-xs"
-                onClick={(event) => {
-                  event.preventDefault();
-                  copyText(latestFailure.output, "Output");
-                }}
-              >
-                <Icon name="Copy" aria-hidden className="size-3" />
-                Copy output
-              </Button>
-            </summary>
-            <pre className="mt-1 max-h-64 overflow-auto rounded-md border border-border bg-background/80 p-2 font-mono text-[11px] whitespace-pre-wrap text-foreground">
-              {latestFailure.output}
-            </pre>
-          </details>
-        ) : null}
-        {finalAttempts.length > 0 ? (
-          <details className="min-w-0">
-            <summary className="cursor-pointer text-foreground/80 select-none">
-              Attempt history ({finalAttempts.length})
-            </summary>
-            <ul className="mt-1 flex flex-col gap-0.5 text-foreground">
-              {[...finalAttempts].reverse().map((attempt) => (
-                <li key={`${attempt.at}-${attempt.summary}`} className="flex flex-wrap items-center gap-2">
-                  <span className={attempt.ok ? "text-emerald-600" : "text-destructive"}>
-                    {attempt.ok ? "passed" : "failed"}
-                  </span>
-                  <span>{new Date(attempt.at).toLocaleString()}</span>
-                  <span>{(attempt.durationMs / 1000).toFixed(1)}s</span>
-                  {attempt.exitCode !== null ? <span>exit {attempt.exitCode}</span> : null}
-                  <span className="min-w-0 break-words text-muted-foreground">
-                    {attempt.command ?? ""} {attempt.summary}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </details>
-        ) : null}
-      </div>
+          ) : (
+            <span role="alert" className="min-w-0 break-words font-medium text-foreground">{g.error}</span>
+          )}
+          {latestFailure?.output ? (
+            <details className="min-w-0">
+              <summary className="flex cursor-pointer items-center gap-2 text-muted-foreground select-none">
+                <span>Show full output</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 gap-1 rounded-md px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    copyText(latestFailure.output, "Output");
+                  }}
+                >
+                  <Icon name="Copy" aria-hidden className="size-3" />
+                  Copy output
+                </Button>
+              </summary>
+              <pre className="mt-1 max-h-64 overflow-auto rounded-md border border-border bg-background/80 p-2 font-mono text-[11px] whitespace-pre-wrap text-foreground">
+                {latestFailure.output}
+              </pre>
+            </details>
+          ) : null}
+          {finalAttempts.length > 0 ? (
+            <details className="min-w-0">
+              <summary className="cursor-pointer text-muted-foreground select-none">
+                Attempt history ({finalAttempts.length})
+              </summary>
+              <ul className="mt-1 flex flex-col gap-0.5 text-foreground">
+                {[...finalAttempts].reverse().map((attempt) => (
+                  <li key={`${attempt.at}-${attempt.summary}`} className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className={attempt.ok ? "text-emerald-600" : "text-destructive"}>
+                      {attempt.ok ? "passed" : "failed"}
+                    </span>
+                    <span className="text-muted-foreground">{new Date(attempt.at).toLocaleString()}</span>
+                    <span className="text-muted-foreground">{(attempt.durationMs / 1000).toFixed(1)}s</span>
+                    {attempt.exitCode !== null ? (
+                      <span className="text-muted-foreground">exit {attempt.exitCode}</span>
+                    ) : null}
+                    <span className="min-w-0 break-words text-muted-foreground">
+                      {attempt.command ?? ""} {attempt.summary}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+        </div>
+      </details>
     ) : null}
     {errors.length > 0 ? (
       <div className="flex shrink-0 items-center gap-2 border-b border-border bg-destructive/5 px-3 py-1 text-xs text-destructive md:px-4">
