@@ -13,6 +13,8 @@ import {
   MAX_ROUTE_LENSES,
   REVIEW_LENS_NAME,
 } from "@/lib/team";
+import { PLANNING_STRATEGIES } from "@/lib/planning-view";
+import type { PlanningMode } from "@/lib/config";
 import { DecisionStatus } from "@/components/decision-status";
 import { OrchestrationFlowSettings } from "@/components/flow-settings";
 import { Badge } from "@/components/ui/badge";
@@ -191,8 +193,34 @@ const REVIEW_POLICY_HELP =
   "lenses runs a fresh runner-owned review workflow per card; commands-only relies on the verified checks.";
 const AUTONOMY_HELP =
   "supervised pauses each card for human acceptance; auto requires a deterministic check for every criterion.";
-const PLANNING_MODE_HELP =
-  "one-shot runs the single-pass planner with self-audit then lint; structured runs staged shape, plan + critic, questions, interface, lint and conditional review.";
+
+const PLANNING_MODES: PlanningMode[] = ["structured", "one-shot"];
+
+/** Planning strategy select with the chosen strategy's explanation under it. */
+function PlanningModeField({
+  value,
+  onChange,
+}: {
+  value: PlanningMode;
+  onChange: (value: PlanningMode) => void;
+}) {
+  return (
+    <Field label="Planning strategy" description={PLANNING_STRATEGIES[value].explanation}>
+      <Select value={value} onValueChange={(next) => onChange(next === "one-shot" ? "one-shot" : "structured")}>
+        <SelectTrigger className="h-9 text-[13px]">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {PLANNING_MODES.map((mode) => (
+            <SelectItem key={mode} value={mode} className="text-[13px]">
+              {PLANNING_STRATEGIES[mode].label} — {PLANNING_STRATEGIES[mode].short}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
+  );
+}
 
 export function requestOrchestrateSettingsTab(tab: OrchestrateConfigTab, focus?: string): void {
   requestedSettingsTab = { tab, focus };
@@ -692,36 +720,31 @@ export function OrchestrateConfig() {
           <SettingsSection
             icon="Target"
             title="Origin defaults"
-            description="Defaults when a Run or Goal is created without an override. Both origins share the same runner, RunPlan schema, verification and review code. Structural differences: /orchestrate plans interactively in the origin thread (full structured workflow or lite, chosen per Run), while a Kanvas Goal spawns a single-pass planner thread (Goal planner prompt at the plan stage role) and asks for approval in the Goal dialog. Review policy and autonomy are post-plan verification and acceptance gates — they do not choose the planning type. Providers, models and reasoning come from the Flow stage bindings: planner = plan stage, card worker = worker stage or the task kind's route stage, review/verify/acceptance = their stages."
+            description="Defaults for Runs and Goals created without an explicit choice. Auto-select below and per-Run/per-Goal overrides win over these."
           >
+            <div className="mb-4 grid gap-3 border-b border-border pb-4">
+              <Toggle
+                label="Auto-select planning strategy (decision model)"
+                description="The decision model picks one-shot or structured per Run/Goal from the request's complexity. Structured picks always apply; one-shot needs confidence at or above the Confidence threshold in Decision model. Explicit overrides still win."
+                checked={draft.planningModeAuto}
+                onCheckedChange={(checked) => update("planningModeAuto", checked)}
+              />
+            </div>
             <div className="space-y-3">
               <div>
                 <h4 className="text-[13px] font-medium text-foreground">
                   Command <code className={INLINE_CODE}>/orchestrate</code> (thread Run)
                 </h4>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                  Planning, shaping and plan review stay in the origin thread. These defaults apply
-                  when Run creation omits the option (shipped defaults: structured, fresh review lenses,
-                  supervised).
+                  Plans interactively in this thread. Shipped defaults: structured, fresh review
+                  lenses, supervised.
                 </p>
               </div>
               <div className="grid gap-4 md:grid-cols-3">
-                <Field label="Planning mode" description={PLANNING_MODE_HELP}>
-                  <Select
-                    value={draft.runPlanningMode}
-                    onValueChange={(value) =>
-                      update("runPlanningMode", value === "one-shot" ? "one-shot" : "structured")
-                    }
-                  >
-                    <SelectTrigger className="h-9 text-[13px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="structured" className="text-[13px]">Structured</SelectItem>
-                      <SelectItem value="one-shot" className="text-[13px]">One-shot</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </Field>
+                <PlanningModeField
+                  value={draft.runPlanningMode}
+                  onChange={(value) => update("runPlanningMode", value)}
+                />
                 <Field
                   label="Review policy"
                   description={REVIEW_POLICY_HELP}
@@ -768,28 +791,15 @@ export function OrchestrateConfig() {
                   Goal via Kanvas UI (board Goal)
                 </h4>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                  The plugin spawns a planner thread that submits a plan packet for your approval;
-                  these defaults can be overridden per Goal in Advanced options (shipped defaults:
-                  one-shot, commands only, auto).
+                  Spawns a planner thread that submits a plan packet for approval in the Goal dialog.
+                  Shipped defaults: one-shot, commands only, auto.
                 </p>
               </div>
               <div className="grid gap-4 md:grid-cols-3">
-                <Field label="Planning mode" description={PLANNING_MODE_HELP}>
-                  <Select
-                    value={draft.goalPlanningMode}
-                    onValueChange={(value) =>
-                      update("goalPlanningMode", value === "structured" ? "structured" : "one-shot")
-                    }
-                  >
-                    <SelectTrigger className="h-9 text-[13px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="one-shot" className="text-[13px]">One-shot</SelectItem>
-                      <SelectItem value="structured" className="text-[13px]">Structured</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </Field>
+                <PlanningModeField
+                  value={draft.goalPlanningMode}
+                  onChange={(value) => update("goalPlanningMode", value)}
+                />
                 <Field
                   label="Review policy"
                   description={REVIEW_POLICY_HELP}
@@ -830,6 +840,10 @@ export function OrchestrateConfig() {
                 </Field>
               </div>
             </div>
+            <p className="mt-4 text-[11px] leading-4 text-muted-foreground">
+              Planning strategy is independent of review policy and autonomy. Providers, models and
+              reasoning come from the Flow stage bindings.
+            </p>
           </SettingsSection>
 
           <SettingsSection

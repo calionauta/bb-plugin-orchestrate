@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin, { setPlanningPollIntervalForTests } from "../server.ts";
 import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
+import { createPlanningSession, planReviewTriggers } from "../lib/planning.ts";
 
 const criteria = [
   { id: "c-1", criterion: "Export produces a CSV file", verify: "npm test", command: "npm test" },
@@ -86,8 +88,8 @@ function installWorkflowFake() {
   const runs = new Map();
   const calls = [];
   let sequence = 0;
-  const fake = async (args, timeoutMs, cwd) => {
-    calls.push({ args, timeoutMs, cwd });
+  const fake = async (args, timeoutMs, cwd, env) => {
+    calls.push({ args, timeoutMs, cwd, env });
     if (args[0] === "workflows" && args[1] === "run") {
       const runId = `wfr_${++sequence}`;
       runs.set(runId, {
@@ -102,13 +104,23 @@ function installWorkflowFake() {
     if (args[0] === "workflows" && args[1] === "status") {
       const run = runs.get(args[2]);
       if (run === undefined) throw new Error(`unknown workflow run ${args[2]}`);
+      const omitted = run.result !== null && JSON.stringify(run.result).length > 512;
       return {
         stdout: JSON.stringify({
           runId: args[2],
           status: run.status,
-          result: run.result,
+          result: omitted ? null : run.result,
+          resultAvailable: run.result !== null,
           error: run.error,
         }),
+        stderr: "",
+      };
+    }
+    if (args[0] === "workflows" && args[1] === "history") {
+      const run = runs.get(args[2]);
+      if (run === undefined) throw new Error(`unknown workflow run ${args[2]}`);
+      return {
+        stdout: `${JSON.stringify({ type: "run", id: args[2], status: run.status, result: run.result })}\n`,
         stderr: "",
       };
     }
@@ -148,6 +160,7 @@ async function setup() {
           models: [{ model: "harness-coding", isDefault: true, defaultReasoningEffort: "medium" }],
         }),
       },
+      threads: { list: async ({ projectId }) => (projectId === "p1" ? [{ id: "th_board" }] : []) },
       system: { config: async () => ({ primaryHostId: "h1" }) },
     },
   });
@@ -401,6 +414,7 @@ test("planning cancel and revision reject stale workflow output and stop orphane
   const started = await env.harness.behavior.callRpc("planning_start", {
     projectId: "p1",
     originKind: "board",
+    mode: "structured",
     request: "Add CSV export",
   });
   const sessionId = started.session.id;
@@ -434,6 +448,7 @@ test("planning cancel and revision reject stale workflow output and stop orphane
   const second = await env.harness.behavior.callRpc("planning_start", {
     projectId: "p1",
     originKind: "board",
+    mode: "structured",
     request: "Add another export",
   });
   const revised = await env.harness.behavior.callRpc("planning_revise", {
@@ -463,6 +478,282 @@ test("planning cancel and revision reject stale workflow output and stop orphane
   );
 });
 
+test("stale tokens, cancel and revision hold parity for both origins and both strategies", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const rpc = (name, args) => env.harness.behavior.callRpc(name, args);
+  const oneShotResult = {
+    scope: "Add CSV export",
+    questions: [],
+    assumptions: [],
+    criteria,
+    tasks,
+    existingPattern: "",
+    requiresInterfaceDecision: false,
+    interfaceReason: "",
+    risks: [],
+    scopeChallenge: "",
+    notes: "",
+  };
+  const cases = [
+    { originKind: "thread", mode: "one-shot" },
+    { originKind: "board", mode: "one-shot" },
+    { originKind: "thread", mode: "structured" },
+    { originKind: "board", mode: "structured" },
+  ];
+  for (const item of cases) {
+    const label = `${item.originKind}/${item.mode}`;
+    const start = async (request) =>
+      (
+        await rpc("planning_start", {
+          projectId: "p1",
+          originKind: item.originKind,
+          originThreadId: item.originKind === "thread" ? "th_origin" : undefined,
+          mode: item.mode,
+          lane: "full",
+          request,
+        })
+      ).session;
+
+    const started = await start(`Cancel parity ${label}`);
+    const runId = started.inFlight.workflowRunId;
+    await assert.rejects(
+      () => rpc("planning_cancel", { sessionId: started.id, generation: 99, version: started.version }),
+      /stale_output/,
+      `${label} rejects a stale cancel token`,
+    );
+    const cancelled = await rpc("planning_cancel", {
+      sessionId: started.id,
+      generation: started.generation,
+      version: started.version,
+    });
+    assert.equal(cancelled.session.status, "cancelled", `${label} cancels`);
+    assert.equal(workflows.runs.get(runId).status, "cancelled", `${label} stops the in-flight workflow`);
+    workflows.runs.get(runId).result =
+      item.mode === "one-shot" ? { ...oneShotResult, scope: "LATE OUTPUT" } : { ...shapeResult, scope: "LATE OUTPUT" };
+    workflows.runs.get(runId).status = "succeeded";
+    await delay(50);
+    const stillCancelled = await getSession(env.harness, started.id);
+    assert.equal(stillCancelled.status, "cancelled", `${label} late output does not revive the session`);
+    assert.equal(stillCancelled.shape, null, `${label} drops late shape output`);
+    assert.equal(stillCancelled.plan, null, `${label} drops late plan output`);
+    assert.equal(
+      stillCancelled.stageRecords.filter((record) => record.status === "succeeded").length,
+      0,
+      `${label} records no succeeded stage after cancel`,
+    );
+
+    const second = await start(`Revise parity ${label}`);
+    const staleRunId = second.inFlight.workflowRunId;
+    const revised = await rpc("planning_revise", {
+      sessionId: second.id,
+      generation: second.generation,
+      version: second.version,
+      feedback: "Narrow the scope",
+    });
+    assert.equal(revised.session.generation, second.generation + 1, `${label} revision bumps generation`);
+    const nextRunId = revised.session.inFlight.workflowRunId;
+    assert.notEqual(nextRunId, staleRunId, `${label} revision starts a fresh workflow`);
+    assert.equal(workflows.runs.get(staleRunId).status, "cancelled", `${label} revision stops the old workflow`);
+    workflows.runs.get(staleRunId).result =
+      item.mode === "one-shot" ? { ...oneShotResult, scope: "STALE OUTPUT" } : { ...shapeResult, scope: "STALE OUTPUT" };
+    workflows.runs.get(staleRunId).status = "succeeded";
+    workflows.runs.get(nextRunId).result =
+      item.mode === "one-shot" ? { ...oneShotResult, scope: "Narrowed scope" } : { ...shapeResult, scope: "Narrowed scope" };
+    accept(workflows.runs.get(nextRunId));
+    if (item.mode === "one-shot") {
+      const complete = await waitSession(
+        env.harness,
+        second.id,
+        (session) => session.status === "complete",
+        `${label} revised one-shot complete`,
+      );
+      assert.equal(complete.plan.scope, "Narrowed scope", `${label} keeps the revised plan`);
+      assert.ok(
+        complete.stageRecords.some((record) => record.status === "stale" && record.error === "superseded by plan revision"),
+        `${label} marks the superseded one-shot stage stale`,
+      );
+    } else {
+      const movedOn = await waitSession(
+        env.harness,
+        second.id,
+        (session) => session.stage === "plan" && typeof session.inFlight?.workflowRunId === "string",
+        `${label} revised structured reaches plan`,
+      );
+      assert.equal(movedOn.shape.scope, "Narrowed scope", `${label} ignores stale shape output`);
+      assert.ok(
+        movedOn.stageRecords.some((record) => record.error === "superseded by plan revision"),
+        `${label} marks the superseded shape stage stale`,
+      );
+      await rpc("planning_cancel", {
+        sessionId: second.id,
+        generation: movedOn.generation,
+        version: movedOn.version,
+      });
+    }
+  }
+});
+
+test("restart recovery reattaches in-flight planning for both origins and both strategies", async (t) => {
+  t.after(() => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+  });
+  const oneShotResult = {
+    scope: "Add CSV export",
+    questions: [],
+    assumptions: [],
+    criteria,
+    tasks,
+    existingPattern: "",
+    requiresInterfaceDecision: false,
+    interfaceReason: "",
+    risks: [],
+    scopeChallenge: "",
+    notes: "",
+  };
+  const cases = [
+    { originKind: "thread", mode: "one-shot" },
+    { originKind: "board", mode: "one-shot" },
+    { originKind: "thread", mode: "structured" },
+    { originKind: "board", mode: "structured" },
+  ];
+  for (const item of cases) {
+    const label = `${item.originKind}/${item.mode}`;
+    const env = await setup();
+    const workflows = installWorkflowFake();
+    const started = (
+      await env.harness.behavior.callRpc("planning_start", {
+        projectId: "p1",
+        originKind: item.originKind,
+        originThreadId: item.originKind === "thread" ? "th_origin" : undefined,
+        mode: item.mode,
+        lane: "full",
+        request: `Restart parity ${label}`,
+      })
+    ).session;
+    const runId = started.inFlight.workflowRunId;
+    assert.equal(workflows.runs.size, 1, `${label} starts one workflow`);
+    const { harness: restarted } = await env.harness.lifecycle.reload(plugin);
+    const recovered = await waitSession(
+      restarted,
+      started.id,
+      (session) => session.stage === started.stage && session.inFlight?.workflowRunId === runId,
+      `${label} recovered in-flight stage`,
+    );
+    assert.equal(recovered.generation, 1, `${label} recovered generation`);
+    assert.equal(workflows.runs.size, 1, `${label} recovery reattaches without a duplicate workflow`);
+    workflows.runs.get(runId).result =
+      item.mode === "one-shot" ? oneShotResult : { ...shapeResult, scope: "Add CSV export" };
+    accept(workflows.runs.get(runId));
+    if (item.mode === "one-shot") {
+      const complete = await waitSession(
+        restarted,
+        started.id,
+        (session) => session.status === "complete",
+        `${label} recovered one-shot complete`,
+      );
+      assert.equal(complete.receipts.filter((receipt) => receipt.kind === "lint").length, 1, `${label} lints once`);
+      assert.equal(workflows.runs.size, 1, `${label} one-shot starts no second workflow`);
+    } else {
+      const atPlan = await waitSession(
+        restarted,
+        started.id,
+        (session) => session.stage === "plan" && typeof session.inFlight?.workflowRunId === "string",
+        `${label} recovered structured continues to plan`,
+      );
+      assert.equal(atPlan.stageRecords.filter((record) => record.stage === "shape").length, 1, `${label} shape runs once`);
+      assert.equal(
+        atPlan.stageRecords.filter((record) => record.stage === "shape" && record.status === "succeeded").length,
+        1,
+        `${label} shape succeeds once after restart`,
+      );
+      await restarted.behavior.callRpc("planning_cancel", {
+        sessionId: started.id,
+        generation: atPlan.generation,
+        version: atPlan.version,
+      });
+    }
+    await restarted.lifecycle.dispose();
+  }
+});
+
+test("structured full planning records an interface reuse receipt and stays lint-only for both origins", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const rpc = (name, args) => env.harness.behavior.callRpc(name, args);
+  const reuseInterface = {
+    ...noInterface,
+    required: true,
+    comparisonRequired: false,
+    existingPattern: "Shared reports toolbar",
+    constraints: ["Use existing toolbar pattern"],
+  };
+  for (const originKind of ["thread", "board"]) {
+    const label = `${originKind} reuse`;
+    const started = (
+      await rpc("planning_start", {
+        projectId: "p1",
+        originKind,
+        originThreadId: originKind === "thread" ? "th_origin" : undefined,
+        mode: "structured",
+        lane: "full",
+        request: "Add CSV export with existing toolbar",
+        doneWhen: "npm test",
+      })
+    ).session;
+    const runsBefore = workflows.runs.size;
+    const shapeRun = workflows.runs.get(started.inFlight.workflowRunId);
+    shapeRun.result = shapeResult;
+    accept(shapeRun);
+    const atPlan = await waitSession(
+      env.harness,
+      started.id,
+      (session) => session.stage === "plan" && typeof session.inFlight?.workflowRunId === "string",
+      `${label} plan stage`,
+    );
+    const planRun = workflows.runs.get(atPlan.inFlight.workflowRunId);
+    planRun.result = {
+      ...critiqueResult,
+      issues: [],
+      questions: [],
+      interface: reuseInterface,
+      risks: [],
+      tasks: [{ ...tasks[0], ui: false, kind: "ui", constraints: "Use existing toolbar" }],
+    };
+    accept(planRun);
+    const complete = await waitSession(
+      env.harness,
+      started.id,
+      (session) => session.status === "complete",
+      `${label} completed without plan review`,
+    );
+    assert.equal(workflows.runs.size, runsBefore + 1, `${label} runs only the plan workflow, skipping interface and plan-review`);
+    assert.equal(complete.interfaceReuse?.existingPattern, "Shared reports toolbar", `${label} keeps the reuse receipt`);
+    const reuseReceipt = complete.receipts.find((receipt) => receipt.kind === "interface-reuse");
+    assert.equal(reuseReceipt?.payload?.rationale, "existing-interface-no-comparison", `${label} records the reuse rationale`);
+    assert.deepEqual(reuseReceipt?.payload?.constraints, ["Use existing toolbar pattern"], `${label} records reuse constraints`);
+    assert.equal(
+      complete.stageRecords.find((record) => record.stage === "interface")?.status,
+      "skipped",
+      `${label} skips the interface stage record`,
+    );
+    assert.equal(complete.planReview?.source, "deterministic-lint-only", `${label} reuse receipt stays lint-only`);
+    assert.equal(complete.runPlan.interface.selection.rationale, "existing-interface-no-comparison", `${label} carries reuse into the run plan`);
+    assert.ok(complete.lint.ok, `${label} lint passes`);
+  }
+});
+
 test("planning sessions recover after a plugin restart without duplicating persisted outputs", async (t) => {
   const env = await setup();
   const workflows = installWorkflowFake();
@@ -475,6 +766,7 @@ test("planning sessions recover after a plugin restart without duplicating persi
   const started = await env.harness.behavior.callRpc("planning_start", {
     projectId: "p1",
     originKind: "board",
+    mode: "structured",
     request: "Add CSV export",
   });
   const sessionId = started.session.id;
@@ -505,4 +797,711 @@ test("planning sessions recover after a plugin restart without duplicating persi
     1,
   );
   await restarted.lifecycle.dispose();
+});
+
+test("planning_start applies the configured origin defaults through both the RPC and the agent tool", async (t) => {
+  const env = await setup();
+  installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const rpc = (name, args) => env.harness.behavior.callRpc(name, args);
+  const startTool = async (input) => {
+    const raw = await env.harness.behavior.callAgentTool("orchestrate_planning_start", input, {
+      threadId: "th_origin",
+      projectId: "p1",
+      signal: new AbortController().signal,
+    });
+    return JSON.parse(raw).session;
+  };
+
+  // Shipped defaults: thread Runs plan structured, board Goals plan one-shot.
+  const boardDefault = (await rpc("planning_start", { projectId: "p1", originKind: "board", request: "Board default" })).session;
+  assert.equal(boardDefault.mode, "one-shot");
+  assert.equal(boardDefault.stage, "one-shot");
+  const threadDefault = (await rpc("planning_start", { projectId: "p1", originKind: "thread", request: "Thread default" })).session;
+  assert.equal(threadDefault.mode, "structured");
+  assert.equal(threadDefault.stage, "shape");
+
+  // Settings move both origins, and the tool follows the same defaults as the RPC.
+  const current = (await rpc("config_get", null)).values;
+  await rpc("config_save", { values: { ...current, runPlanningMode: "one-shot", goalPlanningMode: "structured" } });
+  const boardConfigured = (await rpc("planning_start", { projectId: "p1", originKind: "board", request: "Board configured" })).session;
+  assert.equal(boardConfigured.mode, "structured");
+  const threadConfigured = (await rpc("planning_start", { projectId: "p1", originKind: "thread", request: "Thread configured" })).session;
+  assert.equal(threadConfigured.mode, "one-shot");
+  assert.equal(threadConfigured.stage, "one-shot");
+  const toolBoard = await startTool({ projectId: "p1", originKind: "board", request: "Tool board" });
+  assert.equal(toolBoard.mode, "structured");
+  const toolThread = await startTool({ projectId: "p1", originKind: "thread", request: "Tool thread" });
+  assert.equal(toolThread.mode, "one-shot");
+});
+
+test("planning start stages match mode, lane and origin for every combination", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const cases = [
+    { originKind: "thread", mode: "one-shot", lane: "full", stage: "one-shot", script: /orchestrate-one-shot-plan/ },
+    { originKind: "board", mode: "one-shot", lane: "full", stage: "one-shot", script: /orchestrate-one-shot-plan/ },
+    { originKind: "thread", mode: "structured", lane: "full", stage: "shape", script: /orchestrate-shape/ },
+    { originKind: "board", mode: "structured", lane: "full", stage: "shape", script: /orchestrate-shape/ },
+    { originKind: "thread", mode: "structured", lane: "lite", stage: "lite-plan", script: /orchestrate-lite-plan/ },
+    { originKind: "board", mode: "structured", lane: "lite", stage: "lite-plan", script: /orchestrate-lite-plan/ },
+  ];
+  for (const [index, item] of cases.entries()) {
+    const started = await env.harness.behavior.callRpc("planning_start", {
+      projectId: "p1",
+      originKind: item.originKind,
+      originThreadId: item.originKind === "thread" ? "th_origin" : undefined,
+      mode: item.mode,
+      lane: item.lane,
+      request: `Parity case ${index}`,
+    });
+    const session = started.session;
+    assert.equal(session.mode, item.mode, JSON.stringify(item));
+    assert.equal(session.lane, item.lane, JSON.stringify(item));
+    assert.equal(session.stage, item.stage, JSON.stringify(item));
+    assert.equal(session.status, "running", JSON.stringify(item));
+    const run = workflows.runs.get(session.inFlight?.workflowRunId);
+    assert.match(run.script, item.script, JSON.stringify(item));
+    const cliCall = workflows.calls.filter((call) => call.args[0] === "workflows" && call.args[1] === "run").at(-1);
+    assert.equal(
+      cliCall.env?.BB_THREAD_ID,
+      item.originKind === "thread" ? "th_origin" : "th_board",
+      `planning workflows run inside a project thread context: ${JSON.stringify(item)}`,
+    );
+    assert.equal(cliCall.env?.BB_PROJECT_ID, "p1");
+    const cancelled = await env.harness.behavior.callRpc("planning_cancel", {
+      sessionId: session.id,
+      generation: session.generation,
+      version: session.version,
+    });
+    assert.equal(cancelled.session.status, "cancelled", JSON.stringify(item));
+  }
+});
+
+test("structured lite planning asks its batched questions and lints without an interface round or LLM plan review", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  for (const originKind of ["thread", "board"]) {
+    const started = await env.harness.behavior.callRpc("planning_start", {
+      projectId: "p1",
+      originKind,
+      originThreadId: originKind === "thread" ? "th_origin" : undefined,
+      mode: "structured",
+      lane: "lite",
+      request: "Add a status badge",
+    });
+    const sessionId = started.session.id;
+    const runId = started.session.inFlight.workflowRunId;
+    workflows.runs.get(runId).result = {
+      scope: "Add a status badge",
+      questions: ["Where should the badge live?"],
+      assumptions: [],
+      criteria,
+      tasks,
+      existingPattern: "Existing badge component",
+      requiresInterfaceDecision: false,
+      interfaceReason: "",
+      risks: [],
+      scopeChallenge: "",
+    };
+    accept(workflows.runs.get(runId));
+    const asking = await waitSession(
+      env.harness,
+      sessionId,
+      (session) => session.status === "waiting" && session.waitingFor === "questions",
+      `${originKind} lite questions gate`,
+    );
+    const answered = await env.harness.behavior.callRpc("planning_answer_questions", {
+      sessionId,
+      generation: asking.generation,
+      version: asking.version,
+      answers: [{ id: "q1", question: "Where should the badge live?", answer: "Run header" }],
+    });
+    assert.deepEqual(
+      answered.session.receipts.filter((receipt) => receipt.kind === "answers").map((receipt) => receipt.payload),
+      [
+        {
+          questions: ["Where should the badge live?"],
+          answers: [{ id: "q1", question: "Where should the badge live?", answer: "Run header" }],
+        },
+      ],
+      `${originKind} records one batched answers receipt`,
+    );
+    const complete = await waitSession(
+      env.harness,
+      sessionId,
+      (session) => session.status === "complete",
+      `${originKind} lite planning complete`,
+    );
+    assert.deepEqual(
+      complete.stageRecords.filter((record) => record.status === "succeeded").map((record) => record.stage),
+      ["lite-plan", "questions", "lint"],
+      `${originKind} lite stage order`,
+    );
+    assert.equal(complete.planReview.source, "deterministic-lint-only");
+    assert.equal(complete.interfaceSelection, null);
+  }
+  assert.equal(workflows.runs.size, 2, "one workflow per origin, no interface or plan-review workflow");
+});
+
+test("plan review triggers cover hard triggers, size thresholds, interface decisions and replans", () => {
+  const base = createPlanningSession({
+    projectId: "p1",
+    origin: { kind: "thread", threadId: "th_origin" },
+    mode: "structured",
+    lane: "full",
+    request: "Add a status badge",
+  });
+  const task = (id) => ({ id, title: `Task ${id}`, description: "Do the work", files: ["src/a.ts"], deps: [], criteriaIds: ["c-1"] });
+  const criterion = (id) => ({ id, criterion: `Criterion ${id}`, verify: "npm test", command: "npm test" });
+  const withPlan = (overrides = {}) => ({
+    ...base,
+    plan: {
+      scope: "Add a status badge",
+      questions: [],
+      assumptions: [],
+      criteria,
+      tasks: [task("T-1"), task("T-2")],
+      interface: { ...noInterface },
+      risks: [],
+      scopeChallenge: "",
+      notes: "",
+      ...overrides,
+    },
+  });
+  assert.deepEqual(planReviewTriggers(withPlan()), [], "two tasks and one criterion stay lint-only");
+  assert.deepEqual(planReviewTriggers(withPlan({ tasks: [task("T-1"), task("T-2"), task("T-3")] })), ["more-than-two-tasks"]);
+  assert.deepEqual(
+    planReviewTriggers(withPlan({ criteria: ["c-1", "c-2", "c-3", "c-4", "c-5", "c-6", "c-7", "c-8"].map(criterion) })),
+    [],
+    "eight routine criteria stay lint-only",
+  );
+  assert.deepEqual(
+    planReviewTriggers(withPlan({ criteria: ["c-1", "c-2", "c-3", "c-4", "c-5", "c-6", "c-7", "c-8", "c-9"].map(criterion) })),
+    ["more-than-eight-criteria"],
+  );
+  assert.deepEqual(
+    planReviewTriggers({ ...withPlan(), request: "Migrate the billing tables to Postgres" }),
+    ["irreversible-or-hard-trigger"],
+  );
+  assert.deepEqual(
+    planReviewTriggers({ ...withPlan(), interfaceSelection: { selected: { id: "A" }, planVersion: "v1", generation: 1, agreementNote: "", agreesWithFirstReaction: null, at: 1 } }),
+    ["interface-decision"],
+  );
+  assert.deepEqual(
+    planReviewTriggers({ ...withPlan(), interfaceReuse: { rationale: "existing-interface-no-comparison" } }),
+    [],
+    "an existing-pattern reuse receipt stays lint-only",
+  );
+  assert.deepEqual(planReviewTriggers({ ...withPlan(), replanned: true }), ["scope-changed-after-answers-or-replan"]);
+  assert.deepEqual(
+    planReviewTriggers({
+      ...withPlan({ scopeChallenge: "Too broad" }),
+      answers: [{ id: "q1", question: "Q", answer: "A" }],
+    }),
+    ["scope-challenge-resolved"],
+  );
+  // One-shot and lite lanes never hand the plan to an LLM review even when triggers fire.
+  assert.equal(
+    createPlanningSession({
+      projectId: "p1",
+      origin: { kind: "board", threadId: null },
+      mode: "one-shot",
+      request: "Drop table payments",
+    }).mode,
+    "one-shot",
+  );
+});
+
+test("one-shot planning keeps the plan when the workflow status summary omits a large result", async (t) => {
+  const { harness } = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await harness.lifecycle.dispose();
+  });
+
+  const rpcCall = (name, args) => harness.behavior.callRpc(name, args);
+  const started = (await rpcCall("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "th_origin",
+    mode: "one-shot",
+    request: "Add a status badge",
+  })).session;
+  const longPlan = {
+    scope: "Add a status badge",
+    questions: [],
+    assumptions: [],
+    criteria,
+    tasks,
+    existingPattern: "Existing badge component",
+    requiresInterfaceDecision: false,
+    interfaceReason: "",
+    risks: [],
+    scopeChallenge: "",
+    notes: "x".repeat(2000),
+  };
+  assert.ok(JSON.stringify(longPlan).length > 512);
+  const run = workflows.runs.get(started.inFlight.workflowRunId);
+  run.result = longPlan;
+  accept(run);
+
+  const complete = await waitSession(
+    harness,
+    started.id,
+    (session) => session.status === "complete" || session.status === "failed",
+    "one-shot planning complete",
+  );
+  assert.equal(complete.status, "complete", `${complete.error} / stages ${JSON.stringify(complete.stageRecords.map((r) => [r.stage, r.status, r.error]))}`);
+  assert.equal(complete.plan.tasks.length, 1);
+  assert.equal(complete.plan.tasks[0].id, "T-1");
+  assert.equal(complete.plan.notes.length, 2000);
+  assert.equal(complete.planReview, null);
+  const historyCall = workflows.calls.find((call) => call.args[0] === "workflows" && call.args[1] === "history");
+  assert.ok(historyCall !== undefined, "the plugin reads the run record when the status summary omits the result");
+});
+
+test("planning_start without a mode asks the decision model when auto planning is on", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let choice = "one-shot";
+  globalThis.fetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    calls.push({ url: String(url), body });
+    return new Response(
+      JSON.stringify({
+        answers: { decision: { type: "choice", choice, confidence: 0.9, probabilities: { [choice]: 0.9 } } },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  t.after(async () => {
+    globalThis.fetch = originalFetch;
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const rpc = (name, args) => env.harness.behavior.callRpc(name, args);
+  const current = (await rpc("config_get", null)).values;
+  await rpc("config_save", {
+    values: {
+      ...current,
+      decisionBaseUrl: "https://decision.test/v1",
+      decisionModel: "test-model",
+      planningModeAuto: true,
+      runPlanningMode: "structured",
+      goalPlanningMode: "structured",
+    },
+    apiKey: "secret-key",
+  });
+
+  // No mode on the request: the model picks one-shot even though the origin default is structured.
+  const auto = await rpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "thr_decide",
+    request: "Rename one label in one file",
+  });
+  assert.equal(auto.session.mode, "one-shot");
+  assert.equal(auto.session.stage, "one-shot");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.state.request, "Rename one label in one file");
+  assert.ok(calls[0].body.questions.decision.criteria["one-shot"]);
+  assert.ok(calls[0].body.questions.decision.criteria.structured);
+  await rpc("planning_cancel", {
+    sessionId: auto.session.id,
+    generation: auto.session.generation,
+    version: auto.session.version,
+  });
+
+  // An explicit mode wins and skips the model entirely.
+  choice = "one-shot";
+  const explicit = await rpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "thr_decide",
+    mode: "structured",
+    request: "Explicit structured request",
+  });
+  assert.equal(explicit.session.mode, "structured");
+  assert.equal(calls.length, 1);
+  await rpc("planning_cancel", {
+    sessionId: explicit.session.id,
+    generation: explicit.session.generation,
+    version: explicit.session.version,
+  });
+
+  // Model pick of structured overrides a one-shot origin default too.
+  choice = "structured";
+  const current2 = (await rpc("config_get", null)).values;
+  await rpc("config_save", {
+    values: { ...current2, runPlanningMode: "one-shot", goalPlanningMode: "one-shot" },
+  });
+  const autoStructured = await rpc("planning_start", {
+    projectId: "p1",
+    originKind: "board",
+    request: "Rework the planning runner and its gates",
+  });
+  assert.equal(autoStructured.session.mode, "structured");
+  assert.equal(autoStructured.session.stage, "shape");
+  assert.equal(calls.length, 2);
+  await rpc("planning_cancel", {
+    sessionId: autoStructured.session.id,
+    generation: autoStructured.session.generation,
+    version: autoStructured.session.version,
+  });
+  assert.equal(workflows.runs.size, 3);
+});
+
+test("configured task routes reach planner prompts for both origins and strategies", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const rpc = (name, args) => env.harness.behavior.callRpc(name, args);
+  await rpc("roles_save", {
+    roles: [
+      { name: "worker", providerId: "pi", model: "harness-coding", reasoningLevel: "medium", instructions: "Work it." },
+    ],
+  });
+  await rpc("stages_save", { bindings: [{ stage: "worker", role: "worker" }] });
+  const current = (await rpc("config_get", null)).values;
+  await rpc("config_save", {
+    values: {
+      ...current,
+      taskRoutes: [
+        {
+          kind: "ui",
+          description: "Changes visible UI components or flows",
+          stage: "worker",
+          lenses: [],
+          uiLens: "auto",
+          escalateStage: "",
+          reviewStage: "",
+        },
+      ],
+    },
+  });
+  const cases = [
+    { originKind: "thread", mode: "one-shot", lane: "full", promptKey: "taskKinds" },
+    { originKind: "board", mode: "one-shot", lane: "full", promptKey: "taskKinds" },
+    { originKind: "thread", mode: "structured", lane: "lite", promptKey: "litePlan" },
+    { originKind: "board", mode: "structured", lane: "lite", promptKey: "litePlan" },
+    { originKind: "thread", mode: "structured", lane: "full", promptKey: "plan" },
+    { originKind: "board", mode: "structured", lane: "full", promptKey: "plan" },
+  ];
+  for (const [index, item] of cases.entries()) {
+    let started = (
+      await rpc("planning_start", {
+        projectId: "p1",
+        originKind: item.originKind,
+        originThreadId: item.originKind === "thread" ? "th_origin" : undefined,
+        mode: item.mode,
+        lane: item.lane,
+        request: `Route parity case ${index}`,
+      })
+    ).session;
+    if (item.promptKey === "plan") {
+      const shapeRun = workflows.runs.get(started.inFlight.workflowRunId);
+      shapeRun.result = shapeResult;
+      accept(shapeRun);
+      started = await waitSession(
+        env.harness,
+        started.id,
+        (session) => session.stage === "plan" && typeof session.inFlight?.workflowRunId === "string",
+        "plan stage started",
+      );
+    }
+    const run = workflows.runs.get(started.inFlight.workflowRunId);
+    const prompt = run.args.prompts[item.promptKey];
+    assert.match(prompt ?? "", /Configured task kinds/, `${item.originKind}/${item.mode}/${item.lane} carries the configured kinds`);
+    assert.match(
+      prompt ?? "",
+      /ui \(Changes visible UI components or flows\) -> stage worker/,
+      `${item.originKind}/${item.mode}/${item.lane} matches the kind description`,
+    );
+    await rpc("planning_cancel", {
+      sessionId: started.id,
+      generation: started.generation,
+      version: started.version,
+    });
+  }
+});
+
+// Runs a workflow reference script with a fake agent so the prompt it really builds is observable.
+async function renderWorkflowPrompts(scriptName, args) {
+  const refs = new URL("../skills/orchestrate/references/", import.meta.url);
+  const source = await readFile(new URL(scriptName, refs), "utf8");
+  const body = source.replace(/^export\s+/m, "");
+  const prompts = [];
+  const agent = async (prompt) => {
+    prompts.push(prompt);
+    return {};
+  };
+  const run = new Function("args", "agent", `return (async () => {\n${body}\n})()`);
+  await run(args, agent);
+  return prompts;
+}
+
+async function configureUiRoute(rpc) {
+  await rpc("roles_save", {
+    roles: [
+      { name: "worker", providerId: "pi", model: "harness-coding", reasoningLevel: "medium", instructions: "Work it." },
+    ],
+  });
+  await rpc("stages_save", { bindings: [{ stage: "worker", role: "worker" }] });
+  const current = (await rpc("config_get", null)).values;
+  await rpc("config_save", {
+    values: {
+      ...current,
+      taskRoutes: [
+        {
+          kind: "ui",
+          description: "Changes visible UI components or flows",
+          stage: "worker",
+          lenses: [],
+          uiLens: "auto",
+          escalateStage: "",
+          reviewStage: "",
+        },
+      ],
+    },
+  });
+}
+
+const specFields = {
+  request: "Add CSV export to reports",
+  doneWhen: "npm test",
+  limits: "No new dependencies",
+  planInput: "Keep the toolbar simple",
+  attachments: [{ name: "spec.txt", content: "Attachment body" }],
+};
+
+const specPromptExpectations = [
+  [/Final verification command \(whole task\): npm test/, "final verification command"],
+  [/Constraints \/ non-goals: No new dependencies/, "constraints / non-goals"],
+  [/Extra planning input:\nKeep the toolbar simple/, "extra planning input"],
+  [/--- spec\.txt ---\nAttachment body/, "attachment content"],
+  [/Structured parity DoD sentinel/, "shared Definition of Done"],
+  [/Add CSV export to reports/, "request"],
+];
+
+test("the same spec reaches every planner prompt for both origins and strategies", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const rpc = (name, args) => env.harness.behavior.callRpc(name, args);
+  await configureUiRoute(rpc);
+  const cases = [
+    { originKind: "thread", mode: "one-shot", lane: "full" },
+    { originKind: "board", mode: "one-shot", lane: "full" },
+    { originKind: "thread", mode: "structured", lane: "lite" },
+    { originKind: "board", mode: "structured", lane: "lite" },
+    { originKind: "thread", mode: "structured", lane: "full" },
+    { originKind: "board", mode: "structured", lane: "full" },
+  ];
+  for (const item of cases) {
+    const label = `${item.originKind}/${item.mode}/${item.lane}`;
+    let started = (
+      await rpc("planning_start", {
+        projectId: "p1",
+        originKind: item.originKind,
+        originThreadId: item.originKind === "thread" ? "th_origin" : undefined,
+        mode: item.mode,
+        lane: item.lane,
+        ...specFields,
+        definitionOfDone: "Structured parity DoD sentinel",
+      })
+    ).session;
+    const firstRun = workflows.runs.get(started.inFlight.workflowRunId);
+    assert.equal(firstRun.args.doneWhen, specFields.doneWhen, `${label} stage args carry doneWhen`);
+    assert.equal(firstRun.args.limits, specFields.limits, `${label} stage args carry limits`);
+    assert.equal(firstRun.args.planInput, specFields.planInput, `${label} stage args carry planInput`);
+    assert.deepEqual(firstRun.args.attachments, specFields.attachments, `${label} stage args carry attachments`);
+    assert.equal(firstRun.args.definitionOfDone, "Structured parity DoD sentinel", `${label} stage args carry the DoD`);
+    const firstScript =
+      item.mode === "one-shot"
+        ? "one-shot-plan-workflow.js"
+        : item.lane === "lite"
+          ? "lite-plan-workflow.js"
+          : "shape-workflow.js";
+    const firstPrompts = await renderWorkflowPrompts(firstScript, firstRun.args);
+    for (const [pattern, what] of specPromptExpectations) {
+      assert.match(firstPrompts[0] ?? "", pattern, `${label} ${firstScript} prompt carries the ${what}`);
+    }
+    if (item.mode === "structured" && item.lane === "full") {
+      firstRun.result = shapeResult;
+      accept(firstRun);
+      started = await waitSession(
+        env.harness,
+        started.id,
+        (session) => session.stage === "plan" && typeof session.inFlight?.workflowRunId === "string",
+        `${label} plan stage started`,
+      );
+      const planRun = workflows.runs.get(started.inFlight.workflowRunId);
+      assert.equal(planRun.args.doneWhen, specFields.doneWhen, `${label} plan args carry doneWhen`);
+      assert.equal(planRun.args.limits, specFields.limits, `${label} plan args carry limits`);
+      assert.equal(planRun.args.planInput, specFields.planInput, `${label} plan args carry planInput`);
+      assert.deepEqual(planRun.args.attachments, specFields.attachments, `${label} plan args carry attachments`);
+      const planPrompts = await renderWorkflowPrompts("plan-workflow.js", planRun.args);
+      assert.equal(planPrompts.length, 2, `${label} plan workflow runs the planner and the critic`);
+      for (const prompt of planPrompts) {
+        for (const [pattern, what] of specPromptExpectations) {
+          assert.match(prompt ?? "", pattern, `${label} plan-workflow prompt carries the ${what}`);
+        }
+      }
+      assert.match(
+        planPrompts[0] ?? "",
+        /ui \(Changes visible UI components or flows\) -> stage worker/,
+        `${label} plan prompt carries the route description`,
+      );
+    } else {
+      assert.match(
+        firstPrompts[0] ?? "",
+        /ui \(Changes visible UI components or flows\) -> stage worker/,
+        `${label} ${firstScript} prompt carries the configured route description`,
+      );
+    }
+    await rpc("planning_cancel", {
+      sessionId: started.id,
+      generation: started.generation,
+      version: started.version,
+    });
+  }
+});
+
+test("one-shot and structured planning normalize the same spec output into the same linted plan", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const rpc = (name, args) => env.harness.behavior.callRpc(name, args);
+  await configureUiRoute(rpc);
+  const output = {
+    scope: "Add CSV export to reports",
+    questions: [],
+    assumptions: ["Existing reports page"],
+    criteria,
+    tasks: [{ ...tasks[0], ui: false, kind: "ui", constraints: "No new dependencies" }],
+    existingPattern: "",
+    requiresInterfaceDecision: false,
+    interfaceReason: "",
+    risks: [],
+    scopeChallenge: "",
+    notes: "Same plan body",
+  };
+  const cases = [
+    { originKind: "thread", mode: "one-shot", lane: "full" },
+    { originKind: "board", mode: "one-shot", lane: "full" },
+    { originKind: "thread", mode: "structured", lane: "lite" },
+    { originKind: "board", mode: "structured", lane: "lite" },
+    { originKind: "thread", mode: "structured", lane: "full" },
+    { originKind: "board", mode: "structured", lane: "full" },
+  ];
+  const completed = [];
+  for (const item of cases) {
+    const label = `${item.originKind}/${item.mode}/${item.lane}`;
+    const started = (
+      await rpc("planning_start", {
+        projectId: "p1",
+        originKind: item.originKind,
+        originThreadId: item.originKind === "thread" ? "th_origin" : undefined,
+        mode: item.mode,
+        lane: item.lane,
+        ...specFields,
+      })
+    ).session;
+    if (item.mode === "structured" && item.lane === "full") {
+      const shapeRun = workflows.runs.get(started.inFlight.workflowRunId);
+      shapeRun.result = {
+        ...shapeResult,
+        scope: output.scope,
+        questions: [],
+        assumptions: output.assumptions,
+        criteria,
+        interface: null,
+      };
+      accept(shapeRun);
+      const atPlan = await waitSession(
+        env.harness,
+        started.id,
+        (session) => session.stage === "plan" && typeof session.inFlight?.workflowRunId === "string",
+        `${label} plan workflow started`,
+      );
+      const planRun = workflows.runs.get(atPlan.inFlight.workflowRunId);
+      planRun.result = {
+        ...critiqueResult,
+        issues: [],
+        scope: output.scope,
+        questions: [],
+        assumptions: output.assumptions,
+        criteria,
+        interface: null,
+        risks: [],
+        tasks: output.tasks,
+        scopeChallenge: "",
+        notes: output.notes,
+      };
+      accept(planRun);
+    } else {
+      const run = workflows.runs.get(started.inFlight.workflowRunId);
+      run.result = output;
+      accept(run);
+    }
+    const complete = await waitSession(
+      env.harness,
+      started.id,
+      (session) => session.status === "complete" || session.status === "failed",
+      `${label} planning finished`,
+    );
+    assert.equal(
+      complete.status,
+      "complete",
+      `${label} completed: ${complete.error ?? ""} ${JSON.stringify(complete.stageRecords.map((r) => [r.stage, r.status, r.error]))}`,
+    );
+    assert.equal(complete.planReview?.source ?? null, item.mode === "structured" ? "deterministic-lint-only" : null, `${label} runs no LLM plan review`);
+    assert.deepEqual(
+      complete.receipts.map((receipt) => receipt.kind),
+      item.mode === "structured" ? ["lint", "plan-review"] : ["lint"],
+      `${label} records only lint (plus the deterministic review) and no human gate receipts`,
+    );
+    completed.push({ label, complete });
+  }
+  const baseline = completed[0];
+  for (const item of completed.slice(1)) {
+    assert.deepEqual(item.complete.plan, baseline.complete.plan, `${item.label} normalizes to the same plan`);
+    assert.deepEqual(item.complete.runPlan, baseline.complete.runPlan, `${item.label} yields the same linted RunPlan`);
+    assert.equal(item.complete.planVersion, baseline.complete.planVersion, `${item.label} derives the same planVersion`);
+    assert.equal(item.complete.lint.ok, true, `${item.label} lint passes`);
+    assert.deepEqual(item.complete.lint.issues, baseline.complete.lint.issues, `${item.label} produces the same lint issues`);
+    assert.equal(item.complete.plan.tasks[0].kind, "ui", `${item.label} keeps the routed task kind`);
+  }
 });

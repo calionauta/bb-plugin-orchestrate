@@ -28,7 +28,6 @@ import {
   CONFIG_DEFAULTS,
   CONFIG_KEYS,
   configWithDefaults,
-  defaultPlanningMode,
   migrateLegacyPromptDefaults,
   WORKFLOW_PROMPT_KEYS,
   type ConfigKey,
@@ -118,6 +117,7 @@ import {
   type VerificationOutcome,
 } from "./lib/verify.ts";
 import {
+  ADOPTED_CHAIN_DEFAULT_DONE_WHEN,
   buildRunPlanMarkdown,
   canReplan,
   cardCommands,
@@ -125,6 +125,7 @@ import {
   declaredTaskFiles,
   fileOverlap,
   finalChecksFrom,
+  isAdoptedChainDefaultDoneWhen,
   regressionCommands,
   goalPacketToPlan,
   judgedCriteria,
@@ -189,6 +190,7 @@ import {
   goalSummary,
   goalView,
   mergeReviewBacklog,
+  planningModeOf,
   runLabel,
   serializeBoard,
   type CardVerification,
@@ -252,6 +254,7 @@ import {
 import { runBbCli } from "./lib/bb-cli.ts";
 import {
   PlanningRunner,
+  runPlanFromSession,
   type PlanningExecutor,
   type PlanningOrigin,
   type PlanningPromptSnapshot,
@@ -259,6 +262,14 @@ import {
   type PlanningStageDescriptor,
   type PlanningStore,
 } from "./lib/planning.ts";
+import {
+  applyPlanningAction,
+  createThreadPlanningAdapter,
+  planningInteractionOf,
+  planningInteractionReceipts,
+  PlanningInteractionError,
+  type PlanningInteractionAction,
+} from "./lib/planning-interactions.ts";
 import { shellCommandProblem } from "./lib/shell-command.ts";
 import {
   addDigestEntry,
@@ -1167,6 +1178,7 @@ const configViewSchema = z.object({
   goalReviewPolicy: reviewPolicySchema,
   goalAutonomy: runAutonomySchema,
   goalPlanningMode: planningModeSchema,
+  planningModeAuto: z.boolean(),
   goalGitCommit: gitCommitPolicySchema,
   goalGitBranch: gitBranchPolicySchema,
   goalGitPush: gitPushPolicySchema,
@@ -2681,12 +2693,8 @@ export default async function plugin(bb: BbPluginApi) {
       });
   }
 
-  async function workflowPromptOverrides(projectId?: string): Promise<Record<string, string>> {
-    const out: Record<string, string> = {};
-    for (const [workflowKey, configKey] of Object.entries(WORKFLOW_PROMPT_KEYS)) {
-      out[workflowKey] = effectivePrompt(configKey);
-    }
-    // Inject routes into planner prompts so agents skip the `bb orchestrate routes` shell call.
+  // Inject routes and digest into planner prompts so agents skip the `bb orchestrate routes` shell call.
+  function plannerPromptSuffix(projectId?: string): string {
     const routes = configCache.taskRoutes;
     const kindNote =
       routes.length === 0
@@ -2698,10 +2706,19 @@ export default async function plugin(bb: BbPluginApi) {
             )
             .join("\n")}`;
     const digest = projectId === undefined ? "" : projectDigestBlock(projectId);
-    const suffix = kindNote + (digest === "" ? "" : `\n\n${digest}`);
+    return kindNote + (digest === "" ? "" : `\n\n${digest}`);
+  }
+
+  async function workflowPromptOverrides(projectId?: string): Promise<Record<string, string>> {
+    const out: Record<string, string> = {};
+    for (const [workflowKey, configKey] of Object.entries(WORKFLOW_PROMPT_KEYS)) {
+      out[workflowKey] = effectivePrompt(configKey);
+    }
+    const suffix = plannerPromptSuffix(projectId);
     for (const key of ["plan", "litePlan"]) {
       if (out[key] !== undefined) out[key] += suffix;
     }
+    out.taskKinds = suffix;
     return out;
   }
 
@@ -2934,6 +2951,11 @@ export default async function plugin(bb: BbPluginApi) {
           plan: subject.slice(0, DECISION_MAX_STATE),
           additional_context: trimmedContext.slice(0, 2000),
         };
+      case "planning-mode":
+        return {
+          request: subject.slice(0, 4000),
+          observed_signals: trimmedContext.slice(0, 2000),
+        };
       case "run-config":
         return {
           request: subject.slice(0, 4000),
@@ -3158,6 +3180,55 @@ export default async function plugin(bb: BbPluginApi) {
       const error = { kind: failure.kind, message: failure.message } satisfies DecisionError;
       recordDecisionHealth(error);
       return { status: "error", error };
+    }
+  }
+
+  function planningModeSignals(
+    originKind: "board" | "thread",
+    lane: string,
+    autonomy: string,
+    planInput: string | undefined,
+    attachments: readonly unknown[] | undefined,
+  ): string {
+    return [
+      `origin: ${originKind === "thread" ? "thread Run (/orchestrate)" : "board Goal (Kanvas)"}`,
+      `lane: ${lane}`,
+      `autonomy: ${autonomy}`,
+      `plan input: ${(planInput ?? "").trim() === "" ? "none" : "provided"}`,
+      `attachments: ${(attachments ?? []).length}`,
+    ].join("\n");
+  }
+
+  /**
+   * Planning strategy for a Run/Goal that did not name one: the configured origin default,
+   * or — when `planningModeAuto` is on — the decision model's `planning-mode` answer. Structured
+   * is the safer superset so any structured answer applies; a one-shot downgrade only applies
+   * when the model is confident at or above `decisionThreshold`.
+   */
+  async function resolvePlanningModeFor(
+    originKind: "board" | "thread",
+    subject: string,
+    context: string,
+  ): Promise<PlanningMode> {
+    const cfg = await getConfig();
+    const fallback = originKind === "thread" ? cfg.runPlanningMode : cfg.goalPlanningMode;
+    if (cfg.planningModeAuto !== true) return fallback;
+    try {
+      const config = await rawDecisionConfig();
+      if (!decisionConfigured(config)) return fallback;
+      const decision = await callDecision(
+        config,
+        "planning-mode",
+        decisionStateFor("planning-mode", subject, context),
+      );
+      recordDecisionHealth(null);
+      if (decision.choice === "structured") return "structured";
+      if (decision.choice === "one-shot" && decision.confident) return "one-shot";
+      return fallback;
+    } catch (cause) {
+      const failure = decisionFailureOf(cause, "");
+      recordDecisionHealth({ kind: failure.kind, message: failure.message } satisfies DecisionError);
+      return fallback;
     }
   }
 
@@ -4429,7 +4500,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   };
 
-  function planningPromptsFromConfig(cfg: OrchestrateConfig): PlanningPromptSnapshot {
+  function planningPromptsForProject(cfg: OrchestrateConfig, projectId: string): PlanningPromptSnapshot {
     const prompts: PlanningPromptSnapshot = {};
     const fields: Array<[keyof PlanningPromptSnapshot, string]> = [
       ["shape", cfg.shapePrompt],
@@ -4444,6 +4515,12 @@ export default async function plugin(bb: BbPluginApi) {
     for (const [key, value] of fields) {
       if (value.trim() !== "") prompts[key] = value;
     }
+    const suffix = plannerPromptSuffix(projectId);
+    for (const key of ["plan", "litePlan"] as const) {
+      if (prompts[key] !== undefined) prompts[key] += suffix;
+    }
+    // One-shot workflow has no editable prompt field; it appends this suffix to its built-in prompt.
+    prompts.taskKinds = suffix;
     return prompts;
   }
 
@@ -4473,6 +4550,20 @@ export default async function plugin(bb: BbPluginApi) {
     return source.path;
   }
 
+  // `bb workflows run` resolves its project/thread context from the CLI env, and the plugin host has none.
+  async function planningWorkflowEnv(session: PlanningSession): Promise<Record<string, string>> {
+    let threadId = session.origin.kind === "thread" ? session.origin.threadId : null;
+    if (threadId === null || threadId === "") {
+      // shortcut: board-origin planning borrows the project's newest thread as workflow host; give it a dedicated thread once workflows can run without a thread context.
+      const listed = await bb.sdk.threads.list({ projectId: session.projectId, limit: 1 });
+      threadId = listed[0]?.id ?? null;
+    }
+    if (threadId === null || threadId === "") {
+      throw new Error(`Project ${session.projectId} has no thread to run the planning workflow in`);
+    }
+    return { BB_THREAD_ID: threadId, BB_PROJECT_ID: session.projectId };
+  }
+
   const planningExecutor: PlanningExecutor = {
     async start({ session, descriptor }) {
       const tuple = await resolveStageHarness(descriptor.stageCandidates, session.origin.threadId);
@@ -4492,7 +4583,7 @@ export default async function plugin(bb: BbPluginApi) {
           JSON.stringify(descriptor.args),
           "--json",
         ],
-        { timeoutMs: 30_000, cwd: session.projectRoot },
+        { timeoutMs: 30_000, cwd: session.projectRoot, env: await planningWorkflowEnv(session) },
       );
       const parsed = parseCliJson(result.stdout) as { runId?: unknown } | null;
       if (parsed === null || typeof parsed.runId !== "string" || parsed.runId === "") {
@@ -4504,13 +4595,26 @@ export default async function plugin(bb: BbPluginApi) {
       const result = await runBbCli(["workflows", "status", runId, "--json"], {
         timeoutMs: 20_000,
         cwd: session.projectRoot,
+        env: await planningWorkflowEnv(session),
       });
       const parsed = parseCliJson(result.stdout) as Record<string, unknown> | null;
       if (parsed === null) throw new Error(`bb workflows status ${runId} returned no JSON`);
+      let payload = parsed.result;
+      if (parsed.resultAvailable === true && (payload === null || payload === undefined)) {
+        // Large results are omitted from the status summary; the run record in history carries them.
+        const history = await runBbCli(["workflows", "history", runId, "--limit", "1", "--json"], {
+          timeoutMs: 20_000,
+          cwd: session.projectRoot,
+          env: await planningWorkflowEnv(session),
+        });
+        const firstLine = history.stdout.trim().split(/\r?\n/, 1)[0] ?? "";
+        const record = parseCliJson(firstLine) as Record<string, unknown> | null;
+        if (record !== null && record.result !== undefined && record.result !== null) payload = record.result;
+      }
       const status = typeof parsed.status === "string" ? parsed.status : "unknown";
       return {
         status,
-        result: parsed.result,
+        result: payload,
         error: typeof parsed.error === "string" ? parsed.error : null,
       };
     },
@@ -4518,6 +4622,7 @@ export default async function plugin(bb: BbPluginApi) {
       await runBbCli(["workflows", "stop", runId, "--json"], {
         timeoutMs: 20_000,
         cwd: session.projectRoot,
+        env: await planningWorkflowEnv(session),
       });
     },
   };
@@ -4527,6 +4632,11 @@ export default async function plugin(bb: BbPluginApi) {
     executor: planningExecutor,
     pollIntervalMs: planningPollIntervalMs,
     log: (message) => bb.log.warn(`planning: ${message}`),
+    onSettled: (session) => {
+      void reconcileBoardGoalPlanning(session).catch((error: unknown) => {
+        bb.log.warn(`goal structured planning sync failed: ${errorText(error)}`);
+      });
+    },
   });
 
   async function startPlanningSession(input: {
@@ -4551,7 +4661,13 @@ export default async function plugin(bb: BbPluginApi) {
       projectRoot,
       origin: input.origin,
       targetId: input.targetId ?? null,
-      mode: input.mode ?? "structured",
+      mode:
+        input.mode ??
+        (await resolvePlanningModeFor(
+          input.origin.kind,
+          input.request,
+          planningModeSignals(input.origin.kind, input.lane ?? "full", input.autonomy ?? "supervised", input.planInput, input.attachments),
+        )),
       lane: input.lane ?? "full",
       autonomy: input.autonomy ?? "supervised",
       request: input.request,
@@ -4560,7 +4676,7 @@ export default async function plugin(bb: BbPluginApi) {
       planInput: input.planInput ?? "",
       attachments: input.attachments ?? [],
       definitionOfDone: input.definitionOfDone ?? cfg.definitionOfDone,
-      prompts: planningPromptsFromConfig(cfg),
+      prompts: planningPromptsForProject(cfg, input.projectId),
     });
   }
 
@@ -7570,9 +7686,143 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     });
   }
 
+  function boardGoalPlanningSession(goalId: string, projectId: string): PlanningSession | null {
+    let match: PlanningSession | null = null;
+    for (const session of planningRunner.list(projectId)) {
+      if (session.origin.kind !== "board" || session.targetId !== goalId) continue;
+      if (match === null || session.updatedAt >= match.updatedAt) match = session;
+    }
+    return match;
+  }
+
+  /** Share the approval/auto-approval tail of saving a board Goal plan. */
+  async function afterGoalPlanSaved(saved: GoalRecord): Promise<GoalRecord> {
+    if (saved.autoApprovePlan === true) {
+      const approved = await maybeAutoApproveCheckinGoal(saved.id);
+      if (approved !== null) return approved;
+    }
+    if ((saved.autoFollow ?? null) !== null) {
+      // A follow-up plan inside the policy is auto-approved; anything else stays for the human.
+      await maybeAutoApproveFollowUp(saved);
+      const next = goalById(saved.id) ?? saved;
+      if (next.status === "awaiting_approval") await notifyPlanAwaitingApproval(next);
+      return next;
+    }
+    if (saved.status === "awaiting_approval") await notifyPlanAwaitingApproval(saved);
+    return saved;
+  }
+
+  /** Move a board Goal following its structured planning session: submit the plan or fail the Goal. */
+  async function reconcileBoardGoalPlanning(session: PlanningSession): Promise<void> {
+    if (session.origin.kind !== "board" || session.targetId === null) return;
+    if (session.status !== "complete" && session.status !== "failed") return;
+    const goalId = session.targetId;
+    const outcome = await enqueue(async () => {
+      const current = goalById(goalId);
+      if (current === undefined || current.status !== "planning" || current.origin.kind !== "board") return null;
+      if (planningModeOf(current) !== "structured") return null;
+      if (session.generation !== current.planGeneration) return null;
+      let planned = false;
+      if (session.status === "failed") {
+        current.status = "failed";
+        current.error = `Structured planning failed: ${session.error ?? "planning session failed"}`;
+      } else {
+        try {
+          await storePlanDraft(current, runPlanFromSession(session));
+          planned = true;
+        } catch (error) {
+          current.status = "failed";
+          current.error = `Structured planning produced an invalid plan: ${errorText(error)}`;
+        }
+      }
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return { goal: current, planned };
+    });
+    if (outcome === null) return;
+    if (outcome.planned) {
+      await afterGoalPlanSaved(outcome.goal);
+      return;
+    }
+    notifyGoalOrigin(outcome.goal, goalSummary(outcome.goal));
+    scheduleFollowUpDiscovery(outcome.goal);
+    await startNextQueuedGoal(outcome.goal.projectId);
+  }
+
+  async function spawnStructuredGoalPlanning(goal: GoalRecord, projectId: string): Promise<void> {
+    try {
+      const found = boardGoalPlanningSession(goal.id, projectId);
+      const existing = found !== null && found.status === "cancelled" ? null : found;
+      const inputs = {
+        request: goal.objective,
+        doneWhen: goal.doneWhen,
+        limits: goal.limits,
+        planInput: goal.planInput ?? "",
+        attachments: goal.attachments ?? [],
+      };
+      if (existing !== null) {
+        if (existing.generation === goal.planGeneration) {
+          // Restart recovery or a settled session whose Goal was not updated yet.
+          await reconcileBoardGoalPlanning(existing);
+          return;
+        }
+        if (existing.generation === goal.planGeneration - 1) {
+          // Request changes re-plan loop: revise the previous session in the next generation.
+          await planningRunner.revise(existing.id, {
+            generation: existing.generation,
+            version: existing.version,
+            feedback: goal.plannerFeedback ?? "The human requested changes to the previous plan.",
+            inputs,
+          });
+          return;
+        }
+        if (existing.status === "running" || existing.status === "waiting") return;
+        throw new Error(
+          `planning session ${existing.id} is at generation ${existing.generation}, expected ${goal.planGeneration} or ${goal.planGeneration - 1}.`,
+        );
+      }
+      if (goal.planGeneration > 1) {
+        throw new Error(`no structured planning session exists for plan generation ${goal.planGeneration}.`);
+      }
+      const started = await startPlanningSession({
+        projectId: goal.projectId,
+        projectRoot: goal.location.rootPath,
+        origin: { kind: "board", threadId: null },
+        targetId: goal.id,
+        mode: "structured",
+        lane: goal.lane,
+        autonomy: goal.autonomy,
+        ...inputs,
+        definitionOfDone: goal.definitionOfDone,
+      });
+      await reconcileBoardGoalPlanning(started);
+    } catch (error) {
+      const message = errorText(error);
+      const failed = await enqueue(async () => {
+        const current = goalById(goal.id);
+        if (current === undefined || current.id !== goal.id || current.status !== "planning") return null;
+        current.status = "failed";
+        current.error = `Could not start structured planning: ${message}`;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return current;
+      });
+      if (failed !== null) {
+        notifyGoalOrigin(failed, goalSummary(failed));
+        scheduleFollowUpDiscovery(failed);
+        await startNextQueuedGoal(projectId);
+      }
+      throw error;
+    }
+  }
+
   async function spawnGoalPlanner(goalId: string, projectId: string): Promise<void> {
     const goal = goalById(goalId);
     if (goal === undefined || goal.status !== "planning") return;
+    if (planningModeOf(goal) === "structured") {
+      await spawnStructuredGoalPlanning(goal, projectId);
+      return;
+    }
     try {
       await enqueue(async () => {
         const current = goalById(goalId);
@@ -7718,7 +7968,17 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   function validFinalChecks(commands: string[]): string[] {
-    return commands.filter((command) => shellCommandProblem(command) === null);
+    return commands.filter(
+      (command) => shellCommandProblem(command) === null && !isAdoptedChainDefaultDoneWhen(command),
+    );
+  }
+
+  function cleanLegacyAdoptedChainMarkdown(markdown: string | null): string | null {
+    if (markdown === null) return null;
+    const line = `**Final verification command:** \`${ADOPTED_CHAIN_DEFAULT_DONE_WHEN}\``;
+    return markdown.includes(line)
+      ? markdown.replace(line, `**Done when:** ${ADOPTED_CHAIN_DEFAULT_DONE_WHEN}`)
+      : markdown;
   }
 
   function planShellProblem(plan: RunPlan): string | null {
@@ -7784,6 +8044,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const { objective, doneWhen, limits, planInput, attachments } = inputs;
     const definitionOfDone = (await sharedDefinitionOfDone()).text;
+    const planningMode =
+      args.planningMode ??
+      (await resolvePlanningModeFor(
+        args.origin.kind,
+        [objective, doneWhen === "" ? "" : `Done when: ${doneWhen}`, planInput === "" ? "" : `Plan input: ${planInput}`]
+          .filter((part) => part !== "")
+          .join("\n\n"),
+        planningModeSignals(args.origin.kind, args.lane, args.autonomy, planInput, attachments),
+      ));
     const activeCode = args.origin.kind === "thread" ? "run_active" : "goal_active";
     const label = args.origin.kind === "thread" ? "Run" : "goal";
     return enqueue(async () => {
@@ -7889,9 +8158,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           (args.origin.kind === "thread" ? configCache.runReviewPolicy : configCache.goalReviewPolicy),
         lane: args.lane,
         autonomy: args.autonomy,
-        planningMode:
-          args.planningMode ??
-          (args.origin.kind === "thread" ? configCache.runPlanningMode : configCache.goalPlanningMode),
+        planningMode,
         planGeneration: 1,
         plan: null,
         planVersion: null,
@@ -8698,6 +8965,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       });
     }
     if (newlyStopped) {
+      const planning = boardGoalPlanningSession(stopped.id, projectId);
+      if (planning !== null && (planning.status === "running" || planning.status === "waiting")) {
+        void planningRunner.cancel(planning.id).catch((error: unknown) => {
+          bb.log.warn(`goal planning cancel failed: ${errorText(error)}`);
+        });
+      }
       await recordGoalWorktreeNote(stopped.id);
       const refreshed = goalById(stopped.id) ?? stopped;
       notifyGoalOrigin(refreshed, goalSummary(refreshed), { kind: "progress" });
@@ -8879,6 +9152,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         card.durationMs = null;
         await resetGoalCardBoard(current, card.id);
       }
+      if (isAdoptedChainDefaultDoneWhen(current.doneWhen)) current.doneWhen = "";
+      current.planMarkdown = cleanLegacyAdoptedChainMarkdown(current.planMarkdown);
+      current.finalChecks = current.finalChecks.filter((command) => !isAdoptedChainDefaultDoneWhen(command));
+      if (current.plan !== null) {
+        current.plan.finalChecks = current.plan.finalChecks.filter(
+          (command) => !isAdoptedChainDefaultDoneWhen(command),
+        );
+      }
       await refreshProtectedBaseline(current);
       current.status = "running";
       current.error = null;
@@ -8915,7 +9196,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           : "unreachable");
     const parts = [
       `Goal: ${current.objective}`,
-      current.doneWhen.trim() === "" ? "" : `Final verification command: ${current.doneWhen}`,
+      current.doneWhen.trim() === "" || isAdoptedChainDefaultDoneWhen(current.doneWhen)
+        ? ""
+        : `Final verification command: ${current.doneWhen}`,
       blockedCard !== null
         ? `Blocked card ${blockedCard.id} (${blockedCard.title}): ${blockedCard.lastError ?? "verification failed"}`
         : blockedKind === "unreachable"
@@ -9084,6 +9367,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     finalCheck?: string;
     limits?: string;
     startMode?: GoalStartMode;
+    planningMode?: PlanningMode;
   }): Promise<GoalRecord> {
     const finalCheck = (args.finalCheck ?? "").trim();
     if (finalCheck.length > GOAL_DONE_WHEN_MAX) {
@@ -9130,8 +9414,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         throw new PluginCliError(chainConflictText, { code: "chain_conflict" });
       }
       const objective = chainObjective(chain);
-      const doneWhen =
-        finalCheck === "" ? "Every adopted Kanvas card completes and the Goal result is accepted" : finalCheck;
+      const doneWhen = finalCheck;
+      const planningMode =
+        args.planningMode ??
+        (await resolvePlanningModeFor(
+          "board",
+          objective,
+          planningModeSignals("board", "full", "supervised", "", []),
+        ));
       const plan = normalizeRunPlan(
         {
           planGeneration: 1,
@@ -9157,7 +9447,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           risks: [
             "Adopted cards have no shell commands: workers self-check each card and the Goal stops once for human result acceptance; the optional final check is the only shell verification.",
           ],
-          notes: `Adopted Kanvas chain rooted at ${chain.roots.join(", ")}.`,
+          notes: `Adopted Kanvas chain rooted at ${chain.roots.join(", ")}. ${ADOPTED_CHAIN_DEFAULT_DONE_WHEN}.`,
           verifyDone: [],
           finalChecks: finalCheck === "" ? [] : [finalCheck],
         },
@@ -9214,7 +9504,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         reviewPolicy: "commands-only",
         lane: "full",
         autonomy: "supervised",
-        planningMode: defaultPlanningMode("board"),
+        planningMode,
         planGeneration: 1,
         plan,
         planVersion,
@@ -10483,19 +10773,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
-    if (saved.autoApprovePlan === true) {
-      const approved = await maybeAutoApproveCheckinGoal(saved.id);
-      if (approved !== null) return approved;
-    }
-    if ((saved.autoFollow ?? null) !== null) {
-      // A follow-up plan inside the policy is auto-approved; anything else stays for the human.
-      await maybeAutoApproveFollowUp(saved);
-      const next = goalById(saved.id) ?? saved;
-      if (next.status === "awaiting_approval") await notifyPlanAwaitingApproval(next);
-      return next;
-    }
-    if (saved.status === "awaiting_approval") await notifyPlanAwaitingApproval(saved);
-    return saved;
+    return afterGoalPlanSaved(saved);
   }
 
   async function handleGoalSettled(event: PluginThreadSettledEvent): Promise<boolean> {
@@ -11828,6 +12106,49 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     },
   });
 
+  const planningToolAction = async (
+    sessionId: string,
+    context: { threadId?: string | undefined },
+    tokens: { generation: number; version: number },
+    action: PlanningInteractionAction,
+  ): Promise<PlanningSession> => {
+    const session = planningRunner.get(sessionId);
+    if (session === null) throw new Error(`planning session ${sessionId} was not found`);
+    if (session.generation !== tokens.generation) {
+      throw new Error(
+        `generation ${tokens.generation} does not match current generation ${session.generation}`,
+      );
+    }
+    if (session.version !== tokens.version) {
+      throw new Error(`version ${tokens.version} does not match current version ${session.version}`);
+    }
+    const originThreadId =
+      session.origin.kind === "thread" && session.origin.threadId !== null
+        ? session.origin.threadId
+        : null;
+    if (originThreadId !== null) {
+      const currentThread =
+        typeof context.threadId === "string" && context.threadId !== "" ? context.threadId : null;
+      if (currentThread !== null && currentThread !== originThreadId) {
+        throw new PlanningInteractionError(
+          "not_origin_thread",
+          "Only the planning session's origin thread may answer its gates.",
+        );
+      }
+      const adapter = createThreadPlanningAdapter({
+        runner: planningRunner,
+        sessionId,
+        threadId: originThreadId,
+      });
+      const outcome = await adapter.answer(action);
+      if (outcome.session !== null) return outcome.session;
+      const refreshed = planningRunner.get(sessionId);
+      if (refreshed === null) throw new Error(`planning session ${sessionId} was not found`);
+      return refreshed;
+    }
+    return applyPlanningAction(planningRunner, session, action);
+  };
+
   bb.agents.registerTool({
     name: "orchestrate_planning_start",
     description:
@@ -11858,7 +12179,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         projectId,
         origin: { kind: input.originKind, threadId: originThreadId },
         targetId: input.targetId ?? null,
-        mode: input.mode ?? defaultPlanningMode(input.originKind),
+        mode: input.mode,
         lane: input.lane,
         autonomy: input.autonomy,
         request: input.request,
@@ -11878,7 +12199,25 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     presentation: { label: { pending: "Reading planning session", completed: "Read planning session" } },
     parameters: z.object({ sessionId: z.string().trim().min(1).max(128) }),
     async execute({ sessionId }) {
-      return JSON.stringify({ session: planningRunner.get(sessionId) });
+      const session = planningRunner.get(sessionId);
+      if (session === null) return JSON.stringify({ session: null, interaction: null, receipts: [] });
+      const originThreadId =
+        session.origin.kind === "thread" && session.origin.threadId !== null
+          ? session.origin.threadId
+          : null;
+      const interaction =
+        originThreadId === null
+          ? planningInteractionOf(session)
+          : createThreadPlanningAdapter({
+              runner: planningRunner,
+              sessionId,
+              threadId: originThreadId,
+            }).interaction();
+      return JSON.stringify({
+        session,
+        interaction,
+        receipts: planningInteractionReceipts(session),
+      });
     },
   });
 
@@ -11892,8 +12231,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       version: z.number().int().min(1),
       answers: z.array(z.unknown()).min(1).max(100),
     }),
-    async execute(input) {
-      return JSON.stringify({ session: await planningRunner.answerQuestions(input.sessionId, input) });
+    async execute(input, context) {
+      return JSON.stringify({
+        session: await planningToolAction(
+          input.sessionId,
+          context,
+          { generation: input.generation, version: input.version },
+          {
+            kind: "questions",
+            answers: input.answers as Extract<PlanningInteractionAction, { kind: "questions" }>["answers"],
+          },
+        ),
+      });
     },
   });
 
@@ -11907,8 +12256,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       version: z.number().int().min(1),
       text: z.string().trim().min(1).max(4000),
     }),
-    async execute(input) {
-      return JSON.stringify({ session: await planningRunner.recordFirstReaction(input.sessionId, input) });
+    async execute(input, context) {
+      return JSON.stringify({
+        session: await planningToolAction(
+          input.sessionId,
+          context,
+          { generation: input.generation, version: input.version },
+          { kind: "first-reaction", text: input.text },
+        ),
+      });
     },
   });
 
@@ -11924,8 +12280,22 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       agreementNote: z.string().max(2000).optional(),
       agreesWithFirstReaction: z.boolean().optional(),
     }),
-    async execute(input) {
-      return JSON.stringify({ session: await planningRunner.chooseInterface(input.sessionId, input) });
+    async execute(input, context) {
+      return JSON.stringify({
+        session: await planningToolAction(
+          input.sessionId,
+          context,
+          { generation: input.generation, version: input.version },
+          {
+            kind: "interface-pick",
+            optionId: input.optionId,
+            ...(input.agreementNote === undefined ? {} : { agreementNote: input.agreementNote }),
+            ...(input.agreesWithFirstReaction === undefined
+              ? {}
+              : { agreesWithFirstReaction: input.agreesWithFirstReaction }),
+          },
+        ),
+      });
     },
   });
 
@@ -11942,8 +12312,27 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       challenge: z.string().max(4000).optional(),
       repairIds: z.array(z.string().trim().min(1).max(64)).max(8).optional(),
     }),
-    async execute(input) {
-      return JSON.stringify({ session: await planningRunner.resolveInterface(input.sessionId, input) });
+    async execute(input, context) {
+      return JSON.stringify({
+        session: await planningToolAction(
+          input.sessionId,
+          context,
+          { generation: input.generation, version: input.version },
+          input.action === "answer"
+            ? {
+                kind: "interface-decision",
+                action: "answer",
+                answer: input.answer ?? "",
+                ...(input.challenge === undefined ? {} : { challenge: input.challenge }),
+              }
+            : {
+                kind: "interface-decision",
+                action: "repair",
+                repairIds: input.repairIds ?? [],
+                ...(input.challenge === undefined ? {} : { challenge: input.challenge }),
+              },
+        ),
+      });
     },
   });
 
@@ -11957,8 +12346,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       version: z.number().int().min(1),
       reason: z.string().trim().min(1).max(4000),
     }),
-    async execute(input) {
-      return JSON.stringify({ session: await planningRunner.challengeInterfacePick(input.sessionId, input) });
+    async execute(input, context) {
+      return JSON.stringify({
+        session: await planningToolAction(
+          input.sessionId,
+          context,
+          { generation: input.generation, version: input.version },
+          { kind: "interface-challenge", reason: input.reason },
+        ),
+      });
     },
   });
 
@@ -11974,8 +12370,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       challenge: z.string().max(8000).optional(),
       stage: z.enum(["shape", "plan"]).optional(),
     }),
-    async execute(input) {
-      return JSON.stringify({ session: await planningRunner.revise(input.sessionId, input) });
+    async execute(input, context) {
+      return JSON.stringify({
+        session: await planningToolAction(
+          input.sessionId,
+          context,
+          { generation: input.generation, version: input.version },
+          {
+            kind: "plan-changes",
+            feedback: input.feedback,
+            ...(input.challenge === undefined ? {} : { challenge: input.challenge }),
+            ...(input.stage === undefined ? {} : { stage: input.stage }),
+          },
+        ),
+      });
     },
   });
 
@@ -12023,7 +12431,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_decide",
     description:
-      "Ask the optional configured System One decision model for an advisory classification. Kinds: invocation (orchestrate vs direct for a user request), preflight (direct vs lite vs full orchestrate), plan-review (whether a fresh independent plan review is warranted beyond deterministic lint), goal (goal vs orchestrate vs direct), goal-plan (looks_ready vs needs_attention for a goal card plan), run-config (lane lite/full and autonomy supervised/auto for a Run). Advisory only: deterministic rules, hard triggers and human choices always win. If status is error (including setup), continue without the decision model and follow the deterministic rules.",
+      "Ask the optional configured System One decision model for an advisory classification. Kinds: invocation (orchestrate vs direct for a user request), preflight (direct vs lite vs full orchestrate), plan-review (whether a fresh independent plan review is warranted beyond deterministic lint), goal (goal vs orchestrate vs direct), goal-plan (looks_ready vs needs_attention for a goal card plan), planning-mode (one-shot vs structured planning strategy for a Run/Goal from its complexity), run-config (lane lite/full and autonomy supervised/auto for a Run). Advisory only: deterministic rules, hard triggers and human choices always win. If status is error (including setup), continue without the decision model and follow the deterministic rules.",
     presentation: { label: { pending: "Asking the decision model", completed: "Decision model answered" } },
     parameters: z.object({
       kind: decisionKindSchema,
@@ -12810,6 +13218,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             finalCheck: { type: "string", description: "Optional final verification shell command for the chain" },
             limits: { type: "string", description: "Optional constraints / non-goals" },
             startMode: { type: "string", description: "queue (default) or parallel" },
+            planningMode: {
+              type: "string",
+              description:
+                "Per-Goal planning mode override: one-shot or structured (default from settings or the auto decision)",
+            },
             ...jsonOption,
           },
           async run(input, context) {
@@ -12840,6 +13253,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 hint: "Use queue or parallel.",
               });
             }
+            const adoptPlanningRaw = input.options.planningMode;
+            const adoptPlanning =
+              adoptPlanningRaw === undefined || adoptPlanningRaw === ""
+                ? undefined
+                : planningModeSchema.safeParse(adoptPlanningRaw).success
+                  ? (adoptPlanningRaw as PlanningMode)
+                  : null;
+            if (adoptPlanning === null) {
+              throw new PluginCliError(`Unknown --planningMode "${String(adoptPlanningRaw)}"`, {
+                code: "chain_invalid_argument",
+                hint: "Use one-shot or structured.",
+              });
+            }
             const goal = await adoptKanvasChain({
               projectId,
               taskIds,
@@ -12848,6 +13274,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 : {}),
               ...(typeof input.options.limits === "string" ? { limits: input.options.limits } : {}),
               ...(startModeRaw === "" ? {} : { startMode: startModeRaw as GoalStartMode }),
+              ...(adoptPlanning === undefined ? {} : { planningMode: adoptPlanning }),
             });
             return {
               exitCode: 0,
@@ -15468,6 +15895,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       left.length === right.length && left.every((value, index) => value === right[index]);
     for (const goal of Object.values(goals)) {
       let changed = false;
+      if (isAdoptedChainDefaultDoneWhen(goal.doneWhen)) {
+        goal.doneWhen = "";
+        changed = true;
+      }
+      if (goal.finalChecks.some(isAdoptedChainDefaultDoneWhen)) {
+        goal.finalChecks = goal.finalChecks.filter((command) => !isAdoptedChainDefaultDoneWhen(command));
+        changed = true;
+      }
+      const cleanedMarkdown = cleanLegacyAdoptedChainMarkdown(goal.planMarkdown);
+      if (cleanedMarkdown !== goal.planMarkdown) {
+        goal.planMarkdown = cleanedMarkdown;
+        changed = true;
+      }
       if (goal.packet !== null) {
         if (goal.plan === null) {
           try {

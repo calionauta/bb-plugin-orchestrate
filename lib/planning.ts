@@ -79,6 +79,7 @@ export type PlanningPromptSnapshot = {
   interfaceProposal?: string;
   interfaceHybrid?: string;
   interfaceContrast?: string;
+  taskKinds?: string;
 };
 
 export type PlanningStageRecord = {
@@ -393,6 +394,10 @@ export function buildStageDescriptor(
     case "shape":
       args = {
         request: session.request,
+        doneWhen: session.doneWhen,
+        limits: session.limits,
+        planInput: session.planInput,
+        attachments: session.attachments,
         definitionOfDone: session.definitionOfDone,
         challenge: session.challenge,
         prompts,
@@ -403,6 +408,10 @@ export function buildStageDescriptor(
       if (shape === null) throw new PlanningError("missing_shape", "plan stage requires a shape");
       args = {
         request: session.request,
+        doneWhen: session.doneWhen,
+        limits: session.limits,
+        planInput: session.planInput,
+        attachments: session.attachments,
         definitionOfDone: session.definitionOfDone,
         scope: shape.scope,
         criteria: shape.criteria,
@@ -419,6 +428,10 @@ export function buildStageDescriptor(
     case "lite-plan":
       args = {
         request: session.request,
+        doneWhen: session.doneWhen,
+        limits: session.limits,
+        planInput: session.planInput,
+        attachments: session.attachments,
         definitionOfDone: session.definitionOfDone,
         answers: session.answers,
         challenge: session.challenge,
@@ -475,6 +488,10 @@ export function planningPacket(session: PlanningSession): Record<string, unknown
     plan?.interface ?? shape?.interface ?? null;
   return {
     request: session.request,
+    doneWhen: session.doneWhen,
+    limits: session.limits,
+    planInput: session.planInput,
+    attachments: session.attachments,
     scope: plan?.scope ?? shape?.scope ?? "",
     questions: plan?.questions ?? shape?.questions ?? [],
     assumptions: plan?.assumptions ?? shape?.assumptions ?? [],
@@ -510,8 +527,8 @@ export function planReviewTriggers(session: PlanningSession): string[] {
     triggers.push("irreversible-or-hard-trigger");
   }
   if ((plan?.tasks.length ?? 0) > 2) triggers.push("more-than-two-tasks");
-  if ((plan?.criteria.length ?? 0) > 3) triggers.push("more-than-three-criteria");
-  if (session.interfaceSelection !== null || session.interfaceReuse !== null) triggers.push("interface-decision");
+  if ((plan?.criteria.length ?? 0) > 8) triggers.push("more-than-eight-criteria");
+  if (session.interfaceSelection !== null) triggers.push("interface-decision");
   if (session.replanned) triggers.push("scope-changed-after-answers-or-replan");
   if (
     session.answers.length > 0 &&
@@ -707,6 +724,8 @@ export type PlanningRunnerOptions = {
   now?: () => number;
   pollIntervalMs?: number;
   log?: (message: string) => void;
+  /** Called once each time a session saves in a terminal state (complete or failed). */
+  onSettled?: (session: PlanningSession) => void;
 };
 
 /**
@@ -719,6 +738,7 @@ export class PlanningRunner {
   private readonly now: () => number;
   private readonly pollIntervalMs: number;
   private readonly log: (message: string) => void;
+  private readonly onSettled: ((session: PlanningSession) => void) | undefined;
   private readonly activeLoops = new Set<string>();
   private disposed = false;
 
@@ -728,6 +748,7 @@ export class PlanningRunner {
     this.now = options.now ?? (() => Date.now());
     this.pollIntervalMs = options.pollIntervalMs ?? 1500;
     this.log = options.log ?? (() => undefined);
+    this.onSettled = options.onSettled;
   }
 
   /** Stop background polling without changing persisted session state (plugin dispose/reload). */
@@ -750,6 +771,12 @@ export class PlanningRunner {
   private save(session: PlanningSession): void {
     session.updatedAt = this.now();
     this.store.save(session);
+    if (session.status !== "complete" && session.status !== "failed") return;
+    try {
+      this.onSettled?.(planningSessionView(session));
+    } catch (error) {
+      this.log(`planning settled hook failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   async start(input: PlanningStartInput): Promise<PlanningSession> {
@@ -1751,6 +1778,14 @@ export class PlanningRunner {
       feedback: string;
       challenge?: string;
       stage?: "shape" | "plan";
+      /** Updated request inputs when the human edited them before asking for a revision. */
+      inputs?: {
+        request?: string;
+        doneWhen?: string;
+        limits?: string;
+        planInput?: string;
+        attachments?: Array<{ name: string; content: string }>;
+      };
     },
   ): Promise<PlanningSession> {
     const session = this.requireSession(id);
@@ -1758,6 +1793,20 @@ export class PlanningRunner {
     const feedback = args.feedback.trim();
     if (feedback === "") throw new PlanningError("invalid_input", "feedback must not be empty");
     const now = this.now();
+    if (args.inputs !== undefined) {
+      const next = args.inputs;
+      if (next.request !== undefined) {
+        const request = next.request.trim();
+        if (request === "") throw new PlanningError("invalid_input", "request must not be empty");
+        session.request = request;
+      }
+      if (next.doneWhen !== undefined) session.doneWhen = next.doneWhen.trim();
+      if (next.limits !== undefined) session.limits = next.limits.trim();
+      if (next.planInput !== undefined) session.planInput = next.planInput;
+      if (next.attachments !== undefined) {
+        session.attachments = next.attachments.map((item) => ({ name: item.name, content: item.content }));
+      }
+    }
     const stopRunId = session.inFlight?.workflowRunId ?? null;
     if (stopRunId !== null) {
       try {

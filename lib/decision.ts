@@ -9,6 +9,7 @@ export const DECISION_KINDS = [
   "plan-review",
   "goal",
   "goal-plan",
+  "planning-mode",
   "run-config",
 ] as const;
 
@@ -92,6 +93,18 @@ export const DECISION_OPTIONS: Record<DecisionKind, readonly DecisionOption[]> =
         "At least one card lacks a verifiable check, has unclear scope or dependencies, leaves protected files unguarded, or omits final verification for the objective.",
     },
   ],
+  "planning-mode": [
+    {
+      label: "one-shot",
+      description:
+        "Small bounded change: one file or one module/layer, a single reversible task, an existing pattern to follow, clear verification, no hard trigger (migration, auth/security, money, data deletion, public contract) and no interface decision. Fast single planner pass is enough.",
+    },
+    {
+      label: "structured",
+      description:
+        "Anything larger or less certain: more than one module/layer or task, a new interface direction, unclear or wide scope, a hard trigger, a multi-card Goal, or when unsure — the staged shape, critic, questions/interface gates and plan review pay for themselves.",
+    },
+  ],
   "run-config": [],
 };
 
@@ -127,6 +140,8 @@ const KIND_INSTRUCTIONS: Record<DecisionKind, string> = {
     "Decide whether this objective should run as an Orchestrate Goal (approved decomposition into verified Kanvas cards with a runner), as one thread-owned orchestrated delivery, or as a direct change. Choose goal when several interdependent deliverables or checks are worth decomposing and verifying card by card. When uncertain between goal and orchestrate, choose orchestrate unless the objective clearly needs multiple verified cards.",
   "goal-plan":
     "Review this goal plan before human approval. Choose needs_attention if any card lacks a verifiable check, scope is unclear, dependencies look wrong, protected files are unguarded, or final verification misses the objective; otherwise choose looks_ready. When uncertain, choose needs_attention.",
+  "planning-mode":
+    "Choose the planning strategy for this Orchestrate request: one-shot or structured. Choose one-shot only for a small, local, reversible change in one file or module with an existing pattern, clear verification and no hard trigger. Choose structured for work spanning several modules/layers or tasks, a new interface decision, migrations/auth/security/money/data deletion or public contracts, unclear or wide scope, multi-card Goals, or uncertainty. When uncertain, choose structured.",
   "run-config":
     "Choose the implementation lane (lite or full) and the run autonomy (supervised or auto) for this Orchestrate request. Use the observed signals in the state; do not invent repository facts. Auto requires every acceptance criterion to have a runnable command; when uncertain choose supervised.",
 };

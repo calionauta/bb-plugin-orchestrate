@@ -22,6 +22,19 @@ const dod = typeof args.definitionOfDone === "string" ? args.definitionOfDone.tr
 const dodBlock = dod
   ? "Shared Definition of Done (baseline quality bar for every task; task-specific criteria add to it):\n" + dod + "\n\n"
   : "";
+const doneWhen = typeof args.doneWhen === "string" ? args.doneWhen.trim() : "";
+const limits = typeof args.limits === "string" ? args.limits.trim() : "";
+const planInput = typeof args.planInput === "string" ? args.planInput.trim() : "";
+const attachments = Array.isArray(args.attachments) ? args.attachments : [];
+const specBlock =
+  (doneWhen ? "Final verification command (whole task): " + doneWhen + "\n\n" : "") +
+  (limits ? "Constraints / non-goals: " + limits + "\n\n" : "") +
+  (planInput ? "Extra planning input:\n" + planInput + "\n\n" : "") +
+  (attachments.length
+    ? "Attachments:\n" +
+      attachments.map((item) => `--- ${item?.name ?? "attachment"} ---\n${item?.content ?? ""}`).join("\n\n") +
+      "\n\n"
+    : "");
 
 const criteriaSchema = {
   type: "array",
@@ -100,11 +113,12 @@ Shaping checks: look for ambiguity, criteria that cannot be verified or miss beh
 Interface brief checks: required=false while the request changes anything a user sees or interacts with is an issue; required=true with no concrete surfaces is an issue; comparisonRequired=true with no decisionQuestion or no reactionPrompt is an issue; comparisonRequired=false without a named existingPattern is an issue; a user-facing criterion without an observable verify is an issue; interface work missing an observable accessibility criterion where it reaches it is an issue; a reactionPrompt that names or implies generated options is an issue (reaction comes first).
 Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, wrong assumptions, missing doc/test/fixture updates, missing coverage of the shared Definition of Done baseline, unique task ids, ui=true exactly when the task changes what a user sees or interacts with. A separate task whose main purpose is adding tests for another task is an issue — combine it with the implementation task (split only disjoint/independent work, work too large for one worker, or an ordered update for a shared test file). A task listing its own protectedPaths in files is an issue — keep the protected check untouched and add new tests in another file. Criteria proven by the same test file/suite with separate inline or --test-name-pattern commands are an issue — assign them one shared table-driven test command with a distinct named assertion or table row for every criterion it covers, and require each criterion's verify to name its case. Criteria that share a command without a distinct named assertion for each criterion are also an issue.
 Do not add tasks or widen scope silently. Return the corrected shaping (scope, questions, assumptions, criteria, interface, risks) and the corrected plan; every criterion stays verifiable by a stranger and covered by at least one task. If a criterion cannot be met inside the approved scope, say what is missing in scopeChallenge.
-Return the issues, the corrected shaping and the corrected plan (keep scopeChallenge honest; never widen the scope silently).`;
+Return the issues, the corrected shaping and the corrected plan (scopeChallenge stays an empty string unless a criterion cannot be met inside the request — say what is missing there, put non-blocking notes in notes, and never widen the scope silently).`;
 
 const plan = await agent(
   "You are the technical planner for a shaped request. Do not edit files.\n\n" +
   "Request:\n" + (args.request || "") + "\n\n" +
+  specBlock +
   "Approved scope:\n" + args.scope + "\n\n" +
   "Acceptance criteria:\n" + JSON.stringify(args.criteria) + "\n\n" +
   dodBlock +
@@ -145,6 +159,7 @@ const plan = await agent(
 
 const critique = await agent(
   "Request:\n" + (args.request || "") + "\n\n" +
+  specBlock +
   dodBlock +
   "Shaping draft to review/correct:\n" +
   JSON.stringify({

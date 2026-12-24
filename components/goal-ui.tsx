@@ -5,7 +5,16 @@ import type { rpcContract } from "../server";
 import type { GoalStartMode, GoalView } from "../lib/goal";
 import type { GitBranchPolicy, GitCommitPolicy, GitPushPolicy } from "@/lib/git-policy";
 import type { PlanningMode } from "@/lib/config";
+import type { PlanningSession } from "@/lib/planning";
 import { percent } from "@/lib/decision-copy";
+import { planningGateLabel, PLANNING_STRATEGIES } from "@/lib/planning-view";
+import {
+  createGoalPlanningAdapter,
+  planningActionRpc,
+  type GoalRunSnapshot,
+  type PlanningInteractionAction,
+} from "@/lib/planning-interactions";
+import { StructuredPlanningPanel, useGoalPlanningSession } from "@/components/planning-panel";
 import {
   DecisionErrorNote,
   useDecisionAdvice,
@@ -833,7 +842,15 @@ export function GoalsHistoryDialog({
 const currentCardOf = (view: GoalView) =>
   view.cards.find((card) => card.status === "running" || card.status === "awaiting_review");
 
-function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => void }) {
+function GoalBar({
+  goal,
+  onReviewPlan,
+  planningLabel,
+}: {
+  goal: GoalState;
+  onReviewPlan: () => void;
+  planningLabel: string | null;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -1122,6 +1139,18 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
           >
             <Icon name="FileText" aria-hidden className="size-3.5" />
             Review next plan ({pendingPlans.length})
+          </Button>
+        ) : null}
+        {planningLabel !== null ? (
+          <Button
+            type="button"
+            size="sm"
+            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
+            disabled={busy}
+            onClick={onReviewPlan}
+          >
+            <Icon name="MessageSquare" aria-hidden className="size-3.5" />
+            {planningLabel}
           </Button>
         ) : null}
         {g.status === "awaiting_approval" ? (
@@ -2131,6 +2160,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
     reviewPolicy: string;
     autonomy: string;
     planningMode: PlanningMode;
+    planningModeAuto: boolean;
     gitCommit: GitCommitPolicy;
     gitBranch: GitBranchPolicy;
     gitPush: GitPushPolicy;
@@ -2155,6 +2185,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
           reviewPolicy: result.values.goalReviewPolicy,
           autonomy: result.values.goalAutonomy,
           planningMode: result.values.goalPlanningMode,
+          planningModeAuto: result.values.planningModeAuto === true,
           gitCommit: result.values.goalGitCommit,
           gitBranch: result.values.goalGitBranch,
           gitPush: result.values.goalGitPush,
@@ -2347,12 +2378,12 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
                 </div>
               </div>
               <div className="grid gap-1">
-                <span className="font-medium text-foreground">Planning mode</span>
+                <span className="font-medium text-foreground">Planning strategy</span>
                 <div className="flex flex-wrap gap-1.5">
                   {([
-                    ["", defaults === null ? "Default (settings)" : `Default (${defaults.planningMode})`],
-                    ["one-shot", "One-shot"],
-                    ["structured", "Structured"],
+                    ["", defaults === null ? "Default (settings)" : defaults.planningModeAuto ? "Default (decision model)" : `Default (${PLANNING_STRATEGIES[defaults.planningMode].label.toLowerCase()})`],
+                    ["one-shot", PLANNING_STRATEGIES["one-shot"].label],
+                    ["structured", PLANNING_STRATEGIES.structured.label],
                   ] as const).map(([value, label]) => (
                     <button
                       key={value === "" ? "default" : value}
@@ -2370,6 +2401,13 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
                     </button>
                   ))}
                 </div>
+                <span className="text-[11px] leading-relaxed text-muted-foreground">
+                  {planningMode === "" && defaults?.planningModeAuto === true
+                    ? `The decision model picks one-shot or structured from this Goal's request: structured applies whenever the model leans structured, one-shot only at confidence at or above the threshold, and a failed answer falls back to ${PLANNING_STRATEGIES[defaults.planningMode].label.toLowerCase()}.`
+                    : PLANNING_STRATEGIES[
+                        planningMode === "" ? (defaults?.planningMode ?? "one-shot") : planningMode
+                      ].explanation}
+                </span>
               </div>
               <div className="grid gap-1">
                 <span className="font-medium text-foreground">Git commits</span>
@@ -2540,10 +2578,14 @@ function GoalPlanDialog({
   goal,
   open,
   onOpenChange,
+  planningSession,
+  onPlanningSession,
 }: {
   goal: GoalState;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  planningSession: PlanningSession | null;
+  onPlanningSession: (session: PlanningSession) => void;
 }) {
   const [annotations, setAnnotations] = useState<PlanReviewAnnotation[]>([]);
   const [comment, setComment] = useState("");
@@ -2553,6 +2595,9 @@ function GoalPlanDialog({
   const g = goal.goal;
   const busy = goal.acting !== null;
   const awaiting = g !== null && g.status === "awaiting_approval";
+  const planningLive =
+    planningSession !== null &&
+    (planningSession.status === "waiting" || planningSession.status === "running");
   const threadRun = g?.origin?.kind === "thread";
   const waiting = goal.runs.filter((item) => item.status === "awaiting_approval");
   const queue =
@@ -2585,10 +2630,50 @@ function GoalPlanDialog({
     setInputDraft(g === null ? emptyGoalInputs() : goalInputsFromView(g));
   }, [open, goalKey]);
 
+  const runSnapshot: GoalRunSnapshot | null =
+    g === null
+      ? null
+      : {
+          id: g.id,
+          target: threadRun ? "run" : "goal",
+          objective: g.objective,
+          status: g.status,
+          origin: threadRun ? "thread" : "board",
+          threadId: g.origin?.kind === "thread" ? (g.origin.threadId ?? null) : null,
+          planMarkdown: g.planMarkdown ?? null,
+          planVersion: g.planVersion ?? null,
+          planGeneration: g.planGeneration ?? null,
+        };
+  const planningAdapter = createGoalPlanningAdapter({
+    run: runSnapshot,
+    session: planningSession,
+    answerSession: async (action: PlanningInteractionAction, session: PlanningSession) => {
+      const call = planningActionRpc(session, action);
+      const result = await (
+        rpc.call as unknown as (method: string, args: unknown) => Promise<{ session: unknown }>
+      )(call.method, call.args);
+      const updated = result.session as PlanningSession;
+      onPlanningSession(updated);
+      return updated;
+    },
+    approve: async () => await goal.approve(),
+    requestChanges: async (_run, change) =>
+      await goal.requestChanges({
+        ...(change.comment === undefined ? {} : { comment: change.comment }),
+        ...(change.annotations === undefined ? {} : { annotations: change.annotations }),
+        ...(change.inputs === undefined ? {} : { inputs: change.inputs as GoalInputPatch }),
+      }),
+  });
+
   const approve = async (): Promise<void> => {
     setError(null);
-    const failure = await goal.approve();
-    if (failure !== null) setError(failure);
+    try {
+      await planningAdapter.answer({ kind: "plan-approval", verdict: "approved" });
+    } catch (cause) {
+      setError(errorMessage(cause));
+      return;
+    }
+    onOpenChange(false);
   };
 
   const canRequestChanges = annotations.length > 0 || comment.trim() !== "";
@@ -2602,9 +2687,14 @@ function GoalPlanDialog({
   const requestChanges = async (): Promise<void> => {
     if (!canRequestChanges) return;
     setError(null);
-    const failure = await goal.requestChanges(planReviewFeedbackPayload(annotations, comment));
-    if (failure !== null) {
-      setError(failure);
+    try {
+      await planningAdapter.answer({
+        kind: "plan-approval",
+        verdict: "changes_requested",
+        ...planReviewFeedbackPayload(annotations, comment),
+      });
+    } catch (cause) {
+      setError(errorMessage(cause));
       return;
     }
     onOpenChange(false);
@@ -2619,12 +2709,15 @@ function GoalPlanDialog({
   const saveInputs = async (): Promise<void> => {
     if (inputPatch === null) return;
     setError(null);
-    const failure = await goal.requestChanges({
-      ...planReviewFeedbackPayload(annotations, comment),
-      inputs: inputPatch,
-    });
-    if (failure !== null) {
-      setError(failure);
+    try {
+      await planningAdapter.answer({
+        kind: "plan-approval",
+        verdict: "changes_requested",
+        ...planReviewFeedbackPayload(annotations, comment),
+        inputs: inputPatch,
+      });
+    } catch (cause) {
+      setError(errorMessage(cause));
       return;
     }
     onOpenChange(false);
@@ -2632,7 +2725,7 @@ function GoalPlanDialog({
 
   return (
     <Dialog
-      open={open && awaiting}
+      open={open && (awaiting || planningLive)}
       onOpenChange={(next) => {
         if (!next && busy) return;
         onOpenChange(next);
@@ -2642,7 +2735,13 @@ function GoalPlanDialog({
         <DialogHeader className="shrink-0 space-y-1">
           <DialogTitle className="grid gap-1">
             <span className="flex flex-wrap items-center gap-2 pr-6">
-              <span>{threadRun ? "Review Run plan" : "Review goal plan"}</span>
+              <span>
+                {awaiting
+                  ? threadRun
+                    ? "Review Run plan"
+                    : "Review goal plan"
+                  : "Planning goal"}
+              </span>
               {queue.length > 1 ? (
                 <Badge variant="secondary" className="font-normal">
                   {queuePosition} of {queue.length} awaiting approval
@@ -2656,6 +2755,11 @@ function GoalPlanDialog({
               {g?.autonomy ? (
                 <Badge variant="outline" className="font-normal">
                   {g.autonomy}
+                </Badge>
+              ) : null}
+              {g?.planningMode ? (
+                <Badge variant="outline" className="font-normal">
+                  {g.planningMode} planning
                 </Badge>
               ) : null}
               {g?.git ? (
@@ -2694,8 +2798,11 @@ function GoalPlanDialog({
             ) : null}
           </DialogTitle>
           <DialogDescription className="text-xs leading-4 text-muted-foreground">
-            Approve to promote the draft cards and start the runner · Request changes re-plans.
-            {queue.length > 1 && awaiting ? " Next pending plan opens after approval." : ""}
+            {awaiting
+              ? `Approve to promote the draft cards and start the runner · Request changes re-plans.${
+                  queue.length > 1 ? " Next pending plan opens after approval." : ""
+                }`
+              : "Structured planning is running. Answer the planner's checkpoints here; the plan opens for review when planning finishes."}
           </DialogDescription>
         </DialogHeader>
         <DoneDefinitionCard dod={g?.definitionOfDone ?? ""} />
@@ -2754,6 +2861,8 @@ function GoalPlanDialog({
               <p className="text-right text-xs text-muted-foreground">No input changes yet.</p>
             ) : null}
           </div>
+        ) : planningSession !== null && !awaiting ? (
+          <StructuredPlanningPanel session={planningSession} onSession={onPlanningSession} />
         ) : (
           <>
             {config?.configured === true && open && awaiting ? (
@@ -2818,18 +2927,34 @@ function GoalPlanDialog({
 export function GoalLayer({ goal }: { goal: GoalState }) {
   const status = goal.goal?.status ?? null;
   const goalId = goal.goal?.id ?? null;
+  const { session: planningSession, accept: acceptPlanningSession } = useGoalPlanningSession(
+    goal.goal?.projectId ?? "",
+    goalId,
+    status === "planning",
+  );
+  const hasPlanningSession = planningSession !== null;
 
   useEffect(() => {
-    if (status !== "awaiting_approval") goal.setPlanOpen(false);
-  }, [status, goalId, goal.setPlanOpen]);
+    if (status !== "awaiting_approval" && !hasPlanningSession) goal.setPlanOpen(false);
+  }, [status, goalId, hasPlanningSession, goal.setPlanOpen]);
 
   return (
     <>
       {goal.loaded && goal.goal !== null ? (
-        <GoalBar goal={goal} onReviewPlan={() => goal.setPlanOpen(true)} />
+        <GoalBar
+          goal={goal}
+          onReviewPlan={() => goal.setPlanOpen(true)}
+          planningLabel={planningGateLabel(planningSession)}
+        />
       ) : null}
       <GoalCreateDialog goal={goal} />
-      <GoalPlanDialog goal={goal} open={goal.planOpen} onOpenChange={goal.setPlanOpen} />
+      <GoalPlanDialog
+        goal={goal}
+        open={goal.planOpen}
+        onOpenChange={goal.setPlanOpen}
+        planningSession={planningSession}
+        onPlanningSession={acceptPlanningSession}
+      />
     </>
   );
 }

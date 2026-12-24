@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
 import plugin from "../server.ts";
 import {
   DEFAULT_DEFINITION_OF_DONE,
@@ -514,11 +515,13 @@ async function setup({
         },
       },
       threads: {
+        list: async () => [{ id: "th_board" }],
         spawn: async (args) => {
           spawnCalls.push(args);
           const id = `th_${++nextThread}`;
           if (hooks.beforeSpawn !== null) await hooks.beforeSpawn({ args, id });
           if (hooks.failSpawn !== null && hooks.failSpawn(args)) throw new Error("spawn refused by test hook");
+          if (args.pluginMetadata !== undefined) threadMetadata.set(id, { ...args.pluginMetadata });
           return makeThreadResponse({ id, providerId: "pi" });
         },
         send: async (args) => {
@@ -7026,9 +7029,22 @@ test("planningMode contract: per-origin defaults, migration defaults and stored-
   );
 });
 
-test("planningMode plumbing: config defaults, per-Goal/per-Run overrides and CLI", async () => {
+test("planningMode plumbing: config defaults, per-Goal/per-Run overrides and CLI", async (t) => {
   const env = await setup();
   const { harness } = env;
+  // Structured board Goals plan through the shared planning runner, which starts bb workflows.
+  let planningWorkflow = 0;
+  setBbCliRunnerForTests(async (args) => {
+    if (args[0] === "workflows" && args[1] === "run") {
+      return { stdout: JSON.stringify({ runId: `wfr_${++planningWorkflow}`, status: "queued" }), stderr: "" };
+    }
+    if (args[0] === "workflows" && args[1] === "status") {
+      return { stdout: JSON.stringify({ runId: args[2], status: "running", result: null, error: null }), stderr: "" };
+    }
+    if (args[0] === "workflows" && args[1] === "stop") return { stdout: "{}", stderr: "" };
+    throw new Error(`unexpected bb CLI call: ${args.slice(0, 2).join(" ")}`);
+  });
+  t.after(() => setBbCliRunnerForTests(null));
   const rpc = (name, input) => harness.behavior.callRpc(name, input);
   const cli = (argv, ctx) => harness.behavior.runCli(argv, ctx);
 
@@ -7186,4 +7202,265 @@ test("Goal finish and stop record a worktree note when uncommitted files remain"
   const stopped = await second.harness.behavior.callRpc("goal_get", { projectId: "p1" });
   assert.match(stopped.goal.worktreeNote ?? "", /Working tree still has 1 uncommitted file\(s\): src\/b\.ts/);
   await second.harness.lifecycle.dispose();
+});
+
+test("planningMode auto lets the decision model pick the strategy, with override, threshold and fallback", async () => {
+  const env = await setup();
+  const { harness } = env;
+  // Board Goals whose mode comes out "structured" start the shared planning runner.
+  setBbCliRunnerForTests(async (args) => {
+    if (args[0] === "workflows" && args[1] === "run") {
+      return { stdout: JSON.stringify({ runId: `wfr_auto_${Date.now()}`, status: "queued" }), stderr: "" };
+    }
+    if (args[0] === "workflows" && args[1] === "status") {
+      return { stdout: JSON.stringify({ runId: args[2], status: "running", result: null, error: null }), stderr: "" };
+    }
+    if (args[0] === "workflows" && args[1] === "stop") return { stdout: "{}", stderr: "" };
+    throw new Error(`unexpected bb CLI call: ${args.slice(0, 2).join(" ")}`);
+  });
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let respond = () => new Response("{}", { status: 500 });
+  globalThis.fetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    calls.push({ url: String(url), body });
+    return respond(body);
+  };
+  const okAnswer = (choice, confidence) =>
+    new Response(
+      JSON.stringify({
+        answers: {
+          decision: { type: "choice", choice, confidence, probabilities: { [choice]: confidence } },
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  try {
+    const initial = await rpc("config_get", null);
+    assert.equal(initial.values.planningModeAuto, false);
+    assert.equal(initial.values.planningModeThreshold, undefined);
+    await assert.rejects(
+      rpc("config_save", { values: { ...initial.values, decisionThreshold: 2 } }),
+    );
+
+    await rpc("config_save", {
+      values: {
+        ...initial.values,
+        decisionBaseUrl: "https://decision.test/v1",
+        decisionModel: "test-model",
+        planningModeAuto: true,
+        decisionThreshold: 0.6,
+        goalPlanningMode: "one-shot",
+        runPlanningMode: "structured",
+      },
+      apiKey: "secret-key",
+    });
+
+    // Confident model pick beats the configured origin default (goalPlanningMode is one-shot).
+    respond = () => okAnswer("structured", 0.85);
+    const picked = await rpc("goal_create", { projectId: "p1", objective: "Migrate the billing storage layer" });
+    assert.equal(picked.goal.planningMode, "structured");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.questions.decision.type, "choice");
+    assert.ok(calls[0].body.questions.decision.criteria["one-shot"]);
+    assert.ok(calls[0].body.questions.decision.criteria.structured);
+    assert.match(calls[0].body.questions.decision.instructions, /one-shot or structured/i);
+    assert.match(calls[0].body.state.request, /billing storage layer/);
+    assert.match(calls[0].body.state.observed_signals, /board Goal/);
+    await rpc("goal_stop", { projectId: "p1" });
+
+    // An explicit per-Goal override still wins and never asks the model.
+    const before = calls.length;
+    const overridden = await rpc("goal_create", {
+      projectId: "p1",
+      objective: "Add a small badge",
+      planningMode: "one-shot",
+    });
+    assert.equal(overridden.goal.planningMode, "one-shot");
+    assert.equal(calls.length, before);
+    await rpc("goal_stop", { projectId: "p1" });
+
+    // Any structured answer applies even below the threshold (structured is the safer superset).
+    respond = () => okAnswer("structured", 0.4);
+    const leaning = await rpc("goal_create", { projectId: "p1", objective: "Maybe structured?" });
+    assert.equal(leaning.goal.planningMode, "structured");
+    assert.equal(calls.length, before + 1);
+    await rpc("goal_stop", { projectId: "p1" });
+
+    // A low-confidence one-shot answer never downgrades: it falls back to the origin default.
+    const beforeDowngrade = (await rpc("config_get", null)).values;
+    await rpc("config_save", { values: { ...beforeDowngrade, goalPlanningMode: "structured" } });
+    respond = () => okAnswer("one-shot", 0.4);
+    const unsure = await rpc("goal_create", { projectId: "p1", objective: "Unsure small change" });
+    assert.equal(unsure.goal.planningMode, "structured");
+    await rpc("goal_stop", { projectId: "p1" });
+
+    // A confident one-shot answer at or above the threshold overrides a structured default.
+    respond = () => okAnswer("one-shot", 0.85);
+    const downgraded = await rpc("goal_create", { projectId: "p1", objective: "Rename one label in one file" });
+    assert.equal(downgraded.goal.planningMode, "one-shot");
+    await rpc("goal_stop", { projectId: "p1" });
+    const restoreDefaults = (await rpc("config_get", null)).values;
+    await rpc("config_save", { values: { ...restoreDefaults, goalPlanningMode: "one-shot" } });
+
+    // An unreachable decision model degrades to the origin default and keeps the Goal usable.
+    respond = () => {
+      throw new TypeError("fetch failed");
+    };
+    const offline = await rpc("goal_create", { projectId: "p1", objective: "Offline decision model" });
+    assert.equal(offline.goal.planningMode, "one-shot");
+    await rpc("goal_stop", { projectId: "p1" });
+
+    // Toggle off: the model is never called and the configured default applies.
+    const current = (await rpc("config_get", null)).values;
+    await rpc("config_save", { values: { ...current, planningModeAuto: false } });
+    const offCount = calls.length;
+    respond = () => okAnswer("structured", 0.99);
+    const disabled = await rpc("goal_create", { projectId: "p1", objective: "Auto disabled goal" });
+    assert.equal(disabled.goal.planningMode, "one-shot");
+    assert.equal(calls.length, offCount);
+    await rpc("goal_stop", { projectId: "p1" });
+  } finally {
+    globalThis.fetch = originalFetch;
+    setBbCliRunnerForTests(null);
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("chain adoption resolves the planning mode from settings, auto decision and --planningMode", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [{ id: "S-01", title: "Solo root", desc: "Prose only", state: "todo", deps: [], notes: [] }],
+  };
+  // Settings default (structured) is used instead of the old static one-shot default.
+  {
+    const env = await setup({ board });
+    const saved = await env.harness.behavior.callRpc("config_get", null);
+    await env.harness.behavior.callRpc("config_save", {
+      values: { ...saved.values, goalPlanningMode: "structured" },
+    });
+    setBbCliRunnerForTests(async (args) => {
+      if (args[0] === "workflows" && args[1] === "run") {
+        return { stdout: JSON.stringify({ runId: `wfr_adopt_${Date.now()}`, status: "queued" }), stderr: "" };
+      }
+      if (args[0] === "workflows" && args[1] === "status") {
+        return { stdout: JSON.stringify({ runId: args[2], status: "running", result: null, error: null }), stderr: "" };
+      }
+      if (args[0] === "workflows" && args[1] === "stop") return { stdout: "{}", stderr: "" };
+      throw new Error(`unexpected bb CLI call: ${args.slice(0, 2).join(" ")}`);
+    });
+    const adopted = await env.harness.behavior.callRpc("kanvas_adopt_chain", {
+      projectId: "p1",
+      taskIds: ["s-01"],
+    });
+    assert.equal(adopted.goal.planningMode, "structured");
+    await env.harness.lifecycle.dispose();
+  }
+  // Auto decision wins over the origin default for chain adoption too.
+  {
+    const env = await setup({ board });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (_url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null;
+      assert.deepEqual(
+        Object.keys(body.state).sort(),
+        ["observed_signals", "request"],
+      );
+      assert.match(body.state.observed_signals, /origin: board Goal/);
+      return new Response(
+        JSON.stringify({
+          answers: {
+            decision: { type: "choice", choice: "one-shot", confidence: 0.9, probabilities: { "one-shot": 0.9 } },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    try {
+      const saved = await env.harness.behavior.callRpc("config_get", null);
+      await env.harness.behavior.callRpc("config_save", {
+        values: {
+          ...saved.values,
+          goalPlanningMode: "structured",
+          planningModeAuto: true,
+          decisionBaseUrl: "https://decision.example/v1",
+          decisionModel: "jev-latest",
+        },
+        apiKey: "decision-key",
+      });
+      const adopted = await env.harness.behavior.callRpc("kanvas_adopt_chain", {
+        projectId: "p1",
+        taskIds: ["s-01"],
+      });
+      assert.equal(adopted.goal.planningMode, "one-shot");
+    } finally {
+      globalThis.fetch = originalFetch;
+      await env.harness.lifecycle.dispose();
+    }
+  }
+  // Explicit --planningMode override wins; invalid values are rejected.
+  {
+    const env = await setup({ board });
+    const bad = await env.harness.behavior.runCli(
+      ["chain-adopt", "--card", "s-01", "--planningMode", "banana"],
+      { projectId: "p1" },
+    );
+    assert.equal(bad.exitCode, 1);
+    assert.match(bad.stderr, /Unknown --planningMode/);
+    const adopted = await env.harness.behavior.runCli(
+      ["chain-adopt", "--card", "s-01", "--planningMode", "one-shot", "--json"],
+      { projectId: "p1" },
+    );
+    assert.equal(adopted.exitCode, 0, adopted.stderr);
+    assert.equal(JSON.parse(adopted.stdout).planningMode, "one-shot");
+    await env.harness.lifecycle.dispose();
+  }
+});
+
+test("decide CLI applies decisionThreshold to planning-mode and invocation decisions", async () => {
+  const env = await setup();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    const kind = body?.questions?.decision?.instructions?.includes("planning strategy") ? "planning-mode" : "other";
+    const choice = kind === "planning-mode" ? "structured" : "orchestrate";
+    return new Response(
+      JSON.stringify({
+        answers: {
+          decision: { type: "choice", choice, confidence: 0.7, probabilities: { [choice]: 0.7 } },
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  try {
+    const saved = await env.harness.behavior.callRpc("config_get", null);
+    await env.harness.behavior.callRpc("config_save", {
+      values: {
+        ...saved.values,
+        decisionBaseUrl: "https://decision.example/v1",
+        decisionModel: "jev-latest",
+        decisionThreshold: 0.95,
+      },
+      apiKey: "decision-key",
+    });
+    const planning = await env.harness.behavior.runCli(["decide", "planning-mode", "Add a status badge", "--json"], {
+      projectId: "p1",
+    });
+    const planningOut = JSON.parse(planning.stdout);
+    assert.equal(planningOut.decision.threshold, 0.95);
+    assert.equal(planningOut.decision.confident, false);
+    const invocation = await env.harness.behavior.runCli(["decide", "invocation", "Add a status badge", "--json"], {
+      projectId: "p1",
+    });
+    const invocationOut = JSON.parse(invocation.stdout);
+    assert.equal(invocationOut.decision.threshold, 0.95);
+    assert.equal(invocationOut.decision.confident, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    await env.harness.lifecycle.dispose();
+  }
 });

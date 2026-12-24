@@ -56,6 +56,19 @@ const dod = typeof args.definitionOfDone === "string" ? args.definitionOfDone.tr
 const dodBlock = dod
   ? "Shared Definition of Done (baseline quality bar for every task; add task-specific criteria on top):\n" + dod + "\n\n"
   : "";
+const doneWhen = typeof args.doneWhen === "string" ? args.doneWhen.trim() : "";
+const limits = typeof args.limits === "string" ? args.limits.trim() : "";
+const planInput = typeof args.planInput === "string" ? args.planInput.trim() : "";
+const attachments = Array.isArray(args.attachments) ? args.attachments : [];
+const specBlock =
+  (doneWhen ? "Final verification command (whole task): " + doneWhen + "\n\n" : "") +
+  (limits ? "Constraints / non-goals: " + limits + "\n\n" : "") +
+  (planInput ? "Extra planning input:\n" + planInput + "\n\n" : "") +
+  (attachments.length
+    ? "Attachments:\n" +
+      attachments.map((item) => `--- ${item?.name ?? "attachment"} ---\n${item?.content ?? ""}`).join("\n\n") +
+      "\n\n"
+    : "");
 
 const shaped = await agent(
   (typeof args.prompts?.shape === "string" && args.prompts.shape.trim() !== ""
@@ -65,7 +78,7 @@ Inspect the repository read-only at the current checkout. Return:
 - scope: what is in scope and what is explicitly out;
 - questions: ONLY decisions that truly block the plan or change scope/outcome/data/identity/architecture. When in doubt, do NOT ask: record an explicit default assumption instead. AskUserQuestion rounds are expensive; the human gets one batched question round for the whole run;
 - assumptions: every non-blocking ambiguity as an explicit default assumption with the chosen default and why it is safe; the human reviews these in the plan instead of being asked;
-- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; return a shell `command` when it can exit 0 to prove the criterion (required when autonomy is auto), and omit `command` only for judged verification; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
+- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; return a shell \`command\` when it can exit 0 to prove the criterion (required when autonomy is auto), and omit \`command\` only for judged verification; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
 - interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy).
   * required=true when it does. surfaces: the concrete screens/components/flows touched. workPattern: one of Monitor / Operate / Compare / Configure / Learn / Decide / Explore. decisionQuestion: the one interface-direction decision the human owns, stated as a question. comparisonRequired=false when the work follows an existing accepted interface pattern and no new direction is at stake (name that pattern in existingPattern); otherwise true. constraints: everything fixed before alternatives are generated (platform, existing design system, non-negotiables). missingEvidence: what nobody has checked yet that could change the choice. reactionPrompt: a question asking the decision-maker for their FIRST REACTION to the current interface or the approach so far — it is asked BEFORE any proposal is shown, so it must not mention options that do not exist yet. When comparisonRequired=false the reactionPrompt and decisionQuestion may be empty strings.
   * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why and the other fields are empty strings / empty arrays.
@@ -73,7 +86,7 @@ Inspect the repository read-only at the current checkout. Return:
 
 Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example node --test test/area.test.js or npm test); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
 
-Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`) + "\n\n" + "Request:\n" + args.request + "\n\n" + dodBlock +
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`) + "\n\n" + "Request:\n" + args.request + "\n\n" + specBlock + dodBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Prior challenge this pass must resolve (from plan/interface/contrast):\n" + args.challenge + "\n\n"
     : "")

@@ -24,3 +24,18 @@ test("orchestrate skill explains deferred tool loading and the CLI Run fallback"
   assert.match(skill, /fails with `run_active`/);
   assert.match(skill, /never cancel or clear the active Run/);
 });
+
+test("orchestrate skill routes planning through the shared planning runner instead of shell workflows", async () => {
+  const skill = await readFile(new URL("../skills/orchestrate/SKILL.md", import.meta.url), "utf8");
+  assert.match(skill, /orchestrate_planning_start\(/);
+  assert.match(skill, /orchestrate_planning_get\(/);
+  assert.match(skill, /orchestrate_planning_answer_questions\(/);
+  assert.match(skill, /orchestrate_planning_interface_pick\(/);
+  assert.match(skill, /orchestrate_planning_revise\(/);
+  assert.match(skill, /orthogonal to `lane`, `reviewPolicy` and `autonomy`/);
+  assert.match(skill, /one-shot/);
+  assert.doesNotMatch(
+    skill,
+    /\$SKILL_DIR\/references\/(shape|plan|lite-plan|one-shot-plan|interface|plan-review)-workflow\.js/,
+  );
+});

@@ -388,12 +388,20 @@ export function planVersionOf(tasks: RunTask[]): string {
   return createHash("sha256").update(canonicalTasksJson(tasks)).digest("hex");
 }
 
+export const ADOPTED_CHAIN_DEFAULT_DONE_WHEN =
+  "Every adopted Kanvas card completes and the Goal result is accepted";
+
+/** Old chain-adoption records stored this human sentence as doneWhen; it is not a shell command. */
+export function isAdoptedChainDefaultDoneWhen(value: string): boolean {
+  return value.trim() === ADOPTED_CHAIN_DEFAULT_DONE_WHEN;
+}
+
 export function finalChecksFrom(doneWhen: string, verifyDone: string[]): string[] {
   const seen = new Set<string>();
   const checks: string[] = [];
   for (const raw of [doneWhen.trim(), ...verifyDone]) {
     const cmd = raw.trim();
-    if (cmd === "" || seen.has(cmd)) continue;
+    if (cmd === "" || isAdoptedChainDefaultDoneWhen(cmd) || seen.has(cmd)) continue;
     seen.add(cmd);
     checks.push(cmd);
   }

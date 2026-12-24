@@ -38,12 +38,12 @@ This skill is the single entry point for the Orchestrate plugin. It covers two m
 
 ## Thread-origin Run — the default execution driver
 
-When this skill runs inside a thread and the Orchestrate plugin is available, `/orchestrate` creates a **thread-origin Run** owned by this thread. The Run record is the single lifecycle and proof ledger: the plugin runner spawns workers, enforces protected paths, runs verification commands with one retry then blocks, updates the Kanvas cards under a `Run: <objective>` group, and pauses after a judged or supervised card for human acceptance (`awaiting_review`). This skill owns shaping, planning, human gates and the final report — not worker spawning or board edits.
+When this skill runs inside a thread and the Orchestrate plugin is available, `/orchestrate` creates a **thread-origin Run** owned by this thread. The Run record is the single lifecycle and proof ledger: the plugin runner spawns workers, enforces protected paths, runs verification commands with one retry then blocks, updates the Kanvas cards under a `Run: <objective>` group, and pauses after a judged or supervised card for human acceptance (`awaiting_review`). This skill owns the human gates, the plan handoff and the final report — not stage orchestration, worker spawning or board edits: planning runs through the shared plugin planning runner (`orchestrate_planning_*`, steps 2–6), which owns stage workflows, outputs, receipts and gates.
 
 - Start the Run after step 0 decides lane/autonomy (unless lane is `direct`): call `orchestrate_run({ objective, lane, autonomy, provenance, doneWhen?, limits?, planInput?, attachments?, projectId? })` from this thread and keep `run.id`, `run.planGeneration`, `run.lane`, `run.autonomy`. If the human already supplied a detailed plan/spec (message text or text files), treat it as starting material, not an approved plan: keep `objective` to the concise outcome (3..600 chars), pass the plan/spec as `planInput` (<=20,000 chars) and/or up to 5 text `attachments` (<=64 KB each, <=128 KB total), then validate and refine it against the repository while preserving stated requirements and recording gaps or conflicts as assumptions. Never paste it as an opaque plan or skip shaping, lint and human approval. It spawns no planner; do not spawn one yourself. If it rejects because another Run/Goal is active, give the human that message and stop.
-- At the end of step 6 (or the lite lane), submit the plan with `orchestrate_run_plan({ runId, planGeneration, lane, tasks, criteria, protectedPaths?, interface?, assumptions?, risks?, answers?, notes?, verifyDone?, finalChecks? })` (task fields include `kind?` — a configured task-route slug from `bb orchestrate routes --json` that routes the card to that kind's worker stage and optional UI lens — `deps` and `protectedPaths?`; use `files: []` or omit files for verify-only tasks). Read `planGeneration` and `lane` from the current Run (or the latest deterministic lane-change message). A stale generation or mismatched lane is rejected — discard old workflow results, never stop an in-flight workflow. When `autonomy` is `auto`, aim for a shell `command` on every criterion. If a criterion is judged, the server downgrades the Run to `supervised` with the reason in `run.error` and `provenance.overriddenBy: "plan-lint:auto_without_command"`; report the downgrade to the human at approval. `verify` stays the human-readable description/method; omit `command` only for judged criteria (which require `supervised`).
+- At the end of step 6 (or the lite lane), submit the plan produced by the completed planning session with `orchestrate_run_plan({ runId, planGeneration, lane, tasks, criteria, protectedPaths?, interface?, assumptions?, risks?, answers?, notes?, verifyDone?, finalChecks? })` (task fields include `kind?` — a configured task-route slug from `bb orchestrate routes --json` that routes the card to that kind's worker stage and optional UI lens — `deps` and `protectedPaths?`; use `files: []` or omit files for verify-only tasks). Read `planGeneration` and `lane` from the current Run (or the latest deterministic lane-change message). A stale generation or mismatched lane is rejected — discard old workflow results, never stop an in-flight workflow. When `autonomy` is `auto`, aim for a shell `command` on every criterion. If a criterion is judged, the server downgrades the Run to `supervised` with the reason in `run.error` and `provenance.overriddenBy: "plan-lint:auto_without_command"`; report the downgrade to the human at approval. `verify` stays the human-readable description/method; omit `command` only for judged criteria (which require `supervised`).
 - When the tool returns `saved: true`, the Run is `awaiting_approval` in the Run bar. End your turn if waiting for the human; approval is `run_approve` with the current `planVersion` and `planGeneration` (the bar and CLI do this). After approval the runner notifies this thread with the planVersion — do not spawn workers or write `kanvas.json`.
-- The runner owns execution and notifications: it wakes this thread only for actionable transitions (`awaiting_review`, blocked, complete, failed, paused, or a human replan request); progress transitions stay silent. Notices carry ids and point to `bb orchestrate goal-status --project <id> --json` for evidence instead of pasting reports. Do not reply to informational notices; act only on the actionable notice. Thread-origin Runs use `reviewPolicy: "lenses"`: the spawned worker must call `orchestrate_run_review` with correctness+standards (+ui for UI tasks), citations and verdict before finishing; missing review evidence fails the attempt and blocks after one retry, and only the task's current worker thread can record it (never fake it from this thread). On `awaiting_review`, the human accepts/rejects in the Run bar (`run_accept`/`run_reject`); accepting judged criteria requires a comment citing the evidence checked. A rejected card is blocked with its feedback note and the human may Retry blocked. Board-origin Goals default to `reviewPolicy: "commands-only"` and `autonomy: "auto"` (configurable in settings via `goalReviewPolicy`/`goalAutonomy`, or overridden per Goal in the create dialog / `--reviewPolicy` / `--autonomy`; planning strategy is `goalPlanningMode`/`runPlanningMode`, overridable per Goal or Run with `planningMode` / `--planningMode`). Git delivery is opt-in (`goalGitCommit`/`goalGitBranch`/`goalGitPush`, default off; per-Goal override via dialog/`goal_create`/`--gitCommit`/`--gitBranch`/`--gitPush`): commit per card or at Goal end, branch per Goal, then push branch or PR; Git notes live on the Goal view's `git.notes` and never block completion. If a Goal carries `lenses`, the runner enforces the same fresh review workflow and worker handoff as a thread Run. `goalWorkerPrompt`/`goalRetryPrompt` configure workers for both origins, and `goal_*` commands/tools/RPCs are compatibility aliases over the active Run/Goal record. Read status with `bb orchestrate goal-status [--project <id>] --json` (it shows the active Run view) when a human asks; never claim checks you did not see in the runner's result/notes.
+- The runner owns execution and notifications: it wakes this thread only for actionable transitions (`awaiting_review`, blocked, complete, failed, paused, or a human replan request); progress transitions stay silent. Notices carry ids and point to `bb orchestrate goal-status --project <id> --json` for evidence instead of pasting reports. Do not reply to informational notices; act only on the actionable notice. Thread-origin Runs use `reviewPolicy: "lenses"`: the spawned worker must call `orchestrate_run_review` with correctness+standards (+ui for UI tasks), citations and verdict before finishing; missing review evidence fails the attempt and blocks after one retry, and only the task's current worker thread can record it (never fake it from this thread). On `awaiting_review`, the human accepts/rejects in the Run bar (`run_accept`/`run_reject`); accepting judged criteria requires a comment citing the evidence checked. A rejected card is blocked with its feedback note and the human may Retry blocked. Board-origin Goals default to `reviewPolicy: "commands-only"` and `autonomy: "auto"` (configurable in settings via `goalReviewPolicy`/`goalAutonomy`, or overridden per Goal in the create dialog / `--reviewPolicy` / `--autonomy`; planning strategy is `goalPlanningMode`/`runPlanningMode`, overridable per Goal or Run with `planningMode` / `--planningMode`, independent of `lane`, `reviewPolicy` and `autonomy`). Git delivery is opt-in (`goalGitCommit`/`goalGitBranch`/`goalGitPush`, default off; per-Goal override via dialog/`goal_create`/`--gitCommit`/`--gitBranch`/`--gitPush`): commit per card or at Goal end, branch per Goal, then push branch or PR; Git notes live on the Goal view's `git.notes` and never block completion. If a Goal carries `lenses`, the runner enforces the same fresh review workflow and worker handoff as a thread Run. `goalWorkerPrompt`/`goalRetryPrompt` configure workers for both origins, and `goal_*` commands/tools/RPCs are compatibility aliases over the active Run/Goal record. Read status with `bb orchestrate goal-status [--project <id>] --json` (it shows the active Run view) when a human asks; never claim checks you did not see in the runner's result/notes.
 - Lane changes: in `planning`/`awaiting_approval` the badge/`run_lane_set`/`run_replan` invalidates the pending plan and increments `planGeneration` with a fixed message; use the new generation and lane. After approval (running/paused/blocked with started cards) the lane is locked (`lane_locked`) and `run_replan` requires a new Run where applicable; terminal runs are read-only (`run_terminal`).
 - Kanvas is the runner's ledger: it edits `kanvas.json`, never this skill. `boardError` or a removed/edited card is reported by the Run bar; surface it to the human, do not hand-edit the board.
 
@@ -63,7 +63,7 @@ Never trade an unmet criterion for a shorter turn or an earlier summary. If a cr
 ## Roles
 
 - **Orchestrator (this thread):** picks the topology, shapes, plans, owns the human decision loop, resolves stage tuples, spawns workers, verifies their evidence, writes the final report. Never edits project files.
-- **Planning agents (workflows):** one shape draft, then one independent critic that reviews the shaping **and** the plan (or one lite shape+plan agent), plus the interface proposals/contrast; they read the repo read-only and never edit files.
+- **Planning agents (workflows started by the planning runner):** one shape draft, then one independent critic that reviews the shaping **and** the plan (or one lite shape+plan or one-shot self-audited pass), plus the interface proposals/contrast; they read the repo read-only and never edit files.
 - **Plan reviewer (one fresh workflow agent at the `plan-review` stage):** reads the plan-review packet by path and returns `approved` or `blocked` with evidence; only runs when the plan triggers judgment (see step 6).
 - **Worker (spawned `pi` thread at the `worker` stage):** implements one task (or the whole lite scope), runs the checks, runs the review workflow at the `review` stage tuple, fixes verified findings and unmet criteria.
 - **Reviewer (fresh agents spawned by the review workflow at the `review` stage tuple):** did not write the change; heterogeneous lenses review it, one batched verifier per lens refutes findings, one batched acceptance agent checks every criterion for observed evidence.
@@ -82,7 +82,7 @@ Provider/model/reasoning for each stage comes from the **Orchestrate plugin stag
 - Re-run the checks after the change; doc/test/fixture updates are part of the change.
 - Anything left unverified is named as such; never invented.
 - **Questions are blocking-only, in one round.** Run shape → plan before asking the human. Every non-blocking ambiguity becomes an explicit assumption with its default in the plan, visible for human review. Ask only what changes scope, data, identity, architecture or interface direction, batched in one structured question round (plus at most one follow-up, then report blocked). Never re-shape/re-plan for every answer.
-- **Keep large payloads in files, not prompts:** the plan packet lives at `$BB_THREAD_STORAGE/orchestrate-plan.json`; pass its path/hash to the plan reviewer and only the task's own slice to each worker.
+- **Keep large payloads out of prompts:** in the runner flow the plan lives in the persisted planning session (`orchestrate_planning_get`), and the Run carries the submitted plan; in the manual fallback the packet lives at `$BB_THREAD_STORAGE/orchestrate-plan.json`. Pass only the task's own slice to each worker.
 - **Interface work names its pattern** and self-audits design smells before generating (`~/.agents/workflow-ui.md`); layout follows the work pattern. The decision-maker's **first reaction is recorded before any synthesis is shown**; a settled pick lives in a selection receipt and is overturned only by a written challenge — never quietly rewritten in place.
 - **Coding standards are a review lens of their own** (KISS, DRY, SOLID, SoC for backend, Locality of Behavior for frontend, Convention over Configuration, Fail Fast — `references/coding-standards.md`), never the same reviewer as UI.
 - **UI is a review lens of its own** when a change reaches what a user sees or interacts with (`references/ui-review.md`), unless the task's route sets `uiLens: "never"`; `uiLens: "always"` forces it. A principle/smell/state with no pointable location is not a finding.
@@ -105,6 +105,10 @@ alive and issuing commands at 12:58:29 was read as stuck and stopped).
   in flight, finish what woke you and end the turn again — never poll the run in
   a bash sleep loop, never treat a quiet run as failed. `totalRunTimeoutMs`
   (default 24 h) bounds a genuinely dead run.
+- **A planning session's stage workflow is the runner's, not yours.** Read the
+  session with `orchestrate_planning_get` (stage, `inFlight.workflowRunId`,
+  status); never start, copy, poll or stop that workflow yourself and never
+  treat a long `running` stage as failed.
 - **`lastActivityAt` in `bb workflows history` is not a liveness signal.** The
   workflows plugin only advances it at attach, retry, repair and result, so a
   worker reasoning for 15 minutes reads as 15 minutes idle (measured: call
@@ -159,191 +163,112 @@ If `advice` is non-null (hash/TTL matched; the read consumes the pending advice,
 
 If there is no advice (detector/toggle off, no model, expired, error): skip the preflight question when the human explicitly named a lane or a hard trigger forces `full`; otherwise ask the advisory `run-config` call above (lane + autonomy in one call), then ask the one lane question only if still inconclusive. Never let advisory errors block. The same rule applies to the lite lane (step 0 still picks the lane before jumping). An inconclusive `run-config` answer (`confident: false` or below threshold) never selects `direct` by itself: ask the one lane question, or default to `full` when the human cannot answer, then create the Run.
 
-**Start the Run and set the badge now:** after the lane/autonomy are chosen, call `bb orchestrate topology <direct|lite|full>`. When the lane is not `direct`, also create the Run from this thread with the agent tool `orchestrate_run({ objective: req.slice(0, 600), doneWhen, limits, lane, autonomy, provenance })` and keep its `id`, `planGeneration`, `lane` and `autonomy`. Provenance from the advice is `{ source, invocationOverridden?, overriddenBy?, choices: { invocation: advice.choices?.invocation ?? null, lane: effectiveLaneOutcome, autonomy: effectiveAutonomyOutcome }, lane: effectiveLaneOutcome, autonomy: effectiveAutonomyOutcome, model: effectiveModel, latencyMs: effectiveLatencyMs, at }`, where `effective*` comes from `advice` and, whenever its lane is null or omitted, falls back to the second `decide run-config` outcome (`second.lane`/`second.autonomy`/`second.model`/`second.latencyMs`) — never leave those provenance choices null when a second config decision informed the Run; a lane forced by a hard trigger records `overriddenBy: "orchestrator:hard-trigger"`. Without advice, pass `{ source: "human-chosen" }` when the human chose lane or autonomy, omit provenance when using only defaults (server records `source: "default"`), or pass `{ source: "model-advised", choices: { lane: second.lane, autonomy: second.autonomy }, lane: second.lane, autonomy: second.autonomy, model: second.model, latencyMs: second.latencyMs, at }` when the advisory `run-config` call informed defaults. If the tool and the CLI fallback in First action both fail, report the blocker instead of silently implementing or spawning workers manually.
+**Start the Run and set the badge now:** after the lane/autonomy are chosen, call `bb orchestrate topology <direct|lite|full>`. When the lane is not `direct`, also create the Run from this thread with the agent tool `orchestrate_run({ objective: req.slice(0, 600), doneWhen, limits, lane, autonomy, provenance, ...(humanPickedPlanningMode ? { planningMode: humanPickedPlanningMode } : {}) })` and keep its `id`, `planGeneration`, `lane`, `autonomy` and `planningMode`. Omit `planningMode` unless the human explicitly chose one for this Run: the runner resolves it (explicit override → auto decision when `planningModeAuto` is on → settings default `runPlanningMode`) and stores the result on the Run; planning strategy never changes lane, reviewPolicy or autonomy. Provenance from the advice is `{ source, invocationOverridden?, overriddenBy?, choices: { invocation: advice.choices?.invocation ?? null, lane: effectiveLaneOutcome, autonomy: effectiveAutonomyOutcome }, lane: effectiveLaneOutcome, autonomy: effectiveAutonomyOutcome, model: effectiveModel, latencyMs: effectiveLatencyMs, at }`, where `effective*` comes from `advice` and, whenever its lane is null or omitted, falls back to the second `decide run-config` outcome (`second.lane`/`second.autonomy`/`second.model`/`second.latencyMs`) — never leave those provenance choices null when a second config decision informed the Run; a lane forced by a hard trigger records `overriddenBy: "orchestrator:hard-trigger"`. Without advice, pass `{ source: "human-chosen" }` when the human chose lane or autonomy, omit provenance when using only defaults (server records `source: "default"`), or pass `{ source: "model-advised", choices: { lane: second.lane, autonomy: second.autonomy }, lane: second.lane, autonomy: second.autonomy, model: second.model, latencyMs: second.latencyMs, at }` when the advisory `run-config` call informed defaults. If the tool and the CLI fallback in First action both fail, report the blocker instead of silently implementing or spawning workers manually.
 
-If the human explicitly picks **direct**, implement directly without the rest of this skill. If they pick **lite**, jump to [Lite lane](#lite-lane) (after resolving stage tuples in step 1). Otherwise continue with the full lane.
+If the human explicitly picks **direct**, implement directly without the rest of this skill. If they pick **lite**, jump to [Lite lane](#lite-lane) (after the shared Definition of Done in step 1). Otherwise continue with the full lane.
 
-### 1. Resolve the stage tuples and shared Definition of Done
+### 1. Shared Definition of Done and stage tuples
 
 ```sh
 dod="$(bb orchestrate dod)"
 ```
-Keep `dod` for every workflow call and worker brief below (substitute it wherever `<dod>` appears). When the configured prompt changes mid-run, re-read it; otherwise the snapshot taken here is the run's baseline.
+Keep `dod` for the planning session, worker briefs and acceptance review below (substitute it wherever `<dod>` appears). When the configured prompt changes mid-run, re-read it; otherwise the snapshot taken here is the run's baseline.
+
+The shared planning runner resolves the `shape`, `plan`, `interface` and `plan-review` stage tuples itself (an `inherit` role resolves to the tuple of the thread that owns the session; an unbound stage falls back to that thread's tuple) and substitutes them into the reference workflows before validating them, so this skill never renders or runs those scripts itself. Adjust a stage's tuple in the Orchestrate UI/CLI (`bb orchestrate stage-set <stage> <role>`) rather than editing the reference files. Resolve tuples in shell only for the manual fallback (steps 7–8):
 
 ```sh
 stage_tuple() {
   bb orchestrate stages --json \
     | jq -r --arg s "$1" '.[] | select(.stage==$s) | "\(.providerId) \(.model) \(.reasoningLevel)"'
 }
-read -r SHAPE_P SHAPE_M SHAPE_R < <(stage_tuple shape)
-read -r PLAN_P PLAN_M PLAN_R < <(stage_tuple plan)
-read -r IFACE_P IFACE_M IFACE_R < <(stage_tuple interface)
 read -r REVIEW_P REVIEW_M REVIEW_R < <(stage_tuple review)
-read -r PLANREVIEW_P PLANREVIEW_M PLANREVIEW_R < <(stage_tuple plan-review)
 read -r WORKER_P WORKER_M WORKER_R < <(stage_tuple worker)
 ```
 
-`inherit` roles already resolve to this thread's tuple; an unbound stage prints empty values. **Fallback:** for every empty tuple (or if `bb orchestrate` is unavailable), capture this thread's tuple:
+**Fallback:** for every empty tuple (or if `bb orchestrate` is unavailable), capture this thread's tuple:
 
 ```sh
 bb thread show "$BB_THREAD_ID" --json \
   | jq -r '"\(.thread.providerId) \(.executionOptions.model) \(.executionOptions.reasoningLevel)"'
 ```
 
-Substitute the stage tuple into each workflow script with the three placeholders (`__PROVIDER__`, `__MODEL__`, `__REASONING__`); never leave an empty or unresolved value. Adjust a stage's tuple in the Orchestrate UI/CLI (`bb orchestrate stage-set <stage> <role>`) rather than editing the scripts. Workflow scripts are validated **after** substitution.
+Substitute the stage tuple into each manual-fallback workflow script with the three placeholders (`__PROVIDER__`, `__MODEL__`, `__REASONING__`); never leave an empty or unresolved value.
 
 Agents fanned out in one stage share that stage's model/effort (never mix models inside one fan-out) so the provider can reuse their shared prefix; when this host exposes cache/token metrics, record hit/miss or token spend per stage in the final report before tuning further. Read-only review agents carry only the lens references they need (coding standards for the standards lens, UI references for the UI lens), not extra project skills.
 
-### 2. Shape (bb workflow, at the `shape` stage tuple)
+### 2. Plan through the shared planning runner
 
-```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
-src=$(mktemp)
-sed -e "s|__PROVIDER__|$SHAPE_P|" -e "s|__MODEL__|$SHAPE_M|" -e "s|__REASONING__|$SHAPE_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  "$SKILL_DIR/references/shape-workflow.js" > "$src"
-bb workflows validate --script "$(cat "$src")"
-req=$(mktemp); cat > "$req" <<'REQ'
-<the user's request, verbatim>
-REQ
-challenge="<empty, or the single challenge this re-shape must resolve>"
-dod="$(bb orchestrate dod)"
-pf=$(mktemp); bb orchestrate prompts --json > "$pf" 2>/dev/null || echo '{}' > "$pf"
-args=$(mktemp); jq -n --rawfile request "$req" --arg challenge "$challenge" --arg definitionOfDone "$dod" --slurpfile prompts "$pf" \
-  '{request: $request, challenge: $challenge, definitionOfDone: $definitionOfDone, prompts: $prompts[0]}' > "$args"
-bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
+The runner owns stage orchestration: it renders and validates each reference workflow, substitutes the stage tuple, runs it, polls it to completion, records the output, receipt and error per stage in SQLite, and routes the session to its next stage or gate. Never duplicate that in shell when the runner tools are available: do not `bb workflows validate`/`run` `shape-workflow.js`, `plan-workflow.js`, `lite-plan-workflow.js`, `one-shot-plan-workflow.js`, `interface-workflow.js` or `plan-review-workflow.js` yourself, and never `bb workflows stop` the runner's in-flight run.
+
+**Planning strategy** (`planningMode`, orthogonal to `lane`, `reviewPolicy` and `autonomy` — choosing one never changes the others):
+
+| mode | what the runner runs |
+|---|---|
+| `structured` (default for thread Runs) | full lane: `shape` → `plan` (the workflow also runs the single independent critic, recorded as its own `critique` stage) → batched `questions` gate when questions remain → `interface` when `interface.required` (`comparisonRequired: false` records a reuse receipt and skips the round; otherwise first reaction → proposals → pick) → deterministic lint (`normalizeRunPlan`/`lintRunPlan`, server-assigned `planVersion`) → conditional `plan-review` workflow (hard trigger, >2 tasks, >8 criteria, a real interface pick (not a reuse receipt), or a re-plan/scope change; otherwise `deterministic-lint-only`) → `complete`. Lite lane: `lite-plan` → `questions` gate → lint → `complete`, no interface round and no LLM plan review. |
+| `one-shot` | one `one-shot-plan-workflow.js` pass with self-audit → lint → `complete`. No questions, interface or plan-review gate; the plan is still linted and approved by the human. |
+
+Take the strategy from the Run's `planningMode`: the runner resolves it at creation in this order — explicit human override (Run create `planningMode` / `--planningMode`, or the human's choice in this thread), then — when `planningModeAuto` is on — the decision model's `planning-mode` answer (structured always applies; one-shot only at confidence ≥ `decisionThreshold`), then the origin setting (`runPlanningMode`; `goalPlanningMode` for board Goals). Pass that resolved mode; omit `mode` only when there is no Run record and you want the runner to resolve it. When a one-shot plan comes back with open questions, `interface.required` or `scopeChallenge`, report that to the human and revise (or start a `structured` session if they chose one) instead of answering or inventing the missing direction yourself.
+
+Start the session for the Run created in step 0:
+
+```
+orchestrate_planning_start({
+  request: req,                        // the user's request; on a re-shape include the challenge
+  projectId, targetId: run.id,
+  mode: planningMode, lane: run.lane, autonomy: run.autonomy,
+  doneWhen, limits, planInput, attachments,
+  definitionOfDone: dod,
+})
 ```
 
-End your turn after starting it; BB wakes you with the shape **draft**: `{scope, questions[], assumptions[], criteria[], interface{...}, risks[]}`. There is no separate shape critic: the one independent critic runs inside step 3 and reviews both this shaping and the plan. Do not question the human yet. On a re-shape after a challenge, pass `challenge` in the args.
+`originKind`/`originThreadId` default to `thread` and this thread. Keep the returned `session.id`. These tools have no CLI fallback: when `bb_search_tools` cannot load the `orchestrate_planning_*` tools, report the blocker instead of falling back to shell workflow steps.
 
-### 3. Plan — tasks + the single independent critique (at the `plan` stage tuple)
+### 3. Drive the session — read state, answer gates
 
-```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
-src=$(mktemp)
-sed -e "s|__PROVIDER__|$PLAN_P|" -e "s|__MODEL__|$PLAN_M|" -e "s|__REASONING__|$PLAN_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  "$SKILL_DIR/references/plan-workflow.js" > "$src"
-bb workflows validate --script "$(cat "$src")"
-scope=$(mktemp); cat > "$scope" <<'SCOPE'
-<the shape scope>
-SCOPE
-critf=$(mktemp); cat > "$critf" <<'CRIT'
-<shape criteria JSON>
-CRIT
-ifacef=$(mktemp); cat > "$ifacef" <<'IFACE'
-<shape interface JSON>
-IFACE
-assumptionsf=$(mktemp); cat > "$assumptionsf" <<'ASSUME'
-<shape assumptions JSON array>
-ASSUME
-questionsf=$(mktemp); cat > "$questionsf" <<'Q'
-<shape questions JSON array>
-Q
-risksf=$(mktemp); cat > "$risksf" <<'R'
-<shape risks JSON array>
-R
-answersf=$(mktemp); echo '[]' > "$answersf"
-req=$(mktemp); cat > "$req" <<'REQ'
-<the user's request, verbatim>
-REQ
-dod="$(bb orchestrate dod)"
-pf=$(mktemp); bb orchestrate prompts --json > "$pf" 2>/dev/null || echo '{}' > "$pf"
-args=$(mktemp)
-challenge="<empty, or the scope challenge this re-plan must resolve>"
-jq -n --rawfile request "$req" --rawfile scope "$scope" --slurpfile criteria "$critf" --slurpfile interface "$ifacef" \
-  --slurpfile assumptions "$assumptionsf" --slurpfile questions "$questionsf" --slurpfile risks "$risksf" \
-  --slurpfile answers "$answersf" --arg challenge "$challenge" --arg definitionOfDone "$dod" --slurpfile prompts "$pf" \
-  '{request:$request, scope:$scope, criteria:$criteria[0], interface:$interface[0], assumptions:$assumptions[0], questions:$questions[0], risks:$risks[0], answers:$answers[0], challenge:$challenge, definitionOfDone:$definitionOfDone, prompts:$prompts[0]}' > "$args"
-bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
-```
+Read it with `orchestrate_planning_get({ sessionId })`. It returns `{ session, interaction, receipts }`: `session` carries `status`, `stage`, `generation`, `version`, `inFlight.workflowRunId`, `stageRecords` (per-stage output/receipt/error), `plan`, `lint`, `planReview`, `interfaceOutput`, `interfaceSelection`/`interfaceReuse`, `answers` and `error`; `interaction` is the waiting gate in the shared contract; `receipts` is this generation's history.
 
-BB wakes you with `{issues[], scope, questions[], assumptions[], criteria[], interface{...}, risks[], tasks[{id, title, description, files[], constraints, criteriaIds[], ui, kind?}], scopeChallenge}`. This is the **approved shaping** (the critic may have corrected scope/criteria/interface/questions) and the **scope map** the interface coverage is grounded in; use these fields — not the step-2 draft — downstream.
+- `status: "running"` — the runner has the stage workflow in flight (`inFlight.workflowRunId`) and polls it itself. Do not start, copy, poll or stop that workflow: end the turn and re-read with `orchestrate_planning_get` when this thread is next woken or the human asks for status (then report `stage`, `generation` and the in-flight run id). A quiet or long run is not a failure; `totalRunTimeoutMs` bounds a dead one.
+- `status: "waiting"` — answer the gate with the matching tool, always passing the `generation` and `version` you just read. A stale value is rejected (`generation`/`version_conflict`): re-read and retry, never guess.
 
-- `scopeChallenge` non-empty: do not widen the scope silently and do not proceed. Put the challenge to the human (this can be the one blocking follow-up), fold it into one shape pass (pass it as `challenge`), then re-plan once with the resolved challenge. **At most one shape→plan challenge cycle per task**; if it still does not resolve, report blocked with what is missing.
-- Write the **plan packet** to `$BB_THREAD_STORAGE/orchestrate-plan.json` with keys `request, scope, questions, assumptions, criteria, interface, risks, tasks, answers, definitionOfDone` (the shared baseline snapshot). Do **not** compute a local `planVersion`: the server computes the canonical hash when the plan is submitted and returns `run.planVersion`; use that returned value in reports and receipts.
+| `interaction.kind` | tool |
+|---|---|
+| `questions` | `orchestrate_planning_answer_questions({ sessionId, generation, version, answers: [{ id, question, answer }] })` |
+| `first-reaction` | `orchestrate_planning_first_reaction({ sessionId, generation, version, text })` |
+| `interface-pick` | `orchestrate_planning_interface_pick({ sessionId, generation, version, optionId, agreementNote?, agreesWithFirstReaction? })` |
+| `interface-decision` | `orchestrate_planning_interface_resolve({ sessionId, generation, version, action: "answer", answer, challenge? })` or `action: "repair"` with `repairIds` |
+| `plan-approval` | the human approves or requests changes in the Run bar (`run_approve` with the current `planVersion` and `planGeneration`); the thread adapter routes that action to the Run |
+| `plan-changes` | `orchestrate_planning_revise({ sessionId, generation, version, feedback, challenge?, stage? })` |
 
-```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
-packet="$BB_THREAD_STORAGE/orchestrate-plan.json"
-dod="$(bb orchestrate dod)"
-jq --arg definitionOfDone "$dod" '.definitionOfDone = $definitionOfDone' "$packet" > "$packet.tmp" && mv "$packet.tmp" "$packet"
-bash "$SKILL_DIR/references/plan-lint.sh" "$packet"
-```
+- `status: "complete"` — submit the plan to the Run (step 6b).
+- `status: "failed"` — report `session.error` and the failed `stageRecords` entry; revise with `orchestrate_planning_revise` only when the cause is fixable input, plan feedback or a blocked plan review.
+- `status: "cancelled"` — read-only; start a new session only if planning is still needed.
 
-`plan-lint.sh` is the deterministic gate (every criterion has non-empty `verify`, is covered by a task, task ids/criterion refs valid). Fix a lint failure by re-planning or correcting the packet and re-running it — never paste the whole plan into prompts later; pass the path and the server-returned `planVersion`.
+Other session tools: `orchestrate_planning_challenge_interface({ sessionId, generation, version, reason })` overturns a settled pick (opens a new generation that re-runs the interface step); `orchestrate_planning_cancel({ sessionId, generation?, version? })` stops a session whose Run is gone, cancelled, re-laned or turned `direct` — never leave one running and never start a second session for the same Run generation.
 
 ### 4. One human question round — blocking questions, assumptions, approval
 
-Shape and plan have already run; this is the **single** structured question round (bb: ask-user-question), not one round per answer:
+The `questions` gate is the single structured question round (bb: ask-user-question), not one round per answer. The runner paused after shape + plan (or `lite-plan`) with the batch in `session.plan.questions`:
 
-- Batch every remaining blocking question from the approved `questions[]` (from step 3); only scope/data/identity/architecture/interface-changing decisions belong here. Defaults that do not change scope stay in `assumptions[]` and are shown for acceptance, not re-asked.
-- When `interface.required` and `interface.comparisonRequired`, include the `reactionPrompt` in this same round; record the decision-maker's **first reaction verbatim before showing any proposal or synthesis**. If the reaction prompt does not fit what they react to, ask what they are reacting to first.
-- Show the scope, the shared Definition of Done baseline, acceptance criteria (with `verify`), interface brief (including `existingPattern` when `comparisonRequired` is false), the explicit assumptions, the task map, and the planned `breadth` (default **2 proposals + hybrid**; 1 only for a trivial change), and wait for approval unless the user already authorized execution. If `questions` is empty, no reactionPrompt is required and the user already authorized execution, skip the ask and proceed.
-
-After the answers:
-
-- Update `.answers` in the plan packet. If they change scope, tasks or criteria: re-plan **at most once** with `answers` (and updated `assumptions`, plus `challenge` naming the scope change), update the packet (`scope/questions/assumptions/criteria/interface/risks/tasks/answers`), run `plan-lint.sh` (the server assigns `planVersion` on submit; do not compute one locally). If that re-plan returns a scopeChallenge, or a genuinely new blocking ambiguity appears, make **at most one** follow-up question and then either finalize the plan or report blocked — never start another full shape/plan cascade for the same task.
-- Otherwise the plan stands; proceed once approved. Do not ask again for every later step.
+- Ask every question in the batch; only scope/data/identity/architecture/interface-changing decisions belong there. Defaults that do not change scope stay in `assumptions[]` and are shown for acceptance, not re-asked. Record all answers in one call with `orchestrate_planning_answer_questions` — the runner folds them into `session.answers[]` and continues to the interface or lint stage.
+- When `interface.required` and `interface.comparisonRequired`, include the `reactionPrompt` in this same round and record the decision-maker's **first reaction verbatim before showing any proposal or synthesis** (the `first-reaction` gate). If the reaction prompt does not fit what they react to, ask what they are reacting to first.
+- Show the scope, the shared Definition of Done baseline, acceptance criteria (with `verify`), interface brief (including `existingPattern` when `comparisonRequired` is false), the explicit assumptions, the task map and the planned `breadth` (default **2 proposals + hybrid**; 1 only for a trivial change), and wait for approval unless the user already authorized execution. If `questions` is empty, no `reactionPrompt` is required and the user already authorized execution, skip the round and proceed.
+- If the answers change scope, tasks or criteria, revise once: `orchestrate_planning_revise({ sessionId, generation, version, feedback, challenge })` re-runs the session from `shape` (full structured) or `plan` in a new generation with the feedback and challenge. **At most one shape→plan challenge cycle per task**; if the new generation comes back with a `scopeChallenge` or a genuinely new blocking ambiguity, make at most one follow-up question and then finalize or report blocked — never start another full shape/plan cascade. Do not widen scope silently.
 
 ### 5. Interface direction (only when `interface.required` is true)
 
-If `interface.comparisonRequired` is false, the work follows an existing accepted pattern (`interface.existingPattern`): skip alternatives, write a **reuse receipt** (`rationale: "existing-interface-no-comparison"`, pattern, plan version, constraints), add `interfaceSelection: {"rationale":"existing-interface-no-comparison","existingPattern":"<pattern>"}` to the plan packet, and go to step 6, carrying `existingPattern` + constraints as the chosen direction in each UI task's brief. UI criteria and the UI review lens still apply.
+If `interface.comparisonRequired` is false, the work follows an existing accepted pattern (`interface.existingPattern`): the runner records the reuse receipt (`session.interfaceReuse`, rationale `existing-interface-no-comparison`, pattern, constraints, generation), records the `interface` stage as skipped and goes to lint — carry `existingPattern` + constraints as the chosen direction in each UI task's brief. UI criteria and the UI review lens still apply.
 
-Otherwise alternatives are generated **after** the scope map exists and **before** any worker is spawned: each proposal names which task ids it serves, which it creates friction for, and any scope it would need beyond the map. The decision question + fixed constraints + missing evidence (`interface`) and the recorded first reaction frame the options; 1–5 archetype proposals (3–5 options total incl. hybrid) each declare pattern, smell audit, states, give something up and differ in ≥2 dimensions; contrast on accepted sacrifice, scope coverage, trade-off, missing evidence and an optional comparison diagram (`quadrantChart` or `radar-beta`). The agent recommends, the human picks; a receipt records the pick and a challenge is required to overturn it.
+Otherwise alternatives are generated **after** the scope map exists and **before** any worker is spawned. After the recorded first reaction the runner runs `interface-workflow.js` at the `interface` stage tuple and writes `session.interfaceOutput`: `{ breadth, archetypes, proposals[], hybrid, contrast }` — one fresh proposal per selected archetype (breadth 2 picks A,D; 1 is one best-fit archetype, 3 A,D,E, 4 A,B,D,E, 5 A–E), a hybrid with its own composed wireframe when more than one proposal exists, and a contrast brief `{ options[], tradeoffs, comparisonKind, comparisonDiagram, missingEvidence, recommendation, provenance, route, routeReason, repairIds, challenge }`. Each proposal carries `wireframe` (ASCII), `flowKind` + `flow` (one Mermaid diagram or none), `breadboard` (places and affordances), `smellAudit`, `states`, `scopeCoverage`, `distinctOn` and `evidence`. The first reaction is NOT passed to the generators — you hold it, so the options are not anchored to it.
 
-Run `references/interface-workflow.js` at the `interface` stage tuple:
+The runner routes on `contrast.route` itself before the gate appears; you never re-run stages by hand:
 
-```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
-src=$(mktemp)
-sed -e "s|__PROVIDER__|$IFACE_P|" -e "s|__MODEL__|$IFACE_M|" -e "s|__REASONING__|$IFACE_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  "$SKILL_DIR/references/interface-workflow.js" > "$src"
-bb workflows validate --script "$(cat "$src")"
-req=$(mktemp); cat > "$req" <<'REQ'
-<the user's request, verbatim>
-REQ
-scopef=$(mktemp); cat > "$scopef" <<'SCOPE'
-<the approved scope>
-SCOPE
-critf=$(mktemp); cat > "$critf" <<'CRIT'
-<approved criteria JSON>
-CRIT
-tasksf=$(mktemp); cat > "$tasksf" <<'TASKS'
-<the tasks array from step 3, verbatim>
-TASKS
-ifacef=$(mktemp); cat > "$ifacef" <<'IFACE'
-<the approved interface object from step 3, verbatim>
-IFACE
-ansf=$(mktemp); cat > "$ansf" <<'ANS'
-<human answers JSON array>
-ANS
-prevf=$(mktemp); echo '[]' > "$prevf"
-repairf=$(mktemp); echo 'null' > "$repairf"
-challenge="<empty, or the challenge this pass must resolve>"
-pf=$(mktemp); bb orchestrate prompts --json > "$pf" 2>/dev/null || echo '{}' > "$pf"
-args=$(mktemp)
-jq -n --rawfile request "$req" --rawfile scope "$scopef" --slurpfile criteria "$critf" --slurpfile tasks "$tasksf" \
-  --slurpfile interface "$ifacef" --slurpfile answers "$ansf" --slurpfile previous "$prevf" --slurpfile repair "$repairf" \
-  --argjson breadth 2 --arg challenge "$challenge" --slurpfile prompts "$pf" \
-  '{request:$request, scope:$scope, criteria:$criteria[0], tasks:$tasks[0], interface:$interface[0], answers:$answers[0], previous:$previous[0], repair:$repair[0], breadth:$breadth, challenge:$challenge, prompts:$prompts[0]}' > "$args"
-bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
-```
-
-It returns `{breadth, archetypes, proposals[], hybrid, contrast}`: one fresh proposal per selected archetype (breadth 2 picks A,D; 1 is one best-fit archetype, 3 A,D,E, 4 A,B,D,E, 5 A–E), a hybrid with its own composed wireframe when more than one proposal exists, and a contrast brief `{options[], tradeoffs, comparisonKind, comparisonDiagram, missingEvidence, recommendation, provenance, route, routeReason, repairIds, challenge}`. Each proposal carries `wireframe` (ASCII), `flowKind` + `flow` (one Mermaid diagram or none), `breadboard` (places and affordances), `smellAudit`, `states`, `scopeCoverage`, `distinctOn` and `evidence`. The first reaction is NOT passed to the generators — you hold it, so the options are not anchored to it.
-
-Handle `contrast.route` before showing anything — **at most one follow-up/repair loop per task** (one `human-decision-required` ask, one `repair-brief` pass, one challenge cycle); if the same route repeats, report blocked with what is missing:
-
-| route | what the orchestrator does |
+| route | what the runner does (and what you do) |
 |---|---|
-| `pick-ready` | present the options to the human (below). |
-| `human-decision-required` | ask the human the `challenge` question, add the answer to `answers`, re-run this step. |
-| `research-needed` | check the repo/docs read-only for the named evidence; record real findings (never invent), add them to `answers`/`missingEvidence` and re-run. If it still cannot be resolved, stop and report blocked. |
-| `repair-brief` | **partial repair, not a fresh round:** save the previous output's options (`[proposals..., hybrid]` without nulls) to `prevf` and set `repairf` to `{"challenge":"<contrast.challenge>","ids":<contrast.repairIds>}`, then re-run once. The workflow reuses the kept options and regenerates only the ids in `repairIds` (and the hybrid when proposals changed). If the same gap repeats (or `repairIds` is empty), report blocked with what is missing. |
-| `shape-required` | the decision is a product commitment or scope change: route back to step 2 (shape) with the challenge in its args, then re-plan (step 3) and re-run this step. Counts toward the one shape→plan cycle; never widen scope silently. |
-| `scope-map-challenge` | viable options need task ids outside the map: route back to step 3 (plan) with the challenge, then re-run this step so coverage is grounded in the new plan version. Counts as the one scope re-plan; never mutate the approved map in place. |
+| `pick-ready` | waits at the `interface-pick` gate. Present the options (below) and record the answer with `orchestrate_planning_interface_pick`. |
+| `human-decision-required` / `research-needed` | waits at the `interface-decision` gate with the `challenge` question. Ask the human, or check the repo/docs read-only for the named evidence and record real findings (never invent), then `orchestrate_planning_interface_resolve({ action: "answer", answer, challenge })`. One follow-up/repair loop per task; if the same gap repeats, report blocked with what is missing. |
+| `repair-brief` | waits at the `interface-decision` gate with `interaction.repair` (`used`, `canRepair`, `repairIds`): call `orchestrate_planning_interface_resolve({ action: "repair", repairIds, challenge })` once — the runner keeps the previous options and regenerates only those ids (and the hybrid when proposals changed). If `canRepair` is false or the same gap repeats, report blocked with what is missing. |
+| `shape-required` | the decision is a product commitment or scope change: the runner opens a new generation and routes back to `shape`/`plan` with the challenge, then re-runs the interface step. Counts toward the one shape→plan cycle; never widen scope silently. |
+| `scope-map-challenge` | viable options need task ids outside the map: the runner re-plans with the challenge (the one scope re-plan) and re-runs the interface step so coverage is grounded in the new plan version. Never mutate the approved map in place. |
 
 **Presenting the options** — use the structured question tool, one option per entry:
 
@@ -353,73 +278,29 @@ Handle `contrast.route` before showing anything — **at most one follow-up/repa
 - If the contrast returned `comparisonKind` not `none`, show its `comparisonDiagram` once (fenced ```` ```mermaid ```` — `quadrantChart` or `radar-beta`) in the question text/description before the options, with a sentence saying which criteria/axes it plots and that positions are judgment from the recorded criteria. Do not repeat it in every option.
 - Put the summary, accepted sacrifice, scope coverage (served / friction / new scope) and the contrast's trade-off and missing evidence in the option description or alongside the question. Show the recorded first reaction beside the options, show provenance, never hide missing evidence, and never present the agent's `recommendation` as approval.
 
-**After the human answers:**
+**After the human answers:** the runner records the selection receipt itself (`session.interfaceSelection` plus the `interface-selection` receipt with `rationale: "human-pick"`, `selected`, `rejected`, `scopeCoverage`, `planVersion`, `shapeVersion`, `breadth`, `constraints`, `firstReaction`, `agreesWithFirstReaction`, `agreementNote`, `provenance`, `challenges`); `orchestrate_planning_get` returns it with the receipts, and you paste the chosen option's wireframe/flow/states into the worker briefs. The human owns the pick; an agent receipt is not approval. If the pick departs from the recorded first reaction, ask the human for the one-line reason and pass it as `agreementNote`; if they give none, say so rather than inventing one.
 
-- **Pick:** write the selection receipt durably in this thread's storage (`$BB_THREAD_STORAGE/interface-selection.json`; include it in the final report path) with this shape, and paste the chosen option's wireframe/flow/states into the brief at step 7. Also record `interfaceSelection` (the receipt path plus the selected option summary) in the plan packet:
-
-```json
-{
-  "rationale": "human-pick",
-  "selected": {"id": "<A|B|C|D|E|hybrid>", "title": "<title>", "acceptedSacrifice": "<text>"},
-  "rejected": ["<id>"],
-  "scopeCoverage": {"served": ["T1"], "friction": ["T2"], "newScope": []},
-  "planVersion": "<Run.planVersion returned by orchestrate_run_plan; never invent locally>",
-  "shapeVersion": "<scope sha256 or step-3 verdict>",
-  "breadth": 2,
-  "constraints": ["<fixed constraint>"],
-  "firstReaction": "<verbatim>",
-  "agreesWithFirstReaction": true,
-  "agreementNote": "<if false, the reason the human gave; if no reason, say so>",
-  "provenance": "<contrast.provenance>",
-  "challenges": []
-}
-```
-
-The human owns the pick; an agent receipt is not approval. If the pick departs from the recorded first reaction, ask the human for the one-line reason and put it in `agreementNote`; if they give none, say so rather than inventing one.
-
-- **Challenge to a settled pick** (the human overturns a previous pick or a later finding invalidates the direction): append `{reason, planVersion, shapeVersion, raisedBy, resolution}` to `challenges`, route back to this step with the challenge in the args, and resolve it there. Never quietly rewrite a receipt in place.
-- **Pick needs new scope** (`contrast.options` names `newScope` ids for the picked option): route to step 3 with the scope challenge (`challenge` arg), re-plan, then re-run this step to re-ground coverage before delegating. Record the map version change; counts as the one scope re-plan.
+- **Challenge to a settled pick** (the human overturns a previous pick or a later finding invalidates the direction): `orchestrate_planning_challenge_interface({ sessionId, generation, version, reason })` appends `{reason, planVersion, shapeVersion, raisedBy, resolution}` to `challenges` and re-runs the interface step in a new generation. Never quietly rewrite a receipt in place.
+- **Pick needs new scope** (`scopeCoverage.newScope` non-empty): the runner re-plans once with the scope challenge and re-runs the interface step to re-ground coverage before delegating (counts as the one scope re-plan).
 - `interface.required` false: skip this step and record the one-line reason in the final report.
 
-### 6. Plan review gate — deterministic lint always, LLM judge only when it matters
+### 6. Plan review gate — the runner lints, and reviews only when it matters
 
-After step 4/5 the plan packet holds the final `answers` and `interfaceSelection` (receipt path/picked option or reuse receipt). First run the deterministic gate (no LLM); the server assigns `planVersion` from the canonical plan on submission, so no local hash is computed:
+The runner runs the deterministic gate itself after answers and interface selection (`session.lint`: every criterion has non-empty `verify`, is covered by a task, task ids/criterion refs valid) and assigns `planVersion` from the canonical plan — no local hash and no `plan-lint.sh` run is needed for a runner session. It then runs the fresh `plan-review` workflow (one fresh read-only reviewer at the `plan-review` stage) only when judgment is warranted: any irreversible/hard trigger (migration, data deletion, auth/security, money, public contract), `tasks.length > 2`, `criteria.length > 8`, an interface pick was made (a reuse receipt does not trigger), or the scope changed after answers/re-plan. Otherwise it records `planReview.source: "deterministic-lint-only"` and completes; `one-shot` completes with no plan review (`planReview: null`, record `plan-review: deterministic-lint-only` in the final report).
 
-```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
-packet="$BB_THREAD_STORAGE/orchestrate-plan.json"
-bash "$SKILL_DIR/references/plan-lint.sh" "$packet"
-```
+Read `session.lint` and `session.planReview` from `orchestrate_planning_get`:
 
-Run the fresh **plan-review workflow** only when judgment is warranted: any irreversible/hard trigger (migration, data deletion, auth/security, money, public contract), `tasks.length > 2`, `criteria.length > 3`, an interface pick was made (comparison or reuse), the scope changed after answers/re-plan, or a `scopeChallenge` had to be resolved. Otherwise, if a decision model is configured, you may ask it once as an extra trigger: `bb orchestrate decide plan-review "<short plan summary>" --context "tasks=<n>; criteria=<n>; interface=<...>; triggers=none" --json`. Run the fresh review only when the result is `status:"ok"`, `choice:"review_required"`, and `confident:true` (record `plan-review: model-advised`); any other result — including error or setup — keeps `plan-review: deterministic-lint-only`. Never use the model to waive a deterministic trigger. Otherwise record `plan-review: deterministic-lint-only` in the final report and go to step 7.
-
-When it runs, use one fresh workflow agent at the **`plan-review` stage** (its default role is `inherit`: same provider/model/reasoning as this orchestrator) and pass only the **packet path**:
-
-```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
-src=$(mktemp)
-sed -e "s|__PROVIDER__|$PLANREVIEW_P|" -e "s|__MODEL__|$PLANREVIEW_M|" -e "s|__REASONING__|$PLANREVIEW_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  "$SKILL_DIR/references/plan-review-workflow.js" > "$src"
-bb workflows validate --script "$(cat "$src")"
-pf=$(mktemp); bb orchestrate prompts --json > "$pf" 2>/dev/null || echo '{}' > "$pf"
-args=$(mktemp); jq -n --arg planPath "$BB_THREAD_STORAGE/orchestrate-plan.json" --slurpfile prompts "$pf" '{planPath:$planPath, prompts:$prompts[0]}' > "$args"
-bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
-```
-
-End your turn; BB wakes you with `{verdict: "approved"|"blocked", blocking[{id, summary, evidence, suggestedFix}], notes[]}`.
-
-- `approved` (or only non-blocking `notes`) → fold notes into the plan briefs and go to the Run handoff below (or step 7 only when no Run driver is available).
-- `blocked` → fix the plan (fold fixes directly or re-plan once within the step-4 cap), update the packet, run `plan-lint.sh`, then review once more (the server assigns `planVersion` on submit). **At most one re-review**; if still blocked, report blocked with the reviewer's evidence.
+- lint ok and `planReview.verdict: "approved"` (or only non-blocking `notes`) → fold the notes into the worker briefs and go to step 6b.
+- lint failed (`session.status: "failed"`, `session.error` starting `plan_lint_failed`) or `planReview.verdict: "blocked"` (`plan_review_blocked` with the blocking summaries) → the session surfaces a `plan-changes` interaction: fold the fixes or the human's feedback into the plan with `orchestrate_planning_revise({ sessionId, generation, version, feedback, challenge })`, wait for the new generation to complete, and review once more. **At most one re-review**; if it is still blocked, report blocked with the reviewer's evidence. Never edit the plan packet by hand to dodge lint.
+- any other failed stage (`status: "failed"` with a stage error) → report `session.error` and the failed `stageRecords` entry to the human; revise only when the cause is fixable input, otherwise report blocked.
 
 ### 6b. Run handoff — submit to the runner (thread-origin Run)
 
 When a Run was created in step 0, this is the end of your execution ownership:
 
-1. Turn the final packet into the Run plan payload: `tasks` (id, title, description, files, constraints, criteriaIds, ui, kind?, deps, protectedPaths?; use `[]` for verify-only tasks with no declared edit files), `criteria` (`id`, `criterion`, `verify`, and `command` when a shell command proves it; every criterion needs `command` for `auto`), `protectedPaths` (explicit existing files or directories of tests/fixtures/check scripts, each file at most 5 MB; never generated or bundled artifacts — an unapprovable path is rejected at submit), `interface`, `assumptions`, `risks`, `answers`, `notes` and `verifyDone` (final commands; the Run create `doneWhen`, if any, is also checked). Keep the shared Definition of Done snapshot in the report; the worker prompt already appends it.
-2. Call `orchestrate_run_plan({ runId, planGeneration: run.planGeneration, lane: run.lane, ...payload })`. The server normalizes and lints it (generation, lane, verify-only files, deps/cycles, protectedPaths, optional commands); an `auto` plan with judged criteria is downgraded to `supervised` with the reason recorded, and `planVersion` is saved. It returns `saved: true` and `run.status: "awaiting_approval"` — read `run.autonomy` and `run.error` and tell the human if autonomy changed.
-3. Report the plan summary and the `planVersion`, then wait for human approval in the Run bar (approval requires the current `planVersion` and `planGeneration`). If the human requests changes or edits inputs, follow First action item 5: read the full feedback and previous plan with `run get`, revise, and submit the same Run with the incremented `planGeneration`. Once approved the runner snapshots protected baselines, spawns workers itself and blocks any card whose protected baseline drifted before spawn; you do not spawn workers, run `plan-review` again, edit `kanvas.json` or call `orchestrate_spawn` for cards. End your turn while the runner works and let its notifications wake you; on resume or compaction write a compact `$BB_THREAD_STORAGE/run-state.md` (run id, plan generation, status, next action) instead of replaying history.
+1. Build the Run plan payload from the completed session (`orchestrate_planning_get`), using the same mapping as `runPlanFromSession` in `lib/planning.ts`: `tasks` (id, title, description, files, constraints, criteriaIds, ui, kind?, deps, protectedPaths?; use `[]` for verify-only tasks with no declared edit files) and `criteria` (`id`, `criterion`, `verify`, and `command` when a shell command proves it; every criterion needs `command` for `auto`) from `session.plan`, `assumptions`/`risks`/`notes` from `session.plan`, `answers` from `session.answers`, and `interface` = the plan's interface brief with `selection: session.interfaceSelection ?? session.interfaceReuse` (omit or `null` when the plan has no interface direction). Add `protectedPaths` (explicit existing files or directories of tests/fixtures/check scripts, each file at most 5 MB; never generated or bundled artifacts — an unapprovable path is rejected at submit) and `verifyDone` (final commands; the Run create `doneWhen`, if any, is also checked). Keep the shared Definition of Done snapshot in the report; the worker prompt already appends it.
+2. Call `orchestrate_run_plan({ runId, planGeneration: run.planGeneration, lane: run.lane, ...payload })` — the generation and lane come from the Run, not from `session.generation`. The server normalizes and lints it (generation, lane, verify-only files, deps/cycles, protectedPaths, optional commands); an `auto` plan with judged criteria is downgraded to `supervised` with the reason recorded, and `planVersion` is saved. It returns `saved: true` and `run.status: "awaiting_approval"` — read `run.autonomy` and `run.error` and tell the human if autonomy changed.
+3. Report the plan summary and the `planVersion`, then wait at the `plan-approval` interaction: the human approves or requests changes in the Run bar (approval requires the current `planVersion` and `planGeneration`). If the human requests changes or edits inputs, read the feedback with `bb orchestrate run get <runId> --json` (First action item 5), revise the planning session in a new generation with `orchestrate_planning_revise({ sessionId, generation, version, feedback, challenge })` folding their edits into `feedback`, then submit the revised plan to the Run at its incremented `planGeneration`. Once approved the runner snapshots protected baselines, spawns workers itself and blocks any card whose protected baseline drifted before spawn; you do not spawn workers, run `plan-review` again, edit `kanvas.json` or call `orchestrate_spawn` for cards. End your turn while the runner works and let its notifications wake you; on resume or compaction write a compact `$BB_THREAD_STORAGE/run-state.md` (run id, plan generation, status, next action) instead of replaying history.
 4. The worker must record fresh-review evidence via `orchestrate_run_review` (correctness+standards, plus ui when applicable; citations; `passed` only with zero blocking findings, `fixed` with blocking findings resolved; verified medium/low findings go in `backlog` for human follow-up instead of another fix round); the runner blocks after one retry when evidence is missing or invalid. On `awaiting_review`, the human accepts (citing evidence when criteria are judged) or rejects in the bar. On `blocked`, report the card note and let the human Retry blocked; only re-plan if the human asks and the Run state allows it (after any card left `todo`, a new Run is required). On `complete`, report the outcome from the runner's evidence and notes; name anything the runner could not prove as unverified.
 
 If no Run exists (plugin unavailable/manual fallback), continue with steps 7–8.
@@ -545,35 +426,11 @@ When BB wakes you with a worker's report:
 
 ## Lite lane
 
-Use when preflight (or the human) chose **lite**: bounded, reversible work in one module, no hard trigger, no new interface direction. It replaces steps 2–6 with one workflow agent, deterministic lint, at most one question round and one worker.
+Use when preflight (or the human) chose **lite**: bounded, reversible work in one module, no hard trigger, no new interface direction. Lite runs through the same shared planning runner with `lane: "lite"` (default `planningMode: "structured"`, `one-shot` when chosen): the runner runs `lite-plan` (one read-only shape + plan agent), pauses at the batched `questions` gate when questions remain, runs the deterministic lint and completes — no interface round, no LLM plan review (`planReview.source: "deterministic-lint-only"`).
 
-1. Resolve the stage tuples (step 1). Run `references/lite-plan-workflow.js` at the **`plan` stage tuple**:
-
-```sh
-f="$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty')"
-[ -n "$f" ] && SKILL_DIR="$(dirname "$f")" || { echo "orchestrate plugin skill not found (is the Orchestrate plugin installed?)" >&2; exit 1; }
-src=$(mktemp)
-sed -e "s|__PROVIDER__|$PLAN_P|" -e "s|__MODEL__|$PLAN_M|" -e "s|__REASONING__|$PLAN_R|" -e "s|__SKILL_DIR__|$SKILL_DIR|g" \
-  "$SKILL_DIR/references/lite-plan-workflow.js" > "$src"
-bb workflows validate --script "$(cat "$src")"
-req=$(mktemp); cat > "$req" <<'REQ'
-<the user's request, verbatim>
-REQ
-ansf=$(mktemp); echo '[]' > "$ansf"
-challenge="<empty, or the challenge this single re-plan must resolve>"
-dod="$(bb orchestrate dod)"
-pf=$(mktemp); bb orchestrate prompts --json > "$pf" 2>/dev/null || echo '{}' > "$pf"
-args=$(mktemp); jq -n --rawfile request "$req" --slurpfile answers "$ansf" --arg challenge "$challenge" --arg definitionOfDone "$dod" --slurpfile prompts "$pf" \
-  '{request:$request, answers:$answers[0], challenge:$challenge, definitionOfDone:$definitionOfDone, prompts:$prompts[0]}' > "$args"
-bb workflows run --script "$(cat "$src")" --args "$(cat "$args")" --json
-```
-
-BB wakes you with `{scope, questions[], assumptions[], criteria[], tasks[], requiresInterfaceDecision, existingPattern, interfaceReason, risks[], scopeChallenge}`.
-
-- `scopeChallenge` non-empty: put it to the human once; if still unresolved, report blocked.
-- `requiresInterfaceDecision` true: lite is the wrong topology — run the full lane from step 2 with this output as context (never invent an interface direction here).
-- Write the plan packet to `$BB_THREAD_STORAGE/orchestrate-plan.json` (keys `request, scope, questions, assumptions, criteria, interface:null, risks, tasks, answers, existingPattern, definitionOfDone`; omit `planVersion` because the server assigns it on submit and returns `run.planVersion`), and run `plan-lint.sh` on it (resolve `SKILL_DIR` in the same shell as in “Skill files”, then `bash "$SKILL_DIR/references/plan-lint.sh" "$packet"`). Fix and re-lint before continuing.
-- If `questions` is non-empty, ask the one batched question round (same rules as step 4, including the first-reaction rule is not needed — no interface direction); fold answers, and if they change scope/tasks/criteria re-run lite-plan-workflow **once** with `answers` and a `challenge` naming the change, rewrite the packet and re-lint. At most one re-plan; then proceed or report blocked. Otherwise no human round is needed when the user already authorized execution: record the assumptions in the final report.
-- No interface comparison, no LLM plan review: the deterministic lint is the gate. Record `plan-review: deterministic-lint-only`.
-- If a thread-origin Run exists, submit this lite plan through `orchestrate_run_plan` (step 6b: include `planGeneration`, `lane`, tasks, criteria with `command` where deterministic, protectedPaths, interface:null, assumptions, risks, answers, notes, verifyDone) and stop — the runner owns the single worker, verified commands, board sync and final checks. Make sure the lite task count stays ≤2 and auto only when every criterion has a `command`.
-- Manual fallback only (no Run): spawn **one** worker at the `worker` stage for the whole lite scope: write a single brief with all tasks/criteria (same template as step 7; set `ui=true` if any task is `ui`, include `existingPattern` when present), spawn with `orchestrate_spawn({stage:"worker", ...})`, let it implement and run the same review workflow (lightweight by batching and the 2-round cap), then verify and close per step 8.
+1. Start the session at step 2 with `lane: run.lane` (`"lite"`), `mode: planningMode`, `autonomy: run.autonomy` and the same request inputs — never run `lite-plan-workflow.js` yourself.
+2. Drive it exactly as in steps 3–6: `orchestrate_planning_get` for state, answer the `questions` gate once with `orchestrate_planning_answer_questions`, and revise once with `orchestrate_planning_revise` (a `challenge` naming the change) only when the answers change scope/tasks/criteria or lint failed. At most one re-plan; then proceed or report blocked with `session.error`.
+3. If the lite plan comes back needing an interface direction (`interface.required` true, or a one-shot plan naming one), lite is the wrong topology: cancel the session with `orchestrate_planning_cancel` and start a structured full-lane session from step 2 with the same inputs and a challenge naming the interface need (never invent an interface direction here). A `one-shot` session stays one-shot: report the open questions or interface need to the human instead.
+4. Keep lite to ≤2 tasks, and `autonomy: "auto"` only when every criterion has a `command`.
+5. Submit the completed lite plan through `orchestrate_run_plan` (step 6b: `planGeneration`, `lane`, tasks, criteria, `interface: null`, assumptions, risks, answers, notes, `verifyDone`) and stop — the runner owns the single worker, verified commands, board sync and final checks.
+6. Manual fallback only (no Run): spawn **one** worker at the `worker` stage for the whole lite scope: write a single brief with all tasks/criteria (same template as step 7; set `ui=true` if any task is `ui`, include `existingPattern` when present), spawn with `orchestrate_spawn({stage:"worker", ...})`, let it implement and run the same review workflow (lightweight by batching and the 2-round cap), then verify and close per step 8.

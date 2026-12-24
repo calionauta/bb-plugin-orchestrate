@@ -15,6 +15,19 @@ const dod = typeof args.definitionOfDone === "string" ? args.definitionOfDone.tr
 const dodBlock = dod
   ? "Shared Definition of Done (baseline quality bar for every task; add task-specific criteria on top):\n" + dod + "\n\n"
   : "";
+const doneWhen = typeof args.doneWhen === "string" ? args.doneWhen.trim() : "";
+const limits = typeof args.limits === "string" ? args.limits.trim() : "";
+const planInput = typeof args.planInput === "string" ? args.planInput.trim() : "";
+const attachments = Array.isArray(args.attachments) ? args.attachments : [];
+const specBlock =
+  (doneWhen ? "Final verification command (whole task): " + doneWhen + "\n\n" : "") +
+  (limits ? "Constraints / non-goals: " + limits + "\n\n" : "") +
+  (planInput ? "Extra planning input:\n" + planInput + "\n\n" : "") +
+  (attachments.length
+    ? "Attachments:\n" +
+      attachments.map((item) => `--- ${item?.name ?? "attachment"} ---\n${item?.content ?? ""}`).join("\n\n") +
+      "\n\n"
+    : "");
 
 const tasksSchema = {
   type: "array",
@@ -58,13 +71,13 @@ Return:
 - scope: what is in scope and explicitly out;
 - questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); the human gets at most one batched question round;
 - assumptions: explicit defaults for non-blocking ambiguities;
-- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; return a shell `command` when it can exit 0 to prove it, omit only for judged criteria; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
-- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds covering every criterion, ui=true exactly when it changes what a user sees or interacts with, optional kind (a slug from the configured task kinds appended to this prompt when one matches; its route chooses the worker stage), optional deps (earlier task ids) and protectedPaths (explicit existing checks/tests the worker must not edit; each file at most 5 MB, never generated or bundled artifacts). Keep the task map as small as possible;
+- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), covering the error/empty paths the change touches and any docs or skill sentence the change makes false, and adding to the shared Definition of Done without replacing it; return a shell \`command\` when it can exit 0 to prove it, omit only for judged criteria; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
+- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds listing the exact ids from criteria (never bare numbers or renamed ids) and covering every criterion, ui=true exactly when it changes what a user sees or interacts with, optional kind (a slug from the configured task kinds appended to this prompt when one matches; its route chooses the worker stage), optional deps (earlier task ids) and protectedPaths (explicit existing checks/tests the worker must not edit; each file at most 5 MB, never generated or bundled artifacts). Keep the task map as small as possible;
 - requiresInterfaceDecision: true ONLY when the work needs a new interface direction/comparison that is not an existing accepted pattern; do not pick a direction here;
 - existingPattern: the existing accepted pattern when UI follows one, else empty string;
 - interfaceReason: why requiresInterfaceDecision is true, else empty string;
 - risks: what is most likely to break or be missed.
-If a criterion cannot be met inside the request, say what is missing in scopeChallenge.
+Set scopeChallenge to an empty string unless a criterion cannot be met inside the request; if so, say exactly what is missing there. Non-blocking notes belong in notes.
 
 Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and the criteria they prove in its criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, work too large for one worker budget, or an ordered update when tasks would collide on a shared test file. Never list a protected path in the same task's files; when an existing check is protected, add new tests in another file. A small single-module feature belongs in one task.
 
@@ -72,6 +85,7 @@ Verification command rule: when several criteria are proven by the same test fil
 
 Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`) + "\n\n" +
   "Request:\n" + args.request + "\n\n" +
+  specBlock +
   dodBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Challenge this pass must resolve:\n" + args.challenge + "\n\n"

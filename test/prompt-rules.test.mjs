@@ -102,3 +102,43 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
     for (const hash of hashes) assert.ok(LEGACY_DEFAULT_PROMPT_HASHES[key]?.includes(hash), `${key}: ${hash}`);
   }
 });
+
+test("workflow reference scripts parse as JavaScript after placeholder substitution", async () => {
+  const refs = new URL("../skills/orchestrate/references/", import.meta.url);
+  for (const name of [
+    "shape-workflow.js",
+    "lite-plan-workflow.js",
+    "plan-workflow.js",
+    "one-shot-plan-workflow.js",
+    "interface-workflow.js",
+    "plan-review-workflow.js",
+  ]) {
+    const source = await readFile(new URL(name, refs), "utf8");
+    const body = source.replace(/\b__[A-Z_]+__\b/g, "replaced").replace(/^export\s+/m, "");
+    assert.doesNotThrow(
+      () => new Function(`return (async () => {\n${body}\n})`),
+      `${name} must be valid JavaScript`,
+    );
+  }
+});
+
+test("one-shot workflow appends configured task kinds to the planner prompt", async () => {
+  const refs = new URL("../skills/orchestrate/references/", import.meta.url);
+  const source = await readFile(new URL("one-shot-plan-workflow.js", refs), "utf8");
+  const body = source.replace(/^export\s+/m, "");
+  let captured = null;
+  const agent = async (prompt) => {
+    captured = prompt;
+    return {};
+  };
+  const run = new Function("args", "agent", `return (async () => {\n${body}\n})()`);
+  await run(
+    {
+      request: "Add a status badge",
+      prompts: { taskKinds: "Configured task kinds:\n- ui (Changes visible UI components or flows) -> stage worker" },
+    },
+    agent,
+  );
+  assert.match(captured, /Add a status badge/);
+  assert.match(captured, /Configured task kinds:\n- ui \(Changes visible UI components or flows\) -> stage worker/);
+});

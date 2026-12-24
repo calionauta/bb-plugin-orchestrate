@@ -4,15 +4,25 @@
 import { execFile } from "node:child_process";
 
 export type BbCliResult = { stdout: string; stderr: string };
-export type BbCliOptions = { timeoutMs?: number; cwd?: string };
-export type BbCliRunner = (args: string[], timeoutMs?: number, cwd?: string) => Promise<BbCliResult>;
+export type BbCliOptions = { timeoutMs?: number; cwd?: string; env?: Record<string, string> };
+export type BbCliRunner = (
+  args: string[],
+  timeoutMs?: number,
+  cwd?: string,
+  env?: Record<string, string>,
+) => Promise<BbCliResult>;
 
-const realRunner: BbCliRunner = (args, timeoutMs = 20_000, cwd) =>
+const realRunner: BbCliRunner = (args, timeoutMs = 20_000, cwd, env) =>
   new Promise((resolve, reject) => {
     execFile(
       process.env.BB_CLI?.trim() || "bb",
       args,
-      { timeout: timeoutMs, maxBuffer: 1 << 20, ...(cwd === undefined ? {} : { cwd }) },
+      {
+        timeout: timeoutMs,
+        maxBuffer: 1 << 20,
+        ...(cwd === undefined ? {} : { cwd }),
+        ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
+      },
       (error, stdout, stderr) => {
         if (error !== null) {
           const detail = `${stderr || stdout || error.message}`.trim().slice(0, 600);
@@ -32,5 +42,5 @@ export function setBbCliRunnerForTests(next: BbCliRunner | null): void {
 }
 
 export function runBbCli(args: string[], options: BbCliOptions = {}): Promise<BbCliResult> {
-  return runner(args, options.timeoutMs, options.cwd);
+  return runner(args, options.timeoutMs, options.cwd, options.env);
 }
