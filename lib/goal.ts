@@ -297,6 +297,8 @@ export type GoalRecord = {
   adoptedChain?: GoalAdoptedChain | null;
   /** Opt-in git delivery policy resolved at creation (absent/off = no git side effects). */
   git?: GoalGitState | null;
+  /** Visibility note recorded on stop/finish when the working tree still has uncommitted files. */
+  worktreeNote?: string | null;
 };
 
 export type GoalCardView = {
@@ -370,6 +372,7 @@ export type GoalView = {
   autoFollow?: GoalAutoFollow | null;
   adoptedChain?: GoalAdoptedChain | null;
   git?: GoalGitState | null;
+  worktreeNote?: string | null;
 };
 
 export const TRAILING_ISO = (date: Date): string => date.toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -465,6 +468,7 @@ export function goalView(goal: GoalRecord): GoalView {
     plannerFeedback: goal.plannerFeedback ?? null,
     previousPlanMarkdown: goal.previousPlanMarkdown ?? null,
     ...(goal.git !== undefined && goal.git !== null ? { git: goal.git } : {}),
+  ...(goal.worktreeNote !== undefined && goal.worktreeNote !== null ? { worktreeNote: goal.worktreeNote } : {}),
     progress,
     cards: goal.cards.map((card) => ({
       key: card.key,

@@ -793,7 +793,7 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   );
   await waitFor(() => commands.some((entry) => entry.command === "check-extra"), "final check");
   assert.deepEqual(
-    commands.map((entry) => entry.command),
+    commands.map((entry) => entry.command).filter((command) => command !== GIT_STATUS_COMMAND),
     ["check-a", "check-b", "check-a", "check-final", "check-extra"],
   );
   const done = await waitFor(async () => {
@@ -6612,7 +6612,10 @@ test("git delivery is off by default and goal_create rejects push without a Goal
     return res.goal.status === "complete" ? res.goal : null;
   }, "goal complete");
   assert.equal(done.git, undefined);
-  assert.equal(commands.some((entry) => entry.command.startsWith("git ")), false);
+  assert.deepEqual(
+    commands.filter((entry) => entry.command.startsWith("git ") && entry.command !== GIT_STATUS_COMMAND),
+    [],
+  );
   await harness.lifecycle.dispose();
 });
 
@@ -6751,4 +6754,41 @@ test("plan approval rejects declared files that overlap another active Goal", as
     /Declared files overlap active Goal .* on src\/shared\.ts/,
   );
   await harness.lifecycle.dispose();
+});
+
+
+test("Goal finish and stop record a worktree note when uncommitted files remain", async () => {
+  const first = await setup({ files: { "/repo/src/a.ts": "a\n" } });
+  const a = await first.harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Note on finish" });
+  await first.harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(a.goal.id, [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] }]),
+    { threadId: a.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(first.harness, "p1");
+  await waitFor(() => first.spawnCalls.length === 2, "worker spawn");
+  first.queueCommand(GIT_STATUS_COMMAND, { exitCode: 0, output: " M src/a.ts\n?? notes.md\n" });
+  await first.settle("th_2", "completed", { lastAssistantText: "A done" });
+  const done = await waitFor(async () => {
+    const res = await first.harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete");
+  assert.match(done.worktreeNote ?? "", /Working tree still has 2 uncommitted file\(s\)/);
+  assert.match(done.worktreeNote ?? "", /src\/a\.ts/);
+  await first.harness.lifecycle.dispose();
+
+  const second = await setup({ files: { "/repo/src/b.ts": "b\n" } });
+  const b = await second.harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Note on stop" });
+  await second.harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(b.goal.id, [{ key: "b", title: "Card B", desc: "Do B", deps: [], doneWhen: "check-b", files: ["src/b.ts"] }]),
+    { threadId: b.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(second.harness, "p1");
+  await waitFor(() => second.spawnCalls.length === 2, "worker spawn");
+  second.queueCommand(GIT_STATUS_COMMAND, { exitCode: 0, output: " M src/b.ts\n" });
+  await second.harness.behavior.callRpc("goal_stop", { projectId: "p1" });
+  const stopped = await second.harness.behavior.callRpc("goal_get", { projectId: "p1" });
+  assert.match(stopped.goal.worktreeNote ?? "", /Working tree still has 1 uncommitted file\(s\): src\/b\.ts/);
+  await second.harness.lifecycle.dispose();
 });

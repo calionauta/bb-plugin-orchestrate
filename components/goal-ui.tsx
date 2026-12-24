@@ -1064,6 +1064,15 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
           ) : null}
         </>
       ) : null}
+      {g.worktreeNote ? (
+        <Badge
+          variant="outline"
+          className="shrink-0 max-w-[260px] truncate font-normal text-muted-foreground"
+          title={g.worktreeNote}
+        >
+          {g.worktreeNote}
+        </Badge>
+      ) : null}
       {blocked > 0 ? (
         <Badge variant="outline" className="shrink-0 border-destructive/50 font-normal text-destructive">
           {blocked} blocked
@@ -2648,6 +2657,11 @@ function GoalPlanDialog({
                 >
                   git {g.git.policy.commit} · branch {g.git.policy.branch} · push {g.git.policy.push}
                   {g.git.disabled ? " (skipped: another active Goal)" : ""}
+                </Badge>
+              ) : null}
+              {g?.worktreeNote ? (
+                <Badge variant="outline" className="font-normal text-muted-foreground" title={g.worktreeNote}>
+                  {g.worktreeNote}
                 </Badge>
               ) : null}
               {g?.planVersion ? (

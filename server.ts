@@ -40,6 +40,7 @@ import {
   gitCommitCommand,
   gitCommitMessage,
   gitCommitPaths,
+  gitPathDirty,
   gitPolicyError,
   gitPushCommand,
   isNothingToCommit,
@@ -908,6 +909,7 @@ const goalRecordSchema = z.object({
   autoApprovePlan: z.boolean().optional(),
   adoptedChain: goalAdoptedChainSchema.nullable().default(null),
   git: goalGitStateSchema.nullable().optional(),
+  worktreeNote: z.string().nullable().optional(),
 });
 const goalsSchema = z.record(z.string(), goalRecordSchema);
 const queuedGoalSchema = z.object({
@@ -1014,6 +1016,7 @@ const goalViewSchema = z.object({
     .optional(),
   adoptedChain: goalAdoptedChainSchema.nullable().default(null),
   git: goalGitStateSchema.nullable().optional(),
+  worktreeNote: z.string().nullable().optional(),
 });
 
 const topologyLaneSchema = z.enum(["direct", "lite", "full"]);
@@ -5578,6 +5581,42 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return null;
   }
 
+  async function recordGoalWorktreeNote(goalId: string): Promise<void> {
+    const goal = goalById(goalId);
+    if (goal === undefined) return;
+    let note: string | null;
+    try {
+      const result = await runHostCommand(boardLocationOfGoal(goal), GIT_STATUS_COMMAND, 15000);
+      if (result.exitCode !== 0) return;
+      const dirty = parseGitStatusPaths(result.output);
+      const baseline = goal.git?.baseline ?? null;
+      const fresh = baseline === null ? dirty : dirty.filter((path) => !gitPathDirty(baseline, path));
+      if (fresh.length > 0) {
+        const listed = fresh.slice(0, 10).join(", ");
+        const more = fresh.length > 10 ? ` (+${fresh.length - 10} more)` : "";
+        note = `Working tree still has ${fresh.length} uncommitted file(s)${baseline === null ? "" : " changed since this Goal started"}: ${listed}${more}`;
+      } else if (dirty.length > 0) {
+        note = `Working tree has ${dirty.length} uncommitted pre-existing file(s), none changed by this Goal`;
+      } else {
+        note = null;
+      }
+    } catch (error) {
+      bb.log.warn(`goal worktree note failed: ${errorText(error)}`);
+      return;
+    }
+    await enqueue(async () => {
+      const current = goalById(goalId);
+      if (current === undefined) return;
+      if ((current.worktreeNote ?? null) === note) return;
+      current.worktreeNote = note;
+      if (note !== null && current.git !== undefined && current.git !== null && !current.git.notes.includes(note)) {
+        current.git.notes.push(note);
+      }
+      current.updatedAt = Date.now();
+      await persistGoals();
+    });
+  }
+
   async function prepareGoalGit(goal: GoalRecord): Promise<void> {
     const git = goal.git;
     if (git === undefined || git === null || git.prepared === true) return;
@@ -6783,6 +6822,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (final.status === "complete" || final.status === "awaiting_acceptance") {
         await finalizeGoalGit(final.id);
       }
+      await recordGoalWorktreeNote(final.id);
       const finalText =
         final.status === "awaiting_acceptance"
           ? `${goalSummary(final)}\nResult awaits your acceptance${
@@ -7966,8 +8006,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       });
     }
     if (newlyStopped) {
-      notifyGoalOrigin(stopped, goalSummary(stopped), { kind: "progress" });
+      await recordGoalWorktreeNote(stopped.id);
+      const refreshed = goalById(stopped.id) ?? stopped;
+      notifyGoalOrigin(refreshed, goalSummary(refreshed), { kind: "progress" });
       await startNextQueuedGoal(projectId);
+      return refreshed;
     }
     return stopped;
   }
