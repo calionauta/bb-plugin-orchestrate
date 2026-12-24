@@ -1487,7 +1487,7 @@ test("goal_run_card refuses unknown packet tools from non-planner threads and cr
   await harness.lifecycle.dispose();
 });
 
-test("goal reload recovery pauses a running worker and resume finishes the goal", async () => {
+test("goal reload recovery auto-resumes a running worker interrupted by the plugin restart", async () => {
   const env = await setup();
   const { harness, spawnCalls, stopCalls, settle, boardTasks } = env;
   const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Survive reload" });
@@ -1503,15 +1503,15 @@ test("goal reload recovery pauses a running worker and resume finishes the goal"
   const staleWorker = "th_2";
 
   const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  await waitFor(() => spawnCalls.length === 3, "worker respawns automatically after reload");
   const recovered = await reloaded.behavior.callRpc("goal_get", { projectId: "p1" });
-  assert.equal(recovered.goal.status, "paused");
-  assert.match(recovered.goal.error, /plugin restart/);
-  assert.equal(recovered.goal.cards[0].status, "pending");
+  assert.equal(recovered.goal.status, "running");
+  assert.equal(recovered.goal.error, null);
   assert.ok(stopCalls.some((call) => call.threadId === staleWorker));
-  assert.equal(boardTasks().find((task) => task.id === cardId).state, "todo");
-
-  await reloaded.behavior.callRpc("goal_resume", { projectId: "p1" });
-  await waitFor(() => spawnCalls.length === 3, "worker respawn after reload");
+  await waitFor(
+    () => boardTasks().find((task) => task.id === cardId).state === "doing",
+    "replacement worker takes over the card",
+  );
   await reloaded.behavior.emitThreadEvent("experimental_thread.settled", {
     outcome: "completed",
     thread: makeThreadResponse({ id: "th_3" }),
@@ -5711,15 +5711,11 @@ test("plugin reload during a fresh review handoff clears pendingReview so resume
   assert.equal(beforeReload.run.cards[0].threadId, "th_2");
 
   const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  await waitFor(() => spawnCalls.length === 3, "worker respawns automatically after reload");
   const recovered = await reloaded.behavior.callRpc("run_get", { runId });
-  assert.equal(recovered.run.status, "paused");
-  assert.match(recovered.run.error, /plugin restart/);
-  assert.equal(recovered.run.cards[0].status, "pending");
+  assert.equal(recovered.run.status, "running");
   assert.equal(recovered.run.cards[0].pendingReview, undefined);
-
-  await reloaded.behavior.callRpc("run_resume", { runId });
-  await waitFor(() => spawnCalls.length === 3, "worker respawn after reload resume");
-  const resumedWorker = (await reloaded.behavior.callRpc("run_get", { runId })).run.cards[0].threadId;
+  const resumedWorker = recovered.run.cards[0].threadId;
   assert.ok(resumedWorker !== null && resumedWorker !== "th_2");
   await reloaded.behavior.emitThreadEvent("experimental_thread.settled", {
     outcome: "completed",
@@ -6034,6 +6030,265 @@ test("adopting a Kanvas chain runs existing cards as a self-verified Goal with c
   await harness.lifecycle.dispose();
 });
 
+test("a verified card reopens when its worker thread starts a new turn and re-verifies on settle", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [{ id: "KA", name: "Chain" }],
+    tasks: [
+      { id: "KA-01", title: "Card one", desc: "Do it", state: "todo", group: "KA", deps: [], notes: [] },
+    ],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls, commands, settle, boardTasks } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const adopted = await rpc("kanvas_adopt_chain", {
+    projectId: "p1",
+    taskIds: ["KA-01"],
+    finalCheck: "check-final",
+  });
+  const goalId = adopted.goal.id;
+  await waitFor(() => spawnCalls.length === 1, "worker spawn");
+  await waitForWorker(harness, goalId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Card done" });
+  const awaiting = await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "goal awaits acceptance");
+  assert.equal(awaiting.cards[0].workerThreadId, "th_1");
+  assert.equal(boardTasks()[0].state, "done");
+  const finalChecksBefore = commands.filter((entry) => entry.command === "check-final").length;
+
+  // An idle-thread event does not reopen anything.
+  await harness.behavior.emitThreadEvent("experimental_thread.events", {
+    thread: makeThreadResponse({
+      id: "th_1",
+      status: "idle",
+      runtime: { displayStatus: "idle", failure: null },
+    }),
+    sequence: 10,
+  });
+  await sleep(20);
+  assert.equal((await rpc("goal_get", { projectId: "p1" })).goal.status, "awaiting_acceptance");
+
+  // A new turn in the card's worker thread reopens the card and Goal.
+  await harness.behavior.emitThreadEvent("experimental_thread.events", {
+    thread: makeThreadResponse({
+      id: "th_1",
+      status: "active",
+      runtime: { displayStatus: "active", failure: null },
+    }),
+    sequence: 11,
+  });
+  const reopened = await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "running" && res.goal.cards[0].status === "running" ? res.goal : null;
+  }, "goal reopens card on resumed worker thread");
+  assert.equal(reopened.currentWorkerThreadId, "th_1");
+  assert.equal(reopened.cards[0].threadId, "th_1");
+  assert.equal(boardTasks()[0].state, "doing");
+  assert.equal(spawnCalls.length, 1, "no second worker is spawned");
+
+  await settle("th_1", "completed", { lastAssistantText: "Follow-up done" });
+  await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "re-verified result awaits acceptance again");
+  assert.equal(boardTasks()[0].state, "done");
+  assert.equal(
+    commands.filter((entry) => entry.command === "check-final").length,
+    finalChecksBefore + 1,
+    "final check runs again after the resumed turn",
+  );
+
+  // An accepted result is reopened too if its worker thread starts working again.
+  await rpc("run_accept_result", { runId: goalId });
+  await harness.behavior.emitThreadEvent("experimental_thread.events", {
+    thread: makeThreadResponse({
+      id: "th_1",
+      status: "active",
+      runtime: { displayStatus: "active", failure: null },
+    }),
+    sequence: 12,
+  });
+  const reopenedAccepted = await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "running" ? res.goal : null;
+  }, "accepted goal reopens on worker activity");
+  assert.equal(reopenedAccepted.acceptance, null);
+  assert.ok(
+    (reopenedAccepted.acceptanceHistory ?? []).some((entry) => entry.state === "superseded"),
+    "the invalidated acceptance is kept in history as superseded",
+  );
+  assert.equal(boardTasks()[0].state, "doing");
+  await settle("th_1", "completed", { lastAssistantText: "More fixes" });
+  await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "reopened accepted goal re-verifies");
+  await rpc("run_accept_result", { runId: goalId });
+  await harness.lifecycle.dispose();
+});
+
+test("a worker thread that resumes while another card runs reopens its card once the slot frees", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [{ id: "KA", name: "Chain" }],
+    tasks: [
+      { id: "KA-01", title: "Card one", desc: "Do one", state: "todo", group: "KA", deps: [], notes: [] },
+      { id: "KA-02", title: "Card two", desc: "Do two", state: "todo", group: "KA", deps: [], notes: [] },
+    ],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls, settle, boardTasks, hooks } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const adopted = await rpc("kanvas_adopt_chain", {
+    projectId: "p1",
+    taskIds: ["KA-01", "KA-02"],
+    finalCheck: "check-final",
+  });
+  const goalId = adopted.goal.id;
+  await waitFor(() => spawnCalls.length === 1, "first card worker spawn");
+  await waitForWorker(harness, goalId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Card one done" });
+  await waitFor(() => spawnCalls.length === 2, "second card worker spawn");
+  await waitForWorker(harness, goalId, "th_2");
+
+  // The finished card's worker wakes while the second card holds the Goal's worker slot.
+  hooks.threadStates.set("th_1", { status: "active" });
+  await harness.behavior.emitThreadEvent("experimental_thread.events", {
+    thread: makeThreadResponse({
+      id: "th_1",
+      status: "active",
+      runtime: { displayStatus: "active", failure: null },
+    }),
+    sequence: 20,
+  });
+  await sleep(20);
+  const whileBusy = (await rpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(whileBusy.cards.find((card) => card.key === "KA-01").status, "green");
+  assert.equal(whileBusy.currentWorkerThreadId, "th_2");
+
+  // When the second card settles, the deferred card is reopened on its own thread.
+  await settle("th_2", "completed", { lastAssistantText: "Card two done" });
+  const resumed = await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    const card = res.goal.cards.find((item) => item.key === "KA-01");
+    return res.goal.currentWorkerThreadId === "th_1" && card?.status === "running" ? res.goal : null;
+  }, "deferred card reopens once the slot is free");
+  assert.equal(resumed.cards.find((card) => card.key === "KA-02").status, "green");
+  assert.equal(boardTasks().find((task) => task.id === "KA-01").state, "doing");
+  assert.equal(spawnCalls.length, 2, "the resumed card reuses its own worker thread");
+
+  // The resumed thread settles: the card re-verifies and the Goal reaches acceptance.
+  hooks.threadStates.set("th_1", { status: "idle" });
+  await settle("th_1", "completed", { lastAssistantText: "Follow-up done" });
+  await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "goal reaches acceptance after the resumed card re-verifies");
+  assert.ok(boardTasks().every((task) => task.state === "done"));
+  await harness.lifecycle.dispose();
+});
+
+test("a blocked card reopens when its worker thread resumes and re-verifies on settle", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, sendCalls, queueCommand, settle, boardTasks } = env;
+  const { goalId } = await openGoalWithPacket(env, {
+    objective: "Blocked card resumes",
+    cards: [{ key: "v", title: "Card V", desc: "Do V", deps: [], doneWhen: "check-v" }],
+  });
+  await approveGoalRpc(harness, "p1");
+  await waitForWorker(harness, goalId, "th_2");
+  queueCommand("check-v", { exitCode: 1, output: "boom" }, { exitCode: 1, output: "boom" });
+  await settle("th_2", "completed", { lastAssistantText: "Broken" });
+  await waitFor(
+    () => sendCalls.some((call) => /Verification failed|exited 1|boom/.test(call.input[0].text)),
+    "first verification retry sent",
+  );
+  await settle("th_2", "completed", { lastAssistantText: "Still broken" });
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "blocked" ? res.goal : null;
+  }, "goal blocks after two failed verifications");
+
+  await harness.behavior.emitThreadEvent("experimental_thread.events", {
+    thread: makeThreadResponse({
+      id: "th_2",
+      status: "active",
+      runtime: { displayStatus: "active", failure: null },
+    }),
+    sequence: 30,
+  });
+  const reopened = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "running" && res.goal.cards[0].status === "running" ? res.goal : null;
+  }, "blocked card reopens on worker activity");
+  assert.equal(reopened.currentWorkerThreadId, "th_2");
+  assert.equal(boardTasks()[0].state, "doing");
+  assert.equal(spawnCalls.length, 2, "no replacement worker spawned for the resumed card");
+
+  queueCommand("check-v", { exitCode: 0, output: "ok" });
+  await settle("th_2", "completed", { lastAssistantText: "Fixed" });
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal completes after the resumed card re-verifies");
+  assert.equal(boardTasks()[0].state, "done");
+  await harness.lifecycle.dispose();
+});
+
+test("a deferred worker that ends in error blocks its card instead of verifying it green", async () => {
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [{ id: "KA", name: "Chain" }],
+    tasks: [
+      { id: "KA-01", title: "Card one", desc: "Do one", state: "todo", group: "KA", deps: [], notes: [] },
+      { id: "KA-02", title: "Card two", desc: "Do two", state: "todo", group: "KA", deps: [], notes: [] },
+    ],
+  };
+  const env = await setup({ board });
+  const { harness, spawnCalls, settle, boardTasks, hooks } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const adopted = await rpc("kanvas_adopt_chain", {
+    projectId: "p1",
+    taskIds: ["KA-01", "KA-02"],
+    finalCheck: "check-final",
+  });
+  const goalId = adopted.goal.id;
+  await waitForWorker(harness, goalId, "th_1");
+  await settle("th_1", "completed", { lastAssistantText: "Card one done" });
+  await waitFor(() => spawnCalls.length === 2, "second card worker spawn");
+  await waitForWorker(harness, goalId, "th_2");
+
+  hooks.threadStates.set("th_1", { status: "active" });
+  await harness.behavior.emitThreadEvent("experimental_thread.events", {
+    thread: makeThreadResponse({
+      id: "th_1",
+      status: "active",
+      runtime: { displayStatus: "active", failure: null },
+    }),
+    sequence: 40,
+  });
+  await sleep(20);
+  // While deferred, the resumed worker fails.
+  hooks.threadStates.set("th_1", { status: "error" });
+  await settle("th_2", "completed", { lastAssistantText: "Card two done" });
+
+  const blocked = await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    const card = res.goal.cards.find((item) => item.key === "KA-01");
+    return res.goal.status === "blocked" && card?.status === "blocked" ? res.goal : null;
+  }, "goal blocks when the deferred worker errored");
+  const cardOne = blocked.cards.find((card) => card.key === "KA-01");
+  assert.match(cardOne.lastError ?? "", /Worker thread ended with outcome failed/);
+  assert.equal(boardTasks().find((task) => task.id === "KA-01").state, "todo");
+  assert.equal(spawnCalls.length, 2, "no replacement worker spawned for the errored deferred card");
+  await harness.lifecycle.dispose();
+});
+
 test("active single-card workers and active Goal ownership block duplicate chain/card work", async () => {
   const board = {
     kanvas: 1,
@@ -6220,14 +6475,10 @@ test("an adopted chain queues behind Goal setup, starts without a planner, and s
   await waitForWorker(harness, chainId, "th_2");
 
   const { harness: reloaded } = await harness.lifecycle.reload(plugin);
-  const recovered = await waitFor(async () => {
-    const res = await reloaded.behavior.callRpc("run_get", { runId: chainId });
-    return res.run && res.run.status === "paused" ? res.run : null;
-  }, "adopted chain pauses on reload");
+  await waitFor(() => spawnCalls.length === 3, "worker respawns automatically after reload");
+  const recovered = (await reloaded.behavior.callRpc("run_get", { runId: chainId })).run;
+  assert.equal(recovered.status, "running");
   assert.deepEqual(recovered.adoptedChain, { roots: ["CH-01"], cards: ["CH-01", "CH-02"] });
-  assert.match(recovered.error, /plugin restart/);
-  await reloaded.behavior.callRpc("run_resume", { runId: chainId });
-  await waitFor(() => spawnCalls.length === 3, "worker respawn after reload");
   await waitForWorker(reloaded, chainId, "th_3");
   await reloaded.behavior.callRpc("run_cancel", { runId: chainId });
   await reloaded.lifecycle.dispose();

@@ -149,6 +149,10 @@ export type GoalCardState = GoalCardSpec & {
   status: GoalCardStatus;
   attempts: number;
   threadId: string | null;
+  /** Last worker thread spawned for this card; kept after the card finishes so resumed turns can reopen it. */
+  workerThreadId?: string | null;
+  /** Set when that worker thread woke while another card held the Goal's worker slot. */
+  workerResumedAt?: number | null;
   lastError: string | null;
   evidence: string | null;
   everStarted?: boolean;
@@ -318,6 +322,7 @@ export type GoalCardView = {
   pendingReview?: { round: number; treeHash: string; lenses: string[]; at: number } | null;
   reasoningEscalations?: EscalationRecord[];
   threadId?: string | null;
+  workerThreadId?: string | null;
   evidence?: string | null;
   kind?: string;
   assignment?: CardAssignment | null;
@@ -522,6 +527,9 @@ export function goalView(goal: GoalRecord): GoalView {
         ? { attemptsLog: card.attemptsLog }
         : {}),
       threadId: card.threadId ?? null,
+      ...(card.workerThreadId !== undefined && card.workerThreadId !== null
+        ? { workerThreadId: card.workerThreadId }
+        : {}),
       evidence: card.evidence ?? null,
     })),
     plannerThreadId: goal.plannerThreadId,

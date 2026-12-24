@@ -989,6 +989,7 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
   const pendingPlans = allGoals.filter(
     (item) => item.id !== g.id && item.status === "awaiting_approval",
   );
+  const pendingAcceptances = allGoals.filter((item) => item.status === "awaiting_acceptance").length;
   const errors = [
     showFinalPanel ? null : g.error,
     g.boardError != null ? `Kanvas sync failed: ${g.boardError}` : null,
@@ -1155,10 +1156,11 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
               size="sm"
               className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
               disabled={busy}
+              aria-haspopup="dialog"
               onClick={() => setAcceptResultOpen(true)}
             >
               <Icon name="Check" aria-hidden className="size-3.5" />
-              Accept result
+              {pendingAcceptances > 1 ? `Review result (${pendingAcceptances})` : "Review result"}
             </Button>
             <Button
               type="button"
@@ -1347,51 +1349,6 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
             ? `: ${g.baselineRefreshNotice.paths.slice(0, 3).join(", ")}${g.baselineRefreshNotice.paths.length > 3 ? "…" : ""}`
             : ""}
         </span>
-      </div>
-    ) : null}
-    {awaitingAcceptance ? (
-      <div className="flex shrink-0 flex-col gap-1.5 border-b border-amber-500/30 bg-amber-500/[0.06] px-3 py-2 text-xs md:px-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <Icon name="Info" aria-hidden className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-          <span className="font-medium text-foreground">
-            {label} result ready for your acceptance · {g.progress.green}/{g.progress.total} cards verified
-          </span>
-          {latestPassingFinal !== null ? (
-            <Badge variant="outline" className="shrink-0 font-normal">
-              Final check passed
-            </Badge>
-          ) : finalAttempts.length === 0 ? (
-            <Badge variant="outline" className="shrink-0 font-normal">
-              No final check command
-            </Badge>
-          ) : null}
-        </div>
-        {acceptanceReasons.length > 0 ? (
-          <div className="flex flex-col gap-0.5">
-            <span className="font-medium text-foreground">Why this needs you</span>
-            <ul className="list-disc pl-4 text-muted-foreground">
-              {acceptanceReasons.map((reason) => (
-                <li key={reason} className="break-words">
-                  {reason}
-                </li>
-              ))}
-            </ul>
-          </div>
-        ) : null}
-        {g.doneWhen !== "" ? (
-          <span className="break-words text-muted-foreground">
-            <span className="font-medium text-foreground">Done when:</span> {g.doneWhen}
-          </span>
-        ) : null}
-        <details className="min-w-0">
-          <summary className="cursor-pointer select-none text-foreground/80">
-            Evidence · {g.cards.length} card{g.cards.length === 1 ? "" : "s"}
-            {reviewBacklog.length > 0
-              ? ` · ${reviewBacklog.length} review finding${reviewBacklog.length === 1 ? "" : "s"}`
-              : ""}
-          </summary>
-          {evidenceList}
-        </details>
       </div>
     ) : null}
     {g.status === "complete" && g.cards.length > 0 ? (
@@ -1689,23 +1646,45 @@ function GoalBar({ goal, onReviewPlan }: { goal: GoalState; onReviewPlan: () => 
         if (!busy) setAcceptResultOpen(open);
       }}
     >
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Accept this {label} result?</DialogTitle>
+          <DialogTitle>Review this {label} result</DialogTitle>
           <DialogDescription>
             {g.progress.green}/{g.progress.total} cards are verified
-            {latestPassingFinal !== null ? " and the final check passed" : ""}.
-            {acceptanceReasons.length > 0
-              ? ` Flagged for your review: ${acceptanceReasons.join("; ")}.`
-              : ""}{" "}
-            Accepting records that you reviewed the result evidence.
+            {latestPassingFinal !== null
+              ? " and the final check passed"
+              : finalAttempts.length === 0
+                ? " (no final check command was configured)"
+                : ""}
+            . Accepting records that you reviewed the result evidence.
           </DialogDescription>
         </DialogHeader>
+        {acceptanceReasons.length > 0 ? (
+          <div className="grid gap-1 text-xs">
+            <span className="font-medium text-foreground">Why this needs you</span>
+            <ul className="list-disc space-y-0.5 pl-4 text-muted-foreground">
+              {acceptanceReasons.map((reason) => (
+                <li key={reason} className="break-words">
+                  {reason}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         {g.doneWhen !== "" ? (
           <p className="rounded-md border border-border bg-muted/30 p-2 text-xs text-muted-foreground">
             <span className="font-medium text-foreground">Done when:</span> {g.doneWhen}
           </p>
         ) : null}
+        <details className="min-w-0 text-xs">
+          <summary className="cursor-pointer select-none rounded text-foreground/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            Evidence · {g.cards.length} card{g.cards.length === 1 ? "" : "s"}
+            {reviewBacklog.length > 0
+              ? ` · ${reviewBacklog.length} review finding${reviewBacklog.length === 1 ? "" : "s"}`
+              : ""}
+          </summary>
+          {evidenceList}
+        </details>
         <DialogFooter>
           <Button
             type="button"

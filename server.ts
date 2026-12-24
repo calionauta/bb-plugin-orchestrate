@@ -1068,6 +1068,7 @@ const goalViewSchema = z.object({
         .optional(),
       reasoningEscalations: z.array(reasoningEscalationSchema).optional(),
       threadId: z.string().nullable().optional(),
+      workerThreadId: z.string().nullable().optional(),
       evidence: z.string().nullable().optional(),
       kind: z.string().optional(),
       assignment: cardAssignmentSchema.nullable().optional(),
@@ -4038,6 +4039,216 @@ export default async function plugin(bb: BbPluginApi) {
     }),
   );
 
+  // A worker thread can be woken after its card was verified (a human-task reply, a follow-up
+  // message, a workflow result). Reopen the card until the thread settles again so the board
+  // never shows a finished card or an accepted result while its worker is still editing.
+  const threadIsBusy = (thread: { status: string }): boolean =>
+    ["active", "pending", "starting"].includes(thread.status);
+  const threadOccupied = (thread: { status: string }): boolean =>
+    threadIsBusy(thread) || thread.status === "stopping";
+  const cardAwaitingWorkerReopen = (status: string): boolean =>
+    status === "green" || status === "awaiting_review" || status === "blocked";
+
+  async function handleWorkerThreadActivity(thread: {
+    id: string;
+    status: string;
+    runtime?: { displayStatus?: string };
+  }): Promise<void> {
+    if (!threadIsBusy(thread)) return;
+    let owner = Object.values(goals).find((goal) =>
+      goal.cards.some(
+        (card) =>
+          cardAwaitingWorkerReopen(card.status) &&
+          (card.workerThreadId === thread.id || card.threadId === thread.id),
+      ),
+    );
+    let targetGoalId = owner?.id ?? null;
+    let targetCardKey: string | null = null;
+    if (owner !== undefined) {
+      targetCardKey =
+        owner.cards.find(
+          (card) =>
+            cardAwaitingWorkerReopen(card.status) &&
+            (card.workerThreadId === thread.id || card.threadId === thread.id),
+        )?.key ?? null;
+    } else {
+      // Older Goals (and any spawn path that did not record workerThreadId) still carry the
+      // Goal/card identity in the thread's plugin metadata.
+      try {
+        const metadata = await bb.sdk.threads.getPluginMetadata({ threadId: thread.id });
+        const goalId = typeof metadata.orchestrateGoalId === "string" ? metadata.orchestrateGoalId : null;
+        const cardKey = typeof metadata.orchestrateGoalCard === "string" ? metadata.orchestrateGoalCard : null;
+        if (goalId !== null && cardKey !== null) {
+          const goal = goalById(goalId);
+          const card = goal?.cards.find(
+            (item) =>
+              item.key === cardKey && cardAwaitingWorkerReopen(item.status),
+          );
+          if (goal !== undefined && card !== undefined) {
+            targetGoalId = goal.id;
+            targetCardKey = card.key;
+          }
+        }
+      } catch (error) {
+        bb.log.warn(`goal worker metadata lookup failed for ${thread.id}: ${errorText(error)}`);
+      }
+    }
+    if (targetGoalId === null || targetCardKey === null) return;
+    const applied = await enqueue(async () => {
+      const current = goalById(targetGoalId);
+      if (current === undefined) return null;
+      const currentCard = current.cards.find(
+        (card) =>
+          card.key === targetCardKey &&
+          cardAwaitingWorkerReopen(card.status),
+      );
+      if (currentCard === undefined) return null;
+      currentCard.workerThreadId = thread.id;
+      const deferReopen = async (): Promise<void> => {
+        if (currentCard.workerResumedAt !== null && currentCard.workerResumedAt !== undefined) return;
+        currentCard.workerResumedAt = Date.now();
+        current.updatedAt = Date.now();
+        await persistGoals();
+      };
+      // Another card holds the Goal's single worker slot, or an awaiting-review card needs the
+      // human first: remember the resumed card and let kickGoal reopen it when the slot frees.
+      if (current.currentWorkerThreadId !== null && current.currentWorkerThreadId !== thread.id) {
+        if (current.status === "running") await deferReopen();
+        return null;
+      }
+      const otherActiveCard = current.cards.find(
+        (card) =>
+          card.key !== currentCard.key &&
+          (card.status === "running" || card.status === "awaiting_review"),
+      );
+      if (otherActiveCard !== undefined) {
+        if (current.status === "running" || current.status === "awaiting_review") {
+          await deferReopen();
+        }
+        return null;
+      }
+      if (current.status === "paused") {
+        await deferReopen();
+        return null;
+      }
+      if (current.currentWorkerThreadId === null) {
+        const timedOut = current.autoFollow?.timedOutAt !== null && current.autoFollow?.timedOutAt !== undefined;
+        const allowed =
+          current.status === "complete" ||
+          current.status === "awaiting_acceptance" ||
+          current.status === "awaiting_review" ||
+          current.status === "running" ||
+          (current.status === "blocked" && !timedOut);
+        if (!allowed) return null;
+      }
+      if (current.acceptance !== null && current.acceptance !== undefined) {
+        if (current.acceptance.state === "accepted") {
+          const superseded = {
+            ...current.acceptance,
+            state: "superseded" as const,
+            decidedAt: Date.now(),
+            comment: "Worker thread resumed after acceptance; result re-verification required.",
+          };
+          current.acceptanceHistory = [...(current.acceptanceHistory ?? []), superseded].slice(-20);
+        }
+        current.acceptance = null;
+      }
+      currentCard.status = "running";
+      currentCard.threadId = thread.id;
+      currentCard.workerResumedAt = null;
+      currentCard.pendingReview = null;
+      clearReviewHandoffTimer(current.id, currentCard.key);
+      currentCard.lastError = null;
+      currentCard.startedAt = Date.now();
+      currentCard.durationMs = null;
+      current.currentWorkerThreadId = thread.id;
+      current.status = "running";
+      current.blockedKind = null;
+      current.error = null;
+      current.updatedAt = Date.now();
+      const label = runLabel(current);
+      await updateGoalBoard(
+        current,
+        (board) => {
+          const task = boardTaskObject(board, currentCard.id);
+          if (task === undefined) return;
+          task.state = "doing";
+          task.started = { at: TRAILING_ISO(new Date()), by: "agent", threadId: thread.id };
+          addBoardTaskNote(
+            task,
+            `${label} resumed: worker thread ${thread.id} started a new turn after the card finished or was blocked. The ${label} re-verifies the card when the thread settles.`,
+          );
+        },
+        currentCard.id,
+      );
+      await persistGoals();
+      return current;
+    });
+    if (applied !== null) {
+      bb.log.info(
+        `goal ${applied.id} reopened card after worker thread ${thread.id} became active`,
+      );
+    }
+  }
+
+  async function reopenDeferredWorkerCard(
+    goalId: string,
+  ): Promise<{ projectId: string; cardKey: string; threadId: string } | null> {
+    return enqueue(async () => {
+      const current = goalById(goalId);
+      if (current === undefined || current.status !== "running" || current.currentWorkerThreadId !== null) {
+        return null;
+      }
+      const card = current.cards.find(
+        (item) =>
+          cardAwaitingWorkerReopen(item.status) &&
+          item.workerResumedAt !== null &&
+          item.workerResumedAt !== undefined &&
+          item.workerThreadId !== null &&
+          item.workerThreadId !== undefined,
+      );
+      if (card === undefined || card.workerThreadId === null || card.workerThreadId === undefined) {
+        return null;
+      }
+      const threadId = card.workerThreadId;
+      card.status = "running";
+      card.threadId = threadId;
+      card.workerResumedAt = null;
+      card.pendingReview = null;
+      clearReviewHandoffTimer(current.id, card.key);
+      card.lastError = null;
+      card.startedAt = Date.now();
+      card.durationMs = null;
+      current.currentWorkerThreadId = threadId;
+      current.updatedAt = Date.now();
+      const label = runLabel(current);
+      await updateGoalBoard(
+        current,
+        (board) => {
+          const task = boardTaskObject(board, card.id);
+          if (task === undefined) return;
+          task.state = "doing";
+          task.started = { at: TRAILING_ISO(new Date()), by: "agent", threadId };
+          addBoardTaskNote(
+            task,
+            `${label} resumed: worker thread ${threadId} started a new turn while the Goal was waiting or another card was running. The ${label} re-verifies the card when the thread settles.`,
+          );
+        },
+        card.id,
+      );
+      await persistGoals();
+      return { projectId: current.projectId, cardKey: card.key, threadId };
+    });
+  }
+
+  bb.events.on("experimental_thread.events", (event) =>
+    handleWorkerThreadActivity(event.thread).catch((error: unknown) => {
+      bb.log.error(
+        `goal worker activity handler failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }),
+  );
+
   async function initKanvasAt(location: BoardLocation) {
     const [html, kanvasPy, skill] = await Promise.all([
       readPluginAsset("kanvas.html"),
@@ -5378,6 +5589,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         if (currentCard === undefined || currentCard.status !== "running") return false;
         current.currentWorkerThreadId = threadId;
         currentCard.threadId = threadId;
+        currentCard.workerThreadId = threadId;
         currentCard.assignment = {
           kind: taskKindForCard(active, { key: currentCard.key, kind: currentCard.kind }),
           stage: reviewStage,
@@ -6305,6 +6517,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         const card = goal.cards.find((item) => item.key === prepared.card.key);
         if (card === undefined || card.status !== "running") return false;
         card.threadId = thread.threadId;
+        card.workerThreadId = thread.threadId;
         card.assignment = {
           kind: taskKindForCard(goal, { key: card.key, kind: card.kind }),
           stage: prepared.spawnStage,
@@ -7293,6 +7506,44 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           if (verifying === undefined) return;
           const pending = activeVerifications.get(verifying.id);
           if (pending !== undefined) await pending.done;
+          continue;
+        }
+        const resumed = await reopenDeferredWorkerCard(goal.id);
+        if (resumed !== null) {
+          let thread: Awaited<ReturnType<typeof bb.sdk.threads.get>> | null = null;
+          try {
+            thread = await bb.sdk.threads.get({ threadId: resumed.threadId });
+          } catch (error) {
+            bb.log.warn(`resumed worker thread ${resumed.threadId} lookup failed: ${errorText(error)}`);
+          }
+          const failedWhileDeferred =
+            thread === null ||
+            thread.status === "error" ||
+            thread.archivedAt !== null ||
+            thread.deletedAt !== null;
+          if (failedWhileDeferred) {
+            await handleGoalWorkerSettled(
+              resumed.projectId,
+              goal.id,
+              resumed.cardKey,
+              resumed.threadId,
+              {
+                outcome: "failed",
+                thread:
+                  thread ??
+                  ({ id: resumed.threadId } as Awaited<ReturnType<typeof bb.sdk.threads.get>>),
+                error: "Worker thread ended while the reopened card was deferred.",
+              },
+            );
+          } else if (thread !== null && !threadOccupied(thread)) {
+            await handleGoalWorkerSettled(
+              resumed.projectId,
+              goal.id,
+              resumed.cardKey,
+              resumed.threadId,
+              { outcome: "completed", thread, lastAssistantText: null },
+            );
+          }
           continue;
         }
         const next = goalReadyCard(goal);
@@ -15310,17 +15561,31 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           await resetGoalCardBoard(goal, card.id);
         }
         goal.currentWorkerThreadId = null;
-        goal.status = "paused";
-        goal.error = `${runLabel(goal)} interrupted by a plugin restart; resume to continue.`;
-        goal.updatedAt = Date.now();
-        goalsChanged = true;
+        let staleStillBusy = false;
         if (!staleThread.startsWith("starting:")) {
           try {
             await bb.sdk.threads.stop({ threadId: staleThread });
           } catch {
             // Thread may already be gone.
           }
+          try {
+            const stale = await bb.sdk.threads.get({ threadId: staleThread });
+            staleStillBusy = threadOccupied(stale);
+          } catch {
+            // Missing thread is safe to replace.
+          }
         }
+        if (staleStillBusy) {
+          goal.status = "paused";
+          goal.error = `Worker thread ${staleThread} was still running after a plugin restart; resume when it stops.`;
+        } else {
+          // Interrupted by the plugin reload, not by the human: carry on automatically.
+          goal.status = "running";
+          goal.error = null;
+          resumeGoalProjects.push(goal.projectId);
+        }
+        goal.updatedAt = Date.now();
+        goalsChanged = true;
       } else if (goal.status === "running") {
         resumeGoalProjects.push(goal.projectId);
       } else if (goal.status === "planning" && goal.plannerThreadId === "starting:planner") {
