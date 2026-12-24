@@ -6878,6 +6878,8 @@ test("needs badge and thread plan badges follow plans awaiting approval", async 
   const badge = await rpc("needs_badge", null);
   assert.equal(badge.plans, 1);
   assert.ok(badge.count >= 1);
+  assert.equal(badge.first?.label, "Plan awaiting approval");
+  assert.ok((badge.first?.title ?? "").length > 0);
   assert.deepEqual(await rpc("thread_plan_badges", { keys: ["thr_origin", "thr_other"] }), {
     thr_origin: { awaitingApproval: true },
     thr_other: { awaitingApproval: false },
@@ -6890,6 +6892,7 @@ test("needs badge and thread plan badges follow plans awaiting approval", async 
   });
   const after = await rpc("needs_badge", { fresh: true });
   assert.equal(after.plans, 0);
+  assert.equal(after.first, null);
   await harness.lifecycle.dispose();
 });
 
@@ -7096,6 +7099,23 @@ test("per-goal git override commits once at finish and pushes the Goal branch; f
     gitCommit: "off",
   });
   assert.equal(off.goal.git, undefined);
+  await harness.lifecycle.dispose();
+});
+
+test("thread Runs inherit the git delivery settings like Goals", async () => {
+  const env = await setup();
+  const { harness } = env;
+  await patchConfig(harness, {
+    goalGitCommit: "per-goal",
+    goalGitBranch: "goal",
+    goalGitPush: "pr",
+  });
+  const created = await harness.behavior.callRpc("run_create", {
+    projectId: "p1",
+    objective: "Commit at the end",
+    originThreadId: "thr_origin",
+  });
+  assert.deepEqual(created.run.git.policy, { commit: "per-goal", branch: "goal", push: "pr" });
   await harness.lifecycle.dispose();
 });
 

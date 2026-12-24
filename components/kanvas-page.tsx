@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useBbContext, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  useBbContext,
+  useBbNavigate,
+  useRealtime,
+  useRealtimeConnectionState,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
 import { MAX_DIGEST_CHARS, MAX_DIGEST_ENTRIES, type DigestEntry } from "@/lib/digest";
@@ -226,14 +232,21 @@ export function useKanvas() {
     return () => window.removeEventListener("message", onMessage);
   }, [refresh, refreshOverview]);
 
-  useRealtime(
-    "orchestrate-changed",
-    useCallback(() => {
-      const current = projectRef.current;
-      if (current === ALL_PROJECTS) void refreshOverview(ALL_PROJECTS);
-      else if (current !== "") void refresh(current);
-    }, [refresh, refreshOverview]),
-  );
+  const syncWithServer = useCallback(() => {
+    const current = projectRef.current;
+    if (current === ALL_PROJECTS) void refreshOverview(ALL_PROJECTS);
+    else if (current !== "") void refresh(current);
+  }, [refresh, refreshOverview]);
+
+  useRealtime("orchestrate-changed", syncWithServer);
+
+  // Realtime signals are not replayed: catch up on changes published while the socket was down.
+  const connection = useRealtimeConnectionState();
+  const previousConnection = useRef(connection);
+  useEffect(() => {
+    if (previousConnection.current === "reconnecting" && connection === "connected") syncWithServer();
+    previousConnection.current = connection;
+  }, [connection, syncWithServer]);
 
   const setView = useCallback((next: KanvasView) => {
     setViewState(next);

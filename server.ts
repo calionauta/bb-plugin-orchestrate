@@ -1350,7 +1350,13 @@ export const rpcContract = defineRpcContract({
   },
   needs_badge: {
     input: z.object({ fresh: z.boolean().optional() }).nullable(),
-    output: z.object({ count: z.number().int(), plans: z.number().int() }),
+    output: z.object({
+      count: z.number().int(),
+      plans: z.number().int(),
+      first: z
+        .object({ projectName: z.string(), label: z.string(), title: z.string() })
+        .nullable(),
+    }),
   },
   thread_plan_badges: {
     input: z.object({ keys: z.array(z.string()) }),
@@ -8273,6 +8279,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return goalById(goal.id) ?? goal;
   }
 
+  function configuredGitPolicy(): GoalGitPolicy {
+    const policy: GoalGitPolicy = {
+      commit: configCache.goalGitCommit,
+      branch: configCache.goalGitBranch,
+      push: configCache.goalGitPush,
+    };
+    const problem = gitPolicyError(policy);
+    if (problem !== null) {
+      throw new PluginCliError(problem, { code: "goal_invalid_argument" });
+    }
+    return policy;
+  }
+
   async function createThreadRun(args: {
     projectId: string;
     objective: string;
@@ -8288,6 +8307,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }): Promise<GoalRecord> {
     const lane = args.lane ?? "full";
     const autonomy = args.autonomy ?? configCache.runAutonomy;
+    const gitPolicy = configuredGitPolicy();
     const configInput = args.provenance ?? { source: "default" as const };
     const provenance: RunProvenance = {
       config: {
@@ -8317,6 +8337,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       autonomy,
       ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
       provenance,
+      gitPolicy,
     });
   }
 
@@ -11154,13 +11175,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   // Short-lived cache so every client load does not rescan every project's board.
   const NEEDS_BADGE_TTL_MS = 2000;
+  type NeedsBadge = {
+    count: number;
+    plans: number;
+    first: { projectName: string; label: string; title: string } | null;
+  };
   const needsBadgeCache: {
     at: number;
-    value: { count: number; plans: number } | null;
-    inflight: Promise<{ count: number; plans: number }> | null;
+    value: NeedsBadge | null;
+    inflight: Promise<NeedsBadge> | null;
   } = { at: 0, value: null, inflight: null };
 
-  async function computeNeedsBadge(fresh: boolean): Promise<{ count: number; plans: number }> {
+  async function computeNeedsBadge(fresh: boolean): Promise<NeedsBadge> {
     if (
       !fresh &&
       needsBadgeCache.value !== null &&
@@ -11171,11 +11197,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (!fresh && needsBadgeCache.inflight !== null) return needsBadgeCache.inflight;
     const run = computeKanvasOverview(null)
       .then((overview) => {
-        const value = {
+        const oldest = overview.needs[0];
+        const value: NeedsBadge = {
           count: overview.needs.length,
           plans: overview.needs.filter(
             (need) => need.source === "goal" && need.label === "Plan awaiting approval",
           ).length,
+          first:
+            oldest === undefined
+              ? null
+              : { projectName: oldest.projectName, label: oldest.label, title: oldest.title },
         };
         needsBadgeCache.value = value;
         needsBadgeCache.at = Date.now();
@@ -15604,6 +15635,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         lane: parent.lane,
         autonomy: "supervised",
         provenance: { config: { source: "default" } },
+        gitPolicy: configuredGitPolicy(),
         supersedeBlockedParent: parent.id,
         autoFollow: {
           parentRunId: parent.id,

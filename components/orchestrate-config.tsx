@@ -849,12 +849,12 @@ export function OrchestrateConfig() {
           <SettingsSection
             icon="GitBranch"
             title="Git delivery (opt-in)"
-            description="Off by default: Goals leave changes uncommitted in the working tree. Turn on to commit card changes (per-card or one commit at goal end), isolate the Goal on its own branch, and optionally push that branch or open a PR. Existing dirty files present before the Goal starts are never committed; Git failures are recorded as notes and never block the Goal."
+            description="Off by default: Goals and thread Runs leave changes uncommitted in the working tree. Turn on to commit card changes (per-card or one commit at Goal/Run end), isolate the Goal or Run on its own branch, and optionally push that branch or open a PR. Existing dirty files present before the Goal/Run starts are never committed; Git failures are recorded as notes and never block the Goal/Run."
           >
             <div className="grid gap-4 md:grid-cols-3">
               <Field
                 label="Commits"
-                description="off leaves changes in the working tree; per-card commits after each card passes; per-goal makes one commit when final checks pass."
+                description="off leaves changes in the working tree; per-card commits after each card passes; at Goal/Run end makes one commit when final checks pass."
               >
                 <Select
                   value={draft.goalGitCommit}
@@ -871,12 +871,12 @@ export function OrchestrateConfig() {
                   <SelectContent>
                     <SelectItem value="off" className="text-[13px]">Off</SelectItem>
                     <SelectItem value="per-card" className="text-[13px]">Per card</SelectItem>
-                    <SelectItem value="per-goal" className="text-[13px]">At Goal end</SelectItem>
+                    <SelectItem value="per-goal" className="text-[13px]">At Goal/Run end</SelectItem>
                   </SelectContent>
                 </Select>
               </Field>
               <Field
-                label="Branch per Goal"
+                label="Branch per Goal/Run"
                 description="Creates and checks out orchestrate/goal-<id> when the first card starts. Turning it off also turns push off."
               >
                 <Select
@@ -892,13 +892,13 @@ export function OrchestrateConfig() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="off" className="text-[13px]">Off</SelectItem>
-                    <SelectItem value="goal" className="text-[13px]">Branch per Goal</SelectItem>
+                    <SelectItem value="goal" className="text-[13px]">Branch per Goal/Run</SelectItem>
                   </SelectContent>
                 </Select>
               </Field>
               <Field
                 label="Push"
-                description="Pushes the Goal branch after final checks pass (requires a Goal branch). 'Open a PR' also runs gh pr create."
+                description="Pushes the branch after final checks pass (requires Branch per Goal/Run). 'Open a PR' also runs gh pr create."
               >
                 <Select
                   value={draft.goalGitPush}

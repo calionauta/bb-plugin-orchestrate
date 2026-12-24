@@ -13,7 +13,13 @@ import { z } from "zod";
 const needsBadgeContract = defineRpcContract({
   needs_badge: {
     input: z.object({ fresh: z.boolean().optional() }).nullable(),
-    output: z.object({ count: z.number().int(), plans: z.number().int() }),
+    output: z.object({
+      count: z.number().int(),
+      plans: z.number().int(),
+      first: z
+        .object({ projectName: z.string(), label: z.string(), title: z.string() })
+        .nullable(),
+    }),
   },
   thread_plan_badges: {
     input: z.object({ keys: z.array(z.string()) }),
@@ -26,7 +32,11 @@ type ThreadPlanBadges = Record<string, { awaitingApproval: boolean }>;
 // Badge on the Orchestrate sidebar entry: counts the cross-project Needs you queue.
 export function useOrchestrateNeedsBadge() {
   const rpc = useRpc<typeof needsBadgeContract>();
-  const [badge, setBadge] = useState<{ count: number; plans: number } | null>(null);
+  const [badge, setBadge] = useState<{
+    count: number;
+    plans: number;
+    first: { projectName: string; label: string; title: string } | null;
+  } | null>(null);
   const load = useCallback(
     (fresh = false) => {
       void rpc.call("needs_badge", { fresh }).then(setBadge, () => undefined);
@@ -58,8 +68,14 @@ export function useOrchestrateNeedsBadge() {
         : badge.count === 1
           ? "1 item awaiting you"
           : `${badge.count} items awaiting you`;
+  const first = badge.first;
+  // Name the oldest waiting item so the tooltip says what the badge is about.
+  const detail =
+    first === null
+      ? ""
+      : ` · ${first.projectName}: ${first.title.length > 64 ? `${first.title.slice(0, 63)}…` : first.title}`;
   // Default neutral tone renders in bb's standard badge colors (same as the built-in Tasks panel).
-  return { count: badge.count, label };
+  return { count: badge.count, label: `${label}${detail}` };
 }
 
 // Thread row metadata: marks the thread whose plan is waiting for human approval.
