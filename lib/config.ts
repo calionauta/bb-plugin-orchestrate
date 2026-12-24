@@ -408,7 +408,7 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
       (out as unknown as Record<string, unknown>)[key] = value;
     }
   }
-  // Push only makes sense with a Goal branch, and opening a PR only with commits.
+  // Push only makes sense with a Goal/Run branch, and opening a PR only with commits.
   if (out.goalGitBranch !== "goal") out.goalGitPush = "off";
   if (out.goalGitPush === "pr" && out.goalGitCommit === "off") out.goalGitPush = "off";
   return out;

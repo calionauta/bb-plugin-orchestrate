@@ -28,7 +28,7 @@ export type GoalGitState = {
   policy: GoalGitPolicy;
   /** True once the baseline/branch were captured at the first card start. */
   prepared?: boolean;
-  /** True when another active Goal in the same project owns Git delivery. */
+  /** True when another active Goal/Run in the same project owns Git delivery. */
   disabled?: boolean;
   baseline: GitBaseline | null;
   branch: string | null;
@@ -47,7 +47,7 @@ export const GIT_BASELINE_COMMAND = `git rev-parse HEAD 2>/dev/null; printf '%s\
 
 export function gitPolicyError(policy: GoalGitPolicy): string | null {
   if (policy.push !== "off" && policy.branch !== "goal") {
-    return 'Git push requires a Goal branch: set "Branch per goal" to "goal" or turn push off.';
+    return 'Git push requires a branch per Goal/Run: set "Branch per Goal/Run" to "goal" or turn push off.';
   }
   if (policy.push === "pr" && policy.commit === "off") {
     return 'Git push "pr" requires commits: set commits to per-card or per-goal.';

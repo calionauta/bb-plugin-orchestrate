@@ -21,15 +21,15 @@ import {
   shellQuote,
 } from "../lib/git-policy.ts";
 
-test("git policy rejects push without a Goal branch", () => {
+test("git policy rejects push without a branch per Goal/Run", () => {
   assert.equal(gitPolicyError({ commit: "off", branch: "off", push: "off" }), null);
   assert.equal(gitPolicyError({ commit: "per-card", branch: "off", push: "off" }), null);
   assert.equal(gitPolicyError({ commit: "per-goal", branch: "goal", push: "off" }), null);
   assert.equal(gitPolicyError({ commit: "per-card", branch: "goal", push: "branch" }), null);
   assert.match(gitPolicyError({ commit: "off", branch: "goal", push: "pr" }) ?? "", /requires commits/);
   assert.equal(gitPolicyError({ commit: "per-card", branch: "goal", push: "pr" }), null);
-  assert.match(gitPolicyError({ commit: "off", branch: "off", push: "branch" }) ?? "", /requires a Goal branch/);
-  assert.match(gitPolicyError({ commit: "off", branch: "off", push: "pr" }) ?? "", /requires a Goal branch/);
+  assert.match(gitPolicyError({ commit: "off", branch: "off", push: "branch" }) ?? "", /requires a branch per Goal\/Run/);
+  assert.match(gitPolicyError({ commit: "off", branch: "off", push: "pr" }) ?? "", /requires a branch per Goal\/Run/);
 });
 
 test("git commands quote user text and sanitize branch names", () => {
