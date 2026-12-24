@@ -15,7 +15,7 @@ import {
 
 const bundling = /Task bundling rule: bundle implementation and its tests in the same delivery task/;
 const criteriaIds = /include the test files in the implementation task's files and the criteria they prove in its criteriaIds/;
-const protectedFiles = /Never list a protected path in the same task's files/;
+const protectedFiles = /Protected paths are plan-wide: the planner merges every task's protectedPaths, so no task's files may list any protected path/;
 const sharedCommand = /Verification command rule: when several criteria are proven by the same test file\/suite, reuse ONE shared table-driven test command/;
 const mappedAssertion = /distinct named assertion or table row for every criterion/;
 const semantics = /unstated exclusion or override/;
@@ -32,6 +32,7 @@ test("default workflow prompts bundle tests, map assertions, and guard semantics
     assert.match(prompt, mappedAssertion);
     assert.match(prompt, /never invent an unstated exclusion or override/);
   }
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /protectedPaths merge plan-wide/);
   assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /A separate task whose main purpose is adding tests/);
   assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /separate inline or --test-name-pattern commands/);
   assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /distinct named assertion or table row for every criterion/);
@@ -90,11 +91,16 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
     planPrompt: [
       "d91b2c103f1b25e05123beb6de94157662435061008d13c3e150a12217c80862",
       "84f02470451d07c69ff29cdd9de48eaa9e75b8d673dcf68750dddc8c86608f6a",
+      "cf20e96bb4cc96027bb284d27e6af5e9cf6366d1c1c2fd7083641713a7314d13",
     ],
-    planCritiquePrompt: ["4d0fba7d7e504587c0e31e2c4cc6582194c99bfba3400bec12f7673b2c394cbe"],
+    planCritiquePrompt: [
+      "4d0fba7d7e504587c0e31e2c4cc6582194c99bfba3400bec12f7673b2c394cbe",
+      "9903f1103609259e859032e8e45cb3ea356a5feab03ec6c7c9392d27cfa86508",
+    ],
     litePlanPrompt: [
       "229267c39b367232c007964f5721cddeaa8400c570c1c49eaffd6a507ca71cba",
       "6d1957cda25a0f4bce0634b072fc1bf9ea61233ea24c791b825c88f5e83351b1",
+      "d490537a427f7e35274c0700c6c437cb125b30fce5fdd1d67a64bab84e7b71a4",
     ],
     planReviewPrompt: ["66ed02d97e29967b9ec16c2477f603d79afc7972ef24fcb511a8c1733bbd85b4"],
   };

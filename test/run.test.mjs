@@ -83,6 +83,30 @@ test("Run plan lint rejects a task that lists its own protected path in files", 
     lintRunPlan(plan, { autonomy: "supervised" }).map((issue) => issue.code),
     ["task_protected_overlap"],
   );
+  assert.match(lintRunPlan(plan, { autonomy: "supervised" })[0].message, /this task protects it/);
+});
+
+test("Run plan lint treats protected paths as plan-wide and names the protecting task", () => {
+  const plan = normalizeRunPlan(
+    {
+      tasks: [
+        task({ id: "T1", files: ["tests/group.test.mjs"], criteriaIds: ["C1"] }),
+        task({
+          id: "T2",
+          files: ["src/b.ts"],
+          criteriaIds: ["C1"],
+          protectedPaths: ["tests/group.test.mjs", "checks/"],
+        }),
+      ],
+      criteria: [criterion()],
+    },
+    { planGeneration: 1 },
+  );
+  assert.deepEqual(plan.protectedPaths, ["tests/group.test.mjs", "checks"]);
+  const issues = lintRunPlan(plan, { autonomy: "supervised" });
+  assert.deepEqual(issues.map((issue) => issue.code), ["task_protected_overlap"]);
+  assert.match(issues[0].message, /task T1 lists protected path "tests\/group\.test\.mjs" in files \(protected by task T2\)/);
+  assert.match(issues[0].message, /plan-wide/);
 });
 
 test("verify-only plans allow files undefined and surface check parking without blocking tasks", () => {

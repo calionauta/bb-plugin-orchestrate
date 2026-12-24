@@ -135,7 +135,7 @@ test("goal packets project into the unified RunPlan and validate like Runs", () 
   assert.throws(() => normalizeProtectedPath("/etc/passwd"), /relative to the project root/);
   assert.throws(() => normalizeProtectedPath("../secret"), /must not leave the project root/);
   assert.throws(() => normalizeProtectedPath("tests/*.py"), /explicit path/);
-  assert.throws(() => normalizeProtectedPath("tests/"), /normalized file path/);
+  assert.equal(normalizeProtectedPath("tests/"), "tests", "a trailing slash on a directory is normalized away");
   assert.throws(() => normalizeProtectedPath("tests//a.py"), /normalized file path/);
   assert.throws(() => normalizeProtectedPath("tests/./a.py"), /normalized file path/);
   assert.equal(normalizeProtectedPath("./tests/test_a.py"), "tests/test_a.py");
@@ -180,9 +180,14 @@ test("goal packets project into the unified RunPlan and validate like Runs", () 
     () => project({ notes: "", cards: [{ ...minimal, doneWhen: "  " }], protectedPaths: [], verifyDone: [] }),
     /no Done when command/,
   );
+  assert.deepEqual(
+    project({ notes: "", cards: [minimal], protectedPaths: ["tests/"], verifyDone: [] }).protectedPaths,
+    ["tests"],
+    "a trailing slash on a protected directory is normalized away",
+  );
   assert.throws(
-    () => project({ notes: "", cards: [minimal], protectedPaths: ["tests/"], verifyDone: [] }),
-    /normalized file path/,
+    () => project({ notes: "", cards: [minimal], protectedPaths: ["../escape"], verifyDone: [] }),
+    /must not leave the project root/,
   );
 
   const plan = goalPacketToPlan({
@@ -1548,7 +1553,8 @@ test("goal final check failure blocks the goal and retry reruns final checks", a
   await waitFor(() => spawnCalls.length === 2, "worker F spawn");
   queueCommand("check-final", {
     exitCode: 1,
-    output: "not ok 1 - smoke\n  location: '/repo/tests/e2e.test.mjs:942:5'\ntimeout aguardando transição",
+    output:
+      "\u001b[1mnot ok 1 - smoke\u001b[0m\n  location: '/repo/tests/e2e.test.mjs:942:5'\n\u001b[31mtimeout aguardando transição\u001b[0m",
   });
   await settle("th_2", "completed", { lastAssistantText: "F done" });
   const blocked = await waitFor(async () => {
@@ -1567,6 +1573,8 @@ test("goal final check failure blocks the goal and retry reruns final checks", a
   assert.equal(blocked.finalCheckAttempts[0].location, "tests/e2e.test.mjs:942:5");
   assert.equal(blocked.finalCheckAttempts[0].looksFlaky, true);
   assert.match(blocked.finalCheckAttempts[0].output, /timeout aguardando/);
+  assert.doesNotMatch(blocked.finalCheckAttempts[0].output, /\u001b/);
+  assert.doesNotMatch(blocked.finalCheckAttempts[0].summary, /\u001b/);
 
   const fix = await harness.behavior.callRpc("run_request_fix", {
     runId: goalId,
@@ -1658,7 +1666,7 @@ test("goal rejects unsafe protected paths and retries board write conflicts", as
   };
 
   await tryGoal(["kanvas.json"], undefined, /Kanvas board itself/);
-  await tryGoal(["tests/"], undefined, /normalized file path/);
+  await tryGoal(["../outside"], undefined, /must not leave the project root/);
   hooks.readFailures.set("/repo/tests/dir", "EISDIR: illegal operation on a directory");
   await tryGoal(["tests/dir"], undefined, /empty directory/);
   hooks.readFailures.clear();

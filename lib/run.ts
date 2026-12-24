@@ -1,6 +1,6 @@
 // Pure Run contract: the unified plan/model shared by thread-origin and board-origin
 // execution, plus deterministic lint and lane/state transition helpers.
-import { normalizeRepoPath, trimRepoPath } from "./repo-path.ts";
+import { normalizeRepoPath } from "./repo-path.ts";
 import { createHash } from "node:crypto";
 import { normalizeTaskKind } from "./team.ts";
 
@@ -127,7 +127,8 @@ function stringArray(value: unknown): string[] {
 }
 
 export function normalizeProtectedPath(raw: string): string {
-  const path = trimRepoPath(raw);
+  // Directories are valid protected paths; "tests/" and "tests" mean the same path.
+  const path = normalizeRepoPath(raw);
   if (path === "") throw new Error("a protected path is empty");
   if (path.startsWith("/") || /^[A-Za-z]:\//.test(path)) {
     throw new Error(`protected path "${raw}" must be relative to the project root`);
@@ -305,6 +306,14 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
     if (criterion.criterion === "") add("criterion_text", `criterion ${criterion.id} has no criterion text`);
     if (criterion.verify === "") add("criterion_verify", `criterion ${criterion.id} has no verify`);
   }
+  const protectedBy = new Map<string, string[]>();
+  for (const task of plan.tasks) {
+    for (const rawPath of task.protectedPaths) {
+      const path = normalizeRepoPath(rawPath);
+      protectedBy.set(path, [...(protectedBy.get(path) ?? []), task.id]);
+    }
+  }
+  const protectedPaths = new Set(plan.protectedPaths);
   for (const task of plan.tasks) {
     for (const id of task.criteriaIds) {
       if (!criterionById.has(id)) {
@@ -315,7 +324,6 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
       if (dep === task.id) add("self_dependency", `task ${task.id} depends on itself`);
       else if (!taskIds.has(dep)) add("unknown_dependency", `task ${task.id} depends on unknown task "${dep}"`);
     }
-    const protectedPaths = new Set(plan.protectedPaths);
     for (const rawFile of task.files) {
       const file = normalizeRepoPath(rawFile);
       if (
@@ -328,7 +336,14 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
         continue;
       }
       if (protectedPaths.has(file)) {
-        add("task_protected_overlap", `task ${task.id} lists protected path "${file}" in files; workers must not edit protected paths`);
+        const owners = protectedBy.get(file) ?? [];
+        const owner =
+          owners.length === 0
+            ? ""
+            : owners.length === 1 && owners[0] === task.id
+              ? " (this task protects it)"
+              : ` (protected by task ${owners.join(", ")})`;
+        add("task_protected_overlap", `task ${task.id} lists protected path "${file}" in files${owner}; workers must not edit protected paths (protectedPaths is plan-wide: the union of every task's protectedPaths)`);
       }
     }
   }

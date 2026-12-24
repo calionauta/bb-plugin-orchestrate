@@ -66,16 +66,16 @@ const result = await agent(
 Return:
 - scope: what is in scope and explicitly out;
 - criteria: one per observable behaviour, each verifiable by a stranger with a concrete verify method and a shell command when it can exit 0; cover the error/empty paths the change touches and any docs or skill sentence the change makes false; goals keep one acceptance command per card when the work has cards;
-- tasks: ordered self-contained delivery units with id (T1, T2, ...), title, description (goal, edge cases, constraints), files to edit (disjoint where possible), constraints, criteriaIds listing the exact ids from criteria (never bare numbers or renamed ids) and covering every criterion, ui=true only when it changes what a user sees or interacts with, optional kind, deps (earlier task ids), protectedPaths (explicit existing checks/tests workers must not edit);
+- tasks: ordered self-contained delivery units with id (T1, T2, ...), title, description (goal, edge cases, constraints), files to edit (disjoint where possible), constraints, criteriaIds listing the exact ids from criteria (never bare numbers or renamed ids) and covering every criterion, ui=true only when it changes what a user sees or interacts with, optional kind, deps (earlier task ids), protectedPaths (explicit existing checks/tests no task will edit; normalized relative paths, no trailing slash or glob; the union across tasks is plan-wide);
 - assumptions: explicit defaults for non-blocking ambiguities;
 - risks: what is most likely to break or be missed;
 - notes: assumptions and anything the human should know;
-- protectedPaths: explicit existing tests/fixtures/check scripts relative to the project root that workers must not edit;
+- protectedPaths: explicit existing tests/fixtures/check scripts relative to the project root that no task will edit; normalized relative paths without trailing slash or glob; the union across tasks is plan-wide, so no task's files may list one;
 - verifyDone: optional final check commands for the whole task.
 Task bundling rule: bundle implementation and its tests in the same delivery task; never create a separate task whose main purpose is adding tests for another task; split only for disjoint file domains, genuine parallel phases, work too large for one worker budget, or an ordered update for a shared test file.
 Semantics rule: never invent an unstated exclusion or override; if the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.
 Set scopeChallenge to an empty string unless a criterion cannot be met inside the request; non-blocking notes belong in notes, not scopeChallenge.
-Before returning, self-audit your plan: every criterion is observable and covered by a task, files do not overlap protected paths, deps are acyclic and minimal, tasks are concrete enough for a worker without guessing, and scope stays within the request. If a criterion cannot be met inside the request, say what is missing in scopeChallenge.`) +
+Before returning, self-audit your plan: every criterion is observable and covered by a task, no task's files list any protected path (the union is plan-wide), deps are acyclic and minimal, tasks are concrete enough for a worker without guessing, and scope stays within the request. If a criterion cannot be met inside the request, say what is missing in scopeChallenge.`) +
   (taskKinds === "" ? "" : "\n\n" + taskKinds) +
   "\n\n" +
   "Request:\n" + args.request + "\n\n" +
