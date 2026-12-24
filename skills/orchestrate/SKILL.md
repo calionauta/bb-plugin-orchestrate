@@ -34,7 +34,7 @@ When `bb skill list` reports no plugin-scoped `orchestrate`, the resolution exit
 This skill is the single entry point for the Orchestrate plugin. It covers two modes:
 
 - **Run a task end to end in this thread** — follow the delivery workflow below (topology, shape, plan, interface decision, plan review, delegated workers, fresh review and verification).
-- **Configure or operate the plugin directly** — roles, stage bindings, watchdog, human plan review, Kanvas board, Goal mode and settings. Read `references/plugin.md` for the full CLI, agent-tool, Goal-mode, protected-file and prompt-setting reference; the common commands are `bb orchestrate ...` and the `orchestrate_*` tools named in that file.
+- **Configure or operate the plugin directly** — roles, stage bindings, watchdog, human plan review, Kanvas board, Goal mode and settings. A coordinator thread only proposes work: `orchestrate_propose` with `kind: "card"` accepts `deps` (existing Kanvas card ids this card waits for — pass the last card of a chain when the work overlaps cards still in flight, e.g. `deps: ["DDC-08"]`). Read `references/plugin.md` for the full CLI, agent-tool, Goal-mode, protected-file and prompt-setting reference; the common commands are `bb orchestrate ...` and the `orchestrate_*` tools named in that file.
 
 ## Thread-origin Run — the default execution driver
 

@@ -108,6 +108,8 @@ export function useKanvas() {
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [runningOverview, setRunningOverview] = useState<string | null>(null);
   const [focusTask, setFocusTask] = useState<string | null>(null);
+  // Pending proposal a Needs you row asked to show in the Coordinator dialog.
+  const [coordRequest, setCoordRequest] = useState<{ projectId: string; id: string } | null>(null);
   const projectRef = useRef("");
 
   const refreshOverview = useCallback(
@@ -368,6 +370,8 @@ export function useKanvas() {
     runningOverview,
     focusTask,
     setFocusTask,
+    coordRequest,
+    setCoordRequest,
     chooseProject,
     setView,
     refresh,
@@ -453,6 +457,7 @@ type CoordinatorStateView = {
     planInput: string | null;
     text: string | null;
     taskKind: string | null;
+    deps: string[] | null;
     threadId: string | null;
     createdAt: number;
   }[];
@@ -1151,6 +1156,8 @@ export function KanvasActionBar({
     projects,
     projectId,
     projectRef,
+    coordRequest,
+    setCoordRequest,
     view,
     overview,
     refresh,
@@ -1260,6 +1267,14 @@ export function KanvasActionBar({
     setCheckinRemoveId(null);
     if (projectId !== "" && projectId !== ALL_PROJECTS) void loadCoordinator(projectId);
   }, [loadCoordinator, projectId]);
+
+  useEffect(() => {
+    const request = coordRequest;
+    if (request === null || projectId !== request.projectId || coordState === null) return;
+    if (!coordState.proposals.some((proposal) => proposal.id === request.id)) return;
+    setCoordRequest(null);
+    setCoordOpen(true);
+  }, [coordRequest, coordState, projectId, setCoordRequest]);
 
   useRealtime(
     "orchestrate-changed",
@@ -2125,6 +2140,12 @@ export function KanvasActionBar({
                       {proposal.kind === "card" && proposal.text !== null ? (
                         <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-muted-foreground">
                           {proposal.text}
+                        </p>
+                      ) : null}
+                      {proposal.kind === "card" && proposal.deps !== null && proposal.deps.length > 0 ? (
+                        <p className="mt-1 text-[11px] text-foreground">
+                          <span className="text-muted-foreground">Waits for:</span>{" "}
+                          {proposal.deps.join(", ")}
                         </p>
                       ) : null}
                       {proposal.kind === "goal" && coordSetup?.planBound === false ? (
@@ -3237,6 +3258,7 @@ function ApproveProposalsDialog({
 
 function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState }) {
   const {
+    setCoordRequest,
     overview,
     overviewNeeds,
     overviewLoaded,
@@ -3330,6 +3352,11 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
       need.taskId ?? undefined,
       need.taskId === null ? "board" : undefined,
     );
+    if (need.source === "proposal") {
+      // A card proposal is not on the board yet; it waits in the Coordinator dialog.
+      setCoordRequest({ projectId: need.projectId, id: need.id });
+      return;
+    }
     if (need.source === "goal" && need.goalId !== null && need.goalId !== undefined) {
       const wantsPlan = need.label === "Plan awaiting approval";
       if (goal.goal?.id === need.goalId) {

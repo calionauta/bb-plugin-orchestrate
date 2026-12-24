@@ -223,6 +223,7 @@ import {
 } from "./lib/team.ts";
 import { ledgerRecord, ledgerReject, ledgerSummaries, normalizeLedger, type LedgerEntry } from "./lib/ledger.ts";
 import {
+  COORDINATOR_CARD_DEPS_MAX,
   COORDINATOR_CHECKIN_MAX_COUNT,
   COORDINATOR_GOAL_OBJECTIVE_MAX,
   COORDINATOR_PROPOSAL_MAX_STORED,
@@ -237,6 +238,7 @@ import {
   coordinatorCheckinScript,
   normalizeCheckinMessage,
   normalizeCheckinName,
+  normalizeCardDeps,
   normalizeCheckins,
   normalizeCoordinatorPolicy,
   normalizeCron,
@@ -1696,6 +1698,7 @@ export const rpcContract = defineRpcContract({
       text: z.string().trim().min(1).max(INTAKE_MAX_TEXT),
       title: z.string().trim().max(140).optional(),
       kind: z.string().trim().max(32).optional(),
+      deps: z.array(z.string().trim().min(1)).max(COORDINATOR_CARD_DEPS_MAX).optional(),
       projectId: z.string().trim().min(1).max(128),
     }),
     output: z.object({
@@ -1746,6 +1749,7 @@ export const rpcContract = defineRpcContract({
           planInput: z.string().nullable(),
           text: z.string().nullable(),
           taskKind: z.string().nullable(),
+          deps: z.array(z.string()).nullable(),
           threadId: z.string().nullable(),
           createdAt: z.number(),
         }),
@@ -11712,6 +11716,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         text: args.text,
         ...(args.title === undefined ? {} : { title: args.title }),
         ...(args.kind === undefined ? {} : { kind: args.kind }),
+        ...(args.deps === undefined ? {} : { deps: args.deps, strictDeps: true }),
         projectId: requireProjectId(args.projectId),
       }),
     coordinator: async (args) =>
@@ -11881,7 +11886,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_intake",
     description:
-      "Turn free-form feedback or a request into a proposed Kanvas card on this project's board — never runnable until the human approves it. Idempotent per source text; an optional kind must match a configured task route.",
+      "Turn free-form feedback or a request into a proposed Kanvas card on this project's board — never runnable until the human approves it. Idempotent per source text; an optional kind must match a configured task route, and optional deps lists existing Kanvas card ids the card waits for.",
     presentation: {
       label: { pending: "Recording intake", completed: "Recorded intake" },
     },
@@ -11889,14 +11894,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       text: z.string().trim().min(1).max(INTAKE_MAX_TEXT),
       title: z.string().trim().max(140).optional(),
       kind: z.string().trim().max(32).optional(),
+      deps: z.array(z.string().trim().min(1)).max(COORDINATOR_CARD_DEPS_MAX).optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ text, title, kind, projectId }, context) {
+    async execute({ text, title, kind, deps, projectId }, context) {
       rejectCoordinatorDirectStart(context.threadId, "orchestrate_intake");
       const result = await createIntake({
         text,
         ...(title === undefined ? {} : { title }),
         ...(kind === undefined ? {} : { kind }),
+        ...(deps === undefined ? {} : { deps, strictDeps: true }),
         projectId: projectId ?? requireProjectId(context.projectId),
       });
       return JSON.stringify(result);
@@ -11906,7 +11913,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_propose",
     description:
-      "Queue a Goal or Kanvas card proposal for the human to approve in the Coordinator dialog. Nothing starts until they approve it, unless a check-in policy passes its policyToken with kind \"goal\" to auto-create that Goal. kind \"goal\" takes objective (plus optional title/doneWhen/limits/planInput); kind \"card\" takes text (plus optional title/taskKind matching a configured route). Pending duplicates are reused instead of adding a second proposal.",
+      "Queue a Goal or Kanvas card proposal for the human to approve in the Coordinator dialog. Nothing starts until they approve it, unless a check-in policy passes its policyToken with kind \"goal\" to auto-create that Goal. kind \"goal\" takes objective (plus optional title/doneWhen/limits/planInput); kind \"card\" takes text (plus optional title/taskKind matching a configured route, and deps: existing Kanvas card ids this card must wait for, applied as the card's dependencies on approval). Pending duplicates are reused instead of adding a second proposal.",
     presentation: {
       label: { pending: "Proposing work", completed: "Proposed work for approval" },
     },
@@ -11919,11 +11926,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
       text: z.string().trim().max(INTAKE_MAX_TEXT).optional(),
       taskKind: z.string().trim().max(32).optional(),
+      deps: z.array(z.string().trim().min(1)).max(COORDINATOR_CARD_DEPS_MAX).optional(),
       policyToken: z.string().trim().max(128).optional(),
       projectId: z.string().optional(),
     }),
     async execute(
-      { kind, title, objective, doneWhen, limits, planInput, text, taskKind, policyToken, projectId },
+      { kind, title, objective, doneWhen, limits, planInput, text, taskKind, deps, policyToken, projectId },
       context,
     ) {
       const result = await proposeCoordinatorWork({
@@ -11937,6 +11945,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(planInput === undefined ? {} : { planInput }),
         ...(text === undefined ? {} : { text }),
         ...(taskKind === undefined ? {} : { taskKind }),
+        ...(deps === undefined ? {} : { deps }),
         ...(policyToken === undefined ? {} : { policyToken }),
       });
       const autoCreated = "autoCreated" in result && result.autoCreated === true;
@@ -13635,15 +13644,24 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             text: { type: "string", required: true, description: "Feedback, request or bug report text" },
             title: { type: "string", description: "Card title (default: first non-empty line of the text)" },
             kind: { type: "string", description: "Optional task kind; must match a configured route" },
+            deps: {
+              type: "string",
+              description: "Comma-separated Kanvas card ids this card waits for (e.g. DDC-08)",
+            },
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
           },
           async run(input, context) {
             rejectCoordinatorDirectStart(context.threadId, "bb orchestrate intake");
+            const deps = (input.options.deps ?? "")
+              .split(",")
+              .map((item) => item.trim())
+              .filter((item) => item !== "");
             const result = await createIntake({
               text: input.options.text,
               ...(input.options.title === undefined ? {} : { title: input.options.title }),
               ...(input.options.kind === undefined ? {} : { kind: input.options.kind }),
+              ...(deps.length === 0 ? {} : { deps, strictDeps: true }),
               projectId: requireProjectId(input.options.project ?? context.projectId),
             });
             return {
@@ -14285,9 +14303,27 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     text: string;
     title?: string;
     kind?: string;
+    deps?: string[];
+    /** Reject dep ids missing from the board; approval tolerates them (the board moved on). */
+    strictDeps?: boolean;
     projectId: string;
   }): Promise<{ created: boolean; card: { id: string; title: string } | null }> {
     const spec = intakeSpec({ text: args.text, ...(args.title === undefined ? {} : { title: args.title }) });
+    let deps: string[] = [];
+    try {
+      deps = normalizeCardDeps(args.deps);
+    } catch (error) {
+      throw new PluginCliError(errorText(error), { code: "proposal_invalid" });
+    }
+    if (args.strictDeps === true && deps.length > 0) {
+      const unknown = await unknownCardDeps(args.projectId, deps);
+      if (unknown.length > 0) {
+        throw new PluginCliError(`Unknown Kanvas card id(s) in deps: ${unknown.join(", ")}.`, {
+          code: "proposal_invalid",
+          hint: "Use card ids that exist on the board (e.g. DDC-08).",
+        });
+      }
+    }
     let kind = "";
     if (args.kind !== undefined && args.kind.trim() !== "") {
       kind = normalizeTaskKind(args.kind);
@@ -14309,11 +14345,22 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         (task) => (task.desc ?? "").includes(spec.marker) && task.state !== "done" && task.state !== "cancelled",
       );
       if (duplicate) return;
+      const existingIds = new Set(boardTasks(board).map((task) => task.id.toUpperCase()));
+      const depIds = deps.filter((dep) => existingIds.has(dep));
       const materialized = materializeCards(board, {
         groupName: INTAKE_GROUP,
         state: "proposed",
         by: "agent",
-        cards: [{ key: spec.key, title: spec.title, desc: spec.desc, deps: [], ...(kind === "" ? {} : { kind }) }],
+        cards: [
+          {
+            key: spec.key,
+            title: spec.title,
+            desc: spec.desc,
+            deps: [],
+            ...(depIds.length === 0 ? {} : { depIds }),
+            ...(kind === "" ? {} : { kind }),
+          },
+        ],
       });
       card = { id: materialized.ids[spec.key] ?? "", title: spec.title };
     });
@@ -14384,7 +14431,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     else {
       lines.push(`Pending coordinator proposals awaiting the human (${pending.length}):`);
       for (const item of pending.slice(0, 5)) {
-        lines.push(`- [${item.kind}] ${item.id} "${item.title}"`);
+        const waits = item.deps === undefined || item.deps.length === 0 ? "" : ` (deps: ${item.deps.join(", ")})`;
+        lines.push(`- [${item.kind}] ${item.id} "${item.title}"${waits}`);
       }
       if (pending.length > 5) lines.push(`- …and ${pending.length - 5} more`);
     }
@@ -14539,7 +14587,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (digest !== "") sections.push(digest);
     sections.push(`## Current state\n${await projectStateBlock(projectId)}`);
     sections.push(
-      `Tools: orchestrate_propose (kind "goal": objective plus optional doneWhen/limits/planInput; kind "card": text plus optional title/taskKind) queues work for the human's approval in the Coordinator dialog — nothing starts until they approve; orchestrate_digest; CLI \`bb orchestrate followups <runId>\` (proposed follow-ups) and \`bb orchestrate goal-status --project ${projectId} --json\`. Starting Goals, Runs or intake cards directly (tools or the bb orchestrate CLI) is blocked in this thread. Plan approval, card acceptance and cancellation stay with the human and are blocked from this thread too.`,
+      `Tools: orchestrate_propose (kind "goal": objective plus optional doneWhen/limits/planInput; kind "card": text plus optional title/taskKind and deps — the existing Kanvas card ids this card must wait for, applied as the card's dependencies when approved) queues work for the human's approval in the Coordinator dialog — nothing starts until they approve; orchestrate_digest; CLI \`bb orchestrate followups <runId>\` (proposed follow-ups) and \`bb orchestrate goal-status --project ${projectId} --json\`. When a card you propose touches the same files as, or builds on, a card still in flight or not yet done, pass deps with the id of the LAST card of that chain (e.g. ["DDC-08"]) instead of only saying it in the text. Starting Goals, Runs or intake cards directly (tools or the bb orchestrate CLI) is blocked in this thread. Plan approval, card acceptance and cancellation stay with the human and are blocked from this thread too.`,
     );
     if (runPolicy !== undefined) {
       sections.push(
@@ -14548,6 +14596,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     sections.push(`## Human direction\n${message}`);
     return sections.join("\n\n");
+  }
+
+  async function unknownCardDeps(projectId: string, deps: readonly string[]): Promise<string[]> {
+    try {
+      const { board } = await readBoardAt(await boardLocation(projectId));
+      const known = new Set(boardTasks(board).map((task) => task.id.toUpperCase()));
+      return deps.filter((dep) => !known.has(dep));
+    } catch {
+      return []; // unreadable board: approval re-checks existence
+    }
   }
 
   async function proposeCoordinatorWork(args: {
@@ -14561,6 +14619,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     planInput?: string;
     text?: string;
     taskKind?: string;
+    deps?: string[];
     policyToken?: string;
   }) {
     return withCoordinatorProposalWrite(() => proposeCoordinatorWorkLocked(args));
@@ -14577,6 +14636,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     planInput?: string;
     text?: string;
     taskKind?: string;
+    deps?: string[];
     policyToken?: string;
   }) {
     const policy = activeCoordinatorRunPolicy(args.policyToken, args.projectId, args.threadId);
@@ -14595,6 +14655,25 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         });
       }
     }
+    let deps: string[] | undefined;
+    if (args.deps !== undefined) {
+      let normalized: string[];
+      try {
+        normalized = normalizeCardDeps(args.deps);
+      } catch (error) {
+        throw new PluginCliError(errorText(error), { code: "proposal_invalid" });
+      }
+      if (args.kind === "card" && normalized.length > 0) {
+        const unknown = await unknownCardDeps(args.projectId, normalized);
+        if (unknown.length > 0) {
+          throw new PluginCliError(`Unknown Kanvas card id(s) in deps: ${unknown.join(", ")}.`, {
+            code: "proposal_invalid",
+            hint: "Use card ids that exist on the board (e.g. DDC-08).",
+          });
+        }
+      }
+      deps = normalized;
+    }
     const input = {
       projectId: args.projectId,
       threadId: args.threadId,
@@ -14606,6 +14685,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ...(args.planInput === undefined ? {} : { planInput: args.planInput }),
       ...(args.text === undefined ? {} : { text: args.text }),
       ...(args.taskKind === undefined ? {} : { taskKind }),
+      ...(deps === undefined ? {} : { deps }),
       now: Date.now(),
     };
     if (args.kind === "goal" && args.doneWhen !== undefined) {
@@ -14798,6 +14878,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           text: proposal.text ?? "",
           title: proposal.title,
           ...(proposal.taskKind === undefined ? {} : { kind: proposal.taskKind }),
+          ...(proposal.deps === undefined ? {} : { deps: proposal.deps }),
         });
         card = result.card;
       }

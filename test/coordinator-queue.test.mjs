@@ -227,3 +227,31 @@ test("check-in helpers validate input, quote the script and build automation CLI
   );
   assert.throws(() => normalizeCheckinName("x".repeat(121), []), /too long/);
 });
+
+test("card proposals carry Kanvas deps: normalized, deduped, in the fingerprint and the view", () => {
+  const now = 1_800_000_000_000;
+  const base = { projectId: "p1", threadId: null, kind: "card", text: "Fix leftover review items", now };
+  const withDeps = addProposal({}, { ...base, deps: [" ddc-08 ", "DDC-08", "ddc-07"] });
+  assert.equal(withDeps.created, true);
+  assert.deepEqual(withDeps.proposal.deps, ["DDC-08", "DDC-07"]);
+  assert.deepEqual(proposalView(withDeps.proposal).deps, ["DDC-08", "DDC-07"]);
+
+  const plain = addProposal(withDeps.store, { ...base, now: now + 1 });
+  assert.equal(plain.created, true, "same text with different deps is not a duplicate");
+  assert.equal(proposalView(plain.proposal).deps, null);
+
+  const same = addProposal(plain.store, { ...base, deps: ["DDC-07", "DDC-08"], now: now + 2 });
+  assert.equal(same.created, false);
+  assert.equal(same.proposal.id, withDeps.proposal.id, "dep order does not matter for dedupe");
+
+  assert.throws(() => buildProposal({ ...base, deps: ["not a card id"] }), /not a Kanvas card id/);
+  assert.throws(
+    () => buildProposal({ projectId: "p1", threadId: null, kind: "goal", objective: "Ship", deps: ["DDC-08"] }),
+    /only apply to kind "card"/,
+  );
+
+  const restored = normalizeProposals({ p1: [{ ...withDeps.proposal, deps: ["DDC-08", "DDC-07"] }] });
+  assert.deepEqual(restored.p1[0].deps, ["DDC-08", "DDC-07"]);
+  const badDeps = normalizeProposals({ p1: [{ ...withDeps.proposal, deps: ["oops"] }] });
+  assert.equal(badDeps.p1[0].deps, undefined, "malformed stored deps are dropped, the proposal is kept");
+});

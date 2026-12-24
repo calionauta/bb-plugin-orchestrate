@@ -19,6 +19,8 @@ export type CoordinatorProposal = {
   planInput?: string;
   text?: string;
   taskKind?: string;
+  /** Kanvas card ids a proposed card waits for; applied as `deps` when the card is approved. */
+  deps?: string[];
   fingerprint: string;
   status: CoordinatorProposalStatus;
   createdAt: number;
@@ -33,6 +35,27 @@ export const COORDINATOR_PROPOSAL_MAX_STORED = 40;
 export const COORDINATOR_GOAL_OBJECTIVE_MAX = 600;
 export const COORDINATOR_GOAL_TEXT_MAX = 1000;
 export const COORDINATOR_MESSAGE_MAX = 280;
+export const COORDINATOR_CARD_DEPS_MAX = 20;
+const CARD_ID_RE = /^[A-Za-z][A-Za-z0-9]*-\d+$/;
+
+/** Trim, uppercase and dedupe Kanvas card ids; rejects malformed ids. */
+export function normalizeCardDeps(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") throw new Error("Card deps must be Kanvas card ids.");
+    const id = item.trim().toUpperCase();
+    if (id === "") continue;
+    if (!CARD_ID_RE.test(id)) {
+      throw new Error(`Card dep "${item.trim()}" is not a Kanvas card id (expected e.g. "DDC-08").`);
+    }
+    if (!out.includes(id)) out.push(id);
+  }
+  if (out.length > COORDINATOR_CARD_DEPS_MAX) {
+    throw new Error(`Too many card deps (${out.length} > ${COORDINATOR_CARD_DEPS_MAX}).`);
+  }
+  return out;
+}
 export const COORDINATOR_CHECKIN_DEFAULT_CRON = "0 9 * * *";
 export const COORDINATOR_CHECKIN_DEFAULT_NAME = "Coordinator check-in";
 export const COORDINATOR_CHECKIN_DEFAULT_MESSAGE = "Review the project status and propose the next steps.";
@@ -85,6 +108,7 @@ export type ProposalInput = {
   planInput?: string;
   text?: string;
   taskKind?: string;
+  deps?: string[];
   now?: number;
 };
 
@@ -92,6 +116,9 @@ export function buildProposal(input: ProposalInput): CoordinatorProposal {
   const projectId = clean(input.projectId);
   if (projectId === "") throw new Error("Proposal project id must not be empty.");
   const now = input.now ?? Date.now();
+  if (input.kind === "goal" && normalizeCardDeps(input.deps).length > 0) {
+    throw new Error('Proposal deps only apply to kind "card".');
+  }
   if (input.kind === "goal") {
     const objective = clean(input.objective);
     if (objective.length < 3) throw new Error("Proposal objective must be at least 3 characters.");
@@ -135,7 +162,8 @@ export function buildProposal(input: ProposalInput): CoordinatorProposal {
     ...(clean(input.title) === "" ? {} : { title: clean(input.title) }),
   });
   const taskKind = normalizeTaskKind(input.taskKind);
-  const fingerprint = fingerprintOf(["card", spec.marker, taskKind]);
+  const deps = normalizeCardDeps(input.deps);
+  const fingerprint = fingerprintOf(["card", spec.marker, taskKind, [...deps].sort().join(",")]);
   return {
     id: `cp_${fingerprint.slice(0, 8)}_${Math.floor(now / 1000).toString(36)}`,
     projectId,
@@ -144,6 +172,7 @@ export function buildProposal(input: ProposalInput): CoordinatorProposal {
     title: spec.title,
     text: rawText,
     ...(taskKind === "" ? {} : { taskKind }),
+    ...(deps.length === 0 ? {} : { deps }),
     fingerprint,
     status: "pending",
     createdAt: now,
@@ -179,6 +208,14 @@ export function normalizeProposals(raw: unknown): CoordinatorProposalStore {
       if (v.kind === "goal" && objective === "") continue;
       if (v.kind === "card" && text === "") continue;
       const taskKind = normalizeTaskKind(v.taskKind);
+      let deps: string[] = [];
+      if (v.kind === "card") {
+        try {
+          deps = normalizeCardDeps(v.deps);
+        } catch {
+          deps = [];
+        }
+      }
       const cleanDoneWhen = clean(v.doneWhen);
       const cleanLimits = clean(v.limits);
       const planInput =
@@ -195,6 +232,7 @@ export function normalizeProposals(raw: unknown): CoordinatorProposalStore {
         ...(cleanLimits === "" ? {} : { limits: cleanLimits }),
         ...(planInput === "" ? {} : { planInput }),
         ...(taskKind === "" ? {} : { taskKind }),
+        ...(deps.length === 0 ? {} : { deps }),
         fingerprint: v.fingerprint,
         status: v.status,
         createdAt: v.createdAt,
@@ -249,6 +287,7 @@ export function proposalView(proposal: CoordinatorProposal) {
     planInput: proposal.planInput ?? null,
     text: proposal.text ?? null,
     taskKind: proposal.taskKind ?? null,
+    deps: proposal.deps ?? null,
     threadId: proposal.threadId,
     createdAt: proposal.createdAt,
   };

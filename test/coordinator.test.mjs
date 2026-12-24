@@ -1384,3 +1384,70 @@ test("coordinator thread cannot start work or make human decisions through the C
   assert.equal(spawnCalls.length, 1, "guards fire before any planner/work is spawned");
   await harness.lifecycle.dispose();
 });
+
+test("coordinator card proposals take Kanvas deps and writing them into the approved card", async () => {
+  const { harness, files, board } = await setup();
+  files.set(
+    "/repo/kanvas.json",
+    JSON.stringify({
+      kanvas: 1,
+      title: "Repo",
+      groups: [],
+      tasks: [{ id: "DDC-08", title: "Final verification", state: "todo", group: "DDC", deps: [], desc: "" }],
+    }),
+  );
+  const started = await harness.behavior.callRpc("coordinator", { projectId: "p1", message: "Hello" });
+  const ctx = { threadId: started.threadId, projectId: "p1", signal: new AbortController().signal };
+
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "card", text: "Fix review leftovers", deps: ["DDC-404"], projectId: "p1" },
+      ctx,
+    ),
+    /Unknown Kanvas card id\(s\) in deps: DDC-404/,
+  );
+
+  const raw = await harness.behavior.callAgentTool(
+    "orchestrate_propose",
+    { kind: "card", text: "Fix review leftovers", deps: ["ddc-08"], projectId: "p1" },
+    ctx,
+  );
+  const proposed = JSON.parse(raw);
+  assert.equal(proposed.created, true);
+  assert.deepEqual(proposed.proposal.deps, ["DDC-08"]);
+
+  const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.deepEqual(state.proposals[0].deps, ["DDC-08"]);
+
+  const approved = await harness.behavior.callRpc("coordinator_proposal_decide", {
+    projectId: "p1",
+    id: proposed.proposal.id,
+    action: "approve",
+  });
+  const cardTask = board().tasks.find((task) => task.id === approved.card.id);
+  assert.equal(cardTask.state, "proposed");
+  assert.deepEqual(cardTask.deps, ["DDC-08"]);
+  await harness.lifecycle.dispose();
+});
+
+test("intake with deps rejects ids missing from the board and writes the existing ones", async () => {
+  const { harness, files, board } = await setup();
+  files.set(
+    "/repo/kanvas.json",
+    JSON.stringify({
+      kanvas: 1,
+      title: "Repo",
+      groups: [],
+      tasks: [{ id: "DDC-08", title: "Final verification", state: "todo", group: "DDC", deps: [], desc: "" }],
+    }),
+  );
+  await assert.rejects(
+    harness.behavior.callRpc("intake", { projectId: "p1", text: "Fix leftover", deps: ["DDC-404"] }),
+    /Unknown Kanvas card id\(s\) in deps: DDC-404/,
+  );
+  const result = await harness.behavior.callRpc("intake", { projectId: "p1", text: "Fix leftover", deps: ["ddc-08"] });
+  assert.equal(result.created, true);
+  assert.deepEqual(board().tasks.find((task) => task.id === result.card.id).deps, ["DDC-08"]);
+  await harness.lifecycle.dispose();
+});

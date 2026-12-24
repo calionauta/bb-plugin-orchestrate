@@ -122,6 +122,8 @@ export type MaterializeCard = {
   title: string;
   desc: string;
   deps: string[];
+  /** Existing board card ids this card waits for (not keys of the batch). */
+  depIds?: string[];
   kind?: string;
 };
 
@@ -192,7 +194,7 @@ export function materializeCards(
       title: card.title,
       state,
       group: prefix,
-      deps: card.deps.map((dep) => ids[dep] as string),
+      deps: [...card.deps.map((dep) => ids[dep] as string), ...(card.depIds ?? [])],
       ...(args.yoloLeaves === true && leaf && state === "todo" ? { yolo: true } : {}),
       at: now,
       by: args.by ?? "human",
