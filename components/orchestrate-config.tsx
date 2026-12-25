@@ -662,6 +662,57 @@ export function OrchestrateConfig() {
           </SettingsSection>
 
           <SettingsSection
+            icon="Workflow"
+            title="Coordination"
+            description="Guard concurrent cards, let workers escalate a blocker, and wake the coordinator thread on events instead of a scheduled check-in."
+          >
+            <Toggle
+              label="Overlap guard before card spawn"
+              description="Block a card before spawn when its declared files overlap a card running in the same checkout."
+              checked={draft.overlapGuardEnabled}
+              onCheckedChange={(checked) => update("overlapGuardEnabled", checked)}
+            />
+            <Toggle
+              label="Escalation tool"
+              description="Let workers park a card with a typed escalation (orchestrate_escalate) for the human or the coordinator."
+              checked={draft.escalationEnabled}
+              onCheckedChange={(checked) => update("escalationEnabled", checked)}
+            />
+            <Toggle
+              label="Wake coordinator on events"
+              description="Queue escalations to the coordinator and blocked Goals into one coalesced turn for the project's coordinator thread. Costs turns: off by default."
+              checked={draft.coordinatorWakeEnabled}
+              onCheckedChange={(checked) => update("coordinatorWakeEnabled", checked)}
+            />
+            <div className="grid gap-4 md:grid-cols-2">
+              <Field
+                label="Wake coalesce window (minutes)"
+                description="How long events accumulate before the coordinator is woken once (0–60; 0 wakes on the next tick)."
+              >
+                <Input
+                  type="number"
+                  min={0}
+                  max={60}
+                  value={draft.coordinatorWakeCoalesceMinutes}
+                  onChange={(event) => update("coordinatorWakeCoalesceMinutes", Number(event.target.value))}
+                />
+              </Field>
+              <Field
+                label="Max wakes per hour"
+                description="Cap on coordinator wake turns per project each hour (1–12); extra batches are dropped."
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  max={12}
+                  value={draft.coordinatorWakeMaxPerHour}
+                  onChange={(event) => update("coordinatorWakeMaxPerHour", Number(event.target.value))}
+                />
+              </Field>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
             icon="Target"
             title="Reviews"
             description="Controls the runner-owned review workflow and its bounded reasoning escalation."

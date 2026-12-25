@@ -710,6 +710,54 @@ test("coordinator proposals queue in the UI store, approve once and start nothin
   await harness.lifecycle.dispose();
 });
 
+test("coordinator request changes dismisses a proposal and sends annotations to its thread", async () => {
+  const { harness, spawnCalls, sendCalls } = await setup();
+  const started = await harness.behavior.callRpc("coordinator", {
+    projectId: "p1",
+    message: "Propose work",
+  });
+  const ctx = { threadId: started.threadId, projectId: "p1", signal: new AbortController().signal };
+  const cardProposal = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "card", text: "Login broken on Safari\nSteps: open /login", projectId: "p1" },
+      ctx,
+    ),
+  );
+
+  await assert.rejects(
+    harness.behavior.callRpc("coordinator_proposal_decide", {
+      projectId: "p1",
+      id: cardProposal.proposal.id,
+      action: "request_changes",
+    }),
+    /general comment or at least one annotation/,
+  );
+
+  const before = spawnCalls.length;
+  const result = await harness.behavior.callRpc("coordinator_proposal_decide", {
+    projectId: "p1",
+    id: cardProposal.proposal.id,
+    action: "request_changes",
+    comment: "  Keep the steps separate  ",
+    annotations: [{ quote: "Login broken on Safari", note: "Say which browser" }],
+  });
+  assert.equal(result.proposal.status, "dismissed");
+  assert.equal(result.goalId, null);
+  assert.equal(result.card, null);
+  assert.equal(result.threadId, started.threadId);
+  assert.equal(spawnCalls.length, before, "request changes reuses the coordinator thread");
+
+  const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.equal(state.proposals.length, 0);
+  const sent = sendCalls.at(-1).input[0].text;
+  assert.match(sent, /Keep the steps separate/);
+  assert.match(sent, /Login broken on Safari/);
+  assert.match(sent, /Say which browser/);
+  assert.match(state.thread.lastMessage, /Changes requested on your proposal/);
+  await harness.lifecycle.dispose();
+});
+
 test("coordinator reports a replaced stale thread and persists last message", async () => {
   const { harness, threadStates, bb } = await setup();
   const first = await harness.behavior.callRpc("coordinator", { projectId: "p1", message: "First" });

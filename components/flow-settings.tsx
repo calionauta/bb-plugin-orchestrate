@@ -826,8 +826,9 @@ function PipelineSection() {
         bound to it, and each stage names the prompt it uses (edit them in the Prompts tab).
         Steps 1–4 judge the plan before implementation; steps 5–9 judge the
         worker&apos;s output. The coordinator stage runs a project conversation outside a Run and
-        can be started from the Kanvas page; it proposes Goals and cards that you approve or
-        dismiss in the Coordinator dialog, and starts nothing on its own.
+        can be started from the Kanvas page; it proposes Goals and cards, each opening in the
+        annotated review dialog to approve, dismiss, annotate or request changes, and starts
+        nothing on its own.
       </SectionHeading>
 
       {error === null ? null : <ErrorNote>{error}</ErrorNote>}

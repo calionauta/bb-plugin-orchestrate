@@ -437,6 +437,21 @@ export function declaredTaskFiles(plan: Pick<RunPlan, "tasks"> | null | undefine
   return files;
 }
 
+/** Declared files for one task (card key). */
+export function declaredFilesForTask(
+  plan: Pick<RunPlan, "tasks"> | null | undefined,
+  taskIdOrKey: string,
+): string[] {
+  const task = plan?.tasks.find((item) => item.id === taskIdOrKey);
+  if (task === undefined) return [];
+  const files: string[] = [];
+  for (const raw of task.files ?? []) {
+    const file = normalizeRepoPath(raw);
+    if (file !== "" && !files.includes(file)) files.push(file);
+  }
+  return files;
+}
+
 export function fileOverlap(left: string[], right: string[]): string[] {
   const rightSet = new Set(right.map(normalizeRepoPath).filter((file) => file !== ""));
   const overlap: string[] = [];

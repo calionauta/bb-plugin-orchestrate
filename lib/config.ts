@@ -220,6 +220,14 @@ export interface OrchestrateConfig {
   taskRoutes: TaskRoute[];
   reviewLenses: ReviewLensDef[];
   discoverFollowUps: boolean;
+  /** Block a card before spawn when its declared files overlap a card running in the same checkout. */
+  overlapGuardEnabled: boolean;
+  /** Let workers park a card with a typed escalation (orchestrate_escalate) instead of guessing. */
+  escalationEnabled: boolean;
+  /** Wake the project's coordinator thread with a coalesced digest of escalations and blocked goals. */
+  coordinatorWakeEnabled: boolean;
+  coordinatorWakeCoalesceMinutes: number;
+  coordinatorWakeMaxPerHour: number;
 }
 
 export type ConfigKey = keyof OrchestrateConfig;
@@ -277,6 +285,11 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   taskRoutes: [],
   reviewLenses: [],
   discoverFollowUps: false,
+  overlapGuardEnabled: true,
+  escalationEnabled: true,
+  coordinatorWakeEnabled: false,
+  coordinatorWakeCoalesceMinutes: 5,
+  coordinatorWakeMaxPerHour: 4,
 };
 
 export const CONFIG_KEYS = Object.keys(CONFIG_DEFAULTS) as ConfigKey[];

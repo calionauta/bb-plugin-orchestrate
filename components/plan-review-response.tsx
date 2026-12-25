@@ -22,6 +22,7 @@ export function PlanReviewResponse({
   requestDisabled,
   onApprove,
   approveLabel,
+  approveDisabled = false,
   className,
 }: {
   comment: string;
@@ -38,6 +39,7 @@ export function PlanReviewResponse({
   requestDisabled: boolean;
   onApprove: () => void | Promise<void>;
   approveLabel: string;
+  approveDisabled?: boolean;
   className?: string;
 }) {
   const commentId = useId();
@@ -96,7 +98,7 @@ export function PlanReviewResponse({
         <Button
           type="button"
           size="sm"
-          disabled={busy}
+          disabled={busy || approveDisabled}
           aria-busy={pending === "approve" || undefined}
           onClick={() => void onApprove()}
         >

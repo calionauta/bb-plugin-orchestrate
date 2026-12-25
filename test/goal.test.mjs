@@ -7816,3 +7816,166 @@ test("a finished card without a feed tool call still writes an entry at finish t
   assert.equal(entries[0].screenshotUrl, null);
   await harness.lifecycle.dispose();
 });
+
+test("orchestrate_escalate parks the running card for the human and respects the escalation setting", async () => {
+  const env = await setup();
+  const { harness } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const { goalId } = await openGoalWithPacket(env, {
+    objective: "Escalate me",
+    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+  });
+  await approveGoalRpc(harness, "p1");
+  await waitForWorker(harness, goalId, "th_2");
+
+  // Only the card's own worker (or a thread-less CLI caller) may park a running card.
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_escalate",
+      { cardKey: "a", kind: "question", target: "human", text: "Not mine" },
+      { threadId: "th_99", projectId: "p1", signal: new AbortController().signal },
+    ),
+    /worked by another thread/,
+  );
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_escalate",
+      { kind: "question", target: "human", text: "Which card?" },
+      { threadId: "th_1", projectId: "p1", signal: new AbortController().signal },
+    ),
+    /pass cardKey/,
+  );
+
+  const raw = await harness.behavior.callAgentTool(
+    "orchestrate_escalate",
+    { kind: "question", target: "human", text: "  Which module owns the gate?  " },
+    { threadId: "th_2", projectId: "p1", signal: new AbortController().signal },
+  );
+  const result = JSON.parse(raw);
+  assert.equal(result.parked, true);
+  assert.equal(result.kind, "question");
+  assert.equal(result.target, "human");
+  assert.equal(result.coordinatorWake, "not_applicable");
+
+  await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "blocked" ? res.goal : null;
+  }, "goal blocked after escalation");
+  const state = await rpc("goal_get", { projectId: "p1" });
+  const card = state.goal.cards.find((item) => item.key === "a");
+  assert.equal(card.status, "blocked");
+  assert.match(card.lastError, /Waiting for a human answer \(question\): Which module owns the gate\?/);
+  const task = env.boardTasks().find((item) => item.id === card.id);
+  assert.equal(task.state, "todo");
+  assert.equal(task.started, undefined);
+  assert.equal(task.notes.at(-1).text, "Question: question: Which module owns the gate?");
+
+  // The human answers on the board; Retry blocked hands that answer to the fresh worker.
+  const board = JSON.parse(env.files.get("/repo/kanvas.json"));
+  const boardTask = board.tasks.find((item) => item.id === card.id);
+  boardTask.notes.push({ at: "2026-01-01T00:00:00Z", by: "human", text: "Use lib/gates.ts." });
+  env.files.set("/repo/kanvas.json", JSON.stringify(board, null, 2) + "\n");
+  await harness.behavior.callRpc("goal_retry_blocked", { projectId: "p1" });
+  await waitFor(
+    () => env.spawnCalls.some((call) => /Answer: Use lib\/gates\.ts\./.test(call.prompt ?? "")),
+    "retry brief carries the human answer",
+  );
+
+  await patchConfig(harness, { escalationEnabled: false });
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_escalate",
+      { cardKey: card.id, kind: "question", target: "human", text: "Another?" },
+      { threadId: "th_2", projectId: "p1", signal: new AbortController().signal },
+    ),
+    /Escalations are disabled/,
+  );
+  await harness.lifecycle.dispose();
+});
+
+test("a coordinator escalation wakes the coordinator thread once with the digest and no scheduled check-in", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, sendCalls } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  await patchConfig(harness, { coordinatorWakeEnabled: true, coordinatorWakeCoalesceMinutes: 0 });
+  await rpc("roles_save", {
+    roles: [
+      { name: "plan", providerId: "pi", model: "harness-coding", reasoningLevel: "medium", instructions: "Plan." },
+      { name: "worker", providerId: "pi", model: "harness-coding", reasoningLevel: "medium", instructions: "Work." },
+      { name: "coord", providerId: "pi", model: "harness-coding", reasoningLevel: "medium", instructions: "Coordinate." },
+    ],
+  });
+  await rpc("stages_save", {
+    bindings: [
+      { stage: "plan", role: "plan" },
+      { stage: "worker", role: "worker" },
+      { stage: "coordinator", role: "coord" },
+    ],
+  });
+  const { goalId } = await openGoalWithPacket(env, {
+    objective: "Coordinate me",
+    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+  });
+  const coordinator = await rpc("coordinator", { projectId: "p1", message: "Watch the board." });
+  const sendsBefore = sendCalls.length;
+  const spawnsBefore = spawnCalls.length;
+
+  const raw = await harness.behavior.callAgentTool(
+    "orchestrate_escalate",
+    { cardKey: "a", kind: "scope-decision", target: "coordinator", text: "Split this card?" },
+    { threadId: null, projectId: "p1", signal: new AbortController().signal },
+  );
+  const result = JSON.parse(raw);
+  assert.equal(result.parked, false);
+  assert.equal(result.coordinatorWake, "queued");
+  assert.equal(result.goalId, goalId);
+
+  const wake = await waitFor(() => {
+    const calls = sendCalls.slice(sendsBefore);
+    return calls.find((call) => /Events since the last check-in/.test(call.input[0].text)) ?? null;
+  }, "coordinator wake send");
+  assert.equal(wake.threadId, coordinator.threadId);
+  assert.match(wake.input[0].text, /## Events since the last check-in/);
+  assert.match(wake.input[0].text, /\[scope-decision\].*"Card A": Split this card\?/);
+  assert.match(wake.input[0].text, /stay with the human/);
+  assert.equal(spawnCalls.length, spawnsBefore, "a wake must not spawn a new coordinator thread");
+  await harness.lifecycle.dispose();
+});
+
+test("a card whose declared files overlap a running card in the same checkout is blocked before spawn", async () => {
+  const env = await setup();
+  const { harness, spawnCalls } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const first = await openGoalWithPacket(env, {
+    objective: "First goal",
+    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/shared.ts"] }],
+  });
+  await approveGoalRpc(harness, "p1");
+  await waitForWorker(harness, first.goalId, "th_2");
+
+  // Same /repo checkout under another project: its own runner holds a second worker slot.
+  const createdSecond = await rpc("goal_create", { projectId: "p2", objective: "Second goal" });
+  const second = createdSecond.goal;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(second.id, [
+      { key: "a", title: "Card B", desc: "Do B", deps: [], doneWhen: "check-a", files: ["./src/shared.ts"] },
+    ]),
+    { threadId: second.plannerThreadId, projectId: "p2", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p2");
+  const blocked = await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p2" });
+    return res.goal.status === "blocked" ? res.goal : null;
+  }, "second goal blocked by overlap");
+  assert.match(blocked.error, /declared files overlap Goal .* card a on src\/shared\.ts/);
+  assert.equal(spawnCalls.length, 3, "planner p1, worker p1, planner p2, no worker p2");
+  const task = env.boardTasks().find((item) => item.id === blocked.cards.find((card) => card.key === "a").id);
+  assert.equal(task.state, "todo");
+  assert.match(task.notes.at(-1).text, /blocked before spawn: declared files overlap/);
+
+  await patchConfig(harness, { overlapGuardEnabled: false });
+  await rpc("goal_retry_blocked", { projectId: "p2" });
+  await waitFor(() => spawnCalls.length === 4, "worker spawn once the overlap guard is off");
+  await harness.lifecycle.dispose();
+});
