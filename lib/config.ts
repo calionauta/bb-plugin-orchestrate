@@ -35,7 +35,7 @@ Inspect the repository read-only at the current checkout. Return:
 - assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
 - scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.
 
-Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and the criteria they prove in its criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, work too large for one worker budget, or an ordered update when tasks would collide on a shared test file. Protected paths are plan-wide: the planner merges every task's protectedPaths, so no task's files may list any protected path — not only its own. Protect only existing tests/checks that no task edits and omit protectedPaths when unsure; when an existing check is protected, add new tests in another file. A small single-module feature belongs in one task. For every task with ui=true, read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md before writing its description/criteria; cover the applicable interaction states, accessibility floor and rendered/observable evidence.`;
+Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and the criteria they prove in its criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, work too large for one worker budget, or an ordered update when tasks would collide on a shared test file. Protected paths are plan-wide: the planner merges every task's protectedPaths, so no task's files may list any protected path — not only its own. Protect only existing tests/checks that no task edits and omit protectedPaths when unsure; when an existing check is protected, add new tests in another file. A small single-module feature belongs in one task. For every task with ui=true, read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md before writing its description/criteria (if workflow-ui.md is absent, note the vocabulary gap and proceed); cover the applicable interaction states, accessibility floor and rendered/observable evidence.`;
 
 export const DEFAULT_PLAN_CRITIQUE_PROMPT = `One independent critic reviews BOTH the shaping draft and the delivery plan adversarially; do not edit files.
 Shaping checks: look for ambiguity, criteria that cannot be verified or miss behaviour in the request, scope creep, wrong assumptions about the code, and non-blocking ambiguities left as questions instead of explicit assumptions (a blocking decision hidden in assumptions without a safe default is also an issue; move it to questions). Criteria that add an unstated exclusion or override instead of using the literal reading or recording an assumption are also an issue; make them cover both branches.
@@ -68,6 +68,7 @@ Read the plan-review packet in full (request, scope, criteria, tasks/scope map, 
 Check that the plan respects the packet's shared Definition of Done baseline in addition to its task-specific criteria.
 Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, assumptions are explicit and safe, and every criterion has a runnable verify. Tasks keep implementation and its tests together (separate tasks only for disjoint/independent work, work too large for one worker, or an ordered update for a shared test file), no task file overlaps a protected path, and criteria proven by one test file/suite use one shared table-driven test command with a distinct named assertion or table row for every criterion it covers (each verify names its case). Criteria do not add an unstated exclusion or override; ambiguous branches are explicit assumptions covering both branches.
 Bound repository reading: start from the files named in the packet's tasks and the skill/rule files they touch; do not survey unrelated modules unless a blocking claim depends on them. A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, leave a criterion unverifiable, create a test-only task, split one test file/suite across multiple verification commands, or treat a shared command's exit code as proof for criteria without a distinct named assertion.
+For tasks with ui=true, verify the description/criteria apply the applicable __SKILL_DIR__/references/ui-review.md items (interaction states, accessibility floor, rendered/observable evidence); a UI task missing that coverage is a blocking issue.
 Return JSON with verdict 'approved' or 'blocked'; blocking items each need id, summary, evidence (file/line or missing check) and suggestedFix; non-blocking notes go in notes. Empty blocking list when approved.`;
 
 const INTERFACE_RULES = `You are generating an interface proposal, not code. Do not edit files.
@@ -299,22 +300,33 @@ export const LEGACY_DEFAULT_PROMPT_HASHES: Partial<Record<ConfigKey, readonly st
   shapePrompt: [
     "1574c7d938194c1dd73d06b5e5f728e921b2981f490ea2f17af204dd06d5050e", // v0.11.0–v0.13.2
     "b940004bbdc21f698ff064d4ef2e5ac39b41ceeb02c19cbc6e0ea7524b911655", // f8a5357
+    "7644fd505a2a3fa0ddfdb3b030107bfaf40acd23713fccf53dcf6b1c89396980",
   ],
   planPrompt: [
     "d91b2c103f1b25e05123beb6de94157662435061008d13c3e150a12217c80862",
     "84f02470451d07c69ff29cdd9de48eaa9e75b8d673dcf68750dddc8c86608f6a",
     "cf20e96bb4cc96027bb284d27e6af5e9cf6366d1c1c2fd7083641713a7314d13",
+    "bdbc76972ec98f71bfaf703d55cc8fc453a205158c7378585342b6473726f47c",
   ],
   planCritiquePrompt: [
     "4d0fba7d7e504587c0e31e2c4cc6582194c99bfba3400bec12f7673b2c394cbe",
     "9903f1103609259e859032e8e45cb3ea356a5feab03ec6c7c9392d27cfa86508",
+    "542abd6f068690443c4860a7fc270e7ecdb4a244a2d091a439ceacc4b3c58627",
   ],
   litePlanPrompt: [
     "229267c39b367232c007964f5721cddeaa8400c570c1c49eaffd6a507ca71cba",
     "6d1957cda25a0f4bce0634b072fc1bf9ea61233ea24c791b825c88f5e83351b1",
     "d490537a427f7e35274c0700c6c437cb125b30fce5fdd1d67a64bab84e7b71a4",
+    "a71d14b2794aea97d466f993ba3e20b256456f0cd516a3970d6a9e5f861c4470",
   ],
-  planReviewPrompt: ["66ed02d97e29967b9ec16c2477f603d79afc7972ef24fcb511a8c1733bbd85b4"],
+  planReviewPrompt: [
+    "66ed02d97e29967b9ec16c2477f603d79afc7972ef24fcb511a8c1733bbd85b4",
+    "ab6d08b9ddc4a474838008a9a5f1f0f04d8b9ff7008fde0f0381cfce1a6b7994",
+  ],
+  interfaceProposalPrompt: ["27e299fe81e332b3c4f9ab01f26ea711c5721852d9c382c50a43d71568d5d177"],
+  interfaceHybridPrompt: ["9fcc9478826c30d839dd4486b2ccb50e944d4cecb738116383622989dae6cfaa"],
+  interfaceContrastPrompt: ["7f364aa4b54ada99146efbb5b66774adb43a420e6432dde44c39920adf591962"],
+  goalPlannerPrompt: ["440f98f0a56697122a9d78e0e09f7d8bc88b15c4c468b038ef681463a5440dc7"],
 };
 
 export function migrateLegacyPromptDefaults(

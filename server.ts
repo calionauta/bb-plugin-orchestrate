@@ -6554,7 +6554,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       prompt = prompt.replaceAll("__SKILL_DIR__", () => workerSkillDir as string);
     }
     if (cardTask?.ui === true && workerSkillDir !== null) {
-      prompt = `${prompt}\n\n## UI creation brief (this card changes a user-facing surface)\nBefore editing, read \`${workerSkillDir}/references/ui-review.md\` and \`~/.agents/workflow-ui.md\` in full. Apply what governs the surface you touch while building: the work pattern, reachable interaction states (idle, hover, active, focus, disabled, loading, empty, error, overflow), and the accessibility floor (contrast, labels/names, keyboard path/focus, touch targets, reduced motion). Avoid design smells without a named accepted reason. When the project can render or screenshot the app, capture and cite rendered evidence in your final summary; never claim visual checks you did not run.`;
+      prompt = `${prompt}\n\n## UI creation brief (this card changes a user-facing surface)\nBefore editing, read \`${workerSkillDir}/references/ui-review.md\` and \`~/.agents/workflow-ui.md\` in full (if workflow-ui.md is absent, proceed with the checklist and note the vocabulary gap in your summary). Apply what governs the surface you touch while building: the work pattern, reachable interaction states (idle, hover, active, focus, disabled, loading, empty, error, overflow), and the accessibility floor (contrast, labels/names, keyboard path/focus, touch targets, reduced motion). Avoid design smells without a named accepted reason. When the project can render or screenshot the app, capture and cite rendered evidence in your final summary; never claim visual checks you did not run.`;
     }
     const budgetLines = [
       "## Execution budget (runner policy)",
