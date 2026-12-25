@@ -5,11 +5,34 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin, { setPlanningPollIntervalForTests } from "../server.ts";
 import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
-import { createPlanningSession, fitStageArgs, MAX_WORKFLOW_ARGS_BYTES, planReviewTriggers } from "../lib/planning.ts";
+import { createPlanningSession, fitStageArgs, lintPlanWithDowngrade, MAX_WORKFLOW_ARGS_BYTES, planReviewTriggers } from "../lib/planning.ts";
+import { normalizeRunPlan } from "../lib/run.ts";
 
 const criteria = [
   { id: "c-1", criterion: "Export produces a CSV file", verify: "npm test", command: "npm test" },
 ];
+
+test("lintPlanWithDowngrade lowers auto to supervised for judged criteria instead of failing the session", () => {
+  const plan = normalizeRunPlan(
+    {
+      tasks: [{ id: "T-1", title: "Add docs", description: "Document it", files: ["README.md"], deps: [], criteriaIds: ["c-1"] }],
+      criteria: [{ id: "c-1", criterion: "README documents it", verify: "human reads README", command: "" }],
+    },
+    { planGeneration: 1 },
+  );
+  const linted = lintPlanWithDowngrade(plan, "auto");
+  assert.equal(linted.downgraded, true);
+  assert.equal(linted.autonomy, "supervised");
+  assert.deepEqual(linted.issues, []);
+  const okay = normalizeRunPlan(
+    {
+      tasks: [{ id: "T-1", title: "Add docs", description: "Document it", files: ["README.md"], deps: [], criteriaIds: ["c-1"] }],
+      criteria: [{ id: "c-1", criterion: "README documents it", verify: "grep", command: "rg README.md" }],
+    },
+    { planGeneration: 1 },
+  );
+  assert.equal(lintPlanWithDowngrade(okay, "auto").downgraded, false);
+});
 
 test("fitStageArgs keeps bb workflows run args under the Linux argv limit", () => {
   const big = "x".repeat(60_000);

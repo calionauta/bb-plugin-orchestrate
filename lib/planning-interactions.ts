@@ -141,7 +141,7 @@ export type PlanningInteractionAction =
       kind: "plan-changes";
       feedback: string;
       challenge?: string | undefined;
-      stage?: "shape" | "plan" | undefined;
+      stage?: "shape" | "plan" | "lint" | undefined;
     })
   | (ActionBase & { kind: "plan-approval"; verdict: "approved" })
   | (ActionBase & { kind: "plan-approval"; verdict: "changes_requested" } & PlanChangeFeedback);
@@ -403,7 +403,7 @@ export type PlanningRunnerLike = {
       version: number;
       feedback: string;
       challenge?: string;
-      stage?: "shape" | "plan";
+      stage?: "shape" | "plan" | "lint";
     },
   ): Promise<PlanningSession>;
 };
@@ -535,7 +535,7 @@ export type PlanningActionRpc =
         version: number;
         feedback: string;
         challenge?: string;
-        stage?: "shape" | "plan";
+        stage?: "shape" | "plan" | "lint";
       };
     };
 

@@ -2127,7 +2127,7 @@ export const rpcContract = defineRpcContract({
       version: z.number().int().min(1),
       feedback: z.string().trim().min(1).max(8000),
       challenge: z.string().max(8000).optional(),
-      stage: z.enum(["shape", "plan"]).optional(),
+      stage: z.enum(["shape", "plan", "lint"]).optional(),
     }),
     output: z.object({ session: planningSessionSchema }),
   },
@@ -13370,7 +13370,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       version: z.number().int().min(1),
       feedback: z.string().trim().min(1).max(8000),
       challenge: z.string().max(8000).optional(),
-      stage: z.enum(["shape", "plan"]).optional(),
+      stage: z.enum(["shape", "plan", "lint"]).optional(),
     }),
     async execute(input, context) {
       return JSON.stringify({

@@ -783,6 +783,18 @@ export type PlanningRunnerOptions = {
  * The single owner of planning session transitions. State lives only in the store
  * (SQLite in the plugin); workflow execution is behind PlanningExecutor.
  */
+/** Lint a plan and, for autonomy auto, downgrade to supervised when only judged criteria lack commands (same rule as storePlanDraft). */
+export function lintPlanWithDowngrade(
+  plan: RunPlan,
+  autonomy: "supervised" | "auto",
+): { issues: PlanIssue[]; autonomy: "supervised" | "auto"; downgraded: boolean } {
+  const issues = lintRunPlan(plan, { autonomy });
+  if (autonomy === "auto" && issues.length > 0 && issues.every((issue) => issue.code === "auto_without_command")) {
+    return { issues: lintRunPlan(plan, { autonomy: "supervised" }), autonomy: "supervised", downgraded: true };
+  }
+  return { issues, autonomy, downgraded: false };
+}
+
 export class PlanningRunner {
   private readonly store: PlanningStore;
   private readonly executor: PlanningExecutor;
@@ -1443,7 +1455,9 @@ export class PlanningRunner {
       this.fail(session, "plan_invalid", message);
       return;
     }
-    const issues = lintRunPlan(runPlan, { autonomy: session.autonomy });
+    const linted = lintPlanWithDowngrade(runPlan, session.autonomy);
+    const issues = linted.issues;
+    if (linted.downgraded) session.autonomy = linted.autonomy;
     session.runPlan = runPlan;
     session.planVersion = planVersionOf(runPlan.tasks);
     session.lint = { ok: issues.length === 0, issues, at: now };
@@ -1841,7 +1855,7 @@ export class PlanningRunner {
       version: number;
       feedback: string;
       challenge?: string;
-      stage?: "shape" | "plan";
+      stage?: "shape" | "plan" | "lint";
       /** Updated request inputs when the human edited them before asking for a revision. */
       inputs?: {
         request?: string;
@@ -1904,9 +1918,6 @@ export class PlanningRunner {
     session.status = "running";
     session.planReview = null;
     session.lint = null;
-    session.interfaceSelection = null;
-    session.interfaceReuse = null;
-    session.interfaceRepair = null;
     const nextStage: PlanningStageName =
       args.stage ?? (session.mode === "one-shot"
         ? "one-shot"
@@ -1919,9 +1930,15 @@ export class PlanningRunner {
       session.shape = null;
       session.plan = null;
       session.interfaceOutput = null;
+      session.interfaceSelection = null;
+      session.interfaceReuse = null;
+      session.interfaceRepair = null;
       session.firstReaction = null;
     } else if (nextStage === "plan") {
       session.plan = null;
+      session.interfaceSelection = null;
+      session.interfaceReuse = null;
+      session.interfaceRepair = null;
     }
     session.stage = nextStage;
     addReceipt(session, "plan-revision", { feedback, challenge: session.challenge, stage: nextStage }, now);
