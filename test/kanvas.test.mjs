@@ -591,3 +591,33 @@ test("headerProjectId targets the scoped project, or the thread's project in All
   assert.equal(headerProjectId(ALL_PROJECTS, projects, null), "");
   assert.equal(headerProjectId(ALL_PROJECTS, projects, "gone"), "");
 });
+
+
+test("kanvas landing runs once on mount instead of following host context changes", () => {
+  const page = readFileSync(fileURLToPath(new URL("../components/kanvas-page.tsx", import.meta.url)), "utf8");
+  const landing = page.indexOf("const landing = kanvasLanding(");
+  assert.ok(landing > 0, "kanvas-page.tsx should initialize from kanvasLanding");
+  const start = page.lastIndexOf("useEffect(() => {", landing);
+  const end = page.indexOf("}, []);", landing);
+  assert.ok(start >= 0 && end > landing, "landing should be a mount-only effect");
+  const effect = page.slice(start, end);
+  assert.ok(effect.includes("contextProjectIdRef.current"));
+  assert.ok(effect.includes("rpcRef.current.call(\"kanvas_projects\""));
+  assert.ok(!effect.includes("context.projectId"));
+});
+
+
+test("host context changes refresh the project list without re-landing", () => {
+  const page = readFileSync(fileURLToPath(new URL("../components/kanvas-page.tsx", import.meta.url)), "utf8");
+  const marker = "if (previousContextProjectRef.current === next) return;";
+  const idx = page.indexOf(marker);
+  assert.ok(idx > 0);
+  const start = page.lastIndexOf("useEffect(() => {", idx);
+  const end = page.indexOf("}, [context.projectId]);", idx);
+  assert.ok(start >= 0 && end > idx);
+  const refresh = page.slice(start, end);
+  assert.ok(refresh.includes("kanvas_projects"));
+  assert.ok(!refresh.includes("kanvasLanding"));
+  assert.ok(!refresh.includes("setProjectId"));
+  assert.ok(!refresh.includes("setOverviewFilter"));
+});

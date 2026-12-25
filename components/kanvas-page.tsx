@@ -177,17 +177,48 @@ export function useKanvas() {
     [refreshOverview, rpc, view],
   );
 
+  const contextProjectIdRef = useRef(context.projectId ?? null);
+  const previousContextProjectRef = useRef(context.projectId ?? null);
+  const rpcRef = useRef(rpc);
+  useEffect(() => {
+    rpcRef.current = rpc;
+  }, [rpc]);
+
+  // Keep the project selector list fresh when the host context moves, without relanding:
+  // switching scope stays exclusively under the user's control after mount.
+  useEffect(() => {
+    const next = context.projectId ?? null;
+    contextProjectIdRef.current = next;
+    if (previousContextProjectRef.current === next) return;
+    previousContextProjectRef.current = next;
+    let cancelled = false;
+    void rpcRef.current.call("kanvas_projects", null).then(
+      (result) => {
+        if (!cancelled) setProjects(result.projects);
+      },
+      () => {
+        // Keep the list already loaded; refreshing it is background work.
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [context.projectId]);
+
+  // Landing follows the sidebar notification / opening thread only once, when the plugin
+  // mounts. Reacting to later host-context changes would yank a project the user is
+  // already browsing to whichever project has a pending need.
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
         const [result, needs] = await Promise.all([
-          rpc.call("kanvas_projects", null),
-          rpc.call("needs_badge", { fresh: true }).catch(() => null),
+          rpcRef.current.call("kanvas_projects", null),
+          rpcRef.current.call("needs_badge", { fresh: true }).catch(() => null),
         ]);
         if (cancelled) return;
         setProjects(result.projects);
-        const landing = kanvasLanding(result.projects, needs, context.projectId ?? null);
+        const landing = kanvasLanding(result.projects, needs, contextProjectIdRef.current);
         projectRef.current = landing.projectId;
         setProjectId(landing.projectId);
         setOverviewFilter(landing.filter);
@@ -201,7 +232,7 @@ export function useKanvas() {
     return () => {
       cancelled = true;
     };
-  }, [context.projectId, rpc]);
+  }, []);
 
   useEffect(() => {
     if (projectId === "") return;
