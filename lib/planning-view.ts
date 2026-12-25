@@ -337,6 +337,19 @@ export function planningGoalSession(
   return match;
 }
 
+/** Newest planning session started for a Goal or Run id, board Goal or thread Run. */
+export function planningTargetSession(
+  sessions: PlanningSession[],
+  targetId: string,
+): PlanningSession | null {
+  let match: PlanningSession | null = null;
+  for (const session of sessions) {
+    if (session.targetId !== targetId) continue;
+    if (match === null || session.updatedAt >= match.updatedAt) match = session;
+  }
+  return match;
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)

@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import type { rpcContract } from "../server";
 import type { GoalCardView, GoalView } from "@/lib/goal";
 import type { PlanningSession } from "@/lib/planning";
-import { planningGateLabel, planningGoalSession } from "@/lib/planning-view";
+import { planningGateLabel, planningTargetSession } from "@/lib/planning-view";
 import {
   blockedFacts,
   cardFindingCount,
@@ -60,7 +60,7 @@ export function usePlanningGateLabels(projectId: string, runs: GoalView[]): Reco
         const sessions = listed.sessions as unknown as PlanningSession[];
         const next: Record<string, string> = {};
         for (const id of key.split(",")) {
-          const session = planningGoalSession(sessions, id);
+          const session = planningTargetSession(sessions, id);
           const label = planningGateLabel(session);
           if (label !== null) next[id] = label;
         }

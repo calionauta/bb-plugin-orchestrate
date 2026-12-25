@@ -12,6 +12,7 @@ import {
   planningGate,
   planningGateLabel,
   planningGoalSession,
+  planningTargetSession,
   planningInterfaceOptions,
   planningSteps,
 } from "../lib/planning-view.ts";
@@ -448,6 +449,27 @@ function bareSession(overrides = {}) {
     ...overrides,
   };
 }
+
+test("planningTargetSession resolves board Goals and thread Runs by target id", () => {
+  const old = bareSession({
+    id: "plan_old",
+    targetId: "run-1",
+    origin: { kind: "thread", threadId: "th_1" },
+    updatedAt: 10,
+  });
+  const newest = bareSession({
+    id: "plan_new",
+    targetId: "run-1",
+    origin: { kind: "thread", threadId: "th_1" },
+    updatedAt: 20,
+  });
+  const board = bareSession({ id: "plan_board", targetId: "goal-1", updatedAt: 30 });
+  const unrelated = bareSession({ id: "plan_other", targetId: "run-2", updatedAt: 40 });
+  const sessions = [old, newest, board, unrelated];
+  assert.equal(planningTargetSession(sessions, "run-1").id, "plan_new");
+  assert.equal(planningTargetSession(sessions, "goal-1").id, "plan_board");
+  assert.equal(planningTargetSession(sessions, "missing"), null);
+});
 
 function record(stage, status, overrides = {}) {
   return {

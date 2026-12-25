@@ -6,7 +6,7 @@ import {
   missingPlanningAnswers,
   planningAnswersPayload,
   planningGate,
-  planningGoalSession,
+  planningTargetSession,
   planningSteps,
   PLANNING_STRATEGIES,
   type PlanningAnswerRecord,
@@ -30,8 +30,8 @@ const errorMessage = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause);
 
 /**
- * Polls the newest board-origin planning session started for this Goal
- * (planning session targetId = goal id) while the Goal is planning.
+ * Polls the newest planning session started for this Goal or thread Run
+ * (planning session targetId = goal or run id) while it is planning.
  */
 export function useGoalPlanningSession(projectId: string, goalId: string | null, active: boolean) {
   const rpc = useRpc<typeof rpcContract>();
@@ -47,7 +47,7 @@ export function useGoalPlanningSession(projectId: string, goalId: string | null,
         if (sessionId === null) {
           const listed = await rpc.call("planning_list", { projectId });
           if (cancelled) return;
-          const match = planningGoalSession(
+          const match = planningTargetSession(
             listed.sessions as unknown as PlanningSession[],
             goalId,
           );
