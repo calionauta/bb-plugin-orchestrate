@@ -1645,6 +1645,8 @@ export const rpcContract = defineRpcContract({
       run: goalViewSchema.nullable(),
       queued: z.array(queuedGoalSchema),
       runs: z.array(goalViewSchema),
+      /** Most recently finished runs, newest first, so the stack can keep them beside active work. */
+      finished: z.array(goalViewSchema),
     }),
   },
   run_list: {
@@ -12152,7 +12154,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               createdAt: item.createdAt,
             }));
       const runs = projectId === undefined ? [] : projectActiveGoals(projectId).map(goalView);
-      return { run: run === undefined ? null : goalView(run), queued, runs };
+      const finished =
+        projectId === undefined
+          ? []
+          : Object.values(goals)
+              .filter((item) => item.projectId === projectId && goalIsTerminal(item.status))
+              .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
+              .slice(0, 5)
+              .map(goalView);
+      return { run: run === undefined ? null : goalView(run), queued, runs, finished };
     },
     run_list: async ({ projectId }) => ({
       runs: Object.values(goals)

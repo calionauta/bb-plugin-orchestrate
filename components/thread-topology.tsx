@@ -79,6 +79,10 @@ export function ThreadTopologyRow({ threadId, projectId }: { threadId: string; p
     load();
   }, [load]);
 
+  useEffect(() => {
+    if (info?.runId != null) goal.select(info.runId);
+  }, [info?.runId]);
+
   useRealtime("orchestrate-changed", load);
 
   const choose = (next: TopologyLane) => {
@@ -187,7 +191,9 @@ export function ThreadTopologyRow({ threadId, projectId }: { threadId: string; p
         )}
       </div>
     </div>
-    {goal.loaded && goal.goal !== null && goal.goal.id === info.runId ? <GoalLayer goal={goal} /> : null}
+    {goal.loaded && goal.goal !== null && goal.goal.id === info.runId ? (
+      <GoalLayer goal={goal} view="thread" singleRunId={info.runId} />
+    ) : null}
     </>
   );
 }

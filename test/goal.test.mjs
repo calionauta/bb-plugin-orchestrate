@@ -1153,6 +1153,13 @@ test("parallel Goals plan and approve together while cards execute one worker at
     return finished.size === 2;
   }, "both parallel goals complete sequentially", 8000);
   assert.equal(finished.size, 2);
+  const after = await rpc("run_get", { projectId: "p1" });
+  assert.deepEqual(
+    new Set(after.finished.map((run) => run.id)),
+    new Set([first.goal.id, second.goal.id]),
+    "finished runs stay listed while the queued goal is still active",
+  );
+  assert.ok(after.runs.some((run) => run.id === queued.goal.id));
   await rpc("run_cancel", { runId: queued.goal.id });
   await harness.lifecycle.dispose();
 });

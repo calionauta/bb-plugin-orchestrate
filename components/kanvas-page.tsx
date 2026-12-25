@@ -1278,7 +1278,7 @@ export function KanvasActionBar({
                     navigate.toThread(threadId, { split: true });
                     return;
                   }
-                  const bar = document.getElementById("orchestrate-goal-bar");
+                  const bar = document.getElementById("orchestrate-run-stack");
                   bar?.scrollIntoView({ block: "nearest" });
                   bar?.focus({ preventScroll: true });
                 }}
@@ -2953,19 +2953,17 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
 
   if (view === "overview") {
     return (
-      <>
-        <GoalLayer goal={goal} />
+      <GoalLayer goal={goal} view={view}>
         <KanvasOverview kanvas={kanvas} goal={goal} />
-      </>
+      </GoalLayer>
     );
   }
 
   if (view === "feed") {
     return (
-      <>
-        <GoalLayer goal={goal} />
+      <GoalLayer goal={goal} view={view}>
         <FeedPage kanvas={kanvas} projectId={projectId} />
-      </>
+      </GoalLayer>
     );
   }
 
@@ -3090,8 +3088,8 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
   };
   return (
     <>
-      <GoalLayer goal={goal} />
-      {proposed.length > 0 ? (
+      <GoalLayer goal={goal} view={view}>
+        {proposed.length > 0 ? (
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-muted/30 px-3 py-2 text-xs md:px-4">
           <Icon name="CircleQuestion" aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 truncate text-foreground">
@@ -3120,12 +3118,13 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
           </Button>
         </div>
       ) : null}
-      <iframe
-        key={`${projectId}:${focusTask ?? ""}`}
-        title="Kanvas board"
-        src={`${KANVAS_URL}?projectId=${encodeURIComponent(projectId)}${hash}`}
-        className="min-h-0 w-full flex-1 border-0"
-      />
+        <iframe
+          key={`${projectId}:${focusTask ?? ""}`}
+          title="Kanvas board"
+          src={`${KANVAS_URL}?projectId=${encodeURIComponent(projectId)}${hash}`}
+          className="min-h-0 w-full flex-1 border-0"
+        />
+      </GoalLayer>
       <ApproveProposalsDialog
         open={approveDialogOpen}
         onOpenChange={setApproveDialogOpen}

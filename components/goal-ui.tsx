@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
@@ -8,6 +8,13 @@ import type { PlanningMode } from "@/lib/config";
 import type { PlanningSession } from "@/lib/planning";
 import { percent } from "@/lib/decision-copy";
 import { planningGateLabel, PLANNING_STRATEGIES } from "@/lib/planning-view";
+import {
+  cardAwaitingCitation,
+  currentCardOf,
+  finalCheckFacts,
+  type RunAction,
+} from "@/lib/run-surface";
+import { RunRoom, RunStack, usePlanningGateLabels } from "@/components/run-surface";
 import {
   createGoalPlanningAdapter,
   planningActionRpc,
@@ -64,6 +71,7 @@ export function useGoal(projectId: string) {
   const rpc = useRpc<typeof rpcContract>();
   const [goal, setGoal] = useState<GoalView | null>(null);
   const [runs, setRuns] = useState<GoalView[]>([]);
+  const [finished, setFinished] = useState<GoalView[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [acting, setActing] = useState<string | null>(null);
@@ -76,12 +84,14 @@ export function useGoal(projectId: string) {
   goalRef.current = goal;
   const runsRef = useRef<GoalView[]>([]);
   runsRef.current = runs;
+  const finishedRef = useRef<GoalView[]>([]);
+  finishedRef.current = finished;
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedId;
   const actingRef = useRef(false);
 
   const applyRun = useCallback((updated: GoalView) => {
-    setGoal(updated);
+    if (goalRef.current?.id === updated.id) setGoal(updated);
     const terminal = updated.status === "complete" || updated.status === "failed" || updated.status === "cancelled";
     setRuns((previous) => {
       const next = terminal
@@ -92,12 +102,24 @@ export function useGoal(projectId: string) {
       runsRef.current = next;
       return next;
     });
+    if (terminal) {
+      setFinished((previous) => {
+        const next = [updated, ...previous.filter((item) => item.id !== updated.id)]
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .slice(0, 5);
+        finishedRef.current = next;
+        return next;
+      });
+    }
   }, []);
 
   const select = useCallback((id: string) => {
     selectedRef.current = id;
     setSelectedId(id);
-    const chosen = runsRef.current.find((item) => item.id === id) ?? null;
+    const chosen =
+      runsRef.current.find((item) => item.id === id) ??
+      finishedRef.current.find((item) => item.id === id) ??
+      (goalRef.current?.id === id ? goalRef.current : null);
     if (chosen !== null) setGoal(chosen);
   }, []);
 
@@ -109,19 +131,30 @@ export function useGoal(projectId: string) {
         const result = await rpc.call("run_get", { projectId: id });
         if (id !== projectRef.current) return;
         const activeRuns = result.runs ?? [];
+        const finishedRuns = result.finished ?? [];
         runsRef.current = activeRuns;
+        finishedRef.current = finishedRuns;
         setRuns(activeRuns);
+        setFinished(finishedRuns);
         setQueued(result.queued);
-        let chosenId = selectedRef.current;
-        if (chosenId !== null && !activeRuns.some((item) => item.id === chosenId)) chosenId = null;
-        selectedRef.current = chosenId;
-        setSelectedId(chosenId);
+        const selectedIdNow = selectedRef.current;
+        const selectedRun =
+          selectedIdNow === null
+            ? undefined
+            : (activeRuns.find((item) => item.id === selectedIdNow) ??
+              finishedRuns.find((item) => item.id === selectedIdNow));
+        if (selectedIdNow !== null && selectedRun === undefined) {
+          selectedRef.current = null;
+          setSelectedId(null);
+        }
         const chosen =
-          chosenId !== null
-            ? activeRuns.find((item) => item.id === chosenId) ?? result.run
-            : activeRuns.find((item) => item.status === "awaiting_approval") ??
-              activeRuns[0] ??
-              result.run;
+          selectedRun ??
+          activeRuns.find((item) => item.status === "awaiting_approval") ??
+          activeRuns.find((item) => item.status !== "queued") ??
+          result.run ??
+          activeRuns[0] ??
+          finishedRuns[0] ??
+          null;
         setGoal(chosen);
       } catch {
         // Keep the last known goal; transient read errors should not blank the bar.
@@ -139,7 +172,9 @@ export function useGoal(projectId: string) {
     setPlanOpen(false);
     setQueued([]);
     setRuns([]);
+    setFinished([]);
     runsRef.current = [];
+    finishedRef.current = [];
     selectedRef.current = null;
     setSelectedId(null);
     if (projectId === "") return;
@@ -278,8 +313,9 @@ export function useGoal(projectId: string) {
     async (
       label: string,
       method: "run_pause" | "run_resume" | "run_cancel" | "run_retry_blocked",
+      explicitRunId?: string,
     ): GoalActionResult => {
-      const runId = goalRef.current?.id;
+      const runId = explicitRunId ?? goalRef.current?.id;
       if (runId === undefined) return "No active run";
       if (actingRef.current) return null;
       actingRef.current = true;
@@ -299,8 +335,8 @@ export function useGoal(projectId: string) {
     [applyRun, refresh, rpc],
   );
 
-  const accept = useCallback(async (comment?: string): GoalActionResult => {
-    const runId = goalRef.current?.id;
+  const accept = useCallback(async (comment?: string, explicitRunId?: string): GoalActionResult => {
+    const runId = explicitRunId ?? goalRef.current?.id;
     if (runId === undefined) return "No active run";
     if (actingRef.current) return null;
     actingRef.current = true;
@@ -323,8 +359,8 @@ export function useGoal(projectId: string) {
   }, [rpc]);
 
   const reject = useCallback(
-    async (comment: string): Promise<GoalActionResult> => {
-      const runId = goalRef.current?.id;
+    async (comment: string, explicitRunId?: string): Promise<GoalActionResult> => {
+      const runId = explicitRunId ?? goalRef.current?.id;
       if (runId === undefined) return "No active run";
       if (actingRef.current) return null;
       actingRef.current = true;
@@ -347,8 +383,8 @@ export function useGoal(projectId: string) {
     [applyRun, refresh, rpc],
   );
 
-  const acceptResult = useCallback(async (comment?: string): GoalActionResult => {
-    const runId = goalRef.current?.id;
+  const acceptResult = useCallback(async (comment?: string, explicitRunId?: string): GoalActionResult => {
+    const runId = explicitRunId ?? goalRef.current?.id;
     if (runId === undefined) return "No active run";
     if (actingRef.current) return null;
     actingRef.current = true;
@@ -370,8 +406,8 @@ export function useGoal(projectId: string) {
     }
   }, [applyRun, refresh, rpc]);
 
-  const sendBack = useCallback(async (comment: string): GoalActionResult => {
-    const runId = goalRef.current?.id;
+  const sendBack = useCallback(async (comment: string, explicitRunId?: string): GoalActionResult => {
+    const runId = explicitRunId ?? goalRef.current?.id;
     if (runId === undefined) return "No active run";
     if (actingRef.current) return null;
     actingRef.current = true;
@@ -389,8 +425,8 @@ export function useGoal(projectId: string) {
     }
   }, [applyRun, refresh, rpc]);
 
-  const replan = useCallback(async (): GoalActionResult => {
-    const runId = goalRef.current?.id;
+  const replan = useCallback(async (explicitRunId?: string): GoalActionResult => {
+    const runId = explicitRunId ?? goalRef.current?.id;
     if (runId === undefined) return "No active run";
     if (actingRef.current) return null;
     actingRef.current = true;
@@ -408,17 +444,19 @@ export function useGoal(projectId: string) {
     }
   }, [rpc]);
 
-  const clear = useCallback(async (): GoalActionResult => {
-    const runId = goalRef.current?.id;
+  const clear = useCallback(async (explicitRunId?: string): GoalActionResult => {
+    const runId = explicitRunId ?? goalRef.current?.id;
     if (runId === undefined) return "No active run";
     if (actingRef.current) return null;
     actingRef.current = true;
     setActing("clear");
     try {
       await rpc.call("run_clear", { runId });
-      selectedRef.current = null;
-      setSelectedId(null);
-      setGoal(null);
+      if (goalRef.current?.id === runId) {
+        selectedRef.current = null;
+        setSelectedId(null);
+        setGoal(null);
+      }
       await refresh();
       return null;
     } catch (cause) {
@@ -451,6 +489,7 @@ export function useGoal(projectId: string) {
   return {
     goal,
     runs,
+    finished,
     selectedId,
     select,
     queued,
@@ -468,10 +507,10 @@ export function useGoal(projectId: string) {
     reject,
     acceptResult,
     sendBack,
-    pause: () => action("pause", "run_pause"),
-    resume: () => action("resume", "run_resume"),
-    stop: () => action("stop", "run_cancel"),
-    retryBlocked: () => action("retry", "run_retry_blocked"),
+    pause: (runId?: string) => action("pause", "run_pause", runId),
+    resume: (runId?: string) => action("resume", "run_resume", runId),
+    stop: (runId?: string) => action("stop", "run_cancel", runId),
+    retryBlocked: (runId?: string) => action("retry", "run_retry_blocked", runId),
     replan,
     clear,
     cancelQueued,
@@ -479,9 +518,6 @@ export function useGoal(projectId: string) {
 }
 
 export type GoalState = ReturnType<typeof useGoal>;
-
-const provenanceLabel = (config: { source: string; overriddenBy?: string | null }): string =>
-  config.overriddenBy ? `${config.source} · ${config.overriddenBy}` : config.source;
 
 const statusLabel = (status: string): string => {
   switch (status) {
@@ -520,31 +556,6 @@ const goalStatusBadgeVariant = (status: string): "default" | "secondary" | "dest
       : status === "cancelled"
         ? "outline"
         : "secondary";
-
-const goalStatusDotClass = (status: string): string =>
-  status === "running"
-    ? "bg-primary"
-    : status === "paused" ||
-        status === "awaiting_approval" ||
-        status === "awaiting_review" ||
-        status === "awaiting_acceptance"
-      ? "bg-amber-500"
-      : status === "blocked" || status === "failed" || status === "cancelled"
-        ? "bg-destructive"
-        : status === "complete"
-          ? "bg-emerald-500"
-          : "bg-muted-foreground";
-
-function cardHasJudgedCriteria(g: GoalView, cardKey: string, fallbackProof?: string): boolean {
-  if (fallbackProof === "judged") return true;
-  const task = g.plan?.tasks.find((item) => item.id === cardKey);
-  if (task === undefined) return false;
-  const byId = new Map((g.plan?.criteria ?? []).map((criterion) => [criterion.id, criterion]));
-  return task.criteriaIds.some((id) => {
-    const criterion = byId.get(id);
-    return criterion !== undefined && (criterion.command === undefined || criterion.command.trim() === "");
-  });
-}
 
 type ArchivedGoalItem = {
   archivedAt: number;
@@ -839,17 +850,22 @@ export function GoalsHistoryDialog({
   );
 }
 
-const currentCardOf = (view: GoalView) =>
-  view.cards.find((card) => card.status === "running" || card.status === "awaiting_review");
-
 function GoalBar({
   goal,
-  onReviewPlan,
+  gateLabels,
   planningLabel,
+  projectId,
+  view,
+  singleRunId = null,
+  children,
 }: {
   goal: GoalState;
-  onReviewPlan: () => void;
+  gateLabels: Record<string, string>;
   planningLabel: string | null;
+  projectId: string;
+  view: string;
+  singleRunId?: string | null;
+  children: ReactNode;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
@@ -859,7 +875,7 @@ function GoalBar({
   const [acceptComment, setAcceptComment] = useState("");
   const [acceptResultOpen, setAcceptResultOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [roomOpen, setRoomOpen] = useState(false);
   const [sendBackOpen, setSendBackOpen] = useState(false);
   const [sendBackComment, setSendBackComment] = useState("");
   const [followUpsBusy, setFollowUpsBusy] = useState(false);
@@ -867,7 +883,24 @@ function GoalBar({
   const [fixOpen, setFixOpen] = useState(false);
   const [fixInstruction, setFixInstruction] = useState("");
   const [fixBusy, setFixBusy] = useState(false);
+  const [dialogRunId, setDialogRunId] = useState<string | null>(null);
+  useEffect(() => {
+    setRoomOpen(false);
+  }, [projectId, view]);
   const g = goal.goal;
+  useEffect(() => {
+    if (dialogRunId === null || g?.id === dialogRunId) return;
+    setAcceptOpen(false);
+    setRejectOpen(false);
+    setAcceptResultOpen(false);
+    setSendBackOpen(false);
+    setFollowUpsOpen(false);
+    setFixOpen(false);
+    setDialogRunId(null);
+  }, [dialogRunId, g?.id]);
+  useEffect(() => {
+    if (g?.status === "queued") setRoomOpen(false);
+  }, [g?.status]);
   if (g === null) return null;
   const busy = goal.acting !== null;
   const actionLabel = (
@@ -885,7 +918,20 @@ function GoalBar({
       {active ? sending : idle}
     </>
   );
-  const escalated = g.cards.reduce((total, card) => total + (card.teamEscalations?.length ?? 0), 0);
+  const label = g.origin?.kind === "thread" ? "Run" : "Goal";
+  const current = currentCardOf(g);
+  const facts = finalCheckFacts(g);
+  const finalAttempts = facts.attempts;
+  const latestFailure = facts.latestFailure;
+  const acceptanceReasons = g.acceptance?.reasons ?? [];
+  const reviewBacklogCount = g.cards.reduce(
+    (total, card) => total + (card.review?.backlog?.length ?? 0),
+    0,
+  );
+  const run = async (work: GoalActionResult, failTitle: string): Promise<void> => {
+    const error = await work;
+    if (error !== null) toast.error(failTitle, { description: error });
+  };
   const proposeFollowUps = () => {
     setFollowUpsBusy(true);
     setFollowUpsOpen(false);
@@ -910,652 +956,128 @@ function GoalBar({
       },
     );
   };
-  const blocked = g.status === "blocked" ? g.cards.filter((card) => card.status === "blocked").length : 0;
-  const allCardsGreen = g.cards.length > 0 && g.cards.every((card) => card.status === "green");
-  const blockedKind =
-    g.blockedKind ??
-    (blocked > 0 ? "card" : g.status === "blocked" && allCardsGreen ? "final_check" : null);
-  const showFinalPanel =
-    g.status === "blocked" &&
-    (blockedKind === "final_check" ||
-      blockedKind === "protected_file" ||
-      (blocked === 0 && allCardsGreen));
-  const finalAttempts = g.finalCheckAttempts ?? [];
-  const latestFailure =
-    [...finalAttempts].reverse().find((attempt) => !attempt.ok) ?? null;
-  const failureCountSame =
-    latestFailure === null
-      ? 0
-      : finalAttempts.filter(
-          (attempt) =>
-            !attempt.ok &&
-            attempt.summary === latestFailure.summary &&
-            attempt.location === latestFailure.location,
-        ).length;
-  const passedBeforeFinal = latestFailure !== null && finalAttempts.some((attempt) => attempt.ok);
-  const timedOut = latestFailure !== null && /timeout|timed out/i.test(latestFailure.summary);
-  const latestFixThread = (g.fixThreads ?? []).at(-1) ?? null;
-  const copyText = (text: string, label: string) => {
-    void navigator.clipboard.writeText(text).then(
-      () => toast.success(`${label} copied`),
-      () => toast.error(`Could not copy ${label.toLowerCase()}`),
-    );
+  const selectAnd = (runId: string, open: () => void) => {
+    goal.select(runId);
+    open();
   };
-  const current = currentCardOf(g);
-  const threadRun = g.origin?.kind === "thread";
-  const label = threadRun ? "Run" : "Goal";
-  const awaitingAcceptance = g.status === "awaiting_acceptance";
-  const acceptanceReasons = g.acceptance?.reasons ?? [];
-  const reviewBacklog = g.cards.flatMap((card) =>
-    (card.review?.backlog ?? []).map((item) => ({ card, item })),
-  );
-  const latestPassingFinal = [...finalAttempts].reverse().find((attempt) => attempt.ok) ?? null;
-  const evidenceList = (
-    <div className="mt-1 flex flex-col gap-1 text-muted-foreground">
-      <ul className="flex flex-col gap-0.5">
-        {g.cards.map((card) => (
-          <li key={card.id} className="break-words">
-            <span className="font-mono">{card.id}</span> {card.title} — {card.status}
-            {card.proof === "judged" ? " (judged)" : ""}
-          </li>
-        ))}
-      </ul>
-      {finalAttempts.length > 0 ? (
-        <span>
-          {label} final check: {latestPassingFinal?.summary ?? finalAttempts.at(-1)?.summary}
-          {latestPassingFinal !== null
-            ? ` (${(latestPassingFinal.durationMs / 1000).toFixed(1)}s)`
-            : ""}
-        </span>
-      ) : (
-        <span>No final check command was configured; per-card verification is the evidence.</span>
-      )}
-      {reviewBacklog.length > 0 ? (
-        <div>
-          <span className="font-medium text-foreground">
-            Unresolved review findings (non-blocking):
-          </span>
-          <ul className="list-disc pl-4">
-            {reviewBacklog.map(({ card, item }, index) => (
-              <li key={`${card.id}-${index}`} className="break-words">
-                [{item.severity}] {item.lens}
-                {item.file ? ` ${item.file}` : ""}: {item.summary}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-    </div>
-  );
-  const variant =
-    g.status === "blocked" || g.status === "failed"
-      ? "destructive"
-      : g.status === "complete"
-        ? "default"
-        : "secondary";
-
-  const run = async (work: GoalActionResult, failTitle: string): Promise<void> => {
-    const error = await work;
-    if (error !== null) toast.error(failTitle, { description: error });
+  const openDialog = (runId: string, open: () => void) => {
+    goal.select(runId);
+    setDialogRunId(runId);
+    open();
   };
-
-  const switched = goal.runs.filter((item) => item.status !== "queued");
-  const allGoals =
-    switched.length === 0 || !switched.some((item) => item.id === g.id)
-      ? [g, ...switched]
-      : switched;
-  const pendingPlans = allGoals.filter(
-    (item) => item.id !== g.id && item.status === "awaiting_approval",
-  );
-  const pendingAcceptances = allGoals.filter((item) => item.status === "awaiting_acceptance").length;
-  const errors = [
-    showFinalPanel ? null : g.error,
-    g.boardError != null ? `Kanvas sync failed: ${g.boardError}` : null,
-  ].filter((value): value is string => value !== null && value !== undefined && value !== "");
+  const handleAction = (action: RunAction, runView: GoalView): void => {
+    switch (action.id) {
+      case "review-plan":
+        selectAnd(runView.id, () => goal.setPlanOpen(true));
+        break;
+      case "replan":
+        void run(goal.replan(runView.id), "Could not re-plan");
+        break;
+      case "accept":
+        if (cardAwaitingCitation(runView) !== null) {
+          openDialog(runView.id, () => {
+            setAcceptComment("");
+            setAcceptOpen(true);
+          });
+        } else {
+          void run(goal.accept(undefined, runView.id), "Could not accept the card");
+        }
+        break;
+      case "reject":
+        openDialog(runView.id, () => {
+          setRejectComment("");
+          setRejectOpen(true);
+        });
+        break;
+      case "review-result":
+        openDialog(runView.id, () => setAcceptResultOpen(true));
+        break;
+      case "send-back":
+        openDialog(runView.id, () => {
+          setSendBackComment("");
+          setSendBackOpen(true);
+        });
+        break;
+      case "pause":
+        void run(goal.pause(runView.id), "Could not pause the run");
+        break;
+      case "resume":
+        void run(goal.resume(runView.id), "Could not resume the run");
+        break;
+      case "retry":
+        void run(goal.retryBlocked(runView.id), "Could not retry the blocked run");
+        break;
+      case "request-fix":
+        openDialog(runView.id, () => {
+          setFixInstruction("");
+          setFixOpen(true);
+        });
+        break;
+      case "follow-ups":
+        openDialog(runView.id, () => setFollowUpsOpen(true));
+        break;
+      case "stop":
+        void run(goal.stop(runView.id), "Could not stop the run");
+        break;
+      case "dismiss":
+        void run(goal.clear(runView.id), "Could not dismiss the run");
+        break;
+      case "history":
+        setHistoryOpen(true);
+        break;
+    }
+  };
+  const openRoom = (runView: GoalView) => {
+    goal.select(runView.id);
+    setRoomOpen(true);
+  };
+  const closeRoom = () => {
+    setRoomOpen(false);
+    requestAnimationFrame(() => {
+      document.getElementById("orchestrate-run-stack")?.focus({ preventScroll: true });
+    });
+  };
+  const roomVisible = roomOpen && g.status !== "queued";
+  const finishedForStack =
+    singleRunId === null ? goal.finished : goal.finished.filter((item) => item.id === singleRunId);
 
   return (
     <>
-    <div
-      id="orchestrate-goal-bar"
-      tabIndex={-1}
-      className="flex shrink-0 flex-wrap items-center gap-1.5 scroll-mt-2 border-b border-border bg-card px-3 py-1.5 text-xs focus:outline-none md:px-4"
-    >
-      <span className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-muted text-muted-foreground">
-        <Icon name="Target" aria-hidden className="size-3.5" />
-      </span>
-      <span className="sr-only" role="status">
-        {label} {g.objective}: {statusLabel(g.status)}, {g.progress.green} of {g.progress.total} cards verified
-      </span>
-      <button
-        type="button"
-        aria-haspopup="dialog"
-        aria-expanded={switcherOpen}
-        title={`${g.objective} · switch ${label.toLowerCase()}`}
-        onClick={() => setSwitcherOpen(true)}
-        className="flex min-w-0 max-w-[min(460px,55vw)] items-center gap-1.5 rounded-md border border-border bg-background px-2 py-0.5 text-left shadow-sm transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    <RunStack
+      runs={singleRunId === null ? goal.runs : [g]}
+      finished={finishedForStack}
+      focused={g}
+      focusedGateLabel={planningLabel}
+      queued={singleRunId === null ? goal.queued : []}
+      gateLabels={gateLabels}
+      acting={goal.acting}
+      onAction={handleAction}
+      onOpenRoom={openRoom}
+      onCancelQueued={(runId) => void run(goal.cancelQueued(runId), "Could not remove the queued run")}
+      onHistory={() => setHistoryOpen(true)}
+    />
+    {roomVisible ? (
+      <div
+        className={
+          view === "thread"
+            ? "flex h-[70vh] max-h-[36rem] min-h-0 shrink-0 flex-col border-b border-border"
+            : "flex min-h-0 flex-1 flex-col"
+        }
       >
-        <span className={`size-1.5 shrink-0 rounded-full ${goalStatusDotClass(g.status)}`} aria-hidden />
-        <span className="min-w-0 truncate">{g.objective}</span>
-        <Badge variant={goalStatusBadgeVariant(g.status)} className="shrink-0 font-normal">
-          {statusLabel(g.status)}
-        </Badge>
-        <span className="shrink-0 tabular-nums text-muted-foreground">
-          {g.progress.green}/{g.progress.total} cards
-        </span>
-        <Icon name="ChevronDown" aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-      </button>
-      {goal.queued.length > 0 ? (
-        <button
-          type="button"
-          aria-haspopup="dialog"
-          onClick={() => setSwitcherOpen(true)}
-          title="Show queued goals"
-          className="shrink-0 rounded-md border border-dashed border-border px-1.5 py-0.5 text-muted-foreground transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          {goal.queued.length} queued
-        </button>
-      ) : null}
-      {threadRun ? (
-        <>
-          <Badge
-            variant="outline"
-            className="shrink-0 font-normal"
-            title={g.git && g.git.notes.length > 0 ? g.git.notes.join("\n") : undefined}
-          >
-            {g.lane ?? "full"} · {g.autonomy ?? "auto"}
-            {g.git
-              ? ` · git ${g.git.policy.commit}${g.git.policy.branch === "goal" ? " · branch" : ""}${
-                  g.git.policy.push !== "off" ? ` · push ${g.git.policy.push}` : ""
-                }`
-              : ""}
-          </Badge>
-          <span
-            className="hidden shrink-0 font-mono text-muted-foreground lg:inline"
-            title={`Canonical planVersion: ${g.planVersion ?? "not submitted"}`}
-          >
-            plan {g.planVersion ? g.planVersion.slice(0, 10) : "—"} · gen {g.planGeneration ?? 1}
-          </span>
-          {g.provenance?.config ? (
-            <span
-              className="hidden shrink-0 text-muted-foreground xl:inline"
-              title="Run configuration provenance"
-            >
-              {provenanceLabel(g.provenance.config)}
-            </span>
-          ) : null}
-        </>
-      ) : null}
-      {g.worktreeNote ? (
-        <Badge
-          variant="outline"
-          className="shrink-0 max-w-[260px] truncate font-normal text-muted-foreground"
-          title={g.worktreeNote}
-        >
-          {g.worktreeNote}
-        </Badge>
-      ) : null}
-      {blocked > 0 ? (
-        <Badge variant="outline" className="shrink-0 border-destructive/50 font-normal text-destructive">
-          {blocked} blocked
-        </Badge>
-      ) : null}
-      {current !== undefined ? (
-        <span className="hidden min-w-0 max-w-[220px] truncate text-muted-foreground xl:inline" title={current.title}>
-          Now: <span className="font-mono">{current.id}</span> · {current.title}
-        </span>
-      ) : g.status === "planning" && g.error === null ? (
-        <span className="hidden text-muted-foreground lg:inline">Waiting for planner…</span>
-      ) : null}
-      {escalated > 0 ? (
-        <Badge
-          variant="outline"
-          className="shrink-0 border-amber-500/50 font-normal text-amber-600 dark:text-amber-400"
-          title="Cards retried once with the escalation stage after a failed verification"
-        >
-          {escalated} escalated
-        </Badge>
-      ) : null}
-      <span className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          className="h-7 gap-1.5 rounded-md px-2 text-xs"
-          onClick={() => setHistoryOpen(true)}
-        >
-          <Icon name="FileText" aria-hidden className="size-3.5" />
-          History
-        </Button>
-        {pendingPlans.length > 0 ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy}
-            onClick={() => {
-              goal.select(pendingPlans[0].id);
-              goal.setPlanOpen(true);
-            }}
-          >
-            <Icon name="FileText" aria-hidden className="size-3.5" />
-            Review next plan ({pendingPlans.length})
-          </Button>
-        ) : null}
-        {planningLabel !== null ? (
-          <Button
-            type="button"
-            size="sm"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy}
-            onClick={onReviewPlan}
-          >
-            <Icon name="MessageSquare" aria-hidden className="size-3.5" />
-            {planningLabel}
-          </Button>
-        ) : null}
-        {g.status === "awaiting_approval" ? (
-          <Button
-            type="button"
-            size="sm"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy}
-            onClick={onReviewPlan}
-          >
-            <Icon name="FileText" aria-hidden className="size-3.5" />
-            Review plan
-          </Button>
-        ) : null}
-        {g.canReplan ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy}
-            aria-busy={goal.acting === "replan" || undefined}
-            onClick={() => void run(goal.replan(), "Could not replan the Run")}
-          >
-            {actionLabel(goal.acting === "replan", "RotateCcw", "Re-plan", "Re-planning…")}
-          </Button>
-        ) : null}
-        {awaitingAcceptance ? (
-          <>
-            <Button
-              type="button"
-              size="sm"
-              className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-              disabled={busy}
-              aria-haspopup="dialog"
-              onClick={() => setAcceptResultOpen(true)}
-            >
-              <Icon name="Check" aria-hidden className="size-3.5" />
-              {pendingAcceptances > 1 ? `Review result (${pendingAcceptances})` : "Review result"}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-              disabled={busy}
-              onClick={() => {
-                setSendBackComment("");
-                setSendBackOpen(true);
-              }}
-            >
-              <Icon name="RotateCcw" aria-hidden className="size-3.5" />
-              Send back…
-            </Button>
-          </>
-        ) : g.status === "complete" ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy}
-            onClick={() => {
-              setSendBackComment("");
-              setSendBackOpen(true);
-            }}
-          >
-            <Icon name="RotateCcw" aria-hidden className="size-3.5" />
-            Send back…
-          </Button>
-        ) : null}
-        {g.status === "running" ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy}
-            aria-busy={goal.acting === "pause" || undefined}
-            onClick={() => void run(goal.pause(), "Could not pause the run")}
-          >
-            {actionLabel(goal.acting === "pause", "Pause", "Pause", "Pausing…")}
-          </Button>
-        ) : null}
-        {g.status === "awaiting_review" ? (
-          <>
-            <Button
-              type="button"
-              size="sm"
-              className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-              disabled={busy}
-              aria-busy={goal.acting === "accept" || undefined}
-              onClick={() => {
-                if (current !== undefined && cardHasJudgedCriteria(g, current.key, current.proof)) {
-                  setAcceptComment("");
-                  setAcceptOpen(true);
-                  return;
-                }
-                void run(goal.accept(), "Could not accept the card");
-              }}
-            >
-              {actionLabel(goal.acting === "accept", "Check", "Accept", "Accepting…")}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-              disabled={busy}
-              onClick={() => {
-                setRejectComment("");
-                setRejectOpen(true);
-              }}
-            >
-              <Icon name="X" aria-hidden className="size-3.5" />
-              Reject
-            </Button>
-          </>
-        ) : null}
-        {g.status === "paused" ? (
-          <Button
-            type="button"
-            size="sm"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy}
-            aria-busy={goal.acting === "resume" || undefined}
-            onClick={() => void run(goal.resume(), "Could not resume the run")}
-          >
-            {actionLabel(goal.acting === "resume", "Play", "Resume", "Resuming…")}
-          </Button>
-        ) : null}
-        {g.status === "blocked" ? (
-          <Button
-            type="button"
-            size="sm"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy}
-            aria-busy={goal.acting === "retry" || undefined}
-            onClick={() =>
-              void run(
-                goal.retryBlocked(),
-                showFinalPanel
-                  ? "Could not run the final check again"
-                  : blockedKind === "unreachable"
-                    ? "Could not retry the blocked goal"
-                    : "Could not retry the blocked card",
-              )
-            }
-          >
-            {actionLabel(
-              goal.acting === "retry",
-              "RotateCcw",
-              showFinalPanel
-                ? "Run final check again"
-                : blockedKind === "unreachable"
-                  ? "Retry blocked goal"
-                  : "Retry blocked card",
-              "Retrying…",
-            )}
-          </Button>
-        ) : null}
-        {g.status === "blocked" ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy || fixBusy}
-            onClick={() => {
-              setFixInstruction("");
-              setFixOpen(true);
-            }}
-          >
-            <Icon name={fixBusy ? "Loader" : "Plus"} aria-hidden className={`size-3.5 ${fixBusy ? "animate-spin" : ""}`} />
-            Request fix
-          </Button>
-        ) : null}
-        {g.status === "complete" || g.status === "awaiting_acceptance" || g.status === "blocked" || g.status === "failed" ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy || followUpsBusy}
-            onClick={() => setFollowUpsOpen(true)}
-          >
-            <Icon name={followUpsBusy ? "Loader" : "Plus"} aria-hidden className={`size-3.5 ${followUpsBusy ? "animate-spin" : ""}`} />
-            Propose follow-ups
-          </Button>
-        ) : null}
-        {g.status === "complete" || g.status === "awaiting_acceptance" || g.status === "failed" || g.status === "cancelled" ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            disabled={busy}
-            aria-busy={goal.acting === "clear" || undefined}
-            onClick={() => void run(goal.clear(), "Could not dismiss the run")}
-          >
-            {actionLabel(goal.acting === "clear", "X", "Dismiss", "Dismissing…")}
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs text-muted-foreground"
-            disabled={busy}
-            aria-busy={goal.acting === "stop" || undefined}
-            onClick={() => void run(goal.stop(), "Could not stop the run")}
-          >
-            {actionLabel(goal.acting === "stop", "Square", "Stop", "Stopping…")}
-          </Button>
-        )}
-      </span>
-    </div>
-    {g.baselineRefreshNotice ? (
-      <div className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/40 px-3 py-1 text-xs text-muted-foreground md:px-4">
-        <Icon name="Info" aria-hidden className="size-3.5 shrink-0" />
-        <span className="min-w-0 flex-1 truncate" title={g.baselineRefreshNotice.paths.join(", ")}>
-          Protected baseline refreshed ({g.baselineRefreshNotice.paths.length} file
-          {g.baselineRefreshNotice.paths.length === 1 ? "" : "s"}) because another Goal changed them
-          {g.baselineRefreshNotice.paths.length > 0
-            ? `: ${g.baselineRefreshNotice.paths.slice(0, 3).join(", ")}${g.baselineRefreshNotice.paths.length > 3 ? "…" : ""}`
-            : ""}
-        </span>
+        <RunRoom
+          run={g}
+          gateLabel={planningLabel}
+          acting={goal.acting}
+          onAction={handleAction}
+          onOpenPlan={(runId) => {
+            goal.select(runId);
+            goal.setPlanOpen(true);
+          }}
+          onClose={closeRoom}
+        />
       </div>
     ) : null}
-    {g.status === "complete" && g.cards.length > 0 ? (
-      <details className="shrink-0 border-b border-border bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground md:px-4">
-        <summary className="cursor-pointer select-none">
-          Result evidence · {g.progress.green}/{g.progress.total} cards verified
-          {reviewBacklog.length > 0
-            ? ` · ${reviewBacklog.length} review finding${reviewBacklog.length === 1 ? "" : "s"}`
-            : ""}
-        </summary>
-        {evidenceList}
-      </details>
-    ) : null}
-    {showFinalPanel ? (
-      <details className="group shrink-0 border-b border-border bg-destructive/5 px-3 py-1 text-xs md:px-4">
-        <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-0.5 select-none [&::-webkit-details-marker]:hidden">
-          <Icon
-            name="ChevronDown"
-            aria-hidden
-            className="size-3.5 shrink-0 text-muted-foreground transition-transform group-open:rotate-180"
-          />
-          <Icon name="AlertTriangle" aria-hidden className="size-3.5 shrink-0 text-destructive" />
-          <span className="font-medium text-foreground">
-            {blockedKind === "protected_file"
-              ? "Protected files changed during final verification"
-              : "Final check failed"}
-          </span>
-          <span className="shrink-0 text-muted-foreground">
-            {g.progress.green}/{g.progress.total} green
-          </span>
-          {latestFailure !== null ? (
-            <span className="min-w-0 flex-1 truncate text-muted-foreground" title={latestFailure.summary}>
-              {latestFailure.summary}
-            </span>
-          ) : null}
-        </summary>
-        <div className="flex flex-col gap-2 pt-1.5 pb-1 pl-5">
-          {passedBeforeFinal || failureCountSame > 1 || latestFailure?.looksFlaky || timedOut ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {passedBeforeFinal ? (
-                <Badge variant="outline" className="shrink-0 border-border font-normal text-muted-foreground">
-                  Passed before in this Goal
-                </Badge>
-              ) : null}
-              {failureCountSame > 1 ? (
-                <Badge variant="outline" className="shrink-0 border-destructive/40 font-normal text-destructive">
-                  Failed {failureCountSame}x at the same point
-                </Badge>
-              ) : null}
-              {latestFailure?.looksFlaky ? (
-                <Badge
-                  variant="outline"
-                  className="shrink-0 border-amber-500/50 font-normal text-amber-700 dark:text-amber-400"
-                >
-                  Looks flaky (timeout)
-                </Badge>
-              ) : timedOut ? (
-                <Badge
-                  variant="outline"
-                  className="shrink-0 border-amber-500/50 font-normal text-amber-700 dark:text-amber-400"
-                >
-                  Timed out
-                </Badge>
-              ) : null}
-            </div>
-          ) : null}
-          {latestFixThread ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="h-6 w-fit gap-1 rounded-md px-1.5 text-xs text-foreground"
-              onClick={() => navigate.toThread(latestFixThread.threadId, { split: true })}
-            >
-              <Icon name="ExternalLink" aria-hidden className="size-3" />
-              Open fix thread
-            </Button>
-          ) : null}
-          {latestFailure ? (
-            <div className="flex flex-col gap-1.5">
-              <span role="alert" className="min-w-0 break-words font-medium text-foreground">
-                {latestFailure.summary}
-              </span>
-              {latestFailure.command !== null ? (
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <code
-                    className="min-w-0 flex-1 truncate rounded border border-border bg-background px-2 py-1 font-mono text-[11px] text-muted-foreground"
-                    title={latestFailure.command}
-                  >
-                    {latestFailure.command}
-                  </code>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 shrink-0 gap-1 rounded-md px-1.5 text-xs text-muted-foreground hover:text-foreground"
-                    onClick={() => copyText(latestFailure.command ?? "", "Command")}
-                  >
-                    <Icon name="Copy" aria-hidden className="size-3" />
-                    Copy
-                  </Button>
-                </div>
-              ) : null}
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
-                {latestFailure.exitCode !== null ? <span>exit {latestFailure.exitCode}</span> : null}
-                <span>Took {(latestFailure.durationMs / 1000).toFixed(1)}s</span>
-                {latestFailure.location !== null ? (
-                  <code
-                    className="max-w-full truncate rounded bg-background/70 px-1.5 py-0.5 font-mono text-foreground"
-                    title={latestFailure.location}
-                  >
-                    {latestFailure.location}
-                  </code>
-                ) : null}
-              </div>
-            </div>
-          ) : (
-            <span role="alert" className="min-w-0 break-words font-medium text-foreground">{g.error}</span>
-          )}
-          {latestFailure?.output ? (
-            <details className="min-w-0">
-              <summary className="flex cursor-pointer items-center gap-2 text-muted-foreground select-none">
-                <span>Show full output</span>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 gap-1 rounded-md px-1.5 text-xs text-muted-foreground hover:text-foreground"
-                  onClick={(event) => {
-                    event.preventDefault();
-                    copyText(latestFailure.output, "Output");
-                  }}
-                >
-                  <Icon name="Copy" aria-hidden className="size-3" />
-                  Copy output
-                </Button>
-              </summary>
-              <pre className="mt-1 max-h-64 overflow-auto rounded-md border border-border bg-background/80 p-2 font-mono text-[11px] whitespace-pre-wrap text-foreground">
-                {latestFailure.output}
-              </pre>
-            </details>
-          ) : null}
-          {finalAttempts.length > 0 ? (
-            <details className="min-w-0">
-              <summary className="cursor-pointer text-muted-foreground select-none">
-                Attempt history ({finalAttempts.length})
-              </summary>
-              <ul className="mt-1 flex flex-col gap-0.5 text-foreground">
-                {[...finalAttempts].reverse().map((attempt) => (
-                  <li key={`${attempt.at}-${attempt.summary}`} className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <span className={attempt.ok ? "text-emerald-600" : "text-destructive"}>
-                      {attempt.ok ? "passed" : "failed"}
-                    </span>
-                    <span className="text-muted-foreground">{new Date(attempt.at).toLocaleString()}</span>
-                    <span className="text-muted-foreground">{(attempt.durationMs / 1000).toFixed(1)}s</span>
-                    {attempt.exitCode !== null ? (
-                      <span className="text-muted-foreground">exit {attempt.exitCode}</span>
-                    ) : null}
-                    <span className="min-w-0 break-words text-muted-foreground">
-                      {attempt.command ?? ""} {attempt.summary}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </details>
-          ) : null}
-        </div>
-      </details>
-    ) : null}
-    {errors.length > 0 ? (
-      <div className="flex shrink-0 items-center gap-2 border-b border-border bg-destructive/5 px-3 py-1 text-xs text-destructive md:px-4">
-        <Icon name="AlertTriangle" aria-hidden className="size-3.5 shrink-0" />
-        <span role="alert" className="min-w-0 flex-1 truncate" title={errors.join(" · ")}>
-          {errors.join(" · ")}
-        </span>
-      </div>
-    ) : null}
+    <div className={roomVisible ? "hidden" : "contents"}>{children}</div>
     <Dialog
       open={followUpsOpen}
       onOpenChange={(open) => {
@@ -1714,11 +1236,13 @@ function GoalBar({
           <DialogTitle>Review this {label} result</DialogTitle>
           <DialogDescription>
             {g.progress.green}/{g.progress.total} cards are verified
-            {latestPassingFinal !== null
+            {facts.latest?.ok === true
               ? " and the final check passed"
               : finalAttempts.length === 0
                 ? " (no final check command was configured)"
-                : ""}
+                : facts.latest?.ok === false
+                  ? " and the final check is not passing"
+                  : ""}
             . Accepting records that you reviewed the result evidence.
           </DialogDescription>
         </DialogHeader>
@@ -1739,15 +1263,27 @@ function GoalBar({
             <span className="font-medium text-foreground">Done when:</span> {g.doneWhen}
           </p>
         ) : null}
-        <details className="min-w-0 text-xs">
-          <summary className="cursor-pointer select-none rounded text-foreground/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-            Evidence · {g.cards.length} card{g.cards.length === 1 ? "" : "s"}
-            {reviewBacklog.length > 0
-              ? ` · ${reviewBacklog.length} review finding${reviewBacklog.length === 1 ? "" : "s"}`
-              : ""}
-          </summary>
-          {evidenceList}
-        </details>
+        <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/20 p-2 text-xs">
+          <span className="min-w-0 text-muted-foreground">
+            {g.cards.length} card{g.cards.length === 1 ? "" : "s"}
+            {reviewBacklogCount > 0
+              ? ` · ${reviewBacklogCount} review finding${reviewBacklogCount === 1 ? "" : "s"}`
+              : ""}{" "}
+            in the run room
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 shrink-0 px-2 text-xs"
+            onClick={() => {
+              setAcceptResultOpen(false);
+              setRoomOpen(true);
+            }}
+          >
+            Open run room
+          </Button>
+        </div>
         <DialogFooter>
           <Button
             type="button"
@@ -1913,118 +1449,6 @@ function GoalBar({
       onOpenChange={setHistoryOpen}
       onChanged={() => void goal.refresh()}
     />
-    <Dialog open={switcherOpen} onOpenChange={setSwitcherOpen}>
-      <DialogContent className="flex max-h-[85vh] max-w-lg flex-col gap-2.5 overflow-hidden p-5">
-        <DialogHeader className="shrink-0 space-y-1">
-          <DialogTitle>Active goals and runs</DialogTitle>
-          <DialogDescription>
-            Active and queued goals in this project. Pick one to see its status, progress and
-            actions.
-          </DialogDescription>
-        </DialogHeader>
-        <div className="flex min-h-0 flex-col gap-2 overflow-y-auto">
-          <ul className="flex flex-col gap-1">
-            {allGoals.map((item) => {
-              const selected = item.id === g.id;
-              const itemCurrent = currentCardOf(item);
-              return (
-                <li key={item.id}>
-                  <button
-                    type="button"
-                    aria-current={selected ? "true" : undefined}
-                    title={item.objective}
-                    onClick={() => {
-                      setSwitcherOpen(false);
-                      if (item.id !== g.id) {
-                        goal.select(item.id);
-                        goal.setPlanOpen(false);
-                      }
-                    }}
-                    className={`flex w-full min-w-0 flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                      selected
-                        ? "border-primary bg-background shadow-sm"
-                        : "border-border hover:bg-muted/40"
-                    }`}
-                  >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <span className={`size-1.5 shrink-0 rounded-full ${goalStatusDotClass(item.status)}`} aria-hidden />
-                      <span className="min-w-0 flex-1 truncate font-medium text-foreground">
-                        {item.objective}
-                      </span>
-                      <Badge variant={goalStatusBadgeVariant(item.status)} className="shrink-0 font-normal">
-                        {statusLabel(item.status)}
-                      </Badge>
-                      <span className="shrink-0 tabular-nums text-muted-foreground">
-                        {item.progress.green}/{item.progress.total}
-                      </span>
-                      {selected ? (
-                        <>
-                          <Icon name="Check" aria-hidden className="size-3.5 shrink-0 text-primary" />
-                          <span className="sr-only">current</span>
-                        </>
-                      ) : null}
-                    </span>
-                    {itemCurrent !== undefined ? (
-                      <span className="min-w-0 truncate pl-3 text-muted-foreground">
-                        Now: <span className="font-mono">{itemCurrent.id}</span> · {itemCurrent.title}
-                      </span>
-                    ) : null}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-          {goal.queued.length > 0 ? (
-            <div className="flex flex-col gap-1 border-t border-border pt-2">
-              <span className="text-muted-foreground">Queued ({goal.queued.length})</span>
-              <ul className="flex flex-col gap-1">
-                {goal.queued.map((item) => (
-                  <li
-                    key={item.id}
-                    className="flex min-w-0 items-center gap-1.5 rounded-lg border border-dashed border-border bg-muted/30 px-2.5 py-1.5"
-                  >
-                    <span className="min-w-0 flex-1 truncate" title={item.objective}>
-                      {item.objective}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label={`Remove queued goal: ${item.objective}`}
-                      disabled={busy}
-                      aria-busy={goal.acting === `cancel:${item.id}` || undefined}
-                      className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive disabled:opacity-50"
-                      onClick={() =>
-                        void run(goal.cancelQueued(item.id), "Could not remove the queued goal")
-                      }
-                    >
-                      <Icon
-                        name={goal.acting === `cancel:${item.id}` ? "Loader" : "X"}
-                        aria-hidden
-                        className={`size-3 ${goal.acting === `cancel:${item.id}` ? "animate-spin" : ""}`}
-                      />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-        </div>
-        <DialogFooter className="shrink-0">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1.5 rounded-md px-2.5 text-xs"
-            onClick={() => {
-              setSwitcherOpen(false);
-              goal.setCreateOpen(true);
-            }}
-          >
-            <Icon name="Target" aria-hidden className="size-3.5" />
-            Add goal
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   </>
   );
 }
@@ -2964,13 +2388,28 @@ function GoalPlanDialog({
   );
 }
 
-export function GoalLayer({ goal }: { goal: GoalState }) {
+export function GoalLayer({
+  goal,
+  view,
+  singleRunId = null,
+  children,
+}: {
+  goal: GoalState;
+  view: string;
+  singleRunId?: string | null;
+  children?: ReactNode;
+}) {
   const status = goal.goal?.status ?? null;
   const goalId = goal.goal?.id ?? null;
+  const projectId = goal.goal?.projectId ?? "";
   const { session: planningSession, accept: acceptPlanningSession } = useGoalPlanningSession(
-    goal.goal?.projectId ?? "",
+    projectId,
     goalId,
     status === "planning",
+  );
+  const gateLabels = usePlanningGateLabels(
+    projectId,
+    singleRunId === null ? goal.runs : goal.goal === null ? [] : [goal.goal],
   );
   const hasPlanningSession = planningSession !== null;
 
@@ -2983,10 +2422,17 @@ export function GoalLayer({ goal }: { goal: GoalState }) {
       {goal.loaded && goal.goal !== null ? (
         <GoalBar
           goal={goal}
-          onReviewPlan={() => goal.setPlanOpen(true)}
+          gateLabels={gateLabels}
           planningLabel={planningGateLabel(planningSession)}
-        />
-      ) : null}
+          projectId={projectId}
+          view={view}
+          singleRunId={singleRunId}
+        >
+          {children}
+        </GoalBar>
+      ) : (
+        <>{children}</>
+      )}
       <GoalCreateDialog goal={goal} />
       <GoalPlanDialog
         goal={goal}
