@@ -498,6 +498,7 @@ const goalCardSpecSchema = z.object({
   ui: z.boolean().optional(),
   files: z.array(z.string().trim().min(1).max(300)).max(40).optional(),
 });
+const goalCardToolSpecSchema = goalCardSpecSchema.extend({ ui: z.boolean() });
 const goalPacketSchema = z.object({
   notes: z.string().trim().max(4000).default(""),
   cards: z.array(goalCardSpecSchema).min(1).max(40),
@@ -11569,6 +11570,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         throw new PluginCliError("Only this goal's current planner thread can submit its plan packet.", {
           code: "goal_wrong_planner",
         });
+      }
+      const missingUi = raw.cards.find((card) => typeof card.ui !== "boolean");
+      if (missingUi !== undefined) {
+        throw new PluginCliError(
+          `Card "${missingUi.key}" must set ui to true or false: true when the card changes what a user sees or interacts with.`,
+          { code: "goal_card_ui_required" },
+        );
       }
       let plan: RunPlan;
       try {

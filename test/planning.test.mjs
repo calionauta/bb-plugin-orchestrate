@@ -360,6 +360,49 @@ test("one-shot planning path runs the single-pass planner with lint and skips qu
   assert.equal(workflows.runs.size, 1, "one-shot does not start interface or plan-review workflows");
 });
 
+test("one-shot planning fails clearly when the planner requires a new interface direction", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+
+  const started = await env.harness.behavior.callRpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "th_origin",
+    mode: "one-shot",
+    request: "Design a new onboarding flow",
+  });
+  const run = workflows.runs.get(started.session.inFlight.workflowRunId);
+  run.result = {
+    scope: "Design a new onboarding flow",
+    questions: [],
+    assumptions: [],
+    criteria,
+    tasks,
+    existingPattern: "",
+    requiresInterfaceDecision: true,
+    interfaceReason: "new screens",
+    risks: [],
+    scopeChallenge: "",
+    notes: "",
+  };
+  accept(run);
+  const failed = await waitSession(
+    env.harness,
+    started.session.id,
+    (session) => session.status === "failed" || session.status === "complete",
+    "one-shot planning fails on required interface",
+  );
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error ?? "", /one_shot_requires_structured/);
+  assert.equal(failed.stageRecords.at(-1).status, "failed");
+  assert.equal(workflows.runs.size, 1, "one-shot does not start the interface workflow");
+});
+
 test("structured full planning skips plan review when deterministic lint and triggers are clean", async (t) => {
   const env = await setup();
   const workflows = installWorkflowFake();

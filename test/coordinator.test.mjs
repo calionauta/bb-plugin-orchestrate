@@ -847,7 +847,7 @@ test("coordinator check-in policy auto-creates a Goal and auto-approves its firs
     "orchestrate_goal_packet",
     {
       goalId: proposed.goalId,
-      cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+      cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", ui: false }],
     },
     { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
   );
@@ -1370,8 +1370,8 @@ test("all-projects overview dedupes Goal drafts and review cards into one Goal n
     {
       goalId,
       cards: [
-        { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
-        { key: "b", title: "Card B", desc: "Do B", deps: ["a"], doneWhen: "check-b" },
+        { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", ui: false },
+        { key: "b", title: "Card B", desc: "Do B", deps: ["a"], doneWhen: "check-b", ui: false },
       ],
     },
     { threadId: planner, projectId: "p1", signal: new AbortController().signal },

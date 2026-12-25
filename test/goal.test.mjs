@@ -20,7 +20,7 @@ import {
   promptTemplateIssues,
   renderPromptTemplate,
 } from "../lib/prompts.ts";
-import { configWithDefaults } from "../lib/config.ts";
+import { CONFIG_DEFAULTS, configWithDefaults } from "../lib/config.ts";
 import {
   goalAcceptanceIsStale,
   goalAcceptanceReasons,
@@ -61,7 +61,7 @@ async function waitFor(check, label = "condition", timeout = 3000) {
 }
 
 function packet(goalId, cards, extra = {}) {
-  return { goalId, cards, ...extra };
+  return { goalId, cards: cards.map((card) => ({ ui: false, ...card })), ...extra };
 }
 
 async function approveGoalRpc(harness, projectId = "p1") {
@@ -614,7 +614,15 @@ async function setup({
     const current = (await harness.behavior.callRpc("config_get", null)).values;
     const { decisionApiKey, ...values } = extraSettings ?? {};
     await harness.behavior.callRpc("config_save", {
-      values: { ...current, reviewMode: "full", freshWorkerContext: false, ...values },
+      values: {
+        ...current,
+        reviewMode: "full",
+        freshWorkerContext: false,
+        // Most integration tests exercise card execution without the review handoff;
+        // the shipped default (goalReviewPolicy=lenses) is asserted separately.
+        goalReviewPolicy: "commands-only",
+        ...values,
+      },
       ...(decisionApiKey === undefined ? {} : { apiKey: decisionApiKey }),
     });
   }
@@ -4731,7 +4739,28 @@ test("board Goals with reviewPolicy lenses require review evidence and use the s
   await r.lifecycle.dispose();
 });
 
+test("goal plan packets require an explicit ui boolean on every card", async () => {
+  const env = await setup();
+  const created = (
+    await env.harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Needs ui flag" })
+  ).goal;
+  await waitFor(() => env.spawnCalls.length === 1, "planner spawn");
+  await assert.rejects(
+    env.harness.behavior.callAgentTool(
+      "orchestrate_goal_packet",
+      {
+        goalId: created.id,
+        cards: [{ key: "a", title: "Screen", desc: "Build screen", deps: [], doneWhen: "check-a" }],
+      },
+      { threadId: "th_1", projectId: "p1", signal: new AbortController().signal },
+    ),
+    /must set ui to true or false/,
+  );
+  await env.harness.lifecycle.dispose();
+});
+
 test("Goal creation applies config origin defaults and per-goal review/autonomy overrides", async () => {
+  assert.equal(CONFIG_DEFAULTS.goalReviewPolicy, "lenses", "shipped goal default is reviewed");
   const env = await setup({ settings: { goalReviewPolicy: "lenses", goalAutonomy: "supervised" } });
   const created = (
     await env.harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Uses config defaults" })
@@ -4765,12 +4794,15 @@ test("Goal creation applies config origin defaults and per-goal review/autonomy 
 });
 
 test("board Goals with reviewPolicy lenses use the runner-owned digest handoff like thread Runs", async () => {
-  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: false } });
+  const env = await setup({
+    settings: { goalReviewPolicy: "lenses", reviewMode: "digest", freshWorkerContext: false },
+  });
   const { harness, spawnCalls, sendCalls, queueCommand, settle } = env;
   const rpc = (name, input) => harness.behavior.callRpc(name, input);
   const created = (
-    await rpc("goal_create", { projectId: "p1", objective: "Digest board lenses", reviewPolicy: "lenses" })
+    await rpc("goal_create", { projectId: "p1", objective: "Digest board lenses" })
   ).goal;
+  assert.equal(created.reviewPolicy, "lenses");
   await waitFor(() => spawnCalls.length === 1, "planner spawn");
   await submitPacket(env, "th_1", created.id, [
     { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },

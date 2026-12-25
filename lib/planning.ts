@@ -1144,6 +1144,19 @@ export class PlanningRunner {
         }
         case "one-shot": {
           const plan = planFromLiteOutput(rawResult);
+          if (plan.interface?.comparisonRequired === true) {
+            const message = "one_shot_requires_structured: the one-shot planner declared a new interface direction; use structured planning or decide the UI direction first";
+            addStageRecord(session, {
+              stage: "one-shot",
+              ...finished,
+              status: "failed",
+              output: rawResult,
+              receipt: null,
+              error: message,
+            });
+            this.fail(session, "one_shot_requires_structured", message);
+            return;
+          }
           session.shape = {
             scope: plan.scope,
             questions: plan.questions,

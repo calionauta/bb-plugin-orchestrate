@@ -12,6 +12,7 @@ import {
   configWithDefaults,
   migrateLegacyPromptDefaults,
 } from "../lib/config.ts";
+import { DEFAULT_GOAL_PLANNER_PROMPT } from "../lib/prompts.ts";
 
 const bundling = /Task bundling rule: bundle implementation and its tests in the same delivery task/;
 const criteriaIds = /include the test files in the implementation task's files and the criteria they prove in its criteriaIds/;
@@ -147,4 +148,10 @@ test("one-shot workflow appends configured task kinds to the planner prompt", as
   );
   assert.match(captured, /Add a status badge/);
   assert.match(captured, /Configured task kinds:\n- ui \(Changes visible UI components or flows\) -> stage worker/);
+});
+
+test("creation prompts ask for the UI flag and point structured shaping at the design vocabulary", () => {
+  assert.match(DEFAULT_GOAL_PLANNER_PROMPT, /ui \(REQUIRED boolean; true when the card changes what a user sees or interacts with/);
+  assert.match(DEFAULT_GOAL_PLANNER_PROMPT, /every card that changes a visible or interactive surface sets ui:true/);
+  assert.match(DEFAULT_SHAPE_PROMPT, /~\/\.agents\/workflow-ui\.md/);
 });
