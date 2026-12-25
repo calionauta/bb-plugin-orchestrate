@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-orchestrate",
-  "version": "0.13.11",
+  "version": "0.13.12",
   "type": "module",
   "keywords": [
     "bb-plugin",
