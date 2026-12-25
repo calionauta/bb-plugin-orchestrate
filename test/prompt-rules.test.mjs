@@ -43,6 +43,33 @@ test("default workflow prompts bundle tests, map assertions, and guard semantics
   assert.match(DEFAULT_PLAN_REVIEW_PROMPT, semantics);
 });
 
+test("creation prompts route UI work through the UI reference before code is written", async () => {
+  for (const prompt of [
+    DEFAULT_SHAPE_PROMPT,
+    DEFAULT_PLAN_PROMPT,
+    DEFAULT_LITE_PLAN_PROMPT,
+    DEFAULT_PLAN_CRITIQUE_PROMPT,
+    DEFAULT_GOAL_PLANNER_PROMPT,
+  ]) {
+    assert.match(prompt, /__SKILL_DIR__\/references\/ui-review\.md/);
+  }
+  for (const prompt of [DEFAULT_SHAPE_PROMPT, DEFAULT_PLAN_PROMPT, DEFAULT_LITE_PLAN_PROMPT, DEFAULT_GOAL_PLANNER_PROMPT]) {
+    assert.match(prompt, /~\/\.agents\/workflow-ui\.md/);
+  }
+  const refs = new URL("../skills/orchestrate/references/", import.meta.url);
+  for (const file of [
+    "shape-workflow.js",
+    "plan-workflow.js",
+    "lite-plan-workflow.js",
+    "one-shot-plan-workflow.js",
+    "interface-workflow.js",
+  ]) {
+    const text = await readFile(new URL(file, refs), "utf8");
+    assert.match(text, /__SKILL_DIR__\/references\/ui-review\.md/, file);
+    assert.match(text, /workflow-ui\.md/, file);
+  }
+});
+
 test("workflow fallback prompts mirror the default rules", async () => {
   const refs = new URL("../skills/orchestrate/references/", import.meta.url);
   const shape = await readFile(new URL("shape-workflow.js", refs), "utf8");

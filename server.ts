@@ -9,7 +9,7 @@
 // watched threads it does nothing — no timers, no background service, nothing
 // left running once the last watched thread settles.
 import { createHash, randomBytes } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
+import { existsSync, watch, type FSWatcher } from "node:fs";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2829,8 +2829,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function workflowPromptOverrides(projectId?: string): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
+    const skillDir = orchestrateSkillDir();
     for (const [workflowKey, configKey] of Object.entries(WORKFLOW_PROMPT_KEYS)) {
-      out[workflowKey] = effectivePrompt(configKey);
+      out[workflowKey] = effectivePrompt(configKey).replaceAll("__SKILL_DIR__", () => skillDir);
     }
     const suffix = plannerPromptSuffix(projectId);
     for (const key of ["plan", "litePlan"]) {
@@ -4855,12 +4856,34 @@ export default async function plugin(bb: BbPluginApi) {
     ]) {
       try {
         const text = await readFile(new URL(`references/${name}`, base), "utf8");
-        return { text, skillDir: fileURLToPath(base) };
+        return { text, skillDir: fileURLToPath(base).replace(/\/+$/, "") };
       } catch (error) {
         lastError = error;
       }
     }
     throw new Error(`skill reference ${name} could not be loaded: ${errorText(lastError)}`);
+  }
+
+  function orchestrateSkillDir(): string {
+    for (const base of [
+      new URL("./skills/orchestrate/", import.meta.url),
+      new URL("../skills/orchestrate/", import.meta.url),
+    ]) {
+      const dir = fileURLToPath(base).replace(/\/+$/, "");
+      if (existsSync(`${dir}/references/ui-review.md`)) return dir;
+    }
+    throw new Error("skill reference ui-review.md could not be loaded");
+  }
+
+  function replaceSkillDirDeep(value: unknown, skillDir: string): unknown {
+    if (typeof value === "string") return value.replaceAll("__SKILL_DIR__", () => skillDir);
+    if (Array.isArray(value)) return value.map((item) => replaceSkillDirDeep(item, skillDir));
+    if (value !== null && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [key, replaceSkillDirDeep(item, skillDir)]),
+      );
+    }
+    return value;
   }
 
   async function planningProjectRoot(projectId: string): Promise<string> {
@@ -4896,6 +4919,7 @@ export default async function plugin(bb: BbPluginApi) {
         .replaceAll("__MODEL__", tuple.model)
         .replaceAll("__REASONING__", tuple.reasoningLevel)
         .replaceAll("__SKILL_DIR__", reference.skillDir);
+      const argsJson = JSON.stringify(replaceSkillDirDeep(descriptor.args, reference.skillDir));
       const result = await runBbCli(
         [
           "workflows",
@@ -4903,7 +4927,7 @@ export default async function plugin(bb: BbPluginApi) {
           "--script",
           script,
           "--args",
-          JSON.stringify(descriptor.args),
+          argsJson,
           "--json",
         ],
         { timeoutMs: 30_000, cwd: session.projectRoot, env: await planningWorkflowEnv(session) },
@@ -5931,7 +5955,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       },
     };
     const argsPath = reviewArgsPath(goal, card.key, roundPlan.round);
-    await writeReviewArgsFile(goal, argsPath, workflowArgs);
+    await writeReviewArgsFile(goal, argsPath, replaceSkillDirDeep(workflowArgs, orchestrateSkillDir()));
     const escalations: EscalationRecord[] = reasoning.escalations.map((entry) => ({
       ...entry,
       round: roundPlan.round,
@@ -6364,7 +6388,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       planInput: goal.planInput ?? "",
       attachments: goal.attachments ?? [],
     });
-    return appendDefinitionOfDone(
+    const prompt = appendDefinitionOfDone(
       renderPromptTemplate(
         cfg.goalPlannerPrompt === "" ? DEFAULT_GOAL_PLANNER_PROMPT : cfg.goalPlannerPrompt,
         {
@@ -6383,6 +6407,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         autoFollowNote,
       goal.definitionOfDone,
     );
+    if (!prompt.includes("__SKILL_DIR__")) return prompt;
+    const skillDir = orchestrateSkillDir();
+    return prompt.replaceAll("__SKILL_DIR__", () => skillDir);
   }
 
   async function reviewObligationBrief(prepared: {
@@ -6464,12 +6491,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
     }
     const label = prepared.label ?? "Run";
+    const skillDir = orchestrateSkillDir();
+    const resolvedStagePrompts =
+      stagePrompts === null
+        ? null
+        : (replaceSkillDirDeep(stagePrompts, skillDir) as Record<string, string>);
+    const resolvedCustomLenses = replaceSkillDirDeep(customLenses, skillDir) as typeof customLenses;
     return [
       "## Review lens obligation (required before you finish)",
       `This ${label} has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through \`orchestrate_run_review\`.`,
       `1. Build the temp workflow script: ${scriptBuild}.`,
       tupleLine,
-      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; customLenses=${JSON.stringify(customLenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=${stagePrompts === null ? "`bb orchestrate prompts --json`" : JSON.stringify(stagePrompts)}. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
+      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; customLenses=${JSON.stringify(resolvedCustomLenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=${resolvedStagePrompts === null ? "`bb orchestrate prompts --json`" : JSON.stringify(resolvedStagePrompts)}. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
       "3. End your turn after starting the workflow; when BB wakes you with the result, fix ONLY blocking findings (critical/high verified findings), copy medium/low verified findings as backlog follow-ups without fixing them, and re-run only the affected lens(es) (at most 2 full rounds).",
       `4. Before finishing, call \`orchestrate_run_review\` for runId \`${prepared.runId}\`, taskKey \`${prepared.card.key}\`, with verdict (\`passed\` only when blocking findings are zero, else \`fixed\` after resolving them), summary, non-empty cites (file:line or observed command output), one entry per tried lens with \`findings\` (blocking count), \`blocking\`, and \`unverified\` items, plus \`backlog\` copied from the workflow for human follow-up.`,
       "If the review workflow cannot run in this environment, do not invent evidence: report that and end; the runner will block the card.",
@@ -6514,6 +6547,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ),
       prepared.definitionOfDone,
     );
+    const cardTask = prepared.plan?.tasks.find((item) => item.id === prepared.card.key);
+    let workerSkillDir: string | null = null;
+    if (cardTask?.ui === true || prompt.includes("__SKILL_DIR__")) {
+      workerSkillDir = orchestrateSkillDir();
+      prompt = prompt.replaceAll("__SKILL_DIR__", () => workerSkillDir as string);
+    }
+    if (cardTask?.ui === true && workerSkillDir !== null) {
+      prompt = `${prompt}\n\n## UI creation brief (this card changes a user-facing surface)\nBefore editing, read \`${workerSkillDir}/references/ui-review.md\` and \`~/.agents/workflow-ui.md\` in full. Apply what governs the surface you touch while building: the work pattern, reachable interaction states (idle, hover, active, focus, disabled, loading, empty, error, overflow), and the accessibility floor (contrast, labels/names, keyboard path/focus, touch targets, reduced motion). Avoid design smells without a named accepted reason. When the project can render or screenshot the app, capture and cite rendered evidence in your final summary; never claim visual checks you did not run.`;
+    }
     const budgetLines = [
       "## Execution budget (runner policy)",
       `- Aim to finish within ${cfg.workerTimeBudgetMinutes} minutes or ${cfg.workerTurnBudget} assistant turns, whichever comes first. Work only in this task's declared files and stop when the acceptance checks pass.`,

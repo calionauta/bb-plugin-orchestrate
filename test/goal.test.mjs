@@ -709,6 +709,8 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   assert.equal(spawnCalls[0].pluginMetadata.orchestrateGoalId, goalId);
   assert.match(spawnCalls[0].prompt, /orchestrate_goal_packet/);
   assert.match(spawnCalls[0].prompt, /Ship feature X/);
+  assert.match(spawnCalls[0].prompt, /references\/ui-review\.md/);
+  assert.doesNotMatch(spawnCalls[0].prompt, /__SKILL_DIR__/);
   assert.deepEqual(spawnCalls[0].environment, {
     type: "host",
     hostId: "h1",
@@ -2859,7 +2861,8 @@ test("config RPC saves, exposes to workflow CLI, and resets individual keys or a
   assert.equal(prompts.exitCode, 0, prompts.stderr);
   const parsed = JSON.parse(prompts.stdout);
   assert.equal(parsed.shape, "CUSTOM SHAPE PROMPT");
-  assert.equal(parsed.reviewUi, initial.defaults.reviewUiPrompt);
+  assert.match(parsed.reviewUi, /\/references\/ui-review\.md/);
+  assert.doesNotMatch(parsed.reviewUi, /__SKILL_DIR__/);
 
   const resetKey = await harness.behavior.callRpc("config_reset", { keys: ["shapePrompt"] });
   assert.equal(resetKey.values.shapePrompt, initial.defaults.shapePrompt);
@@ -3438,6 +3441,9 @@ test("review lenses validate required lenses and judged acceptance records a cit
   await waitFor(() => spawnCalls.length === 1, "UI worker spawned");
   assert.match(spawnCalls[0].prompt, /Review lens obligation \(required before you finish\)/);
   assert.match(spawnCalls[0].prompt, /Execution budget \(runner policy\)/);
+  assert.match(spawnCalls[0].prompt, /UI creation brief \(this card changes a user-facing surface\)/);
+  assert.match(spawnCalls[0].prompt, /references\/ui-review\.md/);
+  assert.doesNotMatch(spawnCalls[0].prompt, /First read __SKILL_DIR__/);
   await waitForWorker(harness, runId, "th_1");
   const baseReview = {
     runId,
