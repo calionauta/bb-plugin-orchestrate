@@ -85,6 +85,7 @@ type KanvasOverviewNeed = {
   waitingSince: number | null;
   judged?: boolean;
   goalId?: string | null;
+  planGate?: boolean;
 };
 
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
@@ -1305,13 +1306,20 @@ export function KanvasActionBar({
                     return;
                   }
                   const planner = activeGoal.plannerThreadId;
-                  const threadId =
+                  if (
                     activeGoal.status === "planning" &&
                     planner !== null &&
                     planner !== "" &&
                     !planner.startsWith("starting:")
-                      ? planner
-                      : activeGoal.currentWorkerThreadId;
+                  ) {
+                    navigate.toThread(planner, { split: true });
+                    return;
+                  }
+                  if (activeGoal.status === "planning") {
+                    goal.setPlanOpen(true);
+                    return;
+                  }
+                  const threadId = activeGoal.currentWorkerThreadId;
                   if (typeof threadId === "string" && threadId !== "") {
                     navigate.toThread(threadId, { split: true });
                     return;
@@ -2216,11 +2224,16 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
       return;
     }
     if (need.source === "goal" && need.goalId !== null && need.goalId !== undefined) {
-      const wantsPlan = need.label === "Plan awaiting approval";
+      const wantsPlan = need.planGate === true || need.label === "Plan awaiting approval";
       if (goal.goal?.id === need.goalId) {
         pendingGoalId.current = null;
         pendingPlanGoalId.current = null;
-        if (wantsPlan && goal.goal.status === "awaiting_approval") goal.setPlanOpen(true);
+        if (
+          wantsPlan &&
+          (goal.goal.status === "awaiting_approval" || goal.goal.status === "planning")
+        ) {
+          goal.setPlanOpen(true);
+        }
         return;
       }
       pendingGoalId.current = need.goalId;
@@ -2235,7 +2248,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
       pendingGoalId.current = null;
       if (
         pendingPlanGoalId.current === pending &&
-        goal.goal.status === "awaiting_approval"
+        (goal.goal.status === "awaiting_approval" || goal.goal.status === "planning")
       ) {
         goal.setPlanOpen(true);
       }
@@ -2523,6 +2536,10 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                 onClick={() => {
                   const goalId = directGoalId(need);
                   if (goalId !== null && goalSurface !== null) {
+                    if (need.planGate === true) {
+                      goalSurface.openPlanDialog(goalId);
+                      return;
+                    }
                     goalSurface.openRunRoom(goalId);
                     return;
                   }
@@ -2533,7 +2550,9 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
               </button>
               <span
                 className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
-                  need.label === "Plan awaiting approval" || need.label === "Needs approval"
+                  need.planGate === true ||
+                  need.label === "Plan awaiting approval" ||
+                  need.label === "Needs approval"
                     ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"
                     : need.label === "Needs review" ||
                         need.label === "Goal awaiting acceptance" ||
@@ -2610,7 +2629,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                 onClick={() => {
                   const goalId = directGoalId(need);
                   if (goalId !== null && goalSurface !== null) {
-                    if (need.label === "Plan awaiting approval") {
+                    if (need.planGate === true) {
                       goalSurface.openPlanDialog(goalId);
                       return;
                     }
@@ -2622,7 +2641,11 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                   openNeed(need);
                 }}
               >
-                {need.source === "goal" && need.label === "Plan awaiting approval"
+                {need.source === "goal" && need.planGate === true
+                  ? need.label === "Plan awaiting approval"
+                    ? "Review plan"
+                    : "Open plan"
+                  : need.source === "goal" && need.label === "Plan awaiting approval"
                   ? "Review plan"
                   : need.source === "goal" &&
                       need.label === "Goal awaiting acceptance" &&
@@ -2949,6 +2972,17 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
           if (goalsProject !== null) {
             chooseProject(goalsProject.projectId, taskId, "board");
           }
+        }}
+        onOpenPlan={(goalId) => {
+          if (goalsProject === null) return;
+          const projectId = goalsProject.projectId;
+          if (goalSurface !== null && goal.goal?.projectId === projectId) {
+            goalSurface.openPlanDialog(goalId);
+            return;
+          }
+          pendingGoalId.current = goalId;
+          pendingPlanGoalId.current = goalId;
+          chooseProject(projectId, undefined, "board");
         }}
       />
       <Dialog

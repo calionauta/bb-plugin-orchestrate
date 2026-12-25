@@ -571,12 +571,14 @@ export function GoalsHistoryDialog({
   onOpenChange,
   onChanged,
   onOpenBoard,
+  onOpenPlan,
 }: {
   projectId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onChanged?: () => void;
   onOpenBoard?: (taskId: string | null) => void;
+  onOpenPlan?: (goalId: string) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [loading, setLoading] = useState(false);
@@ -688,6 +690,22 @@ export function GoalsHistoryDialog({
           </p>
         ) : null}
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {onOpenPlan !== undefined &&
+          archivedAt === null &&
+          (view.status === "planning" || view.status === "awaiting_approval") ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => {
+                onOpenPlan(view.id);
+                onOpenChange(false);
+              }}
+            >
+              {view.status === "awaiting_approval" ? "Review plan" : "Open plan"}
+            </Button>
+          ) : null}
           {onOpenBoard !== undefined && view.cards.length > 0 ? (
             <Button
               type="button"
@@ -2443,10 +2461,27 @@ export function GoalLayer({
     singleRunId === null ? goal.runs : goal.goal === null ? [] : [goal.goal],
   );
   const hasPlanningSession = planningSession !== null;
+  const autoPlanKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (status !== "awaiting_approval" && !hasPlanningSession) goal.setPlanOpen(false);
   }, [status, goalId, hasPlanningSession, goal.setPlanOpen]);
+
+  useEffect(() => {
+    const current = goal.goal;
+    if (current === null) return;
+    const gateKey =
+      current.status === "awaiting_approval"
+        ? `${current.id}:approval:${current.planGeneration}`
+        : current.status === "planning" &&
+            planningSession !== null &&
+            planningGateLabel(planningSession) !== null
+          ? `${current.id}:${planningSession.id}:${planningSession.generation}:${planningSession.waitingFor ?? ""}:${planningSession.version}`
+          : null;
+    if (gateKey === null || autoPlanKeyRef.current === gateKey) return;
+    autoPlanKeyRef.current = gateKey;
+    goal.setPlanOpen(true);
+  }, [goal.goal, planningSession, goal.setPlanOpen]);
 
   return (
     <>
