@@ -108,6 +108,32 @@ export function kanvasTaskWaitingSince(board: Record<string, unknown>, taskId: s
   return state === "proposed" ? Math.min(...times) : Math.max(...times);
 }
 
+/** Worker thread recorded on a Kanvas card's `started` claim, when the card was spawned by Orchestrate. */
+export function kanvasTaskWorkerThread(board: Record<string, unknown>, taskId: string): string | null {
+  const raw = board.tasks;
+  if (!Array.isArray(raw)) return null;
+  const wanted = taskId.toUpperCase();
+  const task = raw.find((item): item is Record<string, unknown> => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
+    const record = item as Record<string, unknown>;
+    return typeof record.id === "string" && record.id.toUpperCase() === wanted;
+  });
+  if (task === undefined) return null;
+  const started = task.started;
+  if (typeof started !== "object" || started === null || Array.isArray(started)) return null;
+  const threadId = (started as Record<string, unknown>).threadId;
+  return typeof threadId === "string" && threadId.trim() !== "" ? threadId.trim() : null;
+}
+
+/** Whether a doing card's last note is an unanswered worker question (`Question:` from Kanvas). */
+export function kanvasTaskOpenQuestion(task: Record<string, unknown>): boolean {
+  if (task.state !== "doing" || !Array.isArray(task.notes)) return false;
+  const last = task.notes[task.notes.length - 1];
+  if (typeof last !== "object" || last === null || Array.isArray(last)) return false;
+  const note = last as Record<string, unknown>;
+  return note.by !== "human" && typeof note.text === "string" && note.text.startsWith("Question:");
+}
+
 /** Todo cards that can be started now: every dependency is done. */
 export function kanvasReadyTasks(board: Record<string, unknown>): KanvasTask[] {
   return boardTasks(board).filter(

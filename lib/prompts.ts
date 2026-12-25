@@ -83,7 +83,7 @@ Fix the implementation (never edit tests, checks or protected paths; the Done wh
 
 export const DEFAULT_KANVAS_CARD_PROMPT = `You are running the Kanvas card {{cardId}} — {{cardTitle}}. Work on this card only; do not start other cards.
 Board: {{boardPath}}
-Start it before anything else: {{kanvas}} start {{cardId}}
+Start it before anything else if it is still todo or was started by the human: {{kanvas}} start {{cardId}}
 Read its description and every note: {{kanvas}} show {{cardId}}
 If {{script}} does not exist, use python3 {{fallbackScript}} with the same arguments.
 The card description is the spec: make its stated acceptance check pass, rerun the checks of existing finished work so it cannot break, and never edit tests to make them pass.

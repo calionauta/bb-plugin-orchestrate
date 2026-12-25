@@ -7988,3 +7988,36 @@ test("a card whose declared files overlap a running card in the same checkout is
   await waitFor(() => spawnCalls.length === 4, "worker spawn once the overlap guard is off");
   await harness.lifecycle.dispose();
 });
+
+test("kanvas_overview exposes the worker thread of a running Goal card", async () => {
+  const env = await setup();
+  const { harness } = env;
+  const created = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Track worker",
+  });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(created.goal.id, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  const running = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    const card = res.goal.cards.find((item) => item.key === "a");
+    return res.goal.status === "running" &&
+      card?.status === "running" &&
+      typeof card.workerThreadId === "string"
+      ? res.goal
+      : null;
+  }, "goal worker bound");
+  const card = running.cards.find((item) => item.key === "a");
+  const boardTask = env.boardTasks().find((item) => item.id === card.id);
+  assert.equal(boardTask.state, "doing");
+  const overview = await harness.behavior.callRpc("kanvas_overview", { projectId: "p1" });
+  const task = overview.projects[0].tasks.find((item) => item.id === card.id);
+  assert.equal(task.threadId, card.workerThreadId);
+  await harness.lifecycle.dispose();
+});

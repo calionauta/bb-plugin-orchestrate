@@ -59,6 +59,7 @@ type KanvasOverviewTask = {
   state: string;
   group?: string;
   kind?: string;
+  threadId?: string;
   ready: boolean;
   blocked: boolean;
 };
@@ -2103,6 +2104,7 @@ function ApproveProposalsDialog({
 }
 
 function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState }) {
+  const navigate = useBbNavigate();
   const {
     setCoordRequest,
     overview,
@@ -2879,15 +2881,29 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                               {busy ? "Spawning…" : "Run"}
                             </Button>
                           ) : (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              className="h-7 shrink-0 rounded-md px-2.5 text-xs"
-                              onClick={() => chooseProject(project.id, task.id)}
-                            >
-                              {task.state === "review" ? "Review" : "Open"}
-                            </Button>
+                            <>
+                              {task.state === "doing" && task.threadId !== undefined ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  className="h-7 shrink-0 gap-1 rounded-md px-2.5 text-xs"
+                                  aria-label={`Open the thread working on ${task.id}`}
+                                  onClick={() => navigate.toThread(task.threadId!, { split: true })}
+                                >
+                                  <Icon name="MessageSquare" aria-hidden className="size-3" />
+                                  Thread
+                                </Button>
+                              ) : null}
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-7 shrink-0 rounded-md px-2.5 text-xs"
+                                onClick={() => chooseProject(project.id, task.id)}
+                              >
+                                {task.state === "review" ? "Review" : "Open"}
+                              </Button>
+                            </>
                           )}
                         </div>
                       );

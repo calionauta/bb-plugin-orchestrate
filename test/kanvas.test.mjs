@@ -7,7 +7,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import plugin from "../server.ts";
 import { buildKanvasHtml } from "../lib/kanvas-html.ts";
 import { ALL_PROJECTS, headerProjectId, kanvasLanding } from "../lib/kanvas-landing.ts";
-import { boardTasks, kanvasTaskWaitingSince, parseBoard, planKanvasChain } from "../lib/kanvas.ts";
+import { boardTasks, kanvasTaskOpenQuestion, kanvasTaskWaitingSince, kanvasTaskWorkerThread, parseBoard, planKanvasChain } from "../lib/kanvas.ts";
 
 const upstream = readFileSync(fileURLToPath(new URL("../assets/kanvas.html", import.meta.url)), "utf8");
 
@@ -51,6 +51,42 @@ test("parseBoard validates the board shape and boardTasks normalizes tasks", () 
     { id: "G-01", title: "Do work", state: "todo", group: "ship", deps: [] },
     { id: "G-02", title: "Later", state: "doing", deps: [] },
   ]);
+});
+
+test("kanvasTaskWorkerThread reads the worker recorded on a started card", () => {
+  const board = {
+    tasks: [
+      {
+        id: "A-01",
+        title: "Working",
+        state: "doing",
+        started: { at: "2026-01-01T00:00:00.000Z", by: "orchestrate", threadId: " th_worker " },
+      },
+      { id: "A-02", title: "Manual", state: "doing", started: { at: "2026-01-01T00:00:00.000Z", by: "agent" } },
+    ],
+    groups: [],
+  };
+  assert.equal(kanvasTaskWorkerThread(board, "a-01"), "th_worker");
+  assert.equal(kanvasTaskWorkerThread(board, "A-02"), null);
+  assert.equal(kanvasTaskWorkerThread(board, "MISSING"), null);
+  assert.equal(kanvasTaskOpenQuestion(board.tasks[1]), false);
+  assert.equal(
+    kanvasTaskOpenQuestion({
+      state: "doing",
+      notes: [{ by: "agent", text: "Question: Which option?" }],
+    }),
+    true,
+  );
+  assert.equal(
+    kanvasTaskOpenQuestion({
+      state: "doing",
+      notes: [
+        { by: "agent", text: "Question: Which option?" },
+        { by: "human", text: "Option A" },
+      ],
+    }),
+    false,
+  );
 });
 
 async function setup(board, extraFiles = {}, projectDefs) {
@@ -123,7 +159,13 @@ async function setup(board, extraFiles = {}, projectDefs) {
   await harness.behavior.callRpc("stages_save", {
     bindings: [{ stage: "worker", role: "worker" }],
   });
-  return { harness, spawnCalls, files };
+  const settle = (threadId, outcome = "completed", extra = {}) =>
+    harness.behavior.emitThreadEvent("experimental_thread.settled", {
+      outcome,
+      thread: makeThreadResponse({ id: threadId }),
+      ...extra,
+    });
+  return { harness, spawnCalls, files, settle };
 }
 
 test("kanvas_todo reads the project's default source board", async () => {
@@ -214,6 +256,119 @@ test("kanvas_run_card spawns at the worker stage once and refuses a repeat", asy
   await harness.lifecycle.dispose();
 });
 
+test("a board Start (doing by human) is adopted into a real worker thread", async () => {
+  const { harness, spawnCalls, files } = await setup({
+    tasks: [{ id: "B-01", title: "Board start", state: "todo", deps: [] }],
+    groups: [],
+  });
+  const before = files.get("/repo/kanvas.json");
+  const board = JSON.parse(before);
+  board.tasks[0].state = "doing";
+  board.tasks[0].started = { at: "2026-01-01T00:00:00.000Z", by: "human" };
+  const response = await harness.fetchHttp("PUT", "/board?projectId=p1", {
+    headers: {
+      "content-type": "application/json",
+      "if-match": createHash("sha256").update(before).digest("hex"),
+    },
+    body: JSON.stringify(board, null, 2) + "\n",
+  });
+  assert.equal(response.status, 200);
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].pluginMetadata.kanvasCardId, "B-01");
+  assert.match(spawnCalls[0].prompt, /start B-01/);
+  // Leave the human claim in place so the worker's own `kanvas start` takes over cleanly.
+  const after = JSON.parse(files.get("/repo/kanvas.json"));
+  assert.equal(after.tasks[0].state, "doing");
+  assert.equal(after.tasks[0].started.by, "human");
+  const overview = await harness.behavior.callRpc("kanvas_overview", { projectId: "p1" });
+  assert.equal(overview.projects[0].tasks.find((task) => task.id === "B-01").threadId, "th_child");
+  await harness.lifecycle.dispose();
+});
+
+test("a card worker waiting for a human keeps its doing card and thread link when its turn settles", async () => {
+  const { harness, files, settle } = await setup({
+    tasks: [{ id: "B-03", title: "Needs a decision", state: "todo", deps: [] }],
+    groups: [],
+  });
+  const before = files.get("/repo/kanvas.json");
+  const board = JSON.parse(before);
+  board.tasks[0].state = "doing";
+  board.tasks[0].started = { at: "2026-01-01T00:00:00.000Z", by: "human" };
+  const response = await harness.fetchHttp("PUT", "/board?projectId=p1", {
+    headers: {
+      "content-type": "application/json",
+      "if-match": createHash("sha256").update(before).digest("hex"),
+    },
+    body: JSON.stringify(board, null, 2) + "\n",
+  });
+  assert.equal(response.status, 200);
+  const asked = JSON.parse(files.get("/repo/kanvas.json"));
+  asked.tasks[0].started = { at: "2026-01-01T00:00:01.000Z", by: "agent" };
+  asked.tasks[0].notes = [
+    { at: "2026-01-01T00:00:00.000Z", by: "human", text: "Started in the board." },
+    { at: "2026-01-01T00:00:02.000Z", by: "agent", text: "Question: Which option?" },
+  ];
+  files.set("/repo/kanvas.json", JSON.stringify(asked));
+  await settle("th_child", "completed", { lastAssistantText: "Which option?" });
+  const after = JSON.parse(files.get("/repo/kanvas.json")).tasks[0];
+  assert.equal(after.state, "doing");
+  assert.equal(after.notes.at(-1).text, "Question: Which option?");
+  const overview = await harness.behavior.callRpc("kanvas_overview", { projectId: "p1" });
+  assert.equal(overview.projects[0].tasks.find((task) => task.id === "B-03").threadId, "th_child");
+  await harness.lifecycle.dispose();
+});
+
+test("an old card worker settling does not clobber a card restarted by a human", async () => {
+  const { harness, files, settle } = await setup({
+    tasks: [{ id: "B-04", title: "Restarted", state: "todo", deps: [] }],
+    groups: [],
+  });
+  const before = files.get("/repo/kanvas.json");
+  const board = JSON.parse(before);
+  board.tasks[0].state = "doing";
+  board.tasks[0].started = { at: "2026-01-01T00:00:00.000Z", by: "human" };
+  await harness.fetchHttp("PUT", "/board?projectId=p1", {
+    headers: {
+      "content-type": "application/json",
+      "if-match": createHash("sha256").update(before).digest("hex"),
+    },
+    body: JSON.stringify(board, null, 2) + "\n",
+  });
+  const restarted = JSON.parse(files.get("/repo/kanvas.json"));
+  restarted.tasks[0].started = { at: "2026-01-01T00:00:05.000Z", by: "human" };
+  files.set("/repo/kanvas.json", JSON.stringify(restarted));
+  await settle("th_child", "completed", { lastAssistantText: "Done." });
+  const after = JSON.parse(files.get("/repo/kanvas.json")).tasks[0];
+  assert.equal(after.state, "doing");
+  assert.equal(after.started.by, "human");
+  await harness.lifecycle.dispose();
+});
+
+test("a board Start that cannot spawn a worker returns the card to todo with a note", async () => {
+  const { harness, spawnCalls, files } = await setup({
+    tasks: [{ id: "B-02", title: "Bad route", state: "todo", deps: [], kind: "mystery" }],
+    groups: [],
+  });
+  const before = files.get("/repo/kanvas.json");
+  const board = JSON.parse(before);
+  board.tasks[0].state = "doing";
+  board.tasks[0].started = { at: "2026-01-01T00:00:00.000Z", by: "human" };
+  const response = await harness.fetchHttp("PUT", "/board?projectId=p1", {
+    headers: {
+      "content-type": "application/json",
+      "if-match": createHash("sha256").update(before).digest("hex"),
+    },
+    body: JSON.stringify(board, null, 2) + "\n",
+  });
+  assert.equal(response.status, 200);
+  assert.equal(spawnCalls.length, 0);
+  const after = JSON.parse(files.get("/repo/kanvas.json")).tasks[0];
+  assert.equal(after.state, "todo");
+  assert.equal(after.started, undefined);
+  assert.match(after.notes.at(-1).text, /Could not start a worker for this card:.*no configured route/);
+  await harness.lifecycle.dispose();
+});
+
 test("kanvas_todo skips cards blocked by unfinished dependencies", async () => {
   const { harness } = await setup({
     tasks: [
@@ -283,7 +438,12 @@ test("kanvas_overview aggregates active tasks across projects without failing on
     tasks: [
       { id: "A-01", title: "Ready", state: "todo" },
       { id: "A-02", title: "Blocked", state: "todo", deps: ["A-03"] },
-      { id: "A-03", title: "Working", state: "doing" },
+      {
+        id: "A-03",
+        title: "Working",
+        state: "doing",
+        started: { at: "2026-01-01T00:00:00.000Z", by: "orchestrate", threadId: "th_worker_a03" },
+      },
       { id: "A-04", title: "Proposed", state: "proposed" },
       { id: "A-07", title: "Blocked state", state: "blocked" },
       { id: "A-05", title: "Done", state: "done" },
@@ -313,6 +473,8 @@ test("kanvas_overview aggregates active tasks across projects without failing on
     ["A-04", "proposed", false, false],
     ["A-07", "blocked", false, true],
   ]);
+  assert.equal(byId.p1.tasks.find((task) => task.id === "A-03").threadId, "th_worker_a03");
+  assert.equal(byId.p1.tasks.find((task) => task.id === "A-01").threadId, undefined);
   assert.equal(byId.p2.initialized, true);
   assert.equal(byId.p2.tasks[0].kind, "bug");
   assert.equal(byId.p3.initialized, false);

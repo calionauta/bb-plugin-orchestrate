@@ -52,7 +52,7 @@ import {
   type GoalGitPolicy,
   type GoalGitState,
 } from "./lib/git-policy.ts";
-import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasTaskWaitingSince, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
+import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasTaskOpenQuestion, kanvasTaskWaitingSince, kanvasTaskWorkerThread, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
 import {
   affectedLenses,
   buildReviewDigest,
@@ -1438,6 +1438,7 @@ export const rpcContract = defineRpcContract({
               state: z.string(),
               group: z.string().optional(),
               kind: z.string().optional(),
+              threadId: z.string().optional(),
               ready: z.boolean(),
               blocked: z.boolean(),
             }),
@@ -2205,11 +2206,21 @@ async function settleWithin(work: Promise<unknown>, ms: number): Promise<boolean
   }
 }
 const ORCHESTRATORS_KEY = "orchestrators";
+const spawnedCardClaimSchema = z.object({
+  threadId: z.string().min(1),
+  location: z.object({
+    hostId: z.string().optional(),
+    rootPath: z.string(),
+    path: z.string(),
+  }),
+  cardId: z.string(),
+});
 const GOALS_KEY = "goals";
 const RUNS_KEY = "runs";
 const RUNS_KV_MAX_BYTES = 200_000;
 const RUNS_BACKUP_KEY = "runs_backup";
 const PREFLIGHT_KEY = "preflightAdvice";
+const SPAWNED_CARDS_KEY = "spawnedCards";
 const PREFLIGHT_TTL_MS = 30 * 60 * 1000;
 const GOAL_MAX_FAILS = 2;
 const GOAL_COMMAND_TIMEOUT_MS = 600_000; // chained final checks (cold Go build + lint) exceed 2 minutes
@@ -3513,39 +3524,66 @@ export default async function plugin(bb: BbPluginApi) {
   const WATCH_HOLD_MS = 25_000;
   type SpawnedCardClaim = { threadId: string; location: BoardLocation; cardId: string };
   const spawnedCards = new Map<string, SpawnedCardClaim>();
+  const startingCardWorkers = new Set<string>();
+
+  function cardClaimKey(location: BoardLocation, cardId: string): string {
+    return `${location.hostId ?? ""}|${location.path}:${cardId.toUpperCase()}`;
+  }
+
+  let persistSpawnedCardsQueue: Promise<void> = Promise.resolve();
+  function persistSpawnedCards(): Promise<void> {
+    persistSpawnedCardsQueue = persistSpawnedCardsQueue.then(async () => {
+      try {
+        await bb.storage.kv.set(SPAWNED_CARDS_KEY, Object.fromEntries(spawnedCards));
+      } catch (error) {
+        bb.log.warn(`could not persist Kanvas worker claims: ${errorText(error)}`);
+      }
+    });
+    return persistSpawnedCardsQueue;
+  }
 
   async function releaseSpawnedCardClaims(threadId: string): Promise<void> {
     const claims = [...spawnedCards.entries()].filter(([, claim]) => claim.threadId === threadId);
     if (claims.length === 0) return;
-    for (const [key] of claims) spawnedCards.delete(key);
-    for (const [, claim] of claims) {
+    const releasedKeys: string[] = [];
+    for (const [key, claim] of claims) {
+      let keep = false;
+      let released = false;
       try {
-        const { board } = await readBoardAt(claim.location);
-        const task = boardTaskObject(board, claim.cardId);
-        const started = task?.started;
-        if (
-          task === undefined ||
-          started === null ||
-          typeof started !== "object" ||
-          (started as Record<string, unknown>).threadId !== threadId
-        ) {
-          continue;
-        }
         await mutateGoalBoard(claim.location, (fresh) => {
           const freshTask = boardTaskObject(fresh, claim.cardId);
           if (freshTask === undefined) return;
+          if (freshTask.state === "doing" && kanvasTaskOpenQuestion(freshTask)) {
+            keep = true;
+            return;
+          }
           const current = freshTask.started;
-          if (
-            current !== null &&
-            typeof current === "object" &&
-            (current as Record<string, unknown>).threadId === threadId
-          ) {
+          const startedObj =
+            current !== null && typeof current === "object" && !Array.isArray(current)
+              ? (current as Record<string, unknown>)
+              : null;
+          const boardClaim = startedObj?.threadId === threadId;
+          if (freshTask.state === "doing") {
+            if (startedObj?.by === "human") return;
+            freshTask.state = "todo";
+            delete freshTask.started;
+            addBoardTaskNote(
+              freshTask,
+              `Worker thread ${threadId} ended while this card was still doing; returned to todo.`,
+            );
+          } else if (boardClaim) {
             delete freshTask.started;
           }
         });
+        released = true;
       } catch (error) {
         bb.log.warn(`could not release spawned card claim for ${claim.cardId}: ${errorText(error)}`);
       }
+      if (!keep && released) releasedKeys.push(key);
+    }
+    if (releasedKeys.length > 0) {
+      for (const key of releasedKeys) spawnedCards.delete(key);
+      await persistSpawnedCards();
     }
   }
 
@@ -3638,8 +3676,9 @@ export default async function plugin(bb: BbPluginApi) {
       const feed = feedFor(location);
       feed.sha256 = saved.sha256;
       wake(feed);
-      const reverted = await reconcileBoardDoneCards(projectId, location, board);
-      if (reverted) {
+      const revertedDone = await reconcileBoardDoneCards(projectId, location, board);
+      const doing = await reconcileBoardDoingCards(projectId, location, board);
+      if (revertedDone || doing.reverted > 0) {
         const current = await readBoardAt(location);
         return jsonResponse({ board: current.board, sha256: current.sha256 });
       }
@@ -6540,6 +6579,76 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       KANVAS_CARD_PLACEHOLDERS,
     );
     return appendDefinitionOfDone(rendered, (await sharedDefinitionOfDone()).text);
+  }
+
+  async function spawnKanvasCardWorker(args: {
+    task: { id: string; title: string; kind?: string };
+    location: BoardLocation;
+    projectId: string;
+    claimBoard: boolean;
+  }): Promise<{ threadId: string; title: string }> {
+    const key = cardClaimKey(args.location, args.task.id);
+    const existing = spawnedCards.get(key);
+    if (existing !== undefined) {
+      throw new Error(
+        `Kanvas card ${args.task.id} already has thread ${existing.threadId} — refusing to spawn a second one.`,
+      );
+    }
+    if (startingCardWorkers.has(key)) {
+      throw new Error(`Kanvas card ${args.task.id} already has a worker starting — refusing to spawn a second one.`);
+    }
+    startingCardWorkers.add(key);
+    try {
+      let stage = "worker";
+      if (args.task.kind !== undefined && args.task.kind !== "") {
+        const route = taskRouteFor(configCache.taskRoutes, args.task.kind);
+        if (route === undefined) {
+          throw new Error(
+            `Kanvas card ${args.task.id} uses task kind "${args.task.kind}", which has no configured route — configure it in Team settings or remove the kind.`,
+          );
+        }
+        const routeProblem = routeStageProblem({
+          route,
+          task: `card ${args.task.id}`,
+          boundStages: boundStageNames(),
+        });
+        if (routeProblem !== null) throw new Error(routeProblem);
+        stage = resolveWorkerStage({ route, boundStages: boundStageNames(), escalated: false });
+      }
+      const title = `${args.task.id} ${args.task.title}`.slice(0, 120);
+      const script = join(args.location.rootPath, ".agents/skills/kanvas/kanvas.py");
+      const kanvas = `python3 ${script} -b ${args.location.path}`;
+      const prompt = await kanvasCardPrompt({ task: args.task, location: args.location, script, kanvas });
+      const thread = await spawnRole({
+        stage,
+        projectId: args.projectId,
+        parentThreadId: null,
+        prompt,
+        title,
+        extraMetadata: { kanvasCardId: args.task.id },
+        location: args.location,
+      });
+      spawnedCards.set(key, { threadId: thread.threadId, location: args.location, cardId: args.task.id });
+      await persistSpawnedCards();
+      if (args.claimBoard) {
+        try {
+          await mutateGoalBoard(args.location, (fresh) => {
+            const freshTask = boardTaskObject(fresh, args.task.id);
+            if (freshTask === undefined || freshTask.state !== "todo") return;
+            freshTask.started = {
+              at: new Date().toISOString(),
+              by: "orchestrate",
+              threadId: thread.threadId,
+            };
+          });
+        } catch (error) {
+          bb.log.warn(`could not record spawned card claim for ${args.task.id}: ${errorText(error)}`);
+        }
+      }
+      return { threadId: thread.threadId, title };
+    } finally {
+      startingCardWorkers.delete(key);
+    }
   }
 
   function isMissingFileError(error: unknown): boolean {
@@ -9625,6 +9734,192 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return judgedReverts.length > 0;
   }
 
+  // A human clicking Start on the Kanvas board writes state=doing + started.by=human. That is an
+  // execution request: adopt it into a real worker thread instead of leaving a doing card with no run.
+  async function reconcileBoardDoingCards(
+    projectId: string,
+    location: BoardLocation,
+    board: Record<string, unknown>,
+  ): Promise<{ started: number; reverted: number }> {
+    const owned = new Map<string, { goal: GoalRecord; worker: string | null }>();
+    for (const goal of projectActiveGoals(projectId)) {
+      for (const card of goal.cards) {
+        const worker = card.workerThreadId ?? card.threadId ?? null;
+        owned.set(card.id.toUpperCase(), { goal, worker });
+      }
+    }
+    const revertToTodo = async (taskId: string, note: string): Promise<boolean> => {
+      let reverted = false;
+      try {
+        await mutateGoalBoard(location, (fresh) => {
+          const freshTask = boardTaskObject(fresh, taskId);
+          if (freshTask === undefined || freshTask.state !== "doing") return;
+          const current = freshTask.started;
+          if (
+            current === null ||
+            typeof current !== "object" ||
+            Array.isArray(current) ||
+            (current as Record<string, unknown>).by !== "human"
+          ) {
+            return;
+          }
+          freshTask.state = "todo";
+          delete freshTask.started;
+          addBoardTaskNote(freshTask, note);
+          reverted = true;
+        });
+      } catch (error) {
+        bb.log.warn(`could not revert card ${taskId} to todo: ${errorText(error)}`);
+      }
+      return reverted;
+    };
+    const candidates = boardTasks(board).filter((task) => {
+      if (task.state !== "doing") return false;
+      const raw = boardTaskObject(board, task.id);
+      const started = raw?.started;
+      if (started === null || typeof started !== "object" || Array.isArray(started)) return false;
+      if ((started as Record<string, unknown>).by !== "human") return false;
+      const threadId = (started as Record<string, unknown>).threadId;
+      if (typeof threadId === "string" && threadId !== "") return false;
+      return !startingCardWorkers.has(cardClaimKey(location, task.id));
+    });
+    let started = 0;
+    let reverted = 0;
+    for (const task of candidates) {
+      const key = cardClaimKey(location, task.id);
+      if (startingCardWorkers.has(key)) continue;
+      const existing = spawnedCards.get(key);
+      if (existing !== undefined) {
+        let busy = false;
+        try {
+          const thread = await bb.sdk.threads.get({ threadId: existing.threadId });
+          busy = !threadWasArchived(thread) && threadOccupied(thread as { status: string });
+        } catch {
+          // Missing thread: the claim is stale and can be replaced.
+        }
+        if (busy) continue;
+        spawnedCards.delete(key);
+        await persistSpawnedCards();
+      }
+      const owner = owned.get(task.id.toUpperCase());
+      if (owner !== undefined) {
+        if (owner.worker === null) {
+          const changed = await revertToTodo(
+            task.id,
+            `Belongs to active ${runLabel(owner.goal)} ${owner.goal.id}; start it from that run instead of the board. Returned to todo.`,
+          );
+          if (changed) reverted += 1;
+        }
+        continue;
+      }
+      try {
+        const unmet = kanvasUnmetDeps(board, task);
+        if (unmet.length > 0) {
+          throw new Error(`blocked by unfinished dependencies (${unmet.join(", ")})`);
+        }
+        await spawnKanvasCardWorker({ task, location, projectId, claimBoard: false });
+        started += 1;
+      } catch (error) {
+        if (spawnedCards.has(key) || startingCardWorkers.has(key)) continue;
+        const message = errorText(error);
+        bb.log.warn(`could not start Kanvas card ${task.id} from the board: ${message}`);
+        const changed = await revertToTodo(
+          task.id,
+          `Could not start a worker for this card: ${message} Returned to todo.`,
+        );
+        if (changed) reverted += 1;
+      }
+    }
+    return { started, reverted };
+  }
+
+  async function pruneSpawnedCardClaims(): Promise<void> {
+    const staleKeys: string[] = [];
+    for (const [key, claim] of [...spawnedCards.entries()]) {
+      let thread: unknown = null;
+      let missing = false;
+      try {
+        thread = await bb.sdk.threads.get({ threadId: claim.threadId });
+      } catch (error) {
+        if (!/does not exist|not found|404/i.test(errorText(error))) continue;
+        missing = true;
+      }
+      const archived = missing || threadWasArchived(thread);
+      let taskState: string | undefined;
+      try {
+        const { board } = await readBoardAt(claim.location);
+        const task = boardTaskObject(board, claim.cardId);
+        if (typeof task?.state === "string") taskState = task.state;
+      } catch {
+        // A missing board cannot keep a worker claim alive.
+      }
+      const status = (thread as ThreadLike | null)?.status;
+      const startingTodo =
+        !archived && taskState === "todo" && (status === "active" || status === "starting");
+      if (!archived && (taskState === "doing" || startingTodo)) continue;
+      let cleared = false;
+      try {
+        await mutateGoalBoard(claim.location, (fresh) => {
+          const freshTask = boardTaskObject(fresh, claim.cardId);
+          if (freshTask === undefined) {
+            cleared = true;
+            return;
+          }
+          const current = freshTask.started;
+          const startedObj =
+            current !== null && typeof current === "object" && !Array.isArray(current)
+              ? (current as Record<string, unknown>)
+              : null;
+          if (freshTask.state === "doing" && kanvasTaskOpenQuestion(freshTask)) {
+            if (startedObj?.threadId === claim.threadId) delete freshTask.started;
+            cleared = true;
+            return;
+          }
+          if (freshTask.state === "doing") {
+            freshTask.state = "todo";
+            delete freshTask.started;
+            addBoardTaskNote(
+              freshTask,
+              `Worker thread ${claim.threadId} is no longer available; returned to todo.`,
+            );
+          } else if (startedObj?.threadId === claim.threadId) {
+            delete freshTask.started;
+          }
+          cleared = true;
+        });
+      } catch (error) {
+        bb.log.warn(`could not clear stale card claim for ${claim.cardId}: ${errorText(error)}`);
+      }
+      if (cleared) staleKeys.push(key);
+    }
+    if (staleKeys.length > 0) {
+      for (const key of staleKeys) spawnedCards.delete(key);
+      await persistSpawnedCards();
+    }
+  }
+
+  async function reconcileManualDoingCards(): Promise<void> {
+    const projects = await bb.sdk.projects.list({ includePersonal: false });
+    let started = 0;
+    let reverted = 0;
+    for (const project of projects) {
+      try {
+        const location = await boardLocation(project.id);
+        const { board } = await readBoardAt(location);
+        const result = await reconcileBoardDoingCards(project.id, location, board);
+        started += result.started;
+        reverted += result.reverted;
+      } catch {
+        // Projects without a readable board have nothing to start.
+      }
+    }
+    if (started > 0 || reverted > 0) {
+      bb.log.info(
+        `Kanvas board start reconcile: ${started} worker(s) started, ${reverted} card(s) returned to todo`,
+      );
+    }
+  }
+
   async function retryBlockedGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {
     const cfg = await getConfig();
     const retried = await enqueue(async () => {
@@ -11471,9 +11766,25 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           const { board } = await readBoardAt(location);
           const goalManagedCards = new Map<string, "approval" | "review">();
           const reviewOwners = new Map<string, { goalId: string; judged: boolean }>();
+          const cardWorkers = new Map<string, string>();
           for (const goal of Object.values(goals)) {
             if (goal.projectId !== id || goalIsTerminal(goal.status)) continue;
+            const currentWorker =
+              typeof goal.currentWorkerThreadId === "string" &&
+              goal.currentWorkerThreadId !== "" &&
+              !goal.currentWorkerThreadId.startsWith("starting:")
+                ? goal.currentWorkerThreadId
+                : null;
             for (const card of goal.cards) {
+              if (card.status === "running") {
+                const worker =
+                  card.workerThreadId ??
+                  card.threadId ??
+                  currentWorker;
+                if (typeof worker === "string" && worker !== "" && !worker.startsWith("starting:")) {
+                  cardWorkers.set(card.id.toUpperCase(), worker);
+                }
+              }
               if (card.status === "awaiting_review") {
                 reviewOwners.set(card.id.toUpperCase(), {
                   goalId: goal.id,
@@ -11505,6 +11816,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               const unmet = kanvasUnmetDeps(board, task);
               const blocked =
                 task.state === "blocked" || (task.state === "todo" && unmet.length > 0);
+              const threadId =
+                cardWorkers.get(task.id.toUpperCase()) ??
+                spawnedCards.get(cardClaimKey(location, task.id))?.threadId ??
+                kanvasTaskWorkerThread(board, task.id);
               if (task.state === "proposed" || task.state === "review") {
                 const owner = reviewOwners.get(task.id.toUpperCase());
                 cardNeeds.push({
@@ -11525,6 +11840,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                   state: task.state,
                   ...(task.group === undefined ? {} : { group: task.group }),
                   ...(task.kind === undefined ? {} : { kind: task.kind }),
+                  ...(threadId === null ? {} : { threadId }),
                   ready: task.state === "todo" && unmet.length === 0,
                   blocked,
                 },
@@ -12029,55 +12345,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           `Kanvas card ${task.id} is blocked by unfinished dependencies (${unmet.join(", ")}) — refusing to spawn.`,
         );
       }
-      const key = `${location.hostId ?? ""}|${location.path}:${task.id}`;
-      const existing = spawnedCards.get(key);
-      if (existing !== undefined) {
-        throw new Error(`Kanvas card ${task.id} already has thread ${existing.threadId} — refusing to spawn a second one.`);
-      }
-      let stage = "worker";
-      if (task.kind !== undefined && task.kind !== "") {
-        const route = taskRouteFor(configCache.taskRoutes, task.kind);
-        if (route === undefined) {
-          throw new Error(
-            `Kanvas card ${task.id} uses task kind "${task.kind}", which has no configured route — configure it in Team settings or remove the kind.`,
-          );
-        }
-        const routeProblem = routeStageProblem({
-          route,
-          task: `card ${task.id}`,
-          boundStages: boundStageNames(),
-        });
-        if (routeProblem !== null) throw new Error(routeProblem);
-        stage = resolveWorkerStage({ route, boundStages: boundStageNames(), escalated: false });
-      }
-      const title = `${task.id} ${task.title}`.slice(0, 120);
-      const script = join(location.rootPath, ".agents/skills/kanvas/kanvas.py");
-      const kanvas = `python3 ${script} -b ${location.path}`;
-      const prompt = await kanvasCardPrompt({ task, location, script, kanvas });
-      const thread = await spawnRole({
-        stage,
-        projectId,
-        parentThreadId: null,
-        prompt,
-        title,
-        extraMetadata: { kanvasCardId: task.id },
-        location,
-      });
-      spawnedCards.set(key, { threadId: thread.threadId, location, cardId: task.id });
-      try {
-        await mutateGoalBoard(location, (fresh) => {
-          const freshTask = boardTaskObject(fresh, task.id);
-          if (freshTask === undefined || freshTask.state !== "todo") return;
-          freshTask.started = {
-            at: new Date().toISOString(),
-            by: "orchestrate",
-            threadId: thread.threadId,
-          };
-        });
-      } catch (error) {
-        bb.log.warn(`could not record spawned card claim for ${task.id}: ${errorText(error)}`);
-      }
-      return { threadId: thread.threadId, title };
+      return spawnKanvasCardWorker({ task, location, projectId, claimBoard: true });
     },
     goal_get: async ({ projectId }) => {
       const goal = latestGoal(projectId);
@@ -16654,6 +16922,22 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const parsedOrchestrators = orchestratorsSchema.safeParse(rawOrchestrators);
     orchestrators = parsedOrchestrators.success ? parsedOrchestrators.data : {};
 
+    const rawSpawnedCards = await bb.storage.kv.get<unknown>(SPAWNED_CARDS_KEY);
+    const parsedSpawnedCards = z.record(z.string(), spawnedCardClaimSchema).safeParse(rawSpawnedCards);
+    spawnedCards.clear();
+    if (parsedSpawnedCards.success) {
+      for (const [key, claim] of Object.entries(parsedSpawnedCards.data)) {
+        spawnedCards.set(key, {
+          ...claim,
+          location: {
+            hostId: claim.location.hostId,
+            rootPath: claim.location.rootPath,
+            path: claim.location.path,
+          },
+        });
+      }
+    }
+
     const rawPreflight = await bb.storage.kv.get<unknown>(PREFLIGHT_KEY);
     preflightAdvice.clear();
     if (rawPreflight !== null && rawPreflight !== undefined) {
@@ -17047,6 +17331,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         bb.log.warn(`queued goal start failed: ${errorText(error)}`);
       });
     }
+    void pruneSpawnedCardClaims()
+      .then(() => reconcileManualDoingCards())
+      .catch((error: unknown) => {
+        bb.log.warn(`Kanvas board start reconcile failed: ${errorText(error)}`);
+      });
   } catch (error) {
     bb.log.warn(
       `startup state load failed: ${error instanceof Error ? error.message : String(error)}`,
