@@ -7,7 +7,7 @@ import { requestOrchestrateSettingsTab } from "@/components/orchestrate-config";
 /** Sidebar page: the Kanvas board. Flow, roles and stages live in Settings → Plugins → Orchestrate. */
 export function OrchestrationPage() {
   const kanvas = useKanvas();
-  const goal = useGoal(kanvas.projectId);
+  const goal = useGoal(kanvas.actionProjectId);
   const navigate = useBbNavigate();
 
   useEffect(() => {

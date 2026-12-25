@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  useBbContext,
   useBbNavigate,
   useRealtime,
   useRealtimeConnectionState,
@@ -8,7 +9,7 @@ import {
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
 import { MAX_DIGEST_CHARS, MAX_DIGEST_ENTRIES, digestIncludedEntries, type DigestEntry } from "@/lib/digest";
-import { ALL_PROJECTS, kanvasLanding } from "@/lib/kanvas-landing";
+import { ALL_PROJECTS, headerProjectId, kanvasLanding } from "@/lib/kanvas-landing";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -89,6 +90,7 @@ const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause
 
 export function useKanvas() {
   const rpc = useRpc<typeof rpcContract>();
+  const context = useBbContext();
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [projectId, setProjectId] = useState("");
@@ -185,7 +187,7 @@ export function useKanvas() {
         ]);
         if (cancelled) return;
         setProjects(result.projects);
-        const landing = kanvasLanding(result.projects, needs);
+        const landing = kanvasLanding(result.projects, needs, context.projectId ?? null);
         projectRef.current = landing.projectId;
         setProjectId(landing.projectId);
         setOverviewFilter(landing.filter);
@@ -199,7 +201,7 @@ export function useKanvas() {
     return () => {
       cancelled = true;
     };
-  }, [rpc]);
+  }, [context.projectId, rpc]);
 
   useEffect(() => {
     if (projectId === "") return;
@@ -353,10 +355,15 @@ export function useKanvas() {
     }
   }, [initializing, projectId, refresh, rpc]);
 
+  // Project the header actions and state line target: the scoped one, or the thread's project
+  // while the scope surveys All projects.
+  const actionProjectId = headerProjectId(projectId, projects, context.projectId ?? null);
+
   return {
     projects,
     projectsLoaded,
     projectId,
+    actionProjectId,
     projectRef,
     view,
     overviewFilter,
@@ -455,11 +462,16 @@ function RefreshBoardButton({ kanvas }: { kanvas: KanvasState }) {
 }
 
 export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
-  const { projects, projectsLoaded, projectId, view, setView, chooseProject } = kanvas;
+  const { projects, projectsLoaded, projectId, actionProjectId, view, setView, chooseProject } = kanvas;
   const all = projectId === ALL_PROJECTS;
+  // Board and Feed only exist per project: switching to one picks the header project.
+  const openView = (next: "overview" | "board" | "feed") => {
+    if (all) chooseProject(actionProjectId, null, next);
+    else setView(next);
+  };
   return (
     <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
-      {!all && projectId !== "" ? (
+      {actionProjectId !== "" ? (
         <div
           role="group"
           aria-label="Kanvas view"
@@ -473,7 +485,7 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
                 ? "bg-background font-medium text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground"
             }`}
-            onClick={() => setView("overview")}
+            onClick={() => openView("overview")}
           >
             <Icon name="LayoutList" aria-hidden className="size-3.5" />
             Overview
@@ -486,7 +498,7 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
                 ? "bg-background font-medium text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground"
             }`}
-            onClick={() => setView("board")}
+            onClick={() => openView("board")}
           >
             <Icon name="Columns" aria-hidden className="size-3.5" />
             Board
@@ -499,7 +511,7 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
                 ? "bg-background font-medium text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground"
             }`}
-            onClick={() => setView("feed")}
+            onClick={() => openView("feed")}
           >
             <Icon name="Clock" aria-hidden className="size-3.5" />
             Feed
@@ -1040,9 +1052,8 @@ export function KanvasActionBar({
   onOpenFlow: (stage?: string) => void;
 }) {
   const {
-    projects,
     projectId,
-    projectRef,
+    actionProjectId,
     coordRequest,
     setCoordRequest,
     view,
@@ -1060,14 +1071,16 @@ export function KanvasActionBar({
     runCard,
   } = kanvas;
   const navigate = useBbNavigate();
-  const all = projectId === ALL_PROJECTS;
-  const overviewMode = !all && projectId !== "" && view === "overview";
+  // Stale-response guard for the project the actions target, which differs from the scope in All projects.
+  const actionRef = useRef(actionProjectId);
+  actionRef.current = actionProjectId;
+  const overviewMode = actionProjectId !== "" && view === "overview";
   const scopedProject = overviewMode
-    ? overview.find((project) => project.id === projectId)
+    ? overview.find((project) => project.id === actionProjectId)
     : undefined;
   const showProjectActions = overviewMode
     ? scopedProject !== undefined && scopedProject.initialized && scopedProject.error === null
-    : projectId !== "" && loadError === null && initialized === true;
+    : actionProjectId !== "" && loadError === null && initialized === true;
   const openTeamSettings = () => {
     setCoordOpen(false);
     setCoordSetupOpen(false);
@@ -1086,13 +1099,13 @@ export function KanvasActionBar({
       if (forProject === "" || forProject === ALL_PROJECTS) return;
       try {
         const state = await rpc.call("coordinator_state", { projectId: forProject });
-        if (projectRef.current !== forProject) return;
+        if (actionRef.current !== forProject) return;
         setCoordState(state);
       } catch {
-        if (projectRef.current === forProject) setCoordState(null);
+        if (actionRef.current === forProject) setCoordState(null);
       }
     },
-    [projectRef, rpc],
+    [rpc],
   );
   const [digestOpen, setDigestOpen] = useState(false);
   const [digestLoading, setDigestLoading] = useState(false);
@@ -1141,26 +1154,26 @@ export function KanvasActionBar({
     setDigestConfirm(false);
     setCoordState(null);
     setCoordRequest((current) =>
-      current !== null && current.projectId !== projectId ? null : current,
+      current !== null && current.projectId !== actionProjectId ? null : current,
     );
-    if (projectId !== "" && projectId !== ALL_PROJECTS) void loadCoordinator(projectId);
-  }, [loadCoordinator, projectId]);
+    if (actionProjectId !== "") void loadCoordinator(actionProjectId);
+  }, [actionProjectId, loadCoordinator]);
 
   useRealtime(
     "orchestrate-changed",
     useCallback(() => {
-      if (projectId !== "" && projectId !== ALL_PROJECTS) void loadCoordinator(projectId);
-    }, [loadCoordinator, projectId]),
+      if (actionProjectId !== "") void loadCoordinator(actionProjectId);
+    }, [actionProjectId, loadCoordinator]),
   );
 
   const openCoordinator = async () => {
-    if (projectId === "" || all || coordChecking) return;
+    if (actionProjectId === "" || coordChecking) return;
     setCoordChecking(true);
     try {
       const ready = await coordinatorReady();
-      if (projectRef.current !== projectId) return;
+      if (actionRef.current !== actionProjectId) return;
       setCoordStatus(ready ? "ready" : "unbound");
-      void loadCoordinator(projectId);
+      void loadCoordinator(actionProjectId);
       if (ready) {
         setCoordOpen(true);
       } else setCoordSetupOpen(true);
@@ -1172,10 +1185,10 @@ export function KanvasActionBar({
   };
 
   const loadDigest = async () => {
-    if (projectId === "" || all) return;
+    if (actionProjectId === "") return;
     setDigestLoading(true);
     try {
-      const result = await rpc.call("digest_get", { projectId });
+      const result = await rpc.call("digest_get", { projectId: actionProjectId });
       setDigestText(result.text);
       setDigestEntries(result.entries);
       setDigestChars(result.chars);
@@ -1192,10 +1205,10 @@ export function KanvasActionBar({
     void loadDigest();
   };
   const clearDigest = async () => {
-    if (projectId === "" || all || digestBusy) return;
+    if (actionProjectId === "" || digestBusy) return;
     setDigestBusy(true);
     try {
-      const result = await rpc.call("digest_clear", { projectId });
+      const result = await rpc.call("digest_clear", { projectId: actionProjectId });
       toast.success("Project digest cleared", {
         description: `${result.cleared} entr${result.cleared === 1 ? "y" : "ies"} forgotten`,
       });
@@ -1219,17 +1232,7 @@ export function KanvasActionBar({
   return (
     <>
       <div className="mt-1.5 flex flex-wrap items-center gap-2 border-t border-border/70 pt-1.5">
-        {all ? (
-          <>
-            <span className="min-w-0 text-xs text-muted-foreground">
-              Overview across {projects.length} project{projects.length === 1 ? "" : "s"} · open a
-              project to edit its board.
-            </span>
-            <div className="ml-auto flex items-center">
-              <RefreshBoardButton kanvas={kanvas} />
-            </div>
-          </>
-        ) : showProjectActions ? (
+        {showProjectActions ? (
           <>
             <Button
               type="button"
@@ -1388,11 +1391,11 @@ export function KanvasActionBar({
       </div>
 
       <CoordinatorDialogs
-        projectId={projectId}
+        projectId={actionProjectId}
         coordState={coordState}
         open={coordOpen}
         onOpenChange={setCoordOpen}
-        reloadCoordinator={() => loadCoordinator(projectId)}
+        reloadCoordinator={() => loadCoordinator(actionProjectId)}
         reviewRequest={coordRequest}
         onReviewRequestHandled={() => setCoordRequest(null)}
         onOpenFlow={onOpenFlow}
@@ -1831,10 +1834,10 @@ export function KanvasActionBar({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      {projectId !== "" && projectId !== ALL_PROJECTS ? (
+      {actionProjectId !== "" ? (
         <>
           <ChainAdoptDialog
-            projectId={projectId}
+            projectId={actionProjectId}
             open={chainOpen}
             onOpenChange={setChainOpen}
             roots={cards}
@@ -1844,17 +1847,17 @@ export function KanvasActionBar({
             }}
           />
           <GoalsHistoryDialog
-            projectId={projectId}
+            projectId={actionProjectId}
             open={goalsOpen}
             onOpenChange={setGoalsOpen}
             onChanged={() => {
               void refresh(projectId);
               void goal.refresh();
             }}
-            onOpenBoard={(taskId) => kanvas.chooseProject(projectId, taskId, "board")}
+            onOpenBoard={(taskId) => kanvas.chooseProject(actionProjectId, taskId, "board")}
           />
           <ArchiveDoneDialog
-            projectId={projectId}
+            projectId={actionProjectId}
             open={archiveOpen}
             onOpenChange={setArchiveOpen}
             doneCards={done}
@@ -2568,6 +2571,12 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 md:px-4">
       <div className="mx-auto grid w-full max-w-4xl gap-3">
+        {singleProject ? null : (
+          <p className="text-xs text-muted-foreground">
+            Overview across {overview.length} project{overview.length === 1 ? "" : "s"} · open a
+            project to edit its board.
+          </p>
+        )}
         <div className="flex flex-wrap items-center gap-1.5">
           {filters.map((item) => (
             <button
@@ -2613,13 +2622,6 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
               </Button>
             </span>
           ) : null}
-          {singleProject ? null : (
-            <span
-              className={`${chainSel.taskIds.length > 0 ? "" : "ml-auto "}text-xs text-muted-foreground`}
-            >
-              {overview.length} project{overview.length === 1 ? "" : "s"}
-            </span>
-          )}
         </div>
 
         {overview.length === 0 ? (
@@ -2955,7 +2957,11 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
   const [approveDialogOpen, setApproveDialogOpen] = useState(false);
 
   if (projectId === ALL_PROJECTS) {
-    return <KanvasOverview kanvas={kanvas} goal={goal} />;
+    return (
+      <GoalLayer goal={goal} view={view}>
+        <KanvasOverview kanvas={kanvas} goal={goal} />
+      </GoalLayer>
+    );
   }
 
   if (projectId === "") {

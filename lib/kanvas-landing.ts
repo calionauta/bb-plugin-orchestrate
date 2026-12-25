@@ -1,15 +1,34 @@
 export const ALL_PROJECTS = "__all_projects__";
 
 // Opening the plugin follows the sidebar notification: one affected project opens
-// scoped to it, several projects (or no notification) open All projects.
+// scoped to it, then the project of the thread it was opened from; several affected
+// projects or neither open All projects.
 export function kanvasLanding(
   projects: { id: string }[],
   needs: { count: number; projects: { id: string }[] } | null,
+  currentProjectId: string | null = null,
 ): { projectId: string; filter: "needs" | "all" } {
   const affected = needs?.projects ?? [];
+  const listed = (id: string | null): id is string =>
+    id !== null && projects.some((project) => project.id === id);
   const projectId =
-    affected.length === 1 && projects.some((project) => project.id === affected[0].id)
+    affected.length === 1 && listed(affected[0].id)
       ? affected[0].id
-      : ALL_PROJECTS;
+      : listed(currentProjectId)
+        ? currentProjectId
+        : ALL_PROJECTS;
   return { projectId, filter: (needs?.count ?? 0) > 0 ? "needs" : "all" };
+}
+
+// Header actions and the state line always target a project: the scoped one, or the
+// thread's project while the scope surveys All projects.
+export function headerProjectId(
+  scopeId: string,
+  projects: { id: string }[],
+  currentProjectId: string | null,
+): string {
+  if (scopeId !== ALL_PROJECTS) return scopeId;
+  return currentProjectId !== null && projects.some((project) => project.id === currentProjectId)
+    ? currentProjectId
+    : "";
 }

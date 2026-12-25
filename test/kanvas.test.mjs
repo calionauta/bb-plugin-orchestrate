@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import { buildKanvasHtml } from "../lib/kanvas-html.ts";
-import { ALL_PROJECTS, kanvasLanding } from "../lib/kanvas-landing.ts";
+import { ALL_PROJECTS, headerProjectId, kanvasLanding } from "../lib/kanvas-landing.ts";
 import { boardTasks, kanvasTaskWaitingSince, parseBoard, planKanvasChain } from "../lib/kanvas.ts";
 
 const upstream = readFileSync(fileURLToPath(new URL("../assets/kanvas.html", import.meta.url)), "utf8");
@@ -559,9 +559,35 @@ test("kanvasLanding opens from the notification scope and otherwise All projects
     projectId: ALL_PROJECTS,
     filter: "all",
   });
-  // A need whose project is no longer listed still lands on All projects.
+  // A need whose project is no longer listed falls through to the current project.
   assert.deepEqual(
     kanvasLanding(projects, { count: 1, projects: [{ id: "gone" }] }),
     { projectId: ALL_PROJECTS, filter: "needs" },
   );
+  // With no notification the plugin opens the thread's project, else All projects.
+  assert.deepEqual(kanvasLanding(projects, { count: 0, projects: [] }, "p1"), {
+    projectId: "p1",
+    filter: "all",
+  });
+  assert.deepEqual(kanvasLanding(projects, null, "not-listed"), {
+    projectId: ALL_PROJECTS,
+    filter: "all",
+  });
+  assert.deepEqual(kanvasLanding(projects, null, null), {
+    projectId: ALL_PROJECTS,
+    filter: "all",
+  });
+  // A single notified project still wins over the thread's project.
+  assert.deepEqual(
+    kanvasLanding(projects, { count: 1, projects: [{ id: "p2" }] }, "p1"),
+    { projectId: "p2", filter: "needs" },
+  );
+});
+
+test("headerProjectId targets the scoped project, or the thread's project in All projects", () => {
+  const projects = [{ id: "p1" }, { id: "p2" }];
+  assert.equal(headerProjectId("p2", projects, "p1"), "p2");
+  assert.equal(headerProjectId(ALL_PROJECTS, projects, "p1"), "p1");
+  assert.equal(headerProjectId(ALL_PROJECTS, projects, null), "");
+  assert.equal(headerProjectId(ALL_PROJECTS, projects, "gone"), "");
 });
