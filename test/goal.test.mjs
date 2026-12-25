@@ -6958,7 +6958,7 @@ test("git delivery is off by default and goal_create rejects push without a Goal
         objective: "Push without branch",
         gitPush: "branch",
       }),
-    /requires a Goal branch/,
+    /requires a branch per Goal\/Run/,
   );
   await assert.rejects(
     () =>
