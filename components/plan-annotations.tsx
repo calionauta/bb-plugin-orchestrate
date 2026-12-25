@@ -682,11 +682,7 @@ export function AnnotatedPlan({
       </div>
 
       <div
-        className={
-          isCompactViewport
-            ? "relative flex min-h-[min(20rem,60vh)] min-w-0 flex-1"
-            : "relative flex min-h-0 min-w-0 flex-1"
-        }
+        className="relative flex min-h-0 min-w-0 flex-1"
       >
         <div
           ref={setPlanNode}

@@ -7600,3 +7600,128 @@ test("decide CLI applies decisionThreshold to planning-mode and invocation decis
     await env.harness.lifecycle.dispose();
   }
 });
+
+test("finished Goal cards write one feed entry from the worker's sentence, type and screenshot, and stay readable after archive", async () => {
+  const env = await setup({
+    files: { "/repo/screenshots/after.gif": "GIF89a-like-image-bytes" },
+  });
+  const { harness, spawnCalls, queueCommand, settle, boardTasks } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const { goalId } = await openGoalWithPacket(env, {
+    objective: "Ship the feed",
+    cards: [{ key: "a", title: "Feed entries", desc: "Write them", deps: [], doneWhen: "check-a" }],
+  });
+  const approved = await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  const worker = "th_2";
+  await waitForWorker(harness, goalId, worker);
+  assert.match(spawnCalls[1].prompt, /orchestrate_feed_entry/);
+
+  const ctx = { projectId: "p1", signal: new AbortController().signal };
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_feed_entry",
+      { runId: goalId, taskKey: "a", sentence: "Changed for the user.", type: "fix", screenshot: "../escape.png" },
+      { ...ctx, threadId: worker },
+    ),
+    /repo-relative/,
+  );
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_feed_entry",
+      { runId: goalId, taskKey: "a", sentence: "Changed for the user.", type: "fix" },
+      { ...ctx, threadId: "th_1" },
+    ),
+    /worker thread/,
+  );
+
+  const savedRaw = await harness.behavior.callAgentTool(
+    "orchestrate_feed_entry",
+    {
+      runId: goalId,
+      taskKey: "a",
+      sentence: "Adds a feed that shows what each finished card changed for the user.",
+      type: "fix",
+      screenshot: "screenshots/after.gif",
+    },
+    { ...ctx, threadId: worker },
+  );
+  assert.equal(JSON.parse(savedRaw).saved, true);
+
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  await settle(worker, "completed", { lastAssistantText: "Implemented the feed.\nMore detail." });
+  const complete = await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete");
+  assert.equal(complete.progress.green, 1);
+  const cardId = approved.goal.cards[0].id;
+
+  const feedResponse = await harness.fetchHttp("GET", "/feed?projectId=p1");
+  assert.equal(feedResponse.status, 200);
+  const { entries } = await feedResponse.json();
+  assert.equal(entries.length, 1);
+  const entry = entries[0];
+  assert.equal(entry.projectId, "p1");
+  assert.equal(entry.cardId, cardId);
+  assert.equal(entry.cardTitle, "Feed entries");
+  assert.equal(entry.runId, goalId);
+  assert.equal(entry.runLabel, "Goal");
+  assert.equal(entry.sentence, "Adds a feed that shows what each finished card changed for the user.");
+  assert.equal(entry.type, "fix");
+  assert.equal(entry.threadId, worker);
+  assert.equal(typeof entry.at, "number");
+  assert.equal(entry.hasScreenshot, true);
+  assert.match(entry.screenshotUrl, /\/api\/v1\/plugins\/orchestrate\/http\/feed-image\?projectId=p1&id=/);
+
+  const imageResponse = await harness.fetchHttp(
+    "GET",
+    `/feed-image?projectId=p1&id=${encodeURIComponent(entry.id)}`,
+  );
+  assert.equal(imageResponse.status, 200);
+  assert.equal(imageResponse.headers.get("content-type"), "image/gif");
+  assert.match(await imageResponse.text(), /^GIF89a/);
+
+  assert.deepEqual((await harness.fetchHttp("GET", "/feed?projectId=other")).status, 200);
+  assert.deepEqual((await (await harness.fetchHttp("GET", "/feed?projectId=other")).json()).entries, []);
+
+  const archived = await rpc("goal_archive", { projectId: "p1", runId: goalId });
+  assert.equal(archived.archived, true);
+  assert.equal(boardTasks().some((task) => task.id === cardId), false);
+  const afterArchive = await (await harness.fetchHttp("GET", "/feed?projectId=p1")).json();
+  assert.equal(afterArchive.entries.length, 1);
+  assert.equal(afterArchive.entries[0].sentence, entry.sentence);
+  assert.equal(afterArchive.entries[0].hasScreenshot, true);
+  const imageAfterArchive = await harness.fetchHttp(
+    "GET",
+    `/feed-image?projectId=p1&id=${encodeURIComponent(entry.id)}`,
+  );
+  assert.equal(imageAfterArchive.status, 200);
+  await harness.lifecycle.dispose();
+});
+
+test("a finished card without a feed tool call still writes an entry at finish time from the worker's last message", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, queueCommand, settle } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const { goalId } = await openGoalWithPacket(env, {
+    objective: "Quiet worker",
+    cards: [{ key: "a", title: "Quiet card", desc: "Do A", deps: [], doneWhen: "check-a" }],
+  });
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  await waitForWorker(harness, goalId, "th_2");
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  await settle("th_2", "completed", { lastAssistantText: "Fixes the login redirect\nExtra details." });
+  await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete");
+  const { entries } = await (await harness.fetchHttp("GET", "/feed?projectId=p1")).json();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].sentence, "Fixes the login redirect");
+  assert.equal(entries[0].type, "new");
+  assert.equal(entries[0].hasScreenshot, false);
+  assert.equal(entries[0].screenshotUrl, null);
+  await harness.lifecycle.dispose();
+});

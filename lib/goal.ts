@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { defaultPlanningMode, type PlanningMode } from "./config.ts";
 import type { EscalationRecord } from "./review.ts";
+import type { CardFeedDraft } from "./feed.ts";
 import type { GoalAttachment } from "./goal-inputs.ts";
 import type { GoalGitState } from "./git-policy.ts";
 import {
@@ -163,6 +164,8 @@ export type GoalCardState = GoalCardSpec & {
   reviewRounds?: number;
   reviewHistory?: RunCardReview[];
   pendingReview?: CardPendingReview | null;
+  /** Finish-time feed note written by the worker agent; cleared when the card starts a new attempt. */
+  feed?: CardFeedDraft | null;
   verification?: CardVerification | null;
   reasoningEscalations?: ReasoningEscalation[];
   kind?: string;

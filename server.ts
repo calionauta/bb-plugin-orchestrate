@@ -284,6 +284,19 @@ import {
   type DigestEntry,
   type ProjectDigest,
 } from "./lib/digest.ts";
+import {
+  FEED_CHANGE_TYPES,
+  FEED_SCREENSHOT_MAX_BYTES,
+  FEED_SENTENCE_MAX,
+  feedEntryId,
+  feedImageType,
+  feedSentenceFromMessage,
+  normalizeFeedScreenshot,
+  normalizeFeedSentence,
+  type CardFeedDraft,
+  type FeedChangeType,
+  type FeedEntryView,
+} from "./lib/feed.ts";
 import { INTAKE_GROUP, INTAKE_MAX_TEXT, intakeSpec } from "./lib/intake.ts";
 import {
   AUTO_FOLLOW_MAX_ATTEMPTS,
@@ -529,6 +542,19 @@ const runReviewInputSchema = z.object({
   confirm: z.boolean().optional(),
   acceptanceFailed: z.boolean().optional(),
   backlog: z.array(reviewBacklogItemSchema).max(30).optional(),
+});
+const cardFeedDraftSchema = z.object({
+  sentence: z.string().max(FEED_SENTENCE_MAX),
+  type: z.enum(["new", "fix", "routine"]),
+  screenshot: z.string().max(300).nullable().default(null),
+  at: z.number(),
+});
+const runFeedInputSchema = z.object({
+  runId: z.string().trim().min(1).max(128),
+  taskKey: z.string().trim().min(1).max(64),
+  sentence: z.string().trim().min(1).max(FEED_SENTENCE_MAX),
+  type: z.enum(["new", "fix", "routine"]),
+  screenshot: z.string().trim().min(1).max(300).optional(),
 });
 const pendingReviewSchema = z.object({
   treeHash: z.string().max(128),
@@ -861,6 +887,7 @@ const goalCardStateSchema = z.object({
   reviewRounds: z.number().int().min(0).default(0),
   reviewHistory: z.array(runCardReviewSchema).default([]),
   pendingReview: pendingReviewSchema.nullable().default(null),
+  feed: cardFeedDraftSchema.nullable().default(null),
   verification: cardVerificationSchema.nullable().default(null),
   reasoningEscalations: z.array(reasoningEscalationSchema).default([]),
   kind: z.string().max(32).default(""),
@@ -3568,6 +3595,37 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
+  bb.http.route("GET", "/feed", async (c) => {
+    try {
+      const projectId = projectIdFrom(c);
+      const entries = readFeedEntries(projectId).map((entry) => ({
+        ...entry,
+        screenshotUrl: entry.hasScreenshot
+          ? `/api/v1/plugins/orchestrate/http/feed-image?projectId=${encodeURIComponent(projectId)}&id=${encodeURIComponent(entry.id)}`
+          : null,
+      }));
+      return jsonResponse({ entries });
+    } catch (error) {
+      return jsonResponse({ error: errorText(error) }, 400);
+    }
+  });
+
+  bb.http.route("GET", "/feed-image", async (c) => {
+    try {
+      const projectId = projectIdFrom(c);
+      const image = readFeedScreenshot(projectId, c.req.query("id") ?? "");
+      if (image === null) return new Response(null, { status: 404 });
+      return new Response(new Uint8Array(image.data), {
+        headers: {
+          "Content-Type": image.type,
+          "Cache-Control": "private, max-age=31536000, immutable",
+        },
+      });
+    } catch (error) {
+      return jsonResponse({ error: errorText(error) }, 404);
+    }
+  });
+
   // Kanvas' store.poll() contract expects null when nothing changed. Instead of re-reading kanvas.json
   // every second, this route holds the request and answers the moment the file (or a PUT) changes the hash.
   bb.http.route("GET", "/watch", async (c) => {
@@ -4253,6 +4311,7 @@ export default async function plugin(bb: BbPluginApi) {
       currentCard.threadId = thread.id;
       currentCard.workerResumedAt = null;
       currentCard.pendingReview = null;
+      currentCard.feed = null;
       clearReviewHandoffTimer(current.id, currentCard.key);
       currentCard.lastError = null;
       currentCard.startedAt = Date.now();
@@ -4311,6 +4370,7 @@ export default async function plugin(bb: BbPluginApi) {
       card.threadId = threadId;
       card.workerResumedAt = null;
       card.pendingReview = null;
+      card.feed = null;
       clearReviewHandoffTimer(current.id, card.key);
       card.lastError = null;
       card.startedAt = Date.now();
@@ -4412,10 +4472,154 @@ export default async function plugin(bb: BbPluginApi) {
         "CREATE TABLE IF NOT EXISTS planning_stage_records (session_id TEXT NOT NULL, stage TEXT NOT NULL, generation INTEGER NOT NULL, version INTEGER NOT NULL, attempt INTEGER NOT NULL, status TEXT NOT NULL, workflow_run_id TEXT, output TEXT, receipt TEXT, error TEXT, started_at INTEGER NOT NULL, finished_at INTEGER, PRIMARY KEY (session_id, stage, generation, attempt))",
         "CREATE TABLE IF NOT EXISTS planning_receipts (session_id TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, generation INTEGER NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, id))",
         "CREATE INDEX IF NOT EXISTS planning_sessions_project ON planning_sessions (project_id, created_at)",
+        "CREATE TABLE IF NOT EXISTS feed_entries (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, at INTEGER NOT NULL, payload TEXT NOT NULL, screenshot_type TEXT, screenshot_data TEXT)",
+        "CREATE INDEX IF NOT EXISTS feed_entries_project ON feed_entries (project_id, at)",
       ]);
       stateDbReady = true;
     }
     return db;
+  }
+
+  // ---- feed entries -----------------------------------------------------
+  // One row per finished Goal/Run card; independent from goal/card archive tables so entries stay readable.
+  function readFeedEntries(projectId: string): FeedEntryView[] {
+    const rows = stateDb()
+      .prepare("SELECT payload FROM feed_entries WHERE project_id = ? ORDER BY at DESC, id ASC")
+      .all(projectId) as Array<{ payload: string }>;
+    return rows.map((row) => {
+      const entry = JSON.parse(row.payload) as FeedEntryView;
+      return {
+        ...entry,
+        hasScreenshot: entry.hasScreenshot === true,
+      };
+    });
+  }
+
+  function readFeedScreenshot(projectId: string, id: string): { type: string; data: Buffer } | null {
+    const row = stateDb()
+      .prepare("SELECT screenshot_type, screenshot_data FROM feed_entries WHERE project_id = ? AND id = ?")
+      .get(projectId, id) as { screenshot_type: string | null; screenshot_data: string | null } | undefined;
+    if (row === undefined || row.screenshot_type === null || row.screenshot_data === null) return null;
+    return { type: row.screenshot_type, data: Buffer.from(row.screenshot_data, "base64") };
+  }
+
+  async function readFeedScreenshotBytes(
+    goal: GoalRecord,
+    ref: string,
+  ): Promise<{ type: string; data: string } | null> {
+    try {
+      const file = await bb.sdk.files.read({
+        ...(goal.location.hostId === null ? {} : { hostId: goal.location.hostId }),
+        path: join(goal.location.rootPath, ref),
+        rootPath: goal.location.rootPath,
+      });
+      const bytes =
+        file.contentEncoding === "base64" ? Buffer.from(file.content, "base64") : Buffer.from(file.content);
+      if (bytes.length > FEED_SCREENSHOT_MAX_BYTES) {
+        bb.log.warn(`feed screenshot ${ref} is larger than ${FEED_SCREENSHOT_MAX_BYTES} bytes; entry kept without it`);
+        return null;
+      }
+      const type = feedImageType(bytes);
+      if (type === null) {
+        bb.log.warn(`feed screenshot ${ref} is not a PNG, JPEG, GIF or WebP image; entry kept without it`);
+        return null;
+      }
+      return { type, data: bytes.toString("base64") };
+    } catch (error) {
+      bb.log.warn(`could not read feed screenshot ${ref}: ${errorText(error)}`);
+      return null;
+    }
+  }
+
+  /** Writes the card's feed entry at finish time, from the agent's draft or the given finish-time fallback. */
+  async function recordFeedEntry(
+    goal: GoalRecord,
+    card: GoalCardState,
+    fallbackSentence: string,
+  ): Promise<void> {
+    const draft = card.feed ?? null;
+    const sentence =
+      normalizeFeedSentence(draft?.sentence ?? "") ||
+      normalizeFeedSentence(fallbackSentence) ||
+      normalizeFeedSentence(card.title);
+    const type: FeedChangeType = draft?.type ?? "new";
+    const at = Date.now();
+    const id = feedEntryId(goal.id, card.key);
+    const screenshot = draft?.screenshot ? await readFeedScreenshotBytes(goal, draft.screenshot) : null;
+    const entry: FeedEntryView = {
+      id,
+      projectId: goal.projectId,
+      at,
+      cardId: card.id,
+      cardTitle: card.title,
+      runId: goal.id,
+      runLabel: runLabel(goal),
+      sentence,
+      type,
+      threadId: card.workerThreadId ?? card.threadId ?? null,
+      hasScreenshot: screenshot !== null,
+    };
+    stateDb()
+      .prepare(
+        "INSERT INTO feed_entries (id, project_id, at, payload, screenshot_type, screenshot_data) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, at = excluded.at, payload = excluded.payload, screenshot_type = excluded.screenshot_type, screenshot_data = excluded.screenshot_data",
+      )
+      .run(
+        id,
+        entry.projectId,
+        at,
+        JSON.stringify(entry),
+        screenshot?.type ?? null,
+        screenshot?.data ?? null,
+      );
+  }
+
+  async function recordRunCardFeed(
+    input: z.infer<typeof runFeedInputSchema>,
+    threadId: string | null,
+  ): Promise<GoalRecord> {
+    if (threadId === null) {
+      throw new PluginCliError("The feed entry must be reported from the task's worker thread.", {
+        code: "thread_required",
+      });
+    }
+    const sentence = normalizeFeedSentence(input.sentence);
+    if (sentence === "") {
+      throw new PluginCliError("The feed sentence must not be empty.", { code: "feed_sentence_invalid" });
+    }
+    let screenshot: string | null = null;
+    if (input.screenshot !== undefined) {
+      screenshot = normalizeFeedScreenshot(input.screenshot);
+      if (screenshot === null) {
+        throw new PluginCliError(
+          `Feed screenshot "${input.screenshot}" must be a repo-relative PNG, JPEG, GIF or WebP path inside the project.`,
+          { code: "feed_screenshot_invalid" },
+        );
+      }
+    }
+    return enqueue(async () => {
+      const current = requireRunById(input.runId);
+      if (current.status !== "running" || current.currentWorkerThreadId !== threadId) {
+        throw new PluginCliError("Only the active Run/Goal task's current worker thread may record its feed entry.", {
+          code: "feed_not_owner",
+        });
+      }
+      const card = current.cards.find((item) => item.key === input.taskKey);
+      if (card === undefined) {
+        throw new PluginCliError(`Task ${input.taskKey} does not belong to this ${runLabel(current)}.`, {
+          code: "feed_task_not_found",
+        });
+      }
+      if (card.status !== "running" || card.threadId !== threadId) {
+        throw new PluginCliError(`Task ${card.key} is not running in this worker thread.`, {
+          code: "feed_not_owner",
+        });
+      }
+      const draft: CardFeedDraft = { sentence, type: input.type, screenshot, at: Date.now() };
+      card.feed = draft;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
   }
 
   function writeRunsStateDb(serialized: string): void {
@@ -5508,6 +5712,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       `If there are no findings but a runner command criterion failed (commandFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed false, summary/citations naming the failed command.`,
       `If there are no findings but a judged criterion / DoD failed (acceptanceFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed true, summary/citations explaining the failed acceptance item.`,
       "Never start another review round yourself; wait for the runner's next digest. If the review cannot run, report that and end.",
+      feedEntryPromptLine(goal.id, card.key),
     ].join("\n");
     return {
       argsPath,
@@ -6014,6 +6219,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     ].join("\n");
   }
 
+  function feedEntryPromptLine(runId: string, taskKey: string): string {
+    return `- Before you finish, call \`orchestrate_feed_entry\` for runId \`${runId}\` and taskKey \`${taskKey}\` with a plain one-line sentence telling the user what changed (not the code), the change type you choose (\`new\` for new or changed, \`fix\` for a fix, \`routine\` for maintenance), and a repo-relative screenshot path when the card changed something visible.`;
+  }
+
   async function goalWorkerPrompt(prepared: {
     runId: string;
     label?: "Run" | "Goal";
@@ -6056,6 +6265,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       "- Run expensive build/test/render checks at most once after your last code change; reuse the runner's verification evidence and the last review digest. Do not re-render screenshots when UI files did not change; write long outputs under `$BB_THREAD_STORAGE` and cite the path instead of pasting them.",
       "- At most one budget extension, and only when a check shows real progress; otherwise stop and report `blocked` with the partial evidence and next step.",
       "- Do not run review or acceptance workflows unless the runner's handoff message asks you to; implementation output is verified by the runner.",
+      feedEntryPromptLine(prepared.runId, prepared.card.key),
     ];
     if (prepared.reviewPolicy === "lenses") {
       if (cfg.reviewMode === "full") {
@@ -7208,6 +7418,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           ...(currentCard.durationMs === null ? {} : { durationMs: currentCard.durationMs }),
           escalated: assignmentWasEscalated(current, currentCard),
         });
+        await recordFeedEntry(current, currentCard, feedSentenceFromMessage(event.lastAssistantText ?? ""));
         await persistGoals();
         return { kind: "green" as const };
       }
@@ -7215,6 +7426,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       currentCard.lastError = effectiveFailure;
       currentCard.review = null;
       currentCard.pendingReview = null;
+      currentCard.feed = null;
       clearReviewHandoffTimer(goalId, cardKey);
       currentCard.durationMs =
         currentCard.startedAt !== null && currentCard.startedAt !== undefined
@@ -7308,12 +7520,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (requeued) requestKick(projectId);
       return;
     }
-    const retryPrompt = await goalRetryPrompt({
+    const retryPrompt = `${await goalRetryPrompt({
       cardId: cardKey,
       cardTitle: applied.title,
       attempt: applied.attempts,
       failure: applied.failure,
-    });
+    })}\n${feedEntryPromptLine(goalId, cardKey)}`;
     try {
       const retryStarted = await enqueue(async () => {
         const current = goalById(goalId);
@@ -9064,6 +9276,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             card.evidence = card.evidence === null ? evidence : `${card.evidence}\n${evidence}`;
             acceptedCards.push({ goalId: current.id, cardKey: card.key });
             touched = true;
+            await recordFeedEntry(current, card, "");
             continue;
           }
           if (card.status !== "awaiting_review") continue;
@@ -9086,6 +9299,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             card.evidence = card.evidence === null ? evidence : `${card.evidence}\n${evidence}`;
             acceptedCards.push({ goalId: current.id, cardKey: card.key });
             current.currentWorkerThreadId = null;
+            await recordFeedEntry(current, card, "");
             if (current.status === "awaiting_review") {
               current.status = "running";
               current.error = null;
@@ -10544,6 +10758,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         task.state = "done";
         addBoardTaskNote(task, humanEvidence);
       }, card.id);
+      await recordFeedEntry(current, card, "");
       await persistGoals();
       return current;
     });
@@ -12142,6 +12357,27 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return JSON.stringify({
         saved: true,
         message: `Review evidence saved for task ${input.taskKey} (${input.verdict}).`,
+        run: goalView(run),
+      });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_feed_entry",
+    description:
+      "Record the product feed entry for the active Run or Goal task you are finishing. Only the task's current worker thread may call it while the task is running. Give a plain one-line sentence telling the user what changed (not the code), the change type you choose (new = new or changed, fix = fixes a bug, routine = maintenance), and an optional repo-relative screenshot path when the card changed something visible. The runner writes one feed entry when the card finishes; entries stay readable after the card and Goal are archived.",
+    presentation: {
+      label: { pending: "Recording feed entry", completed: "Recorded feed entry" },
+    },
+    parameters: runFeedInputSchema,
+    async execute(input, context) {
+      if (context.threadId === undefined) {
+        throw new Error("orchestrate_feed_entry must run inside the task's worker thread.");
+      }
+      const run = await recordRunCardFeed(input, context.threadId);
+      return JSON.stringify({
+        saved: true,
+        message: `Feed entry saved for task ${input.taskKey} (${input.type}).`,
         run: goalView(run),
       });
     },

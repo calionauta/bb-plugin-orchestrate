@@ -2135,10 +2135,10 @@ function useSharedDod(enabled: boolean) {
   return dod;
 }
 
-function DoneDefinitionCard({ dod, isDefault }: { dod: string; isDefault?: boolean }) {
+function DoneDefinitionCard({ dod, isDefault, className = "" }: { dod: string; isDefault?: boolean; className?: string }) {
   const text = dod.trim();
   return (
-    <details className="group shrink-0 rounded-md border border-border bg-muted/20 px-3 py-1.5 text-xs">
+    <details className={`group rounded-md border border-border bg-muted/20 px-3 py-1.5 text-xs ${className === "" ? "shrink-0" : className}`}>
       <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
         <Icon name="ChevronDown" aria-hidden className="size-3.5 shrink-0 transition-transform group-open:rotate-180" />
         <span className="font-medium text-foreground">Done criteria</span>
@@ -2765,10 +2765,13 @@ function GoalPlanDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent className="flex max-h-[90vh] max-w-3xl flex-col gap-2.5 overflow-hidden p-5">
+      <DialogContent
+        className="flex min-h-0 max-w-3xl flex-1 flex-col gap-2 overflow-hidden p-4 sm:max-h-[90vh] sm:flex-none sm:gap-2.5 sm:p-5"
+        compactContentClassName="h-[calc(100dvh-var(--bb-drawer-keyboard-inset,0px))] max-h-[calc(100dvh-var(--bb-drawer-keyboard-inset,0px))] rounded-none border-0"
+      >
         <DialogHeader className="shrink-0 space-y-1">
           <DialogTitle className="grid gap-1">
-            <span className="flex flex-wrap items-center gap-2 pr-6">
+            <span className="flex min-w-0 items-center gap-2 overflow-x-auto pr-6 [&>*]:shrink-0 [&>*]:whitespace-nowrap sm:flex-wrap sm:overflow-visible">
               <span>
                 {awaiting
                   ? threadRun
@@ -2824,14 +2827,14 @@ function GoalPlanDialog({
             </span>
             {g ? (
               <span
-                className="line-clamp-2 text-sm font-normal leading-5 text-foreground"
+                className="line-clamp-1 text-sm font-normal leading-5 text-foreground sm:line-clamp-2"
                 title={g.objective}
               >
                 {g.objective}
               </span>
             ) : null}
           </DialogTitle>
-          <DialogDescription className="text-xs leading-4 text-muted-foreground">
+          <DialogDescription className="hidden text-xs leading-4 text-muted-foreground sm:block">
             {awaiting
               ? `Approve to promote the draft cards and start the runner · Request changes re-plans.${
                   queue.length > 1 ? " Next pending plan opens after approval." : ""
@@ -2839,7 +2842,10 @@ function GoalPlanDialog({
               : "Structured planning is running. Answer the planner's checkpoints here; the plan opens for review when planning finishes."}
           </DialogDescription>
         </DialogHeader>
-        <DoneDefinitionCard dod={g?.definitionOfDone ?? ""} />
+        <DoneDefinitionCard
+          dod={g?.definitionOfDone ?? ""}
+          className="min-h-0 max-h-[40dvh] shrink overflow-y-auto"
+        />
         {editingInputs ? (
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto rounded-md border border-border p-3">
             <div>
@@ -2907,7 +2913,7 @@ function GoalPlanDialog({
               annotations={annotations}
               onAnnotationsChange={setAnnotations}
               disabled={busy}
-              className="min-h-[10rem] flex-1"
+              className="min-h-0 flex-1 sm:min-h-[10rem]"
             />
             <div className="shrink-0 border-t border-border pt-2">
               <PlanReviewResponse

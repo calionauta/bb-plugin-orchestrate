@@ -34,11 +34,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { GoalLayer, GoalsHistoryDialog, type GoalState } from "@/components/goal-ui";
 import { requestOrchestrateSettingsTab } from "@/components/orchestrate-config";
+import { FeedPage } from "@/components/feed-page";
 
 const KANVAS_URL = "/api/v1/plugins/orchestrate/http/kanvas";
 const PROJECT_KEY = "orchestrate:kanvas-project";
 const ALL_PROJECTS = "__all_projects__";
-type KanvasView = "overview" | "board";
+type KanvasView = "overview" | "board" | "feed";
 
 type KanvasTodoResult = {
   initialized: boolean;
@@ -152,6 +153,7 @@ export function useKanvas() {
         await refreshOverview(forProject);
         return;
       }
+      if (view === "feed") return;
       try {
         const result = await rpc.call("kanvas_todo", { projectId: forProject });
         if (forProject !== projectRef.current) return;
@@ -597,7 +599,7 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
   const { projects, projectsLoaded, projectId, view, setView, chooseProject } = kanvas;
   const all = projectId === ALL_PROJECTS;
   return (
-    <div className="ml-auto flex min-w-0 items-center gap-2">
+    <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
       {!all && projectId !== "" ? (
         <div
           role="group"
@@ -629,6 +631,19 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
           >
             <Icon name="Columns" aria-hidden className="size-3.5" />
             Board
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === "feed"}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              view === "feed"
+                ? "bg-background font-medium text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+            onClick={() => setView("feed")}
+          >
+            <Icon name="Clock" aria-hidden className="size-3.5" />
+            Feed
           </button>
         </div>
       ) : null}
@@ -4184,6 +4199,15 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
       <>
         <GoalLayer goal={goal} />
         <KanvasOverview kanvas={kanvas} goal={goal} />
+      </>
+    );
+  }
+
+  if (view === "feed") {
+    return (
+      <>
+        <GoalLayer goal={goal} />
+        <FeedPage kanvas={kanvas} projectId={projectId} />
       </>
     );
   }
