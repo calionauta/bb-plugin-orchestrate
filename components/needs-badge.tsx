@@ -19,6 +19,7 @@ const needsBadgeContract = defineRpcContract({
       first: z
         .object({ projectName: z.string(), label: z.string(), title: z.string() })
         .nullable(),
+      projects: z.array(z.object({ id: z.string(), name: z.string() })),
     }),
   },
   thread_plan_badges: {
@@ -36,6 +37,7 @@ export function useOrchestrateNeedsBadge() {
     count: number;
     plans: number;
     first: { projectName: string; label: string; title: string } | null;
+    projects: { id: string; name: string }[];
   } | null>(null);
   const load = useCallback(
     (fresh = false) => {

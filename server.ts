@@ -1412,6 +1412,7 @@ export const rpcContract = defineRpcContract({
       first: z
         .object({ projectName: z.string(), label: z.string(), title: z.string() })
         .nullable(),
+      projects: z.array(z.object({ id: z.string(), name: z.string() })),
     }),
   },
   thread_plan_badges: {
@@ -11646,6 +11647,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     count: number;
     plans: number;
     first: { projectName: string; label: string; title: string } | null;
+    projects: { id: string; name: string }[];
   };
   const needsBadgeCache: {
     at: number;
@@ -11665,6 +11667,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const run = computeKanvasOverview(null)
       .then((overview) => {
         const oldest = overview.needs[0];
+        const projects: { id: string; name: string }[] = [];
+        for (const need of overview.needs) {
+          if (!projects.some((project) => project.id === need.projectId)) {
+            projects.push({ id: need.projectId, name: need.projectName });
+          }
+        }
         const value: NeedsBadge = {
           count: overview.needs.length,
           plans: overview.needs.filter(
@@ -11674,6 +11682,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             oldest === undefined
               ? null
               : { projectName: oldest.projectName, label: oldest.label, title: oldest.title },
+          projects,
         };
         needsBadgeCache.value = value;
         needsBadgeCache.at = Date.now();

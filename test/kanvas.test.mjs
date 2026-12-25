@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 import { buildKanvasHtml } from "../lib/kanvas-html.ts";
+import { ALL_PROJECTS, kanvasLanding } from "../lib/kanvas-landing.ts";
 import { boardTasks, kanvasTaskWaitingSince, parseBoard, planKanvasChain } from "../lib/kanvas.ts";
 
 const upstream = readFileSync(fileURLToPath(new URL("../assets/kanvas.html", import.meta.url)), "utf8");
@@ -323,6 +324,12 @@ test("kanvas_overview aggregates active tasks across projects without failing on
   const filtered = await harness.behavior.callRpc("kanvas_overview", { projectId: "p2" });
   assert.deepEqual(filtered.projects.map((project) => project.id), ["p2"]);
   assert.deepEqual(filtered.needs.map((need) => need.id), ["B-01"]);
+  const badge = await harness.behavior.callRpc("needs_badge", { fresh: true });
+  assert.equal(badge.count, 2);
+  assert.deepEqual(badge.projects, [
+    { id: "p1", name: "Alpha" },
+    { id: "p2", name: "Beta" },
+  ]);
   await harness.lifecycle.dispose();
 });
 
@@ -532,4 +539,29 @@ test("UI wiring exposes chain adoption, Goals history, archive and cited Mark do
   for (const needle of ["GoalsHistoryDialog", "goal_archive", "archive_restore", "Goals history", "History"]) {
     assert.ok(goalUi.includes(needle), `goal-ui.tsx is missing ${needle}`);
   }
+});
+
+test("kanvasLanding opens from the notification scope and otherwise All projects", () => {
+  const projects = [{ id: "p1" }, { id: "p2" }];
+  assert.deepEqual(
+    kanvasLanding(projects, { count: 2, projects: [{ id: "p2" }] }),
+    { projectId: "p2", filter: "needs" },
+  );
+  assert.deepEqual(
+    kanvasLanding(projects, { count: 4, projects: [{ id: "p1" }, { id: "p2" }] }),
+    { projectId: ALL_PROJECTS, filter: "needs" },
+  );
+  assert.deepEqual(kanvasLanding(projects, { count: 0, projects: [] }), {
+    projectId: ALL_PROJECTS,
+    filter: "all",
+  });
+  assert.deepEqual(kanvasLanding(projects, null), {
+    projectId: ALL_PROJECTS,
+    filter: "all",
+  });
+  // A need whose project is no longer listed still lands on All projects.
+  assert.deepEqual(
+    kanvasLanding(projects, { count: 1, projects: [{ id: "gone" }] }),
+    { projectId: ALL_PROJECTS, filter: "needs" },
+  );
 });

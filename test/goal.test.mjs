@@ -6971,6 +6971,7 @@ test("needs badge and thread plan badges follow plans awaiting approval", async 
   assert.ok(badge.count >= 1);
   assert.equal(badge.first?.label, "Plan awaiting approval");
   assert.ok((badge.first?.title ?? "").length > 0);
+  assert.deepEqual(badge.projects, [{ id: "p1", name: "Repo" }]);
   assert.deepEqual(await rpc("thread_plan_badges", { keys: ["thr_origin", "thr_other"] }), {
     thr_origin: { awaitingApproval: true },
     thr_other: { awaitingApproval: false },
@@ -6984,6 +6985,7 @@ test("needs badge and thread plan badges follow plans awaiting approval", async 
   const after = await rpc("needs_badge", { fresh: true });
   assert.equal(after.plans, 0);
   assert.equal(after.first, null);
+  assert.deepEqual(after.projects, []);
   await harness.lifecycle.dispose();
 });
 

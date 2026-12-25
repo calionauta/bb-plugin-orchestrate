@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  useBbContext,
   useBbNavigate,
   useRealtime,
   useRealtimeConnectionState,
@@ -9,6 +8,7 @@ import {
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
 import { MAX_DIGEST_CHARS, MAX_DIGEST_ENTRIES, type DigestEntry } from "@/lib/digest";
+import { ALL_PROJECTS, kanvasLanding } from "@/lib/kanvas-landing";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -41,9 +41,8 @@ import {
 } from "@/components/coordinator-dialogs";
 
 const KANVAS_URL = "/api/v1/plugins/orchestrate/http/kanvas";
-const PROJECT_KEY = "orchestrate:kanvas-project";
-const ALL_PROJECTS = "__all_projects__";
 type KanvasView = "overview" | "board" | "feed";
+type OverviewFilter = "all" | "needs" | "ready" | "running" | "blocked";
 
 type KanvasTodoResult = {
   initialized: boolean;
@@ -88,21 +87,13 @@ type KanvasOverviewNeed = {
 
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 
-function storedProject(): string {
-  try {
-    return localStorage.getItem(PROJECT_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
 export function useKanvas() {
   const rpc = useRpc<typeof rpcContract>();
-  const context = useBbContext();
   const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [projectId, setProjectId] = useState("");
   const [view, setViewState] = useState<KanvasView>("overview");
+  const [overviewFilter, setOverviewFilter] = useState<OverviewFilter>("all");
   const [cards, setCards] = useState<KanvasTodoResult["tasks"]>([]);
   const [proposed, setProposed] = useState<KanvasTodoResult["proposed"]>([]);
   const [done, setDone] = useState<KanvasTodoResult["done"]>([]);
@@ -185,28 +176,30 @@ export function useKanvas() {
   );
 
   useEffect(() => {
+    let cancelled = false;
     void (async () => {
       try {
-        const result = await rpc.call("kanvas_projects", null);
+        const [result, needs] = await Promise.all([
+          rpc.call("kanvas_projects", null),
+          rpc.call("needs_badge", { fresh: true }).catch(() => null),
+        ]);
+        if (cancelled) return;
         setProjects(result.projects);
-        const preferred = storedProject();
-        const initial =
-          preferred === ALL_PROJECTS
-            ? ALL_PROJECTS
-            : (result.projects.find((project) => project.id === context.projectId)?.id ??
-              result.projects.find((project) => project.id === preferred)?.id ??
-              result.projects[0]?.id);
-        if (initial !== undefined) {
-          projectRef.current = initial;
-          setProjectId(initial);
-        }
+        const landing = kanvasLanding(result.projects, needs);
+        projectRef.current = landing.projectId;
+        setProjectId(landing.projectId);
+        setOverviewFilter(landing.filter);
       } catch (cause) {
+        if (cancelled) return;
         setLoadError(errorMessage(cause));
       } finally {
-        setProjectsLoaded(true);
+        if (!cancelled) setProjectsLoaded(true);
       }
     })();
-  }, [context.projectId, rpc]);
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc]);
 
   useEffect(() => {
     if (projectId === "") return;
@@ -265,11 +258,6 @@ export function useKanvas() {
       const nextView: KanvasView =
         next === ALL_PROJECTS ? "overview" : (targetView ?? (taskId !== null ? "board" : view));
       projectRef.current = next;
-      try {
-        localStorage.setItem(PROJECT_KEY, next);
-      } catch {
-        // localStorage can be unavailable in a sandboxed frame.
-      }
       setFocusTask(next === ALL_PROJECTS ? null : taskId);
       setViewState(nextView);
       if (same) return;
@@ -371,6 +359,8 @@ export function useKanvas() {
     projectId,
     projectRef,
     view,
+    overviewFilter,
+    setOverviewFilter,
     cards,
     proposed,
     done,
@@ -1854,8 +1844,6 @@ export function KanvasActionBar({
   );
 }
 
-type OverviewFilter = "all" | "needs" | "ready" | "running" | "blocked";
-
 function overviewCategory(task: KanvasOverviewTask): Exclude<OverviewFilter, "all"> | "other" {
   if (task.state === "proposed" || task.state === "review") return "needs";
   if (task.state === "doing") return "running";
@@ -2062,6 +2050,8 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
     overviewNeeds,
     overviewLoaded,
     overviewError,
+    overviewFilter: filter,
+    setOverviewFilter: setFilter,
     runningOverview,
     chooseProject,
     refresh,
@@ -2071,7 +2061,6 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
   } = kanvas;
   const singleProject = kanvas.projectId !== ALL_PROJECTS;
   const rpc = useRpc<typeof rpcContract>();
-  const [filter, setFilter] = useState<OverviewFilter>("all");
   const [approvingNeed, setApprovingNeed] = useState<string | null>(null);
   const [completingNeed, setCompletingNeed] = useState<string | null>(null);
   const [approvingBatch, setApprovingBatch] = useState(false);
