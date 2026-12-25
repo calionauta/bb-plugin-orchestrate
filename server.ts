@@ -53,6 +53,7 @@ import {
   type GoalGitState,
 } from "./lib/git-policy.ts";
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasTaskOpenQuestion, kanvasTaskWaitingSince, kanvasTaskWorkerThread, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
+import { planningGateLabel, planningTargetSession } from "./lib/planning-view.ts";
 import {
   affectedLenses,
   buildReviewDigest,
@@ -1459,6 +1460,7 @@ export const rpcContract = defineRpcContract({
           waitingSince: z.number().nullable(),
           judged: z.boolean().default(false),
           goalId: z.string().nullable().default(null),
+          planGate: z.boolean().default(false),
         }),
       ),
     }),
@@ -2831,7 +2833,10 @@ export default async function plugin(bb: BbPluginApi) {
     const out: Record<string, string> = {};
     const skillDir = orchestrateSkillDir();
     for (const [workflowKey, configKey] of Object.entries(WORKFLOW_PROMPT_KEYS)) {
-      out[workflowKey] = effectivePrompt(configKey).replaceAll("__SKILL_DIR__", () => skillDir);
+      let prompt = effectivePrompt(configKey).replaceAll("__SKILL_DIR__", () => skillDir);
+      if (workflowKey === "reviewUi") prompt = ensureUiReference(prompt, skillDir);
+      if (workflowKey === "reviewStandards") prompt = ensureCodingStandardsReference(prompt, skillDir);
+      out[workflowKey] = prompt;
     }
     const suffix = plannerPromptSuffix(projectId);
     for (const key of ["plan", "litePlan"]) {
@@ -4875,6 +4880,21 @@ export default async function plugin(bb: BbPluginApi) {
     throw new Error("skill reference ui-review.md could not be loaded");
   }
 
+  function ensureUiReference(prompt: string, skillDir: string): string {
+    if (prompt.includes("references/ui-review.md")) return prompt;
+    return `${prompt}\n\nFirst read ${skillDir}/references/ui-review.md and ~/.agents/workflow-ui.md in full (if workflow-ui.md is absent, report the vocabulary gap in unverified instead of guessing).`;
+  }
+
+  function ensureCodingStandardsReference(prompt: string, skillDir: string): string {
+    if (prompt.includes("references/coding-standards.md")) return prompt;
+    return `${prompt}\n\nFirst read ${skillDir}/references/coding-standards.md in full.`;
+  }
+
+  function withUiCreationReference(prompt: string, skillDir: string): string {
+    if (prompt.includes("references/ui-review.md")) return prompt;
+    return `${prompt}\n\nUI creation reference: when this work changes what a user sees or interacts with, read \`${skillDir}/references/ui-review.md\` and \`~/.agents/workflow-ui.md\` in full (if workflow-ui.md is absent, note the vocabulary gap) and apply the applicable interaction states, accessibility floor and rendered/observable evidence.`;
+  }
+
   function replaceSkillDirDeep(value: unknown, skillDir: string): unknown {
     if (typeof value === "string") return value.replaceAll("__SKILL_DIR__", () => skillDir);
     if (Array.isArray(value)) return value.map((item) => replaceSkillDirDeep(item, skillDir));
@@ -4919,7 +4939,27 @@ export default async function plugin(bb: BbPluginApi) {
         .replaceAll("__MODEL__", tuple.model)
         .replaceAll("__REASONING__", tuple.reasoningLevel)
         .replaceAll("__SKILL_DIR__", reference.skillDir);
-      const argsJson = JSON.stringify(replaceSkillDirDeep(descriptor.args, reference.skillDir));
+      const resolvedArgs = replaceSkillDirDeep(descriptor.args, reference.skillDir) as Record<string, unknown>;
+      const stagePrompts = resolvedArgs.prompts;
+      if (stagePrompts !== null && typeof stagePrompts === "object" && !Array.isArray(stagePrompts)) {
+        for (const key of [
+          "shape",
+          "plan",
+          "planCritique",
+          "litePlan",
+          "oneShot",
+          "planReview",
+          "interfaceProposal",
+          "interfaceHybrid",
+          "interfaceContrast",
+        ]) {
+          const value = (stagePrompts as Record<string, unknown>)[key];
+          if (typeof value === "string") {
+            (stagePrompts as Record<string, unknown>)[key] = withUiCreationReference(value, reference.skillDir);
+          }
+        }
+      }
+      const argsJson = JSON.stringify(resolvedArgs);
       const result = await runBbCli(
         [
           "workflows",
@@ -5948,8 +5988,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       },
       prompts: {
         reviewCorrectness: withStageInstructions(cfg.reviewCorrectnessPrompt, reviewHarness.instructions),
-        reviewStandards: withStageInstructions(cfg.reviewStandardsPrompt, reviewHarness.instructions),
-        reviewUi: withStageInstructions(cfg.reviewUiPrompt, reviewHarness.instructions),
+        reviewStandards: withStageInstructions(
+          ensureCodingStandardsReference(cfg.reviewStandardsPrompt, orchestrateSkillDir()),
+          reviewHarness.instructions,
+        ),
+        reviewUi: withStageInstructions(
+          ensureUiReference(cfg.reviewUiPrompt, orchestrateSkillDir()),
+          reviewHarness.instructions,
+        ),
         reviewVerify: withStageInstructions(cfg.reviewVerifyPrompt, verifyHarness.instructions),
         reviewAcceptance: withStageInstructions(cfg.reviewAcceptancePrompt, acceptanceHarness.instructions),
       },
@@ -6407,9 +6453,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         autoFollowNote,
       goal.definitionOfDone,
     );
-    if (!prompt.includes("__SKILL_DIR__")) return prompt;
+    if (!prompt.includes("__SKILL_DIR__") && prompt.includes("references/ui-review.md")) return prompt;
     const skillDir = orchestrateSkillDir();
-    return prompt.replaceAll("__SKILL_DIR__", () => skillDir);
+    const resolved = prompt.includes("__SKILL_DIR__") ? prompt.replaceAll("__SKILL_DIR__", () => skillDir) : prompt;
+    if (resolved.includes("references/ui-review.md")) return resolved;
+    return `${resolved}\n\n## UI creation reference\nFor every card that changes what a user sees or interacts with, read \`${skillDir}/references/ui-review.md\` and \`~/.agents/workflow-ui.md\` in full before writing its desc and doneWhen (if workflow-ui.md is absent, note the vocabulary gap in notes). Apply the applicable interaction states, accessibility floor and rendered/observable evidence so the UI lens later checks conformance rather than basics.`;
   }
 
   async function reviewObligationBrief(prepared: {
@@ -6454,8 +6502,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }));
         stagePrompts = {
           reviewCorrectness: withStageInstructions(effectivePrompt("reviewCorrectnessPrompt"), reviewHarness.instructions),
-          reviewStandards: withStageInstructions(effectivePrompt("reviewStandardsPrompt"), reviewHarness.instructions),
-          reviewUi: withStageInstructions(effectivePrompt("reviewUiPrompt"), reviewHarness.instructions),
+          reviewStandards: withStageInstructions(
+            ensureCodingStandardsReference(effectivePrompt("reviewStandardsPrompt"), orchestrateSkillDir()),
+            reviewHarness.instructions,
+          ),
+          reviewUi: withStageInstructions(
+            ensureUiReference(effectivePrompt("reviewUiPrompt"), orchestrateSkillDir()),
+            reviewHarness.instructions,
+          ),
           reviewVerify: withStageInstructions(effectivePrompt("reviewVerifyPrompt"), verifyHarness.instructions),
           reviewAcceptance: withStageInstructions(effectivePrompt("reviewAcceptancePrompt"), acceptanceHarness.instructions),
         };
@@ -11932,6 +11986,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       waitingSince: number | null;
       judged?: boolean;
       goalId?: string | null;
+      planGate?: boolean;
     };
     const needs: OverviewNeed[] = cardNeeds.map((need) => ({
       key: `card:${need.projectId}:${need.taskId}`,
@@ -11946,9 +12001,30 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       judged: need.judged,
       goalId: need.goalId,
     }));
+    const planningSessions = planningRunner.list();
     for (const goal of Object.values(goals)) {
       const projectName = projectNames.get(goal.projectId);
       if (projectName === undefined) continue;
+      if (goal.status === "planning") {
+        const session = planningTargetSession(planningSessions, goal.id);
+        const gateLabel = planningGateLabel(session);
+        if (gateLabel === null) continue;
+        needs.push({
+          key: `goal:${goal.id}`,
+          source: "goal" as const,
+          id: goal.id,
+          projectId: goal.projectId,
+          projectName,
+          title: goal.objective,
+          label: gateLabel,
+          taskId: null,
+          waitingSince: session === null ? goal.updatedAt : session.updatedAt,
+          judged: false,
+          goalId: goal.id,
+          planGate: true,
+        });
+        continue;
+      }
       if (
         goal.status !== "awaiting_approval" &&
         goal.status !== "awaiting_review" &&
@@ -11978,6 +12054,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         judged:
           awaitingCard !== undefined && cardCriteriaJudged(goal, awaitingCard),
         goalId: goal.id,
+        planGate: goal.status === "awaiting_approval",
       });
     }
     for (const [projectId, proposals] of Object.entries(coordinatorProposals)) {

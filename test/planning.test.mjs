@@ -403,6 +403,33 @@ test("one-shot planning fails clearly when the planner requires a new interface 
   assert.equal(workflows.runs.size, 1, "one-shot does not start the interface workflow");
 });
 
+test("custom planning prompts receive the resolved UI creation reference", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+
+  const current = (await env.harness.behavior.callRpc("config_get", null)).values;
+  await env.harness.behavior.callRpc("config_save", {
+    values: { ...current, shapePrompt: "CUSTOM SHAPE PROMPT" },
+  });
+  const started = await env.harness.behavior.callRpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "th_origin",
+    request: "Add a status badge",
+  });
+  assert.equal(started.session.stage, "shape");
+  const shapePrompt = workflows.runs.get(started.session.inFlight.workflowRunId).args.prompts.shape;
+  assert.match(shapePrompt, /CUSTOM SHAPE PROMPT/);
+  assert.match(shapePrompt, /references\/ui-review\.md/);
+  assert.match(shapePrompt, /~\/\.agents\/workflow-ui\.md/);
+  assert.doesNotMatch(shapePrompt, /__SKILL_DIR__/);
+});
+
 test("structured full planning skips plan review when deterministic lint and triggers are clean", async (t) => {
   const env = await setup();
   const workflows = installWorkflowFake();

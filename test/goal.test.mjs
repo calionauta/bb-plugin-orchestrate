@@ -2663,12 +2663,15 @@ test("prompt templates validate placeholders, runtime prompt settings override a
   });
   assert.match(spawnCalls[0].prompt, /CUSTOM PLAN /);
   assert.match(spawnCalls[0].prompt, /Custom prompt goal :: all cards verified :: \(none\) :: \/repo ::  :: orchestrate_goal_packet/);
+  assert.match(spawnCalls[0].prompt, /UI creation reference/);
+  assert.match(spawnCalls[0].prompt, /references\/ui-review\.md/);
+  assert.doesNotMatch(spawnCalls[0].prompt, /__SKILL_DIR__/);
   const planner = created.goal.plannerThreadId;
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
     packet(
       created.goal.id,
-      [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+      [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", ui: true }],
       { protectedPaths: ["tests/keep.py"] },
     ),
     { threadId: planner, projectId: "p1", signal: new AbortController().signal },
@@ -2676,6 +2679,8 @@ test("prompt templates validate placeholders, runtime prompt settings override a
   await approveGoalRpc(harness, "p1");
   await waitFor(() => spawnCalls.length === 2, "custom prompt worker spawn");
   assert.match(spawnCalls[1].prompt, /CUSTOM WORK \S+ :: Card A :: Do A :: check-a :: Custom prompt goal :: \/repo :: `tests\/keep\.py`/);
+  assert.match(spawnCalls[1].prompt, /UI creation brief \(this card changes a user-facing surface\)/);
+  assert.match(spawnCalls[1].prompt, /references\/ui-review\.md/);
   queueCommand("check-a", { exitCode: 1, output: "bad" });
   await settle("th_2", "completed", { lastAssistantText: "Done" });
   await waitFor(() => sendCalls.some((call) => call.input[0].text.startsWith("CUSTOM RETRY")), "custom retry prompt");
@@ -2851,7 +2856,12 @@ test("config RPC saves, exposes to workflow CLI, and resets individual keys or a
   assert.equal(initial.apiKeySet, false);
 
   const saved = await harness.behavior.callRpc("config_save", {
-    values: { ...initial.values, shapePrompt: "CUSTOM SHAPE PROMPT", maxResumeAttempts: 7 },
+    values: {
+      ...initial.values,
+      shapePrompt: "CUSTOM SHAPE PROMPT",
+      reviewUiPrompt: "CUSTOM REVIEW UI PROMPT",
+      maxResumeAttempts: 7,
+    },
     apiKey: "test-secret-key",
   });
   assert.equal(saved.values.shapePrompt, "CUSTOM SHAPE PROMPT");
@@ -2861,7 +2871,9 @@ test("config RPC saves, exposes to workflow CLI, and resets individual keys or a
   assert.equal(prompts.exitCode, 0, prompts.stderr);
   const parsed = JSON.parse(prompts.stdout);
   assert.equal(parsed.shape, "CUSTOM SHAPE PROMPT");
+  assert.match(parsed.reviewUi, /CUSTOM REVIEW UI PROMPT/);
   assert.match(parsed.reviewUi, /\/references\/ui-review\.md/);
+  assert.match(parsed.reviewUi, /~\/\.agents\/workflow-ui\.md/);
   assert.doesNotMatch(parsed.reviewUi, /__SKILL_DIR__/);
 
   const resetKey = await harness.behavior.callRpc("config_reset", { keys: ["shapePrompt"] });
