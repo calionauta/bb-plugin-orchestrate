@@ -470,6 +470,18 @@ const needsHuman = (g: GoalView, gateLabel: string | null): boolean =>
   g.status === "paused" ||
   (g.status === "planning" && gateLabel !== null && gateLabel !== "");
 
+/** Active runs that currently wait on a human decision (finished and queued runs do not appear). */
+export function runsNeedingHuman(
+  runs: readonly GoalView[],
+  gateLabels: Record<string, string> = {},
+): GoalView[] {
+  return runs.filter((run) => {
+    if (run.status === "queued") return false;
+    const gateLabel = run.status === "planning" ? (gateLabels[run.id] ?? null) : null;
+    return needsHuman(run, gateLabel);
+  });
+}
+
 export function stackModel(input: {
   runs: GoalView[];
   focused: GoalView | null;

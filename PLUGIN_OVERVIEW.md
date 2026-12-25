@@ -18,7 +18,7 @@ Both normalize to one linted RunPlan; origin defaults live in Settings, overrida
 ## Planning and board
 - Annotated review: Markdown + Mermaid (pele.run), highlights, markers, comments, Approve / Request changes, 20 annotations; Goal dialog adds Edit inputs. Coordinator proposals reuse it with Dismiss and Request changes.
 - Kanvas board: view/create `kanvas.json`, ready cards, Run card; project and all-projects Overview with Needs you/Ready/Running/Blocked filters, batch approvals, chain Goal, archive/history.
-- Cards tie to their worker thread; a new turn reopens and rechecks it. Awaiting acceptance shows the result evidence in the Run room, with Accept / Send back from the state line.
+- Cards tie to their worker thread; a new turn reopens and rechecks it. Each state line carries what the run is doing or what needs you, progress, one primary action and the rest in its menu, and acts on its run without selecting it first. Opening a line (or an Overview Goal row title) opens the Run room as a side sheet over the current page — cards master–detail, triaged findings, final check, delivery and run details in tabs. Awaiting acceptance shows the result evidence in the Run room, with Accept / Send back from the primary action.
 - Sidebar badge counts the Needs you queue; awaiting plans push if enabled.
 
 ## Roles, routing, coordination

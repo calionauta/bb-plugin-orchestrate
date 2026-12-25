@@ -33,7 +33,7 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
-import { GoalLayer, GoalsHistoryDialog, type GoalState } from "@/components/goal-ui";
+import { GoalLayer, GoalsHistoryDialog, useGoalSurface, type GoalState } from "@/components/goal-ui";
 import { requestOrchestrateSettingsTab } from "@/components/orchestrate-config";
 import { FeedPage } from "@/components/feed-page";
 import {
@@ -2088,6 +2088,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
     completeTasks,
   } = kanvas;
   const singleProject = kanvas.projectId !== ALL_PROJECTS;
+  const goalSurface = useGoalSurface();
   const rpc = useRpc<typeof rpcContract>();
   const [approvingNeed, setApprovingNeed] = useState<string | null>(null);
   const [completingNeed, setCompletingNeed] = useState<string | null>(null);
@@ -2162,6 +2163,14 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
         ],
   );
 
+  const directGoalId = (need: KanvasOverviewNeed): string | null =>
+    singleProject &&
+    goalSurface !== null &&
+    need.source === "goal" &&
+    need.goalId !== null &&
+    need.goalId !== undefined
+      ? need.goalId
+      : null;
   const openNeed = (need: KanvasOverviewNeed) => {
     chooseProject(
       need.projectId,
@@ -2473,8 +2482,19 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
               <button
                 type="button"
                 className="min-w-0 flex-1 truncate text-left text-xs font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                title={`Open ${need.title} in ${need.projectName}`}
-                onClick={() => openNeed(need)}
+                title={
+                  directGoalId(need) !== null
+                    ? `Show run details for ${need.title}`
+                    : `Open ${need.title} in ${need.projectName}`
+                }
+                onClick={() => {
+                  const goalId = directGoalId(need);
+                  if (goalId !== null && goalSurface !== null) {
+                    goalSurface.openRunRoom(goalId);
+                    return;
+                  }
+                  openNeed(need);
+                }}
               >
                 {need.title}
               </button>
@@ -2554,13 +2574,30 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                 size="sm"
                 variant="outline"
                 className="h-7 shrink-0 rounded-md px-2.5 text-xs"
-                onClick={() => openNeed(need)}
+                onClick={() => {
+                  const goalId = directGoalId(need);
+                  if (goalId !== null && goalSurface !== null) {
+                    if (need.label === "Plan awaiting approval") {
+                      goalSurface.openPlanDialog(goalId);
+                      return;
+                    }
+                    if (need.label === "Goal awaiting acceptance") {
+                      goalSurface.openResultDialog(goalId);
+                      return;
+                    }
+                  }
+                  openNeed(need);
+                }}
               >
                 {need.source === "goal" && need.label === "Plan awaiting approval"
                   ? "Review plan"
-                  : need.label === "Needs review"
-                    ? "Review"
-                    : "Open"}
+                  : need.source === "goal" &&
+                      need.label === "Goal awaiting acceptance" &&
+                      directGoalId(need) !== null
+                    ? "Review result"
+                    : need.label === "Needs review"
+                      ? "Review"
+                      : "Open"}
               </Button>
             </div>
           ))}

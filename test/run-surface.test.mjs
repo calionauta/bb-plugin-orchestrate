@@ -12,6 +12,7 @@ import {
   lineModel,
   queueNotice,
   reviewFindings,
+  runsNeedingHuman,
   runDetailRows,
   stackModel,
 } from "../lib/run-surface.ts";
@@ -608,4 +609,21 @@ test("runDetailRows includes the auto-follow parent run", () => {
   );
   const byLabel = Object.fromEntries(rows.map((row) => [row.label, row.value]));
   assert.equal(byLabel["Auto-follow parent"], "run-parent");
+});
+
+test("runsNeedingHuman lists active runs waiting on a human, never queued or finished", () => {
+  const runs = [
+    goal({ id: "run-await", status: "awaiting_acceptance" }),
+    goal({ id: "run-running", status: "running" }),
+    goal({ id: "run-queued", status: "queued" }),
+    goal({ id: "run-done", status: "complete" }),
+    goal({ id: "run-failed", status: "failed" }),
+    goal({ id: "run-planning", status: "planning" }),
+    goal({ id: "run-paused", status: "paused" }),
+  ];
+  const selected = runsNeedingHuman(runs, { "run-planning": "Answer 1 planning question" });
+  assert.deepEqual(
+    selected.map((run) => run.id),
+    ["run-await", "run-planning", "run-paused"],
+  );
 });

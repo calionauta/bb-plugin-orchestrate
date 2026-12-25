@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
@@ -216,7 +216,8 @@ export function useGoal(projectId: string) {
         await refresh();
         if (result.goal.status === "queued") {
           toast.info("Goal queued", {
-            description: "It starts planning when the plan currently in setup is approved.",
+            description:
+              "It starts planning when the plan currently in setup is approved. See it in the Board's Queue.",
           });
         }
         return null;
@@ -870,13 +871,28 @@ export function GoalsHistoryDialog({
   );
 }
 
+export type GoalSurface = {
+  openRunRoom: (runId: string) => void;
+  openResultDialog: (runId: string) => void;
+  openPlanDialog: (runId: string) => void;
+};
+
+const GoalSurfaceContext = createContext<GoalSurface | null>(null);
+
+const RUN_SHEET_CLASS =
+  "flex min-h-0 max-w-none flex-1 flex-col gap-0 overflow-hidden border-0 bg-background p-0 md:inset-y-0 md:left-auto md:right-0 md:top-0 md:bottom-0 md:z-50 md:w-[min(880px,calc(100vw_-_3rem))] md:translate-x-0 md:translate-y-0 md:rounded-none md:border-l md:border-border md:shadow-2xl md:duration-300 md:data-[state=open]:slide-in-from-right md:data-[state=closed]:slide-out-to-right";
+
+/** Page-level actions for Goal rows (Overview/Board) when the Goal layer is mounted above them. */
+export function useGoalSurface(): GoalSurface | null {
+  return useContext(GoalSurfaceContext);
+}
+
 function GoalBar({
   goal,
   gateLabels,
   planningLabel,
   projectId,
   view,
-  singleRunId = null,
   children,
 }: {
   goal: GoalState;
@@ -884,7 +900,6 @@ function GoalBar({
   planningLabel: string | null;
   projectId: string;
   view: string;
-  singleRunId?: string | null;
   children: ReactNode;
 }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -904,6 +919,7 @@ function GoalBar({
   const [fixInstruction, setFixInstruction] = useState("");
   const [fixBusy, setFixBusy] = useState(false);
   const [dialogRunId, setDialogRunId] = useState<string | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     setRoomOpen(false);
   }, [projectId, view]);
@@ -944,10 +960,6 @@ function GoalBar({
   const finalAttempts = facts.attempts;
   const latestFailure = facts.latestFailure;
   const acceptanceReasons = g.acceptance?.reasons ?? [];
-  const reviewBacklogCount = g.cards.reduce(
-    (total, card) => total + (card.review?.backlog?.length ?? 0),
-    0,
-  );
   const run = async (work: GoalActionResult, failTitle: string): Promise<void> => {
     const error = await work;
     if (error !== null) toast.error(failTitle, { description: error });
@@ -981,6 +993,8 @@ function GoalBar({
     open();
   };
   const openDialog = (runId: string, open: () => void) => {
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     goal.select(runId);
     setDialogRunId(runId);
     open();
@@ -1052,42 +1066,81 @@ function GoalBar({
       setRoomOpen(false);
       return;
     }
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     goal.select(runView.id);
     setRoomOpen(true);
   };
+  const restoreRoomFocus = () => {
+    const previous = previousFocusRef.current;
+    previousFocusRef.current = null;
+    const target =
+      previous !== null && previous.isConnected
+        ? previous
+        : document.getElementById("orchestrate-run-stack");
+    if (target !== null && target.isConnected) target.focus({ preventScroll: true });
+  };
   const closeRoom = () => {
     setRoomOpen(false);
-    requestAnimationFrame(() => {
-      document.getElementById("orchestrate-run-stack")?.focus({ preventScroll: true });
-    });
   };
   const roomVisible = roomOpen && g.status !== "queued";
-  const finishedForStack =
-    singleRunId === null ? goal.finished : goal.finished.filter((item) => item.id === singleRunId);
+  const threadRunTerminal =
+    g.status === "complete" || g.status === "failed" || g.status === "cancelled";
+  const stackCommon = {
+    focused: g,
+    focusedGateLabel: planningLabel,
+    gateLabels,
+    openRunId: roomVisible ? g.id : null,
+    acting: goal.acting,
+    onAction: handleAction,
+    onOpenRoom: openRoom,
+    onCancelQueued: (runId: string) =>
+      void run(goal.cancelQueued(runId), "Could not remove the queued run"),
+    onHistory: () => setHistoryOpen(true),
+  };
+  const findRun = (runId: string) =>
+    goal.runs.find((item) => item.id === runId) ??
+    goal.finished.find((item) => item.id === runId);
+  const goalSurface: GoalSurface = {
+    openRunRoom: (runId) => {
+      if (runId === g.id) {
+        previousFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        setRoomOpen(true);
+        return;
+      }
+      const target = findRun(runId);
+      if (target !== undefined) openRoom(target);
+    },
+    openResultDialog: (runId) => {
+      if (findRun(runId) === undefined) return;
+      openDialog(runId, () => setAcceptResultOpen(true));
+    },
+    openPlanDialog: (runId) => {
+      if (findRun(runId) === undefined) return;
+      selectAnd(runId, () => goal.setPlanOpen(true));
+    },
+  };
 
   return (
+    <GoalSurfaceContext.Provider value={goalSurface}>
     <>
-    <RunStack
-      runs={singleRunId === null ? goal.runs : [g]}
-      finished={finishedForStack}
-      focused={g}
-      focusedGateLabel={planningLabel}
-      queued={singleRunId === null ? goal.queued : []}
-      gateLabels={gateLabels}
-      openRunId={roomVisible ? g.id : null}
-      acting={goal.acting}
-      onAction={handleAction}
-      onOpenRoom={openRoom}
-      onCancelQueued={(runId) => void run(goal.cancelQueued(runId), "Could not remove the queued run")}
-      onHistory={() => setHistoryOpen(true)}
-    />
-    {roomVisible ? (
-      <div
-        className={
-          view === "thread"
-            ? "flex h-[70vh] max-h-[36rem] min-h-0 shrink-0 flex-col border-b border-b-border border-l-2 border-l-primary"
-            : "flex min-h-0 flex-1 flex-col border-l-2 border-l-primary"
-        }
+    {view === "board" ? (
+      <RunStack {...stackCommon} runs={goal.runs} finished={[]} queued={goal.queued} needsOnly />
+    ) : view === "thread" && !threadRunTerminal ? (
+      <RunStack {...stackCommon} runs={[g]} finished={[]} queued={[]} />
+    ) : null}
+    <div className="contents">{children}</div>
+    <Dialog
+      open={roomVisible}
+      onOpenChange={(open) => {
+        if (!open) closeRoom();
+      }}
+    >
+      <DialogContent
+        hideCloseButton
+        className={RUN_SHEET_CLASS}
+        onAfterCloseAutoFocus={restoreRoomFocus}
       >
         <RunRoom
           run={g}
@@ -1100,9 +1153,8 @@ function GoalBar({
           }}
           onClose={closeRoom}
         />
-      </div>
-    ) : null}
-    <div className={roomVisible ? "hidden" : "contents"}>{children}</div>
+      </DialogContent>
+    </Dialog>
     <Dialog
       open={followUpsOpen}
       onOpenChange={(open) => {
@@ -1288,27 +1340,26 @@ function GoalBar({
             <span className="font-medium text-foreground">Done when:</span> {g.doneWhen}
           </p>
         ) : null}
-        <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/20 p-2 text-xs">
-          <span className="min-w-0 text-muted-foreground">
-            {g.cards.length} card{g.cards.length === 1 ? "" : "s"}
-            {reviewBacklogCount > 0
-              ? ` · ${reviewBacklogCount} review finding${reviewBacklogCount === 1 ? "" : "s"}`
-              : ""}{" "}
-            in the run room
-          </span>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 shrink-0 px-2 text-xs"
-            onClick={() => {
-              setAcceptResultOpen(false);
-              setRoomOpen(true);
-            }}
-          >
-            Open run room
-          </Button>
-        </div>
+        {roomVisible ? null : (
+          <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/20 p-2 text-xs">
+            <span className="min-w-0 text-muted-foreground">
+              Cards, findings, final check and delivery are in the Run room.
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 shrink-0 px-2 text-xs"
+              disabled={busy}
+              onClick={() => {
+                setAcceptResultOpen(false);
+                setRoomOpen(true);
+              }}
+            >
+              Open run room
+            </Button>
+          </div>
+        )}
         <DialogFooter>
           <Button
             type="button"
@@ -1475,6 +1526,7 @@ function GoalBar({
       onChanged={() => void goal.refresh()}
     />
   </>
+    </GoalSurfaceContext.Provider>
   );
 }
 
@@ -2451,7 +2503,6 @@ export function GoalLayer({
           planningLabel={planningGateLabel(planningSession)}
           projectId={projectId}
           view={view}
-          singleRunId={singleRunId}
         >
           {children}
         </GoalBar>
