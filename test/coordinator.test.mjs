@@ -8,6 +8,7 @@ import {
   MAX_DIGEST_ENTRIES,
   addDigestEntry,
   digestEntryForGoal,
+  digestIncludedEntries,
   formatDigestBlock,
   normalizeDigest,
   renderDigest,
@@ -1498,4 +1499,26 @@ test("intake with deps rejects ids missing from the board and writes the existin
   assert.equal(result.created, true);
   assert.deepEqual(board().tasks.find((task) => task.id === result.card.id).deps, ["DDC-08"]);
   await harness.lifecycle.dispose();
+});
+
+
+test("digestIncludedEntries reports exactly the suffix renderDigest keeps", () => {
+  const entry = (i) => ({
+    runId: `run_${i}`,
+    at: i + 1,
+    label: "Goal",
+    objective: "objective",
+    status: "complete",
+    verified: 1,
+    total: 1,
+    note: "n".repeat(200),
+  });
+  const many = Array.from({ length: 8 }, (_, i) => entry(i));
+  const included = digestIncludedEntries(many);
+  const text = renderDigest(many);
+  assert.ok(included.length > 0 && included.length < many.length);
+  assert.equal(text.split("\n").length, included.length);
+  assert.ok(text.includes(included[0].runId));
+  assert.ok(!text.includes(many[0].runId));
+  assert.deepEqual(digestIncludedEntries([]), []);
 });

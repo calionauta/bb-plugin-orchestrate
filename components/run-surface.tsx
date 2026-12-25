@@ -192,6 +192,7 @@ function RunLineRow({
   run,
   model,
   focused,
+  open,
   acting,
   onAction,
   onOpenRoom,
@@ -199,6 +200,7 @@ function RunLineRow({
   run: GoalView;
   model: RunLineModel;
   focused: boolean;
+  open: boolean;
   acting: string | null;
   onAction: (action: RunAction, run: GoalView) => void;
   onOpenRoom: (run: GoalView) => void;
@@ -208,35 +210,76 @@ function RunLineRow({
   );
   const detailText = detailParts.join(" · ");
   return (
-    <li className={cn("min-w-0", focused && "bg-muted/30")}>
-      <div className="flex min-w-0 items-center gap-2 px-3 py-1.5 md:px-4">
+    <li
+      className={cn(
+        "min-w-0 border-l-2 transition-colors",
+        open ? "border-primary bg-primary/[0.04]" : "border-transparent",
+      )}
+    >
+      <div className="flex min-w-0 items-start gap-1 px-2 py-1 md:px-3">
         <button
           type="button"
           onClick={() => onOpenRoom(run)}
+          aria-expanded={open}
+          aria-controls={open ? "orchestrate-run-room" : undefined}
           aria-current={focused ? "true" : undefined}
           aria-label={`${run.objective} — ${model.headline}${
             model.progress.total > 0
               ? ` — ${model.progress.green} of ${model.progress.total} cards verified`
               : ""
-          }. Open run room.`}
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm py-0.5 text-left text-xs outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-          title="Open run room"
+          }. ${open ? "Hide run details." : "Show run details."}`}
+          className={cn(
+            "group flex min-w-0 flex-1 items-start gap-1.5 rounded-md px-1 py-1 text-left text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+            open ? "bg-transparent" : "hover:bg-muted/60",
+          )}
+          title={open ? "Hide run details" : "Show run details"}
         >
+          <Icon
+            name={open ? "ChevronDown" : "ChevronRight"}
+            aria-hidden
+            className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+          />
           <span
-            className={cn("size-1.5 shrink-0 rounded-full", goalStatusDotClass(run.status))}
+            className={cn("mt-1 size-1.5 shrink-0 rounded-full", goalStatusDotClass(run.status))}
             aria-hidden
           />
-          <span className="min-w-0 max-w-[45%] truncate font-medium text-foreground">
-            {run.objective}
-          </span>
-          <span className="min-w-0 flex-1 truncate text-muted-foreground">{model.headline}</span>
-          {model.progress.total > 0 ? (
-            <span className="shrink-0 tabular-nums text-muted-foreground">
-              {model.progress.green}/{model.progress.total}
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                {run.objective}
+              </span>
+              <span className="min-w-0 max-w-[35%] shrink truncate text-muted-foreground">
+                {model.headline}
+              </span>
+              {model.progress.total > 0 ? (
+                <span className="shrink-0 tabular-nums text-muted-foreground">
+                  {model.progress.green}/{model.progress.total}
+                </span>
+              ) : null}
+              <span
+                className={cn(
+                  "shrink-0 text-[11px] font-medium underline underline-offset-2",
+                  open ? "text-primary" : "text-muted-foreground group-hover:text-foreground",
+                )}
+              >
+                {open ? "Hide details" : "Details"}
+              </span>
             </span>
-          ) : null}
+            {detailText !== "" ? (
+              <span
+                className="block min-w-0 truncate text-[11px] leading-4 text-muted-foreground"
+                title={detailText}
+              >
+                {model.reason !== null ? (
+                  <span className="font-medium text-foreground/80">{model.reason}</span>
+                ) : null}
+                {model.reason !== null && model.caveats.length > 0 ? " · " : null}
+                {model.caveats.join(" · ")}
+              </span>
+            ) : null}
+          </span>
         </button>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5 pt-0.5">
           {model.primary !== null ? (
             <ActionButton
               action={model.primary}
@@ -254,23 +297,6 @@ function RunLineRow({
           />
         </div>
       </div>
-      {detailText !== "" ? (
-        <button
-          type="button"
-          onClick={() => onOpenRoom(run)}
-          title={detailText}
-          className="flex w-full min-w-0 items-center gap-1.5 px-3 pb-1.5 pl-[calc(0.75rem+0.375rem+0.375rem)] text-left text-[11px] leading-4 text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring md:pl-[calc(1rem+0.375rem+0.375rem)]"
-        >
-          <Icon name="ChevronDown" aria-hidden className="size-3 shrink-0 -rotate-90" />
-          <span className="min-w-0 flex-1 truncate">
-            {model.reason !== null ? (
-              <span className="font-medium text-foreground/80">{model.reason}</span>
-            ) : null}
-            {model.reason !== null && model.caveats.length > 0 ? " · " : null}
-            {model.caveats.join(" · ")}
-          </span>
-        </button>
-      ) : null}
     </li>
   );
 }
@@ -282,6 +308,7 @@ export function RunStack({
   focusedGateLabel,
   queued,
   gateLabels,
+  openRunId,
   acting,
   onAction,
   onOpenRoom,
@@ -291,6 +318,7 @@ export function RunStack({
   runs: GoalView[];
   finished?: GoalView[];
   focused: GoalView | null;
+  openRunId?: string | null;
   focusedGateLabel: string | null;
   queued: { id: string; objective: string }[];
   gateLabels: Record<string, string>;
@@ -334,6 +362,7 @@ export function RunStack({
         gateLabel: run.status === "planning" ? (mergedLabels[run.id] ?? null) : null,
       })}
       focused={focused?.id === run.id}
+      open={openRunId === run.id}
       acting={acting}
       onAction={onAction}
       onOpenRoom={onOpenRoom}
@@ -996,6 +1025,7 @@ export function RunRoom({
   const openThread = (threadId: string) => navigate.toThread(threadId, { split: true });
   return (
     <div
+      id="orchestrate-run-room"
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
       role="region"
       aria-label={`Run room: ${run.objective}`}
@@ -1012,6 +1042,9 @@ export function RunRoom({
           <Icon name="ChevronDown" aria-hidden className="size-3.5 rotate-90" />
           Back
         </Button>
+        <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-primary">
+          Run room
+        </span>
         <span
           className={cn("size-1.5 shrink-0 rounded-full", goalStatusDotClass(run.status))}
           aria-hidden

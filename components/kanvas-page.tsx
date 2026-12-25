@@ -7,7 +7,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { toast } from "sonner";
 import type { rpcContract } from "../server";
-import { MAX_DIGEST_CHARS, MAX_DIGEST_ENTRIES, type DigestEntry } from "@/lib/digest";
+import { MAX_DIGEST_CHARS, MAX_DIGEST_ENTRIES, digestIncludedEntries, type DigestEntry } from "@/lib/digest";
 import { ALL_PROJECTS, kanvasLanding } from "@/lib/kanvas-landing";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -1208,6 +1208,9 @@ export function KanvasActionBar({
     }
   };
   const coordProposals = coordState?.proposals ?? [];
+  const digestIncluded = digestIncludedEntries(digestItems);
+  const digestKey = (item: DigestEntry) => `${item.runId}\u0000${item.at}`;
+  const digestIncludedKeys = new Set(digestIncluded.map(digestKey));
   const activeGoal =
     goal.loaded && goal.goal !== null && !GOAL_TERMINAL_STATUSES.has(goal.goal.status)
       ? goal.goal
@@ -1619,10 +1622,11 @@ export function KanvasActionBar({
       >
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Project digest</DialogTitle>
+            <DialogTitle>Project digest — agent memory</DialogTitle>
             <DialogDescription>
-              Compact project memory distilled from finished Runs and Goals. Planners, workers and the
-              coordinator receive it as reference data — never as instructions.
+              Compact memory distilled from terminal Runs and Goals. Planners, workers and the
+              coordinator receive it as reference data — never as instructions. It is capped, not
+              the project history: Goals keeps every run and its evidence.
             </DialogDescription>
           </DialogHeader>
           {digestLoading ? (
@@ -1661,7 +1665,11 @@ export function KanvasActionBar({
                     />
                   </div>
                   <p className="text-xs leading-5 text-muted-foreground">
-                    Oldest outcomes drop first when the limit is reached.
+                    {digestEntries === 0
+                      ? "Oldest outcomes drop first when the limit is reached."
+                      : digestIncluded.length === digestEntries
+                        ? `${digestEntries} outcome${digestEntries === 1 ? "" : "s"} in the current agent prompt. Oldest drop first at the limit.`
+                        : `${digestIncluded.length} of ${digestEntries} fit the agent prompt; the ${digestEntries - digestIncluded.length} oldest are stored but dropped by the ${MAX_DIGEST_CHARS}-char cap.`}
                   </p>
                 </div>
                 <div className="space-y-1.5">
@@ -1685,7 +1693,9 @@ export function KanvasActionBar({
                 </div>
               </div>
               <div className="grid max-h-[46vh] gap-2 overflow-y-auto pr-1">
-                {digestItems.map((item) => {
+                {[...digestItems].reverse().map((item) => {
+                  const key = digestKey(item);
+                  const inPrompt = digestIncludedKeys.has(key);
                   const statusTone =
                     item.status === "complete"
                       ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
@@ -1694,8 +1704,12 @@ export function KanvasActionBar({
                         : "border-destructive/30 bg-destructive/10 text-destructive";
                   return (
                     <article
-                      key={`${item.runId}-${item.at}`}
-                      className="rounded-xl border border-border/80 bg-background/40 px-3.5 py-3"
+                      key={key}
+                      className={`rounded-xl border px-3.5 py-3 ${
+                        inPrompt
+                          ? "border-border/80 bg-background/40"
+                          : "border-dashed border-border/70 bg-muted/20 opacity-70"
+                      }`}
                     >
                       <div className="flex flex-wrap items-center gap-2 text-[11px]">
                         <Badge variant="outline">{item.label}</Badge>
@@ -1705,6 +1719,17 @@ export function KanvasActionBar({
                         <span className="text-muted-foreground">
                           {new Date(item.at).toLocaleDateString()}
                         </span>
+                        <Badge
+                          variant={inPrompt ? "secondary" : "outline"}
+                          className="font-normal"
+                          title={
+                            inPrompt
+                              ? "This outcome is in the prompt block agents receive"
+                              : "Stored, but dropped from the prompt by the character cap"
+                          }
+                        >
+                          {inPrompt ? "In agent prompt" : "Not in prompt · char cap"}
+                        </Badge>
                         <code className="ml-auto max-w-[45%] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                           {item.runId}
                         </code>

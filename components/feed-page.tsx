@@ -187,6 +187,14 @@ export function FeedPage({ kanvas, projectId }: { kanvas: KanvasState; projectId
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 md:px-4">
       <div className="mx-auto grid w-full max-w-3xl gap-3">
+        <header className="grid gap-1">
+          <h1 className="text-sm font-semibold text-foreground">Feed — what changed</h1>
+          <p className="text-xs leading-5 text-muted-foreground">
+            One line per finished card, written by its worker, with change type and optional
+            screenshot. This is the human changelog of shipped card work — open a row for the card
+            or its thread; whole-run evidence and archive live in Goals history.
+          </p>
+        </header>
         <div className="flex flex-wrap items-center gap-1.5">
           {FEED_CHANGE_TYPES.map((type) => (
             <button

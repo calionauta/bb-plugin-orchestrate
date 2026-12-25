@@ -812,17 +812,32 @@ export function GoalsHistoryDialog({
       </article>
     );
   };
+  const isTerminal = (view: GoalView) =>
+    view.status === "complete" || view.status === "failed" || view.status === "cancelled";
+  const activeRuns = runs.filter((view) => !isTerminal(view)).sort((a, b) => b.updatedAt - a.updatedAt);
+  const finishedRuns = runs.filter(isTerminal).sort((a, b) => b.updatedAt - a.updatedAt);
+  const archivedRuns = [...archived].sort((a, b) => b.archivedAt - a.archivedAt);
+  const section = (title: string, count: number, content: React.ReactNode) =>
+    count === 0 ? null : (
+      <section className="flex flex-col gap-2" aria-label={title}>
+        <h3 className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+          {title} <span className="tabular-nums">({count})</span>
+        </h3>
+        {content}
+      </section>
+    );
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Goals history</DialogTitle>
+          <DialogTitle>Goals history — audit & lifecycle</DialogTitle>
           <DialogDescription>
-            Every Run and Goal for this project, including finished and archived ones. Expand a row for
-            card evidence, acceptance and final-check results.
+            Every Run and Goal for this project, grouped by active, finished and archived. Expand a
+            row for card evidence, acceptance and final-check results; archive or restore finished
+            Goals. This is the full record — Digest only keeps the capped outcomes agents see.
           </DialogDescription>
         </DialogHeader>
-        <div className="flex max-h-[60vh] flex-col gap-2 overflow-y-auto pr-1">
+        <div className="flex max-h-[60vh] flex-col gap-4 overflow-y-auto pr-1">
           {loading ? (
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <Icon name="Loader" aria-hidden className="size-3.5 animate-spin" />
@@ -832,8 +847,13 @@ export function GoalsHistoryDialog({
             <p className="text-xs text-muted-foreground">No Runs or Goals for this project yet.</p>
           ) : (
             <>
-              {runs.map((view) => row(view, null, []))}
-              {archived.map((item) => row(item.goal, item.archivedAt, item.cards))}
+              {section("Active", activeRuns.length, activeRuns.map((view) => row(view, null, [])))}
+              {section("Finished", finishedRuns.length, finishedRuns.map((view) => row(view, null, [])))}
+              {section(
+                "Archived",
+                archivedRuns.length,
+                archivedRuns.map((item) => row(item.goal, item.archivedAt, item.cards)),
+              )}
             </>
           )}
         </div>
@@ -1028,6 +1048,10 @@ function GoalBar({
     }
   };
   const openRoom = (runView: GoalView) => {
+    if (roomOpen && g.id === runView.id) {
+      setRoomOpen(false);
+      return;
+    }
     goal.select(runView.id);
     setRoomOpen(true);
   };
@@ -1050,6 +1074,7 @@ function GoalBar({
       focusedGateLabel={planningLabel}
       queued={singleRunId === null ? goal.queued : []}
       gateLabels={gateLabels}
+      openRunId={roomVisible ? g.id : null}
       acting={goal.acting}
       onAction={handleAction}
       onOpenRoom={openRoom}
@@ -1060,8 +1085,8 @@ function GoalBar({
       <div
         className={
           view === "thread"
-            ? "flex h-[70vh] max-h-[36rem] min-h-0 shrink-0 flex-col border-b border-border"
-            : "flex min-h-0 flex-1 flex-col"
+            ? "flex h-[70vh] max-h-[36rem] min-h-0 shrink-0 flex-col border-b border-b-border border-l-2 border-l-primary"
+            : "flex min-h-0 flex-1 flex-col border-l-2 border-l-primary"
         }
       >
         <RunRoom

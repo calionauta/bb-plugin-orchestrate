@@ -142,11 +142,18 @@ function renderEntry(entry: DigestEntry): string {
   return `- ${date} ${entry.label} ${entry.runId} ${entry.status} ${entry.verified}/${entry.total} — ${oneLine(entry.objective)}${note}`;
 }
 
+/** Entries that survive the char cap, i.e. the suffix callers actually receive in the digest block. */
+export function digestIncludedEntries(entries: readonly DigestEntry[]): DigestEntry[] {
+  const lines = entries.map(renderEntry);
+  let start = 0;
+  while (lines.length - start > 0 && lines.slice(start).join("\n").length > MAX_DIGEST_CHARS) start += 1;
+  return entries.slice(start);
+}
+
 /** Compact text, dropping the oldest lines until it fits MAX_DIGEST_CHARS. */
 export function renderDigest(entries: readonly DigestEntry[]): string {
-  const lines = entries.map(renderEntry);
-  while (lines.length > 0 && lines.join("\n").length > MAX_DIGEST_CHARS) lines.shift();
-  return lines.join("\n");
+  const included = digestIncludedEntries(entries);
+  return included.map(renderEntry).join("\n");
 }
 
 export function formatDigestBlock(entries: readonly DigestEntry[]): string {
