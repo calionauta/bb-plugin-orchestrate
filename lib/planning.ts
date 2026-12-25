@@ -400,7 +400,7 @@ export function buildStageDescriptor(
         attachments: session.attachments,
         definitionOfDone: session.definitionOfDone,
         challenge: session.challenge,
-        prompts,
+        prompts: pickStagePrompts(prompts, ["shape"]),
       };
       break;
     case "plan": {
@@ -421,7 +421,7 @@ export function buildStageDescriptor(
         risks: shape.risks,
         answers: session.answers,
         challenge: session.challenge,
-        prompts,
+        prompts: pickStagePrompts(prompts, ["plan", "planCritique"]),
       };
       break;
     }
@@ -435,7 +435,7 @@ export function buildStageDescriptor(
         definitionOfDone: session.definitionOfDone,
         answers: session.answers,
         challenge: session.challenge,
-        prompts,
+        prompts: pickStagePrompts(prompts, ["litePlan"]),
       };
       break;
     case "one-shot":
@@ -447,7 +447,7 @@ export function buildStageDescriptor(
         attachments: session.attachments,
         definitionOfDone: session.definitionOfDone,
         challenge: session.challenge,
-        prompts,
+        prompts: pickStagePrompts(prompts, ["oneShot", "taskKinds"]),
       };
       break;
     case "interface": {
@@ -467,17 +467,68 @@ export function buildStageDescriptor(
         repair: session.interfaceRepair?.repair ?? null,
         breadth: 2,
         challenge: session.challenge,
-        prompts,
+        // interface workflow only reads these three; other stage prompts are dead weight
+        prompts: pickStagePrompts(prompts, [
+          "interfaceProposal",
+          "interfaceHybrid",
+          "interfaceContrast",
+        ]),
       };
       break;
     }
     case "plan-review":
-      args = { packet: planningPacket(session), prompts };
+      args = { packet: planningPacket(session), prompts: pickStagePrompts(prompts, ["planReview"]) };
       break;
     default:
       throw new PlanningError("not_workflow_stage", `stage ${stage} does not run a workflow`);
   }
   return { ...meta, args };
+}
+
+/** Only the prompts this stage's workflow actually reads (the rest are dead weight on argv). */
+function pickStagePrompts(
+  prompts: PlanningPromptSnapshot,
+  keys: Array<keyof PlanningPromptSnapshot>,
+): Partial<PlanningPromptSnapshot> {
+  const picked: Partial<PlanningPromptSnapshot> = {};
+  for (const key of keys) {
+    const value = prompts[key];
+    if (typeof value === "string" && value.trim() !== "") picked[key] = value;
+  }
+  return picked;
+}
+
+/** Linux caps a single argv string at 128 KiB; keep `bb workflows run --args` well under it. */
+export const MAX_WORKFLOW_ARGS_BYTES = 120_000;
+
+// Optional payloads dropped in order when the serialized args exceed the argv limit.
+// Every stage workflow falls back to its embedded defaults when `prompts` is absent.
+const STAGE_ARGS_DROP_ORDER = ["prompts", "previous", "attachments", "planInput", "notes"] as const;
+
+export function fitStageArgs(
+  stage: PlanningStageName,
+  args: Record<string, unknown>,
+  limitBytes: number = MAX_WORKFLOW_ARGS_BYTES,
+): { args: Record<string, unknown>; dropped: string[] } {
+  const next: Record<string, unknown> = { ...args };
+  const dropped: string[] = [];
+  const size = (): number => JSON.stringify(next).length;
+  for (const key of STAGE_ARGS_DROP_ORDER) {
+    if (size() <= limitBytes) break;
+    const value = next[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === "string" && value.trim() === "") continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    delete next[key];
+    dropped.push(key);
+  }
+  if (size() > limitBytes) {
+    throw new PlanningError(
+      "stage_args_too_large",
+      `${stage} args are ${size()} bytes after dropping optional fields (${dropped.join(", ") || "none"}); limit is ${limitBytes}`,
+    );
+  }
+  return { args: next, dropped };
 }
 
 export function planningPacket(session: PlanningSession): Record<string, unknown> {

@@ -53,7 +53,7 @@ import {
   type GoalGitState,
 } from "./lib/git-policy.ts";
 import { EXT_BY_TYPE, FILE_REF, TYPE_BY_EXT, boardTasks, kanvasReadyTasks, kanvasTaskOpenQuestion, kanvasTaskWaitingSince, kanvasTaskWorkerThread, kanvasUnmetDeps, parseBoard } from "./lib/kanvas.ts";
-import { planningGateLabel, planningTargetSession } from "./lib/planning-view.ts";
+import { planningGoalNeed, planningTargetSession } from "./lib/planning-view.ts";
 import {
   affectedLenses,
   buildReviewDigest,
@@ -281,6 +281,7 @@ import {
 import { runBbCli } from "./lib/bb-cli.ts";
 import {
   PlanningRunner,
+  fitStageArgs,
   runPlanFromSession,
   type PlanningExecutor,
   type PlanningOrigin,
@@ -4959,7 +4960,13 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
       }
-      const argsJson = JSON.stringify(resolvedArgs);
+      const fitted = fitStageArgs(session.stage, resolvedArgs);
+      if (fitted.dropped.length > 0) {
+        bb.log.warn(
+          `orchestrate planning: dropped ${fitted.dropped.join(", ")} from ${session.stage} args to fit the CLI argv limit`,
+        );
+      }
+      const argsJson = JSON.stringify(fitted.args);
       const result = await runBbCli(
         [
           "workflows",
@@ -12006,23 +12013,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const projectName = projectNames.get(goal.projectId);
       if (projectName === undefined) continue;
       if (goal.status === "planning") {
-        const session = planningTargetSession(planningSessions, goal.id);
-        const gateLabel = planningGateLabel(session);
-        if (gateLabel === null) continue;
-        needs.push({
-          key: `goal:${goal.id}`,
-          source: "goal" as const,
-          id: goal.id,
-          projectId: goal.projectId,
+        const need = planningGoalNeed(
+          goal,
           projectName,
-          title: goal.objective,
-          label: gateLabel,
-          taskId: null,
-          waitingSince: session === null ? goal.updatedAt : session.updatedAt,
-          judged: false,
-          goalId: goal.id,
-          planGate: true,
-        });
+          planningTargetSession(planningSessions, goal.id),
+        );
+        if (need !== null) needs.push(need);
         continue;
       }
       if (

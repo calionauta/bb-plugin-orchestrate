@@ -11,6 +11,7 @@ import {
   planningAnswersPayload,
   planningGate,
   planningGateLabel,
+  planningGoalNeed,
   planningGoalSession,
   planningTargetSession,
   planningInterfaceOptions,
@@ -20,6 +21,30 @@ import {
 const criteria = [
   { id: "c-1", criterion: "Export produces a CSV file", verify: "npm test", command: "npm test" },
 ];
+
+test("planningGoalNeed surfaces a planning Goal stuck on a human gate as a plan need", () => {
+  const goal = { id: "goal-1", projectId: "p1", objective: "Ship it", updatedAt: 100 };
+  const base = {
+    id: "pln_1",
+    targetId: "goal-1",
+    origin: { kind: "board" },
+    mode: "structured",
+    lane: "full",
+    status: "waiting",
+    stage: "interface",
+    generation: 1,
+    version: 7,
+    updatedAt: 200,
+  };
+  const waiting = { ...base, waitingFor: "first-reaction" };
+  const need = planningGoalNeed(goal, "Alpha", waiting);
+  assert.equal(need.key, "goal:goal-1");
+  assert.equal(need.source, "goal");
+  assert.equal(need.label, "Share your first reaction");
+  assert.equal(need.planGate, true);
+  assert.equal(need.waitingSince, 200);
+  assert.equal(planningGoalNeed(goal, "Alpha", { ...base, status: "running", waitingFor: null }), null);
+});
 const tasks = [
   {
     id: "T-1",

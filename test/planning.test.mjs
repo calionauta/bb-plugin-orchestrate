@@ -5,11 +5,28 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin, { setPlanningPollIntervalForTests } from "../server.ts";
 import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
-import { createPlanningSession, planReviewTriggers } from "../lib/planning.ts";
+import { createPlanningSession, fitStageArgs, MAX_WORKFLOW_ARGS_BYTES, planReviewTriggers } from "../lib/planning.ts";
 
 const criteria = [
   { id: "c-1", criterion: "Export produces a CSV file", verify: "npm test", command: "npm test" },
 ];
+
+test("fitStageArgs keeps bb workflows run args under the Linux argv limit", () => {
+  const big = "x".repeat(60_000);
+  const fitted = fitStageArgs("interface", {
+    request: "r",
+    previous: [big],
+    prompts: { interfaceProposal: big },
+  });
+  assert.ok(JSON.stringify(fitted.args).length <= MAX_WORKFLOW_ARGS_BYTES);
+  assert.deepEqual(fitted.dropped, ["prompts"]);
+  assert.equal(fitted.args.prompts, undefined);
+  assert.equal(fitted.args.previous.length, 1);
+  assert.throws(
+    () => fitStageArgs("plan", { request: "r".repeat(MAX_WORKFLOW_ARGS_BYTES + 1) }),
+    /stage_args_too_large/,
+  );
+});
 const tasks = [
   {
     id: "T-1",

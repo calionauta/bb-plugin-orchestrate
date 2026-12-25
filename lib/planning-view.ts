@@ -324,6 +324,43 @@ export function planningGateLabel(session: PlanningSession | null): string | nul
   }
 }
 
+/** Overview need for a Goal whose structured planning waits on a human gate. */
+export function planningGoalNeed(
+  goal: { id: string; projectId: string; objective: string; updatedAt: number },
+  projectName: string,
+  session: PlanningSession | null,
+): {
+  key: string;
+  source: "goal";
+  id: string;
+  projectId: string;
+  projectName: string;
+  title: string;
+  label: string;
+  taskId: null;
+  waitingSince: number;
+  judged: false;
+  goalId: string;
+  planGate: true;
+} | null {
+  const label = planningGateLabel(session);
+  if (label === null) return null;
+  return {
+    key: `goal:${goal.id}`,
+    source: "goal",
+    id: goal.id,
+    projectId: goal.projectId,
+    projectName,
+    title: goal.objective,
+    label,
+    taskId: null,
+    waitingSince: session === null ? goal.updatedAt : session.updatedAt,
+    judged: false,
+    goalId: goal.id,
+    planGate: true,
+  };
+}
+
 /** Newest board-origin planning session started for this Goal (targetId = goal id). */
 export function planningGoalSession(
   sessions: PlanningSession[],
