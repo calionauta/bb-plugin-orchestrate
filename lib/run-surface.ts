@@ -75,6 +75,13 @@ export const isTerminalStatus = (status: string): boolean =>
 export const holdsQueue = (status: string): boolean =>
   status === "planning" || status === "awaiting_approval" || status === "awaiting_acceptance";
 
+/**
+ * A run update replaces the displayed run only when it is that same run; updates to
+ * other runs (terminal or not) leave the displayed run alone.
+ */
+export const replacesDisplayedRun = (displayedId: string | null, updatedId: string): boolean =>
+  displayedId !== null && displayedId === updatedId;
+
 export const currentCardOf = (g: GoalView): GoalCardView | undefined =>
   g.cards.find((card) => card.status === "running" || card.status === "awaiting_review");
 
@@ -575,6 +582,16 @@ export function runDetailRows(g: GoalView): DetailRow[] {
   if (g.autoFollow) {
     rows.push({ label: "Auto-follow parent", value: g.autoFollow.parentRunId });
   }
+  if (g.acceptance) {
+    const acceptance = [
+      g.acceptance.state,
+      g.acceptance.comment ?? "",
+      g.acceptance.reasons.length > 0 ? `(${g.acceptance.reasons.join("; ")})` : "",
+    ]
+      .filter((part) => part !== "")
+      .join(" — ");
+    rows.push({ label: "Acceptance", value: acceptance });
+  }
   rows.push({ label: "Created", value: created }, { label: "Updated", value: updated });
   return rows;
 }
@@ -634,9 +651,13 @@ export function deliveryFacts(g: GoalView): DeliveryFacts {
 }
 
 export function cardStatusText(card: GoalCardView): string {
-  if (card.status === "green") return card.proof === "judged" ? "verified (judged)" : "verified";
-  if (card.status === "awaiting_review") return "needs review";
-  return card.status;
+  const status =
+    card.status === "green"
+      ? "verified"
+      : card.status === "awaiting_review"
+        ? "needs review"
+        : card.status;
+  return `${status} · ${card.proof ?? "observed"} proof`;
 }
 
 export function cardFindingCount(card: GoalCardView): number {

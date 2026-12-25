@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   blockedFacts,
   cardAwaitingCitation,
+  cardStatusText,
   deliveryFacts,
   finalCheckFacts,
   findingCounts,
@@ -11,8 +12,9 @@ import {
   lineActions,
   lineModel,
   queueNotice,
-  reviewFindings,
+  replacesDisplayedRun,
   runsNeedingHuman,
+  reviewFindings,
   runDetailRows,
   stackModel,
 } from "../lib/run-surface.ts";
@@ -611,6 +613,37 @@ test("runDetailRows includes the auto-follow parent run", () => {
   assert.equal(byLabel["Auto-follow parent"], "run-parent");
 });
 
+test("runDetailRows keeps the acceptance decision reachable from the run room", () => {
+  const rows = runDetailRows(
+    goal({
+      status: "complete",
+      acceptance: {
+        state: "accepted",
+        requestedAt: 1,
+        decidedAt: 2,
+        comment: "evidence checks out",
+        finalCheckAt: 1,
+        reasons: ["review findings in the backlog"],
+      },
+    }),
+  );
+  const byLabel = Object.fromEntries(rows.map((row) => [row.label, row.value]));
+  assert.equal(
+    byLabel["Acceptance"],
+    "accepted — evidence checks out — (review findings in the backlog)",
+  );
+});
+
+test("cardStatusText names both the card status and its proof kind", () => {
+  assert.equal(cardStatusText(card({ status: "green", proof: "observed" })), "verified · observed proof");
+  assert.equal(cardStatusText(card({ status: "green", proof: "judged" })), "verified · judged proof");
+  assert.equal(
+    cardStatusText(card({ status: "awaiting_review", proof: "judged" })),
+    "needs review · judged proof",
+  );
+  assert.equal(cardStatusText(card({ status: "blocked", proof: "observed" })), "blocked · observed proof");
+});
+
 test("runsNeedingHuman lists active runs waiting on a human, never queued or finished", () => {
   const runs = [
     goal({ id: "run-await", status: "awaiting_acceptance" }),
@@ -626,4 +659,10 @@ test("runsNeedingHuman lists active runs waiting on a human, never queued or fin
     selected.map((run) => run.id),
     ["run-await", "run-planning", "run-paused"],
   );
+});
+
+test("a run update only replaces the displayed run when it is that run", () => {
+  assert.equal(replacesDisplayedRun("run-a", "run-a"), true);
+  assert.equal(replacesDisplayedRun("run-a", "run-b"), false);
+  assert.equal(replacesDisplayedRun(null, "run-b"), false);
 });

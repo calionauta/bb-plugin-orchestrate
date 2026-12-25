@@ -86,8 +86,6 @@ type CheckinDraft = {
   autonomy: CoordinatorRunAutonomy;
 };
 
-type ComposerMode = "once" | "checkin";
-
 const COORDINATOR_HINTS = [
   {
     label: "Status & next steps",
@@ -253,12 +251,14 @@ export function CoordinatorDialogs({
   const navigate = useBbNavigate();
   const timezone = browserTimezone();
   const promptId = useId();
+  const checkinPromptId = useId();
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  const checkinPromptRef = useRef<HTMLTextAreaElement>(null);
   const composerRef = useRef<HTMLElement>(null);
-  const promptBeforeEditRef = useRef<string | null>(null);
 
-  const [mode, setMode] = useState<ComposerMode>("once");
+  const [tab, setTab] = useState<"coordinator" | "checkins">("coordinator");
   const [prompt, setPrompt] = useState("");
+  const [checkinMessage, setCheckinMessage] = useState("");
   const [coordBusy, setCoordBusy] = useState(false);
   const [checkinBusy, setCheckinBusy] = useState(false);
   const [checkinDraft, setCheckinDraft] = useState<CheckinDraft | null>(null);
@@ -276,21 +276,22 @@ export function CoordinatorDialogs({
   const coordThread = coordState?.thread ?? null;
 
   useEffect(() => {
-    setMode("once");
+    setTab("coordinator");
     setPrompt("");
+    setCheckinMessage("");
     setCheckinDraft(null);
     setCheckinRemoveId(null);
     setAdvancedOpen(false);
     setReviewId(null);
     setReviewFromCoordinator(false);
     setProposalAutonomy({});
-    promptBeforeEditRef.current = null;
   }, [projectId]);
 
   useEffect(() => {
     if (open) return;
-    setMode("once");
+    setTab("coordinator");
     setCheckinDraft(null);
+    setCheckinMessage("");
     setCheckinRemoveId(null);
     setAdvancedOpen(false);
   }, [open]);
@@ -401,7 +402,7 @@ export function CoordinatorDialogs({
       });
     } else if (result.goalId !== null) {
       toast.success("Goal created", {
-        description: "The planner is drafting a plan; approve it in the Goal bar to start work.",
+        description: "The planner is drafting a plan; approve it from the run's state line to start work.",
       });
     } else if (result.card !== null) {
       toast.success(`Card ${result.card.id} proposed`, {
@@ -418,14 +419,10 @@ export function CoordinatorDialogs({
   };
 
   const cancelCheckinEdit = () => {
-    if (promptBeforeEditRef.current !== null) {
-      setPrompt(promptBeforeEditRef.current);
-      promptBeforeEditRef.current = null;
-    }
     setCheckinDraft(null);
+    setCheckinMessage("");
     setCheckinRemoveId(null);
     setAdvancedOpen(false);
-    setMode("once");
   };
 
   const openNewCheckin = () => {
@@ -445,23 +442,13 @@ export function CoordinatorDialogs({
       autoApprovePlan: false,
       autonomy: "auto",
     });
-    setMode("checkin");
+    setCheckinMessage(CHECKIN_DEFAULT_MESSAGE);
     setAdvancedOpen(false);
-    if (prompt.trim() === "") setPrompt(CHECKIN_DEFAULT_MESSAGE);
-  };
-
-  const selectMode = (next: ComposerMode) => {
-    if (next === mode || coordBusy || checkinBusy) return;
-    if (next === "checkin") {
-      if (checkinDraft === null) openNewCheckin();
-      else setMode("checkin");
-      return;
-    }
-    cancelCheckinEdit();
+    requestAnimationFrame(() => checkinPromptRef.current?.focus());
   };
 
   const editCheckin = (checkin: CoordinatorCheckinView) => {
-    if (promptBeforeEditRef.current === null) promptBeforeEditRef.current = prompt;
+    setTab("checkins");
     setCheckinRemoveId(null);
     setReviewId(null);
     setCheckinDraft({
@@ -473,25 +460,25 @@ export function CoordinatorDialogs({
       autoApprovePlan: checkin.autoApprovePlan,
       autonomy: checkin.autonomy,
     });
-    setPrompt(checkin.message);
-    setMode("checkin");
+    setCheckinMessage(checkin.message);
     setAdvancedOpen(true);
     requestAnimationFrame(() => {
       composerRef.current?.scrollIntoView({ block: "nearest" });
-      promptRef.current?.focus();
+      checkinPromptRef.current?.focus();
     });
   };
 
   const checkinCronProblem = checkinDraft === null ? null : cronIssue(checkinDraft.cron);
   const checkinTimezoneOk = checkinDraft === null || timezoneIsValid(checkinDraft.timezone);
-  const checkinPromptTooLong = mode === "checkin" && prompt.trim().length > CHECKIN_MAX_MESSAGE;
+  const checkinPromptTooLong =
+    checkinDraft !== null && checkinMessage.trim().length > CHECKIN_MAX_MESSAGE;
   const checkinCanSave =
     checkinDraft !== null &&
     !checkinBusy &&
     !coordBusy &&
     checkinCronProblem === null &&
     checkinTimezoneOk &&
-    prompt.trim() !== "" &&
+    checkinMessage.trim() !== "" &&
     !checkinPromptTooLong &&
     !(coordSetup?.planBound === false && checkinDraft.autoCreateGoals);
 
@@ -505,7 +492,7 @@ export function CoordinatorDialogs({
         name: draft.name,
         cron: draft.cron,
         timezone: draft.timezone,
-        message: prompt.trim(),
+        message: checkinMessage.trim(),
         autoCreateGoals: draft.autoCreateGoals,
         autoApprovePlan: draft.autoApprovePlan,
         autonomy: draft.autonomy,
@@ -524,11 +511,9 @@ export function CoordinatorDialogs({
           description: `${draft.name} · ${describeCron(draft.cron)} (${draft.timezone})`,
         });
       }
-      promptBeforeEditRef.current = null;
-      setPrompt("");
+      setCheckinMessage("");
       setCheckinDraft(null);
       setAdvancedOpen(false);
-      setMode("once");
       await reloadCoordinator();
     } catch (cause) {
       toast.error("Could not save the check-in", { description: errorMessage(cause) });
@@ -592,9 +577,57 @@ export function CoordinatorDialogs({
             </DialogDescription>
           </DialogHeader>
 
+          <div
+            role="tablist"
+            aria-label="Coordinator sections"
+            className="mx-5 mt-3 grid shrink-0 grid-cols-2 gap-1 rounded-lg border border-border bg-muted/40 p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "coordinator"}
+              onClick={() => setTab("coordinator")}
+              className={cn(
+                "inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                tab === "coordinator"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Icon name="MessageSquare" aria-hidden className="size-3.5" />
+              Coordinator
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "checkins"}
+              onClick={() => setTab("checkins")}
+              className={cn(
+                "inline-flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                tab === "checkins"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <Icon name="Clock" aria-hidden className="size-3.5" />
+              Check-ins
+              <span
+                aria-label={`${checkins.length} scheduled check-ins`}
+                className={cn(
+                  "inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums",
+                  checkins.length === 0
+                    ? "bg-background text-muted-foreground"
+                    : "bg-foreground text-background",
+                )}
+              >
+                {checkins.length}
+              </span>
+            </button>
+          </div>
+
           <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
             <div className="grid gap-4">
-              {proposals.length > 0 ? (
+              {tab === "coordinator" && proposals.length > 0 ? (
                 <section className="grid gap-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
@@ -628,7 +661,7 @@ export function CoordinatorDialogs({
                 </section>
               ) : null}
 
-              {coordSetup?.planBound === false ? (
+              {tab === "coordinator" && coordSetup?.planBound === false ? (
                 <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2 text-xs leading-5">
                   <Icon
                     name="AlertTriangle"
@@ -649,472 +682,420 @@ export function CoordinatorDialogs({
                 </div>
               ) : null}
 
-              <section
-                ref={composerRef}
-                className={cn(
-                  "grid gap-2 rounded-xl border bg-background p-3",
-                  mode === "checkin" &&
-                    checkinDraft !== null &&
-                    checkinDraft.automationId !== null
-                    ? "border-foreground/40 shadow-sm"
-                    : "border-border",
-                )}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div
-                    role="tablist"
-                    aria-label="Coordinator action"
-                    className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5"
-                  >
-                    <button
+              {tab === "coordinator" ? (
+                <section className="grid gap-2 rounded-xl border border-border bg-background p-3">
+                  <label htmlFor={promptId} className="sr-only">
+                    Message to the coordinator
+                  </label>
+                  <Textarea
+                    id={promptId}
+                    ref={promptRef}
+                    value={prompt}
+                    onChange={(event) => setPrompt(event.target.value)}
+                    placeholder="What should the coordinator do?"
+                    disabled={coordBusy || checkinBusy}
+                    maxLength={4000}
+                    className="min-h-[104px] resize-y text-sm"
+                  />
+                  <div className="flex flex-wrap gap-1.5">
+                    {COORDINATOR_HINTS.map((hint) => (
+                      <button
+                        key={hint.label}
+                        type="button"
+                        disabled={coordBusy}
+                        className="rounded-full border border-border bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                        onClick={() => {
+                          setPrompt(hint.message);
+                          promptRef.current?.focus();
+                        }}
+                      >
+                        {hint.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <Button
                       type="button"
-                      role="tab"
-                      aria-selected={mode === "once"}
-                      disabled={coordBusy || checkinBusy}
-                      onClick={() => selectMode("once")}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
-                        mode === "once"
-                          ? "bg-background text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      <Icon name="MessageSquare" aria-hidden className="size-3.5" />
-                      Message once
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mode === "checkin"}
+                      size="sm"
                       disabled={
                         coordBusy ||
                         checkinBusy ||
-                        (checkins.length >= CHECKIN_MAX_COUNT &&
-                          (checkinDraft === null || checkinDraft.automationId === null))
+                        prompt.trim() === "" ||
+                        prompt.trim().length > 4000
                       }
-                      onClick={() => selectMode("checkin")}
-                      className={cn(
-                        "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
-                        mode === "checkin"
-                          ? "bg-background text-foreground shadow-sm"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
+                      onClick={() => void sendOnce()}
                     >
-                      <Icon name="Clock" aria-hidden className="size-3.5" />
-                      Schedule check-in
-                    </button>
+                      <Icon
+                        name={coordBusy ? "Loader" : "MessageSquare"}
+                        aria-hidden
+                        className={cn("size-3.5", coordBusy && "animate-spin")}
+                      />
+                      {coordBusy ? "Sending…" : "Send to coordinator"}
+                    </Button>
                   </div>
-                  {mode === "checkin" &&
-                  checkinDraft !== null &&
-                  checkinDraft.automationId !== null ? (
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-foreground">
-                      <Icon name="Pencil" aria-hidden className="size-3.5" />
-                      Editing check-in
-                    </span>
-                  ) : null}
-                </div>
+                </section>
+              ) : null}
 
-                {mode === "checkin" &&
-                checkinDraft !== null &&
-                checkinDraft.automationId !== null ? (
-                  <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5 text-[11px]">
-                    <span className="min-w-0 truncate text-foreground">
-                      Editing <span className="font-medium">{checkinDraft.name}</span>
-                    </span>
-                    <button
-                      type="button"
-                      disabled={checkinBusy}
-                      onClick={cancelCheckinEdit}
-                      className="shrink-0 font-medium text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-50"
-                    >
-                      Cancel edit
-                    </button>
-                  </div>
-                ) : null}
-
-                <label htmlFor={promptId} className="sr-only">
-                  {mode === "once" ? "Message to the coordinator" : "Check-in prompt"}
-                </label>
-                <Textarea
-                  id={promptId}
-                  ref={promptRef}
-                  value={prompt}
-                  onChange={(event) => setPrompt(event.target.value)}
-                  placeholder={
-                    mode === "once"
-                      ? "What should the coordinator do?"
-                      : "What should this check-in ask the coordinator?"
-                  }
-                  disabled={coordBusy || checkinBusy}
-                  maxLength={4000}
-                  className="min-h-[104px] resize-y text-sm"
-                />
-
-                {mode === "once" ? (
-                  <>
-                    <div className="flex flex-wrap gap-1.5">
-                      {COORDINATOR_HINTS.map((hint) => (
-                        <button
-                          key={hint.label}
-                          type="button"
-                          disabled={coordBusy}
-                          className="rounded-full border border-border bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                          onClick={() => {
-                            setPrompt(hint.message);
-                            promptRef.current?.focus();
-                          }}
-                        >
-                          {hint.label}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="flex items-center justify-end gap-2">
+              {tab === "checkins" ? (
+                <section className="grid gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                      Scheduled check-ins{" "}
+                      <span className="font-normal tracking-normal">
+                        ({checkins.length}/{CHECKIN_MAX_COUNT})
+                      </span>
+                    </h3>
+                    {checkins.length < CHECKIN_MAX_COUNT ? (
                       <Button
                         type="button"
                         size="sm"
-                        disabled={
-                          coordBusy ||
-                          checkinBusy ||
-                          prompt.trim() === "" ||
-                          prompt.trim().length > 4000
-                        }
-                        onClick={() => void sendOnce()}
+                        variant="outline"
+                        className="h-7 gap-1.5 px-2 text-[11px]"
+                        disabled={checkinBusy || coordBusy || checkinDraft !== null}
+                        onClick={() => openNewCheckin()}
                       >
-                        <Icon
-                          name={coordBusy ? "Loader" : "MessageSquare"}
-                          aria-hidden
-                          className={cn("size-3.5", coordBusy && "animate-spin")}
-                        />
-                        {coordBusy ? "Sending…" : "Send to coordinator"}
+                        <Icon name="Plus" aria-hidden className="size-3.5" />
+                        New check-in
                       </Button>
-                    </div>
-                  </>
-                ) : checkinDraft !== null ? (
-                  <>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                      <span>
-                        Runs {describeCron(checkinDraft.cron)} ({checkinDraft.timezone}) ·{" "}
-                        {checkinPolicySummary(checkinDraft)}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={checkinBusy}
-                        aria-expanded={advancedOpen}
-                        onClick={() => setAdvancedOpen((current) => !current)}
-                        className="inline-flex shrink-0 items-center gap-1 font-medium text-foreground underline underline-offset-2 disabled:opacity-50"
-                      >
-                        <Icon
-                          name="ChevronDown"
-                          aria-hidden
-                          className={cn(
-                            "size-3.5 transition-transform",
-                            !advancedOpen && "-rotate-90",
-                          )}
-                        />
-                        {advancedOpen ? "Hide options" : "Check-in options"}
-                      </button>
-                    </div>
-                    {checkinCronProblem !== null ? (
-                      <p role="alert" className="text-[11px] text-destructive">
-                        {checkinCronProblem}
-                      </p>
                     ) : null}
-                    {!checkinTimezoneOk ? (
-                      <p role="alert" className="text-[11px] text-destructive">
-                        Unknown timezone — use an IANA name such as Europe/Lisbon.
-                      </p>
-                    ) : null}
-                    {checkinPromptTooLong ? (
-                      <p role="alert" className="text-[11px] text-destructive">
-                        Check-in prompts are limited to {CHECKIN_MAX_MESSAGE} characters (
-                        {prompt.trim().length} used).
-                      </p>
-                    ) : null}
+                  </div>
 
-                    {advancedOpen ? (
-                      <div className="grid gap-3 rounded-lg border border-border bg-muted/20 p-3">
-                        <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
-                          Name
-                          <Input
-                            value={checkinDraft.name}
-                            onChange={(event) =>
-                              setCheckinDraft({ ...checkinDraft, name: event.target.value })
-                            }
-                            disabled={checkinBusy}
-                            aria-label="Check-in name"
-                            maxLength={120}
-                            className="h-8 text-xs"
+                  {checkinDraft !== null ? (
+                    <section
+                      ref={composerRef}
+                      className={cn(
+                        "grid gap-2 rounded-xl border bg-background p-3",
+                        checkinDraft.automationId !== null
+                          ? "border-foreground/40 shadow-sm"
+                          : "border-border",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                          <Icon
+                            name={checkinDraft.automationId !== null ? "Pencil" : "Plus"}
+                            aria-hidden
+                            className="size-3.5"
                           />
-                        </label>
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
-                            Schedule (cron)
-                            <Input
-                              value={checkinDraft.cron}
-                              onChange={(event) =>
-                                setCheckinDraft({ ...checkinDraft, cron: event.target.value })
-                              }
-                              disabled={checkinBusy}
-                              aria-label="Check-in cron expression"
-                              aria-invalid={checkinCronProblem !== null}
-                              placeholder="0 9 * * *"
-                              className="h-8 font-mono text-xs"
-                            />
-                          </label>
-                          <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
-                            Timezone
-                            <Input
-                              value={checkinDraft.timezone}
-                              onChange={(event) =>
-                                setCheckinDraft({ ...checkinDraft, timezone: event.target.value })
-                              }
-                              disabled={checkinBusy}
-                              aria-label="Check-in timezone"
-                              aria-invalid={!checkinTimezoneOk}
-                              placeholder="Europe/Lisbon"
-                              className="h-8 text-xs"
-                            />
-                          </label>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {CHECKIN_CRON_PRESETS.map((preset) => (
-                            <button
-                              key={preset.cron}
-                              type="button"
-                              disabled={checkinBusy}
-                              onClick={() =>
-                                setCheckinDraft({ ...checkinDraft, cron: preset.cron })
-                              }
-                              className="rounded-full border border-border bg-background px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                            >
-                              {preset.label}
-                            </button>
-                          ))}
-                        </div>
-                        <p className="text-[11px] leading-4 text-muted-foreground">
-                          Cron fields: minute hour day month weekday. Preview:{" "}
-                          <span className="font-medium text-foreground">
-                            {describeCron(checkinDraft.cron)}
-                          </span>
-                          . Common: <code className="font-mono">0 9 * * *</code> daily 09:00,{" "}
-                          <code className="font-mono">0 9 * * 1-5</code> weekdays 09:00.
-                        </p>
-
-                        <div className="grid gap-2 border-t border-border pt-3">
-                          <div>
-                            <p className="text-xs font-medium text-foreground">Automation</p>
-                            <p className="text-[11px] leading-4 text-muted-foreground">
-                              Applies only to Goals proposed by this check-in. Leave all off to
-                              approve everything yourself.
-                            </p>
-                          </div>
-                          <label className="flex items-start gap-2.5">
-                            <input
-                              type="checkbox"
-                              className="mt-0.5 size-4 shrink-0 accent-foreground"
-                              checked={checkinDraft.autoCreateGoals}
-                              disabled={
-                                checkinBusy ||
-                                (coordSetup?.planBound === false && !checkinDraft.autoCreateGoals)
-                              }
-                              onChange={(event) => {
-                                const checked = event.target.checked;
-                                setCheckinDraft({
-                                  ...checkinDraft,
-                                  autoCreateGoals: checked,
-                                  autoApprovePlan: checked
-                                    ? checkinDraft.autoApprovePlan
-                                    : false,
-                                });
-                              }}
-                            />
-                            <span className="min-w-0">
-                              <span className="block text-xs font-medium text-foreground">
-                                Auto-create proposed Goals
-                              </span>
-                              <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
-                                Creates the Goal and starts its planner instead of waiting for
-                                review. Proposed cards always wait for you.
-                              </span>
-                            </span>
-                          </label>
-                          <label
-                            className={cn(
-                              "flex items-start gap-2.5",
-                              !checkinDraft.autoCreateGoals && "opacity-55",
-                            )}
-                          >
-                            <input
-                              type="checkbox"
-                              className="mt-0.5 size-4 shrink-0 accent-foreground"
-                              checked={checkinDraft.autoApprovePlan}
-                              disabled={
-                                checkinBusy ||
-                                !checkinDraft.autoCreateGoals ||
-                                coordSetup?.planBound === false
-                              }
-                              onChange={(event) =>
-                                setCheckinDraft({
-                                  ...checkinDraft,
-                                  autoApprovePlan: event.target.checked,
-                                })
-                              }
-                            />
-                            <span className="min-w-0">
-                              <span className="block text-xs font-medium text-foreground">
-                                Auto-approve the first plan
-                              </span>
-                              <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
-                                Skips plan approval so workers can start as soon as the planner
-                                saves its first plan. Off = you approve the plan first.
-                              </span>
-                            </span>
-                          </label>
-                          <label
-                            className={cn(
-                              "flex items-start gap-2.5",
-                              !checkinDraft.autoCreateGoals && "opacity-55",
-                            )}
-                          >
-                            <input
-                              type="checkbox"
-                              className="mt-0.5 size-4 shrink-0 accent-foreground"
-                              checked={checkinDraft.autonomy === "auto"}
-                              disabled={
-                                checkinBusy ||
-                                !checkinDraft.autoCreateGoals ||
-                                coordSetup?.planBound === false
-                              }
-                              onChange={(event) =>
-                                setCheckinDraft({
-                                  ...checkinDraft,
-                                  autonomy: event.target.checked ? "auto" : "supervised",
-                                })
-                              }
-                            />
-                            <span className="min-w-0">
-                              <span className="block text-xs font-medium text-foreground">
-                                Auto-accept verified cards
-                              </span>
-                              <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
-                                Accepts each card after verification passes, without waiting for
-                                you. Off = every card waits for your acceptance. Auto mode needs a
-                                verification command for every criterion; judged criteria block
-                                the card instead.
-                              </span>
-                            </span>
-                          </label>
-                          {coordSetup?.planBound === false ? (
-                            <p className="rounded-md border border-amber-500/35 bg-amber-500/[0.08] px-2.5 py-2 text-[11px] leading-4 text-foreground">
-                              <span className="font-medium">Plan stage is not bound.</span>{" "}
-                              Auto-create Goals is unavailable; chat and normal check-ins still
-                              work.{" "}
-                              <button
-                                type="button"
-                                className="font-medium underline underline-offset-2"
-                                onClick={() => openFlow("plan")}
-                              >
-                                Open Plan stage
-                              </button>
-                            </p>
-                          ) : null}
-                        </div>
-
-                        <details className="text-[11px]">
-                          <summary className="cursor-pointer select-none font-medium text-muted-foreground">
-                            Exact automation script
-                          </summary>
-                          <code className="mt-1.5 block break-all rounded bg-background/70 p-2 font-mono text-[11px] text-foreground">
-                            {checkinScript(projectId, prompt.trim(), checkinDraft)}
-                          </code>
-                        </details>
-                      </div>
-                    ) : null}
-
-                    <div className="flex flex-wrap items-center justify-end gap-2">
-                      {checkinDraft.automationId !== null ? (
+                          {checkinDraft.automationId !== null
+                            ? `Editing ${checkinDraft.name}`
+                            : "New check-in"}
+                        </span>
                         <Button
                           type="button"
                           size="sm"
                           variant="ghost"
-                          disabled={checkinBusy || coordBusy}
+                          className="h-7 px-2 text-[11px]"
+                          disabled={checkinBusy}
                           onClick={cancelCheckinEdit}
                         >
                           Cancel
                         </Button>
-                      ) : null}
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={!checkinCanSave}
-                        onClick={() => void saveCheckin()}
-                      >
-                        <Icon
-                          name={checkinBusy ? "Loader" : "Clock"}
-                          aria-hidden
-                          className={cn("size-3.5", checkinBusy && "animate-spin")}
-                        />
-                        {checkinBusy
-                          ? "Saving…"
-                          : checkinDraft.automationId !== null
-                            ? "Save check-in"
-                            : "Schedule check-in"}
-                      </Button>
-                    </div>
-                  </>
-                ) : null}
-              </section>
-
-              <section className="grid gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                    Scheduled check-ins{" "}
-                    <span className="font-normal tracking-normal">
-                      ({checkins.length}/{CHECKIN_MAX_COUNT})
-                    </span>
-                  </h3>
-                  {checkins.length < CHECKIN_MAX_COUNT ? (
-                    <button
-                      type="button"
-                      disabled={checkinBusy || coordBusy}
-                      onClick={() => {
-                        openNewCheckin();
-                        requestAnimationFrame(() => promptRef.current?.focus());
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-foreground underline underline-offset-2 disabled:opacity-50"
-                    >
-                      <Icon name="Plus" aria-hidden className="size-3.5" />
-                      New check-in
-                    </button>
-                  ) : null}
-                </div>
-                {checkins.length >= CHECKIN_MAX_COUNT ? (
-                  <p className="text-[11px] text-muted-foreground">
-                    Maximum {CHECKIN_MAX_COUNT} check-ins reached. Remove one to add another.
-                  </p>
-                ) : checkins.length === 0 ? (
-                  <p className="rounded-lg border border-dashed border-border px-3 py-2.5 text-xs leading-5 text-muted-foreground">
-                    No check-ins scheduled. Use{" "}
-                    <span className="font-medium text-foreground">Schedule check-in</span> above
-                    to message the coordinator on a schedule.
-                  </p>
-                ) : (
-                  <div className="grid gap-1.5">
-                    {checkins.map((checkin) => {
-                      const editing =
-                        mode === "checkin" &&
-                        checkinDraft?.automationId === checkin.automationId;
-                      return (
-                        <div
-                          key={checkin.automationId}
-                          className={cn(
-                            "rounded-lg border px-3 py-2",
-                            editing
-                              ? "border-foreground/40 bg-muted/30"
-                              : "border-border/70 bg-background/60",
-                          )}
+                      </div>
+                      <label htmlFor={checkinPromptId} className="sr-only">
+                        Check-in prompt
+                      </label>
+                      <Textarea
+                        id={checkinPromptId}
+                        ref={checkinPromptRef}
+                        value={checkinMessage}
+                        onChange={(event) => setCheckinMessage(event.target.value)}
+                        placeholder="What should this check-in ask the coordinator?"
+                        disabled={checkinBusy}
+                        maxLength={4000}
+                        className="min-h-[104px] resize-y text-sm"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span>
+                          Runs {describeCron(checkinDraft.cron)} ({checkinDraft.timezone}) ·{" "}
+                          {checkinPolicySummary(checkinDraft)}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={checkinBusy}
+                          aria-expanded={advancedOpen}
+                          onClick={() => setAdvancedOpen((current) => !current)}
+                          className="inline-flex shrink-0 items-center gap-1 font-medium text-foreground underline underline-offset-2 disabled:opacity-50"
                         >
-                          <div className="flex items-start justify-between gap-2">
+                          <Icon
+                            name="ChevronDown"
+                            aria-hidden
+                            className={cn(
+                              "size-3.5 transition-transform",
+                              !advancedOpen && "-rotate-90",
+                            )}
+                          />
+                          {advancedOpen ? "Hide options" : "Check-in options"}
+                        </button>
+                      </div>
+                      {checkinCronProblem !== null ? (
+                        <p role="alert" className="text-[11px] text-destructive">
+                          {checkinCronProblem}
+                        </p>
+                      ) : null}
+                      {!checkinTimezoneOk ? (
+                        <p role="alert" className="text-[11px] text-destructive">
+                          Unknown timezone — use an IANA name such as Europe/Lisbon.
+                        </p>
+                      ) : null}
+                      {checkinPromptTooLong ? (
+                        <p role="alert" className="text-[11px] text-destructive">
+                          Check-in prompts are limited to {CHECKIN_MAX_MESSAGE} characters (
+                          {prompt.trim().length} used).
+                        </p>
+                      ) : null}
+
+                      {advancedOpen ? (
+                        <div className="grid gap-3 rounded-lg border border-border bg-muted/20 p-3">
+                          <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
+                            Name
+                            <Input
+                              value={checkinDraft.name}
+                              onChange={(event) =>
+                                setCheckinDraft({ ...checkinDraft, name: event.target.value })
+                              }
+                              disabled={checkinBusy}
+                              aria-label="Check-in name"
+                              maxLength={120}
+                              className="h-8 text-xs"
+                            />
+                          </label>
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
+                              Schedule (cron)
+                              <Input
+                                value={checkinDraft.cron}
+                                onChange={(event) =>
+                                  setCheckinDraft({ ...checkinDraft, cron: event.target.value })
+                                }
+                                disabled={checkinBusy}
+                                aria-label="Check-in cron expression"
+                                aria-invalid={checkinCronProblem !== null}
+                                placeholder="0 9 * * *"
+                                className="h-8 font-mono text-xs"
+                              />
+                            </label>
+                            <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
+                              Timezone
+                              <Input
+                                value={checkinDraft.timezone}
+                                onChange={(event) =>
+                                  setCheckinDraft({ ...checkinDraft, timezone: event.target.value })
+                                }
+                                disabled={checkinBusy}
+                                aria-label="Check-in timezone"
+                                aria-invalid={!checkinTimezoneOk}
+                                placeholder="Europe/Lisbon"
+                                className="h-8 text-xs"
+                              />
+                            </label>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {CHECKIN_CRON_PRESETS.map((preset) => (
+                              <button
+                                key={preset.cron}
+                                type="button"
+                                disabled={checkinBusy}
+                                onClick={() =>
+                                  setCheckinDraft({ ...checkinDraft, cron: preset.cron })
+                                }
+                                className="rounded-full border border-border bg-background px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
+                          </div>
+                          <p className="text-[11px] leading-4 text-muted-foreground">
+                            Cron fields: minute hour day month weekday. Preview:{" "}
+                            <span className="font-medium text-foreground">
+                              {describeCron(checkinDraft.cron)}
+                            </span>
+                            . Common: <code className="font-mono">0 9 * * *</code> daily 09:00,{" "}
+                            <code className="font-mono">0 9 * * 1-5</code> weekdays 09:00.
+                          </p>
+
+                          <div className="grid gap-2 border-t border-border pt-3">
+                            <div>
+                              <p className="text-xs font-medium text-foreground">Automation</p>
+                              <p className="text-[11px] leading-4 text-muted-foreground">
+                                Applies only to Goals proposed by this check-in. Leave all off to
+                                approve everything yourself.
+                              </p>
+                            </div>
+                            <label className="flex items-start gap-2.5">
+                              <input
+                                type="checkbox"
+                                className="mt-0.5 size-4 shrink-0 accent-foreground"
+                                checked={checkinDraft.autoCreateGoals}
+                                disabled={
+                                  checkinBusy ||
+                                  (coordSetup?.planBound === false && !checkinDraft.autoCreateGoals)
+                                }
+                                onChange={(event) => {
+                                  const checked = event.target.checked;
+                                  setCheckinDraft({
+                                    ...checkinDraft,
+                                    autoCreateGoals: checked,
+                                    autoApprovePlan: checked
+                                      ? checkinDraft.autoApprovePlan
+                                      : false,
+                                  });
+                                }}
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium text-foreground">
+                                  Auto-create proposed Goals
+                                </span>
+                                <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                                  Creates the Goal and starts its planner instead of waiting for
+                                  review. Proposed cards always wait for you.
+                                </span>
+                              </span>
+                            </label>
+                            <label
+                              className={cn(
+                                "flex items-start gap-2.5",
+                                !checkinDraft.autoCreateGoals && "opacity-55",
+                              )}
+                            >
+                              <input
+                                type="checkbox"
+                                className="mt-0.5 size-4 shrink-0 accent-foreground"
+                                checked={checkinDraft.autoApprovePlan}
+                                disabled={
+                                  checkinBusy ||
+                                  !checkinDraft.autoCreateGoals ||
+                                  coordSetup?.planBound === false
+                                }
+                                onChange={(event) =>
+                                  setCheckinDraft({
+                                    ...checkinDraft,
+                                    autoApprovePlan: event.target.checked,
+                                  })
+                                }
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium text-foreground">
+                                  Auto-approve the first plan
+                                </span>
+                                <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                                  Skips plan approval so workers can start as soon as the planner
+                                  saves its first plan. Off = you approve the plan first.
+                                </span>
+                              </span>
+                            </label>
+                            <label
+                              className={cn(
+                                "flex items-start gap-2.5",
+                                !checkinDraft.autoCreateGoals && "opacity-55",
+                              )}
+                            >
+                              <input
+                                type="checkbox"
+                                className="mt-0.5 size-4 shrink-0 accent-foreground"
+                                checked={checkinDraft.autonomy === "auto"}
+                                disabled={
+                                  checkinBusy ||
+                                  !checkinDraft.autoCreateGoals ||
+                                  coordSetup?.planBound === false
+                                }
+                                onChange={(event) =>
+                                  setCheckinDraft({
+                                    ...checkinDraft,
+                                    autonomy: event.target.checked ? "auto" : "supervised",
+                                  })
+                                }
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium text-foreground">
+                                  Auto-accept verified cards
+                                </span>
+                                <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                                  Accepts each card after verification passes, without waiting for
+                                  you. Off = every card waits for your acceptance. Auto mode needs a
+                                  verification command for every criterion; judged criteria block
+                                  the card instead.
+                                </span>
+                              </span>
+                            </label>
+                            {coordSetup?.planBound === false ? (
+                              <p className="rounded-md border border-amber-500/35 bg-amber-500/[0.08] px-2.5 py-2 text-[11px] leading-4 text-foreground">
+                                <span className="font-medium">Plan stage is not bound.</span>{" "}
+                                Auto-create Goals is unavailable; chat and normal check-ins still
+                                work.{" "}
+                                <button
+                                  type="button"
+                                  className="font-medium underline underline-offset-2"
+                                  onClick={() => openFlow("plan")}
+                                >
+                                  Open Plan stage
+                                </button>
+                              </p>
+                            ) : null}
+                          </div>
+
+                          <details className="text-[11px]">
+                            <summary className="cursor-pointer select-none font-medium text-muted-foreground">
+                              Exact automation script
+                            </summary>
+                            <code className="mt-1.5 block break-all rounded bg-background/70 p-2 font-mono text-[11px] text-foreground">
+                              {checkinScript(projectId, checkinMessage.trim(), checkinDraft)}
+                            </code>
+                          </details>
+                        </div>
+                      ) : null}
+
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={!checkinCanSave}
+                          onClick={() => void saveCheckin()}
+                        >
+                          <Icon
+                            name={checkinBusy ? "Loader" : "Clock"}
+                            aria-hidden
+                            className={cn("size-3.5", checkinBusy && "animate-spin")}
+                          />
+                          {checkinBusy
+                            ? "Saving…"
+                            : checkinDraft.automationId !== null
+                              ? "Save check-in"
+                              : "Schedule check-in"}
+                        </Button>
+                      </div>
+                    </section>
+                  ) : null}
+
+                  {checkins.length === 0 && checkinDraft === null ? (
+                    <p className="rounded-lg border border-dashed border-border px-3 py-2.5 text-xs leading-5 text-muted-foreground">
+                      No check-ins scheduled. Use{" "}
+                      <span className="font-medium text-foreground">New check-in</span> above to
+                      message the coordinator on a schedule.
+                    </p>
+                  ) : null}
+
+                  {checkins.length >= CHECKIN_MAX_COUNT ? (
+                    <p className="text-[11px] text-muted-foreground">
+                      Maximum {CHECKIN_MAX_COUNT} check-ins reached. Remove one to add another.
+                    </p>
+                  ) : null}
+
+                  {checkins.length > 0 ? (
+                    <div className="grid gap-1.5">
+                      {checkins.map((checkin) => {
+                        const editing = checkinDraft?.automationId === checkin.automationId;
+                        const confirming = checkinRemoveId === checkin.automationId;
+                        return (
+                          <div
+                            key={checkin.automationId}
+                            className={cn(
+                              "rounded-lg border px-3 py-2",
+                              editing
+                                ? "border-foreground/40 bg-muted/30"
+                                : "border-border/70 bg-background/60",
+                            )}
+                          >
                             <div className="min-w-0">
                               <p className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
                                 <span className="break-words">{checkin.name}</span>
@@ -1146,51 +1127,70 @@ export function CoordinatorDialogs({
                                 </code>
                               </details>
                             </div>
-                            <div className="flex shrink-0 flex-col gap-1">
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
                               <Button
                                 type="button"
                                 size="sm"
-                                variant="ghost"
-                                className="h-7 px-2 text-[11px]"
+                                variant="outline"
+                                className="h-7 gap-1.5 px-2 text-[11px]"
                                 disabled={checkinBusy || coordBusy}
                                 onClick={() => editCheckin(checkin)}
                               >
+                                <Icon name="Pencil" aria-hidden className="size-3.5" />
                                 Edit
                               </Button>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant={
-                                  checkinRemoveId === checkin.automationId
-                                    ? "destructive"
-                                    : "ghost"
-                                }
-                                className="h-7 px-2 text-[11px]"
-                                disabled={checkinBusy || coordBusy}
-                                onClick={() => {
-                                  if (checkinRemoveId === checkin.automationId) {
-                                    void removeCheckin(checkin.automationId);
-                                  } else {
-                                    setCheckinRemoveId(checkin.automationId);
-                                  }
-                                }}
-                              >
-                                {checkinRemoveId === checkin.automationId ? "Confirm" : "Remove"}
-                              </Button>
+                              {confirming ? (
+                                <>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="destructive"
+                                    className="h-7 gap-1.5 px-2 text-[11px]"
+                                    disabled={checkinBusy || coordBusy}
+                                    onClick={() => void removeCheckin(checkin.automationId)}
+                                  >
+                                    <Icon name="Trash2" aria-hidden className="size-3.5" />
+                                    Confirm remove
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 px-2 text-[11px]"
+                                    disabled={checkinBusy || coordBusy}
+                                    onClick={() => setCheckinRemoveId(null)}
+                                  >
+                                    Cancel
+                                  </Button>
+                                </>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 gap-1.5 border-destructive/30 px-2 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                  disabled={checkinBusy || coordBusy}
+                                  onClick={() => setCheckinRemoveId(checkin.automationId)}
+                                >
+                                  <Icon name="Trash2" aria-hidden className="size-3.5" />
+                                  Remove
+                                </Button>
+                              )}
                             </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-                <p className="text-[11px] leading-4 text-muted-foreground">
-                  All check-ins message this project&apos;s single coordinator thread. Manage, pause
-                  or inspect runs of the underlying BB automations in Automations.
-                </p>
-              </section>
+                        );
+                      })}
+                    </div>
+                  ) : null}
 
-              {coordThread !== null ? (
+                  <p className="text-[11px] leading-4 text-muted-foreground">
+                    All check-ins message this project&apos;s single coordinator thread. Manage,
+                    pause or inspect runs of the underlying BB automations in Automations.
+                  </p>
+                </section>
+              ) : null}
+
+              {tab === "coordinator" && coordThread !== null ? (
                 <div className="flex items-start justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2">
                   <div className="min-w-0">
                     <p className="line-clamp-2 break-words text-xs leading-5 text-muted-foreground">
@@ -1221,7 +1221,8 @@ export function CoordinatorDialogs({
                 </div>
               ) : null}
 
-              <details className="group rounded-lg border border-border/80 bg-muted/15 px-3 py-2.5 text-xs text-muted-foreground">
+              {tab === "coordinator" ? (
+                <details className="group rounded-lg border border-border/80 bg-muted/15 px-3 py-2.5 text-xs text-muted-foreground">
                 <summary className="flex cursor-pointer list-none select-none items-center justify-between gap-2 [&::-webkit-details-marker]:hidden">
                   <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-foreground">
                     <Icon
@@ -1445,7 +1446,8 @@ export function CoordinatorDialogs({
                     </dl>
                   </div>
                 </div>
-              </details>
+                </details>
+              ) : null}
             </div>
           </div>
         </DialogContent>

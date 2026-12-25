@@ -9733,7 +9733,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       instruction !== undefined && instruction.trim() !== ""
         ? `Human instructions: ${instruction.trim()}`
         : "",
-      "Fix the failing check in the repository without reverting completed work. Do not edit protected files against their baseline. When you finish, reply with a short summary of what changed; the human will run the final check again from the Goal bar.",
+      "Fix the failing check in the repository without reverting completed work. Do not edit protected files against their baseline. When you finish, reply with a short summary of what changed; the human will run the final check again from the run's state line.",
     ].filter((part) => part !== "");
     const thread = await spawnRole({
       stage: "worker",
@@ -12403,7 +12403,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_coordinator",
     description:
-      "Start or resume the project's coordinator thread: a persistent agent bound to the `coordinator` stage that proposes Goals and cards for human approval via orchestrate_propose, reports status and follows up. Resends fresh project digest, current state and the message to the existing coordinator thread unless it is gone/archived; nothing starts before approval in the Coordinator dialog, and plans still need human approval in the Run/Goal bar.",
+      "Start or resume the project's coordinator thread: a persistent agent bound to the `coordinator` stage that proposes Goals and cards for human approval via orchestrate_propose, reports status and follows up. Resends fresh project digest, current state and the message to the existing coordinator thread unless it is gone/archived; nothing starts before approval in the Coordinator dialog, and plans still need human approval from the run's state line.",
     presentation: {
       label: { pending: "Starting project coordinator", completed: "Started project coordinator" },
     },
@@ -12711,7 +12711,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const goal = await saveGoalPacket(input, context.threadId);
       return JSON.stringify({
         saved: true,
-        message: `Goal plan saved for "${goalShort(goal.objective, 60)}" — awaiting human approval in the Orchestrate Goal bar.`,
+        message: `Goal plan saved for "${goalShort(goal.objective, 60)}" — awaiting human approval in Orchestrate.`,
         goal: goalView(goal),
       });
     },
@@ -15016,7 +15016,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   function rejectCoordinatorHumanControl(threadId: string | undefined, tool: string): void {
     if (!isCoordinatorThread(threadId)) return;
     throw new PluginCliError(
-      `${tool} is a human decision or state change and cannot run from the coordinator thread: leave approvals, acceptance, cancellation and Run/Goal controls to the human in the Run/Goal bar.`,
+      `${tool} is a human decision or state change and cannot run from the coordinator thread: leave approvals, acceptance, cancellation and Run/Goal controls to the human on the run's state line.`,
       {
         code: "coordinator_human_control",
         hint: "Report the pending decision to the human instead of approving, accepting, cancelling or changing the Run/Goal.",

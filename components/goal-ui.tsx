@@ -12,6 +12,7 @@ import {
   cardAwaitingCitation,
   currentCardOf,
   finalCheckFacts,
+  replacesDisplayedRun,
   type RunAction,
 } from "@/lib/run-surface";
 import { RunRoom, RunStack, usePlanningGateLabels } from "@/components/run-surface";
@@ -91,7 +92,7 @@ export function useGoal(projectId: string) {
   const actingRef = useRef(false);
 
   const applyRun = useCallback((updated: GoalView) => {
-    if (goalRef.current?.id === updated.id) setGoal(updated);
+    if (replacesDisplayedRun(goalRef.current?.id ?? null, updated.id)) setGoal(updated);
     const terminal = updated.status === "complete" || updated.status === "failed" || updated.status === "cancelled";
     setRuns((previous) => {
       const next = terminal
@@ -357,7 +358,7 @@ export function useGoal(projectId: string) {
       actingRef.current = false;
       setActing(null);
     }
-  }, [rpc]);
+  }, [applyRun, refresh, rpc]);
 
   const reject = useCallback(
     async (comment: string, explicitRunId?: string): Promise<GoalActionResult> => {
@@ -443,7 +444,7 @@ export function useGoal(projectId: string) {
       actingRef.current = false;
       setActing(null);
     }
-  }, [rpc]);
+  }, [applyRun, refresh, rpc]);
 
   const clear = useCallback(async (explicitRunId?: string): GoalActionResult => {
     const runId = explicitRunId ?? goalRef.current?.id;
@@ -581,7 +582,6 @@ export function GoalsHistoryDialog({
   const [loading, setLoading] = useState(false);
   const [runs, setRuns] = useState<GoalView[]>([]);
   const [archived, setArchived] = useState<ArchivedGoalItem[]>([]);
-  const [expanded, setExpanded] = useState<string | null>(null);
   const [confirmArchive, setConfirmArchive] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const load = useCallback(async () => {
@@ -634,7 +634,6 @@ export function GoalsHistoryDialog({
   };
   const row = (view: GoalView, archivedAt: number | null, archivedCards: { archivedId: string; cardId: string; title: string }[]) => {
     const key = `${archivedAt === null ? "live" : "archived"}:${view.id}`;
-    const isOpen = expanded === key;
     const finished =
       view.status === "complete" || view.status === "failed" || view.status === "cancelled";
     const label = view.origin?.kind === "thread" ? "Run" : "Goal";
@@ -689,15 +688,6 @@ export function GoalsHistoryDialog({
           </p>
         ) : null}
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="h-6 px-2 text-[11px]"
-            onClick={() => setExpanded(isOpen ? null : key)}
-          >
-            {isOpen ? "Hide evidence" : "Inspect evidence"}
-          </Button>
           {onOpenBoard !== undefined && view.cards.length > 0 ? (
             <Button
               type="button"
@@ -761,54 +751,11 @@ export function GoalsHistoryDialog({
             </Button>
           ) : null}
         </div>
-        {isOpen ? (
-          <div className="mt-2 flex flex-col gap-2 border-t border-border pt-2 text-muted-foreground">
-            <div>
-              <p className="font-medium text-foreground">Cards ({view.cards.length})</p>
-              <ul className="mt-1 flex flex-col gap-1">
-                {view.cards.map((card) => (
-                  <li key={card.id} className="break-words">
-                    <span className="font-mono">{card.id}</span> {card.title} — {card.status}
-                    {card.proof === "judged" ? " (judged)" : ""}
-                    {card.lastError ? <span className="text-destructive"> · {card.lastError}</span> : null}
-                    {card.review ? (
-                      <span> · review {card.review.verdict}: {card.review.summary}
-                        {card.review.citations.length > 0 ? ` (${card.review.citations.join(", ")})` : ""}
-                      </span>
-                    ) : null}
-                    {card.evidence ? (
-                      <pre className="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap rounded bg-muted/40 p-1.5 font-mono text-[11px]">
-                        {card.evidence}
-                      </pre>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </div>
-            {archivedCards.length > 0 ? (
-              <div>
-                <p className="font-medium text-foreground">Archived cards off the board</p>
-                <p className="mt-0.5">
-                  {archivedCards.map((card) => `${card.cardId} ${card.title}`).join(" · ")}
-                </p>
-              </div>
-            ) : null}
-            <div>
-              <p className="font-medium text-foreground">Final check evidence</p>
-              {attempts.length === 0 ? (
-                <p className="mt-0.5">No final check was recorded for this {label}.</p>
-              ) : (
-                <ul className="mt-1 flex flex-col gap-1">
-                  {attempts.slice(-3).map((attempt, index) => (
-                    <li key={`${attempt.at}-${index}`} className="break-words">
-                      {new Date(attempt.at).toLocaleString()} — {attempt.ok ? "ok" : "failed"}: {attempt.summary}
-                      {attempt.command ? ` (${attempt.command})` : ""}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          </div>
+        {archivedCards.length > 0 ? (
+          <p className="mt-1.5 break-words text-muted-foreground">
+            <span className="font-medium text-foreground">Archived cards off the board:</span>{" "}
+            {archivedCards.map((card) => `${card.cardId} ${card.title}`).join(" · ")}
+          </p>
         ) : null}
       </article>
     );
@@ -833,9 +780,10 @@ export function GoalsHistoryDialog({
         <DialogHeader>
           <DialogTitle>Goals history — audit & lifecycle</DialogTitle>
           <DialogDescription>
-            Every Run and Goal for this project, grouped by active, finished and archived. Expand a
-            row for card evidence, acceptance and final-check results; archive or restore finished
-            Goals. This is the full record — Digest only keeps the capped outcomes agents see.
+            Every Run and Goal for this project, grouped by active, finished and archived, with its
+            acceptance and lifecycle actions; open a live run from its state line for card evidence,
+            findings, final check and delivery. Archive or restore finished Goals. This is the full
+            record — Digest only keeps the capped outcomes agents see.
           </DialogDescription>
         </DialogHeader>
         <div className="flex max-h-[60vh] flex-col gap-4 overflow-y-auto pr-1">
@@ -938,6 +886,9 @@ function GoalBar({
     if (g?.status === "queued") setRoomOpen(false);
   }, [g?.status]);
   if (g === null) return null;
+  // Dialogs select their run before opening, so their submit targets that run even
+  // if the displayed run changes underneath them.
+  const dialogTargetId = dialogRunId ?? g.id;
   const busy = goal.acting !== null;
   const actionLabel = (
     active: boolean,
@@ -956,9 +907,7 @@ function GoalBar({
   );
   const label = g.origin?.kind === "thread" ? "Run" : "Goal";
   const current = currentCardOf(g);
-  const facts = finalCheckFacts(g);
-  const finalAttempts = facts.attempts;
-  const latestFailure = facts.latestFailure;
+  const latestFailure = finalCheckFacts(g).latestFailure;
   const acceptanceReasons = g.acceptance?.reasons ?? [];
   const run = async (work: GoalActionResult, failTitle: string): Promise<void> => {
     const error = await work;
@@ -967,7 +916,7 @@ function GoalBar({
   const proposeFollowUps = () => {
     setFollowUpsBusy(true);
     setFollowUpsOpen(false);
-    void rpc.call("run_followups", { runId: g.id }).then(
+    void rpc.call("run_followups", { runId: dialogTargetId }).then(
       (result) => {
         setFollowUpsBusy(false);
         toast.success(
@@ -1230,7 +1179,7 @@ function GoalBar({
             disabled={busy}
             aria-busy={goal.acting === "reject" || undefined}
             onClick={() => {
-              void goal.reject(rejectComment).then((error) => {
+              void goal.reject(rejectComment, dialogTargetId).then((error) => {
                 if (error !== null) {
                   toast.error("Could not reject the card", { description: error });
                   return;
@@ -1288,7 +1237,7 @@ function GoalBar({
             disabled={busy || acceptComment.trim() === ""}
             aria-busy={goal.acting === "accept" || undefined}
             onClick={() => {
-              void goal.accept(acceptComment).then((error) => {
+              void goal.accept(acceptComment, dialogTargetId).then((error) => {
                 if (error !== null) {
                   toast.error("Could not accept the card", { description: error });
                   return;
@@ -1312,15 +1261,7 @@ function GoalBar({
         <DialogHeader>
           <DialogTitle>Review this {label} result</DialogTitle>
           <DialogDescription>
-            {g.progress.green}/{g.progress.total} cards are verified
-            {facts.latest?.ok === true
-              ? " and the final check passed"
-              : finalAttempts.length === 0
-                ? " (no final check command was configured)"
-                : facts.latest?.ok === false
-                  ? " and the final check is not passing"
-                  : ""}
-            . Accepting records that you reviewed the result evidence.
+            Accepting records that you reviewed the result evidence.
           </DialogDescription>
         </DialogHeader>
         {acceptanceReasons.length > 0 ? (
@@ -1366,6 +1307,19 @@ function GoalBar({
             size="sm"
             variant="ghost"
             disabled={busy}
+            onClick={() => {
+              setAcceptResultOpen(false);
+              setSendBackComment("");
+              setSendBackOpen(true);
+            }}
+          >
+            Send back…
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
             onClick={() => setAcceptResultOpen(false)}
           >
             Cancel
@@ -1376,7 +1330,7 @@ function GoalBar({
             disabled={busy}
             aria-busy={goal.acting === "accept_result" || undefined}
             onClick={() => {
-              void goal.acceptResult().then((error) => {
+              void goal.acceptResult(undefined, dialogTargetId).then((error) => {
                 if (error !== null) {
                   toast.error(`Could not accept the ${label.toLowerCase()} result`, {
                     description: error,
@@ -1431,7 +1385,7 @@ function GoalBar({
             disabled={busy || sendBackComment.trim() === ""}
             aria-busy={goal.acting === "send_back" || undefined}
             onClick={() => {
-              void goal.sendBack(sendBackComment.trim()).then((error) => {
+              void goal.sendBack(sendBackComment.trim(), dialogTargetId).then((error) => {
                 if (error !== null) {
                   toast.error("Could not send the result back", { description: error });
                   return;
@@ -1496,7 +1450,7 @@ function GoalBar({
               const instruction = fixInstruction.trim();
               void rpc
                 .call("run_request_fix", {
-                  runId: g.id,
+                  runId: dialogTargetId,
                   ...(instruction === "" ? {} : { instruction }),
                 })
                 .then(
@@ -1586,7 +1540,7 @@ function DecisionAdviceRow({
   if (compact) {
     return (
       <details className="group shrink-0 rounded-md border border-border bg-muted/20 px-3 py-1.5 text-xs">
-        <summary className="flex cursor-pointer list-none items-center gap-1.5 [&::-webkit-details-marker]:hidden">
+        <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
           <Icon
             name={ok.tone === "success" ? "CircleCheck" : "AlertTriangle"}
             aria-hidden
@@ -1640,7 +1594,7 @@ function DoneDefinitionCard({ dod, isDefault, className = "" }: { dod: string; i
   const text = dod.trim();
   return (
     <details className={`group rounded-md border border-border bg-muted/20 px-3 py-1.5 text-xs ${className === "" ? "shrink-0" : className}`}>
-      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground [&::-webkit-details-marker]:hidden">
+      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-0.5 rounded-sm text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
         <Icon name="ChevronDown" aria-hidden className="size-3.5 shrink-0 transition-transform group-open:rotate-180" />
         <span className="font-medium text-foreground">Done criteria</span>
         <span>Shared Definition of Done · planner drafts for acceptance criteria</span>
@@ -1658,7 +1612,7 @@ function DoneDefinitionCard({ dod, isDefault, className = "" }: { dod: string; i
           </p>
           {text === "" ? null : (
             <details className="mt-1.5">
-              <summary className="cursor-pointer select-none text-[11px] font-medium text-muted-foreground hover:text-foreground">
+              <summary className="cursor-pointer select-none rounded-sm text-[11px] font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
                 View shared Definition of Done
                 {isDefault === true ? " (built-in default)" : isDefault === false ? " (configured)" : ""}
               </summary>
@@ -1858,7 +1812,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
             </fieldset>
           ) : null}
           <details className="rounded-lg border border-border bg-muted/20 px-3 py-2 text-xs">
-            <summary className="cursor-pointer select-none font-medium text-foreground">
+            <summary className="cursor-pointer select-none rounded-sm font-medium text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring">
               Advanced options
             </summary>
             <div className="mt-2.5 grid gap-2.5">
