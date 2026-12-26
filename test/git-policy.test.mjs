@@ -12,6 +12,7 @@ import {
   gitPathDirty,
   gitPolicyError,
   gitPushCommand,
+  inheritedWorktreeNote,
   isNothingToCommit,
   lastOutputLine,
   normalizeRepoPath,
@@ -75,6 +76,18 @@ test("git baseline parses HEAD and porcelain dirty paths, including renames and 
   assert.match(GIT_BASELINE_COMMAND, /git status --porcelain/);
   assert.ok(GIT_BASELINE_COMMAND.includes(GIT_STATUS_MARKER));
   assert.deepEqual(parseGitBaseline("fatal: not a git repository"), { head: null, dirty: [] });
+});
+
+test("retry brief names inherited uncommitted files without re-listing duplicates", () => {
+  assert.equal(inheritedWorktreeNote([]), null);
+  assert.equal(inheritedWorktreeNote(["  ", ""]), null);
+  const note = inheritedWorktreeNote(["src/a.ts", "src/a.ts", "src/b.ts"]);
+  assert.match(note ?? "", /Uncommitted changes are already present/);
+  assert.match(note ?? "", /`src\/a\.ts`, `src\/b\.ts`/);
+  assert.doesNotMatch(note ?? "", /src\/a\.ts.*src\/a\.ts/);
+  assert.match(note ?? "", /do not discard or overwrite unrelated changes/);
+  const many = inheritedWorktreeNote(Array.from({ length: 22 }, (_, index) => `f${index}.ts`));
+  assert.match(many ?? "", /\(\+2 more\)/);
 });
 
 test("commit paths protect pre-existing dirty files but always include the runner-owned board path", () => {

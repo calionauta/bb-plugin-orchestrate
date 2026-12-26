@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ProtectedFileError, guardProtectedFiles, snapshotProtectedFiles, tailText } from "../lib/verify.ts";
+import { ProtectedFileError, guardProtectedFiles, runVerification, snapshotProtectedFiles, tailText } from "../lib/verify.ts";
 import {
   buildRunPlanMarkdown,
   canonicalTasksJson,
@@ -334,6 +334,38 @@ test("verify helpers snapshot, restore and remove protected baselines through in
     () => snapshotProtectedFiles(io, ["tests/big.txt"], 2),
     (error) => error instanceof ProtectedFileError && error.code === "goal_protected_too_large",
   );
+});
+
+test("verification classifies a missing runner command as an environment failure", async () => {
+  const missing = await runVerification({
+    commands: ["blood test"],
+    guard: async () => null,
+    runCommand: async () => ({ exitCode: 127, output: "bash: line 1: blood: command not found" }),
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.failureKind, "environment");
+  assert.match(missing.failure ?? "", /Verification environment error/);
+  assert.match(missing.failure ?? "", /could not find the command in its PATH/);
+  assert.match(missing.failure ?? "", /~\/\.local\/bin/);
+  assert.match(missing.failure ?? "", /command not found/);
+
+  const failedTest = await runVerification({
+    commands: ["blood test"],
+    guard: async () => null,
+    runCommand: async () => ({ exitCode: 1, output: "1 test failed" }),
+  });
+  assert.equal(failedTest.ok, false);
+  assert.equal(failedTest.failureKind, "card");
+  assert.match(failedTest.failure ?? "", /exited 1/);
+
+  const passed = await runVerification({
+    commands: ["blood test"],
+    guard: async () => null,
+    runCommand: async () => ({ exitCode: 0, output: "ok" }),
+  });
+  assert.equal(passed.ok, true);
+  assert.equal(passed.failureKind, null);
+  assert.match(passed.evidence ?? "", /exit 0/);
 });
 
 test("plan-lint.sh accepts verify-only tasks and rejects unknown dependencies and cycles", () => {

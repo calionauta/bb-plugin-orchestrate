@@ -87,6 +87,15 @@ export function parseGitStatusPaths(output: string): string[] {
   return dirty;
 }
 
+/** Prompt line for a retry worker that inherits uncommitted changes in a shared checkout. */
+export function inheritedWorktreeNote(paths: string[]): string | null {
+  const unique = [...new Set(paths.map((path) => path.trim()).filter((path) => path !== ""))];
+  if (unique.length === 0) return null;
+  const shown = unique.slice(0, 20).map((path) => `\`${path}\``).join(", ");
+  const more = unique.length > 20 ? ` (+${unique.length - 20} more)` : "";
+  return `Uncommitted changes are already present in this checkout (possibly from the previous attempt): ${shown}${more}. Inspect them with \`git status\`/\`git diff\` and continue from relevant work; do not discard or overwrite unrelated changes.`;
+}
+
 export function parseGitBaseline(output: string): GitBaseline {
   const lines = output.split(/\r?\n/);
   const markerIndex = lines.findIndex((line) => line.trim() === GIT_STATUS_MARKER);

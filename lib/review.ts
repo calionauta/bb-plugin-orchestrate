@@ -695,7 +695,7 @@ export function retryReviewBudget(args: {
 export function isRunnerInfraFailure(error: string | null | undefined): boolean {
   const text = (error ?? "").trim();
   if (text === "") return false;
-  return /^(?:Review round cap reached|Review handoff restarted too many times|Autonomy auto requires a command for every criterion|Could not (?:prepare|send|spawn|resume) (?:the review handoff|a fresh review worker|worker thread|the retry prompt))\b/i.test(
+  return /^(?:Verification environment error|Review round cap reached|Review handoff restarted too many times|Autonomy auto requires a command for every criterion|Could not (?:prepare|send|spawn|resume) (?:the review handoff|a fresh review worker|worker thread|the retry prompt))\b/i.test(
     text,
   );
 }

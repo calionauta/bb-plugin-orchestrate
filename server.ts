@@ -45,6 +45,7 @@ import {
   gitPathDirty,
   gitPolicyError,
   gitPushCommand,
+  inheritedWorktreeNote,
   isNothingToCommit,
   lastOutputLine,
   parseGitBaseline,
@@ -110,7 +111,9 @@ import { materializeCards, planKanvasChain, type KanvasChainPlan } from "./lib/k
 import {
   PROTECTED_DIR_MAX_FILES,
   ProtectedFileError,
+  commandNotFoundFailure,
   guardProtectedFiles as guardProtectedFilesHelper,
+  isCommandNotFound,
   runVerification,
   snapshotProtectedFiles as snapshotProtectedFilesHelper,
   tailText,
@@ -6959,7 +6962,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     activeVerifications.get(goalId)?.cancel();
   }
 
-  function runTaskBrief(run: GoalRecord, card: GoalCardState): string {
+  function runTaskBrief(run: GoalRecord, card: GoalCardState, dirtyFiles: string[] = []): string {
     if (run.plan === null) return "";
     const plan = run.plan;
     const task = plan.tasks.find((item) => item.id === card.key);
@@ -6993,6 +6996,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (feedback !== null) {
       lines.push(`Previous attempt/review feedback to address:\n${feedback}`);
     }
+    const dirtyNote = inheritedWorktreeNote(dirtyFiles);
+    if (dirtyNote !== null) lines.push(dirtyNote);
     if (
       run.adoptedChain !== null &&
       run.adoptedChain !== undefined &&
@@ -7232,6 +7237,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   async function startGoalCard(projectId: string, goalId: string, cardKey: string): Promise<void> {
     const pendingVerification = activeVerifications.get(goalId);
     if (pendingVerification !== undefined) await pendingVerification.done;
+    let retryDirtyFiles: string[] = [];
+    const snapshotGoal = goalById(goalId);
+    const snapshotCard = snapshotGoal?.cards.find((item) => item.key === cardKey && item.status === "pending");
+    if (snapshotGoal !== undefined && snapshotCard !== undefined && (snapshotCard.attempts > 0 || snapshotCard.lastError !== null)) {
+      try {
+        const status = await runHostCommand(
+          { ...snapshotGoal.location, hostId: snapshotGoal.location.hostId ?? undefined },
+          GIT_STATUS_COMMAND,
+          15000,
+        );
+        retryDirtyFiles = parseGitStatusPaths(status.output);
+      } catch (error) {
+        bb.log.warn(`retry worktree status unavailable: ${errorText(error)}`);
+      }
+    }
     const prepared = await enqueue(async () => {
       const goal = goalById(goalId);
       if (goal === undefined || goal.status !== "running" || goal.currentWorkerThreadId !== null) return null;
@@ -7302,7 +7322,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         plan: goal.plan ?? null,
         protectedPaths: goal.plan?.protectedPaths ?? [],
         definitionOfDone: definitionOfDoneOf(goal.definitionOfDone),
-        brief: runTaskBrief(goal, card),
+        brief: runTaskBrief(goal, card, retryDirtyFiles),
         spawnStage: workerStageFor(goal, card),
         baseStage: workerStageFor(goal, card, false),
       };
@@ -7522,6 +7542,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           ok: true,
           evidence: cachedVerification.evidence,
           failure: null,
+          failureKind: null,
           results: cachedVerification.results.map((row) => ({
             command: row.command,
             exitCode: row.exitCode,
@@ -7535,7 +7556,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         verification =
           guardFailure === null
             ? cached
-            : { ok: false, evidence: null, failure: guardFailure, results: [] };
+            : { ok: false, evidence: null, failure: guardFailure, failureKind: "card" as const, results: [] };
       }
     }
     if (verification === null) {
@@ -7896,21 +7917,27 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           : null;
       appendAttemptLog(currentCard, "failed", currentCard.durationMs);
       const baseWorkerStage = workerStageFor(current, currentCard, false);
-      await recordCapability(currentCard, false, {
-        ...(currentCard.durationMs === null ? {} : { durationMs: currentCard.durationMs }),
-        escalated: assignmentWasEscalated(current, currentCard),
-      });
+      const environmentFailure = verification.failureKind === "environment";
+      if (!environmentFailure) {
+        await recordCapability(currentCard, false, {
+          ...(currentCard.durationMs === null ? {} : { durationMs: currentCard.durationMs }),
+          escalated: assignmentWasEscalated(current, currentCard),
+        });
+      }
       current.updatedAt = Date.now();
       const goalAttemptCap =
         current.autoFollow !== undefined && current.autoFollow !== null
           ? Math.min(current.autoFollow.policy?.maxAttempts ?? 1, autoFollowPolicy.maxAttempts)
           : GOAL_MAX_FAILS;
-      if (currentCard.attempts >= goalAttemptCap) {
+      if (environmentFailure || currentCard.attempts >= goalAttemptCap) {
         currentCard.status = "blocked";
         currentCard.threadId = null;
         current.currentWorkerThreadId = null;
         const label = runLabel(current);
-        const blockedText = `${label} blocked after ${currentCard.attempts} failed verification attempt(s):\n${effectiveFailure}\n\nQuestion: Fix this card (or the plan), then click Retry blocked in the ${label} bar.`;
+        const blockedReason = environmentFailure
+          ? "blocked: the verification environment could not find the check command (not retried)"
+          : `blocked after ${currentCard.attempts} failed verification attempt(s)`;
+        const blockedText = `${label} ${blockedReason}:\n${effectiveFailure}\n\nQuestion: Fix this card (or the plan), then click Retry blocked in the ${label} bar.`;
         await updateGoalBoard(current, (board) => {
           const task = boardTaskObject(board, currentCard.id);
           if (task === undefined) return;
@@ -8205,7 +8232,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               finalController.signal,
             );
             if (result.exitCode !== 0) {
-              failure = `Final check \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
+              failure = isCommandNotFound(result.exitCode)
+                ? `Final check failed: ${commandNotFoundFailure(command, result.exitCode, result.output)}`
+                : `Final check \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
               failureCommand = command;
               failureExitCode = result.exitCode;
               failureOutput = result.output;

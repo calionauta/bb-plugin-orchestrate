@@ -4,10 +4,13 @@ import { createHash } from "node:crypto";
 
 export type CommandResult = { command: string; exitCode: number; output: string };
 
+export type VerificationFailureKind = "environment" | "card";
+
 export type VerificationOutcome = {
   ok: boolean;
   evidence: string | null;
   failure: string | null;
+  failureKind: VerificationFailureKind | null;
   results: CommandResult[];
 };
 
@@ -33,6 +36,15 @@ export function cleanTerminalText(text: string): string {
 export function tailText(text: string, limit = 1200): string {
   const trimmed = cleanTerminalText(text);
   return trimmed.length <= limit ? trimmed : `…${trimmed.slice(trimmed.length - limit)}`;
+}
+
+/** A command missing from the runner PATH is an environment blocker, not a worker mistake. */
+export function isCommandNotFound(exitCode: number): boolean {
+  return exitCode === 127;
+}
+
+export function commandNotFoundFailure(command: string, exitCode: number, output: string): string {
+  return `Verification environment error: \`${command}\` exited ${exitCode} — the runner could not find the command in its PATH.\nInstall the project's toolchain and make it reachable on the runner PATH (for example symlink it into ~/.local/bin or /usr/local/bin, or use a full path in the check), then retry.\n${tailText(output, 1400)}`;
 }
 
 export function checkEvidenceText(
@@ -64,6 +76,7 @@ export async function runVerification(args: {
   header?: string;
 }): Promise<VerificationOutcome> {
   const results: CommandResult[] = [];
+  let failureKind: VerificationFailureKind = "card";
   let failure = await args.guard();
   if (failure === null) {
     for (const command of args.commands) {
@@ -71,7 +84,12 @@ export async function runVerification(args: {
         const result = await args.runCommand(command);
         results.push({ command, ...result });
         if (result.exitCode !== 0) {
-          failure = `Command \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
+          if (isCommandNotFound(result.exitCode)) {
+            failureKind = "environment";
+            failure = commandNotFoundFailure(command, result.exitCode, result.output);
+          } else {
+            failure = `Command \`${command}\` exited ${result.exitCode}.\n${tailText(result.output, 1400)}`;
+          }
           break;
         }
       } catch (error) {
@@ -80,11 +98,12 @@ export async function runVerification(args: {
       }
     }
   }
-  if (failure !== null) return { ok: false, evidence: null, failure, results };
+  if (failure !== null) return { ok: false, evidence: null, failure, failureKind, results };
   return {
     ok: true,
     evidence: checkEvidenceText(results, args.header ?? "Goal verification passed"),
     failure: null,
+    failureKind: null,
     results,
   };
 }

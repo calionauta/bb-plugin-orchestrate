@@ -544,6 +544,10 @@ test("confirmation rounds lower escalated reasoning one rung without dropping be
 test("runner infrastructure errors are kept off worker feedback while code failures remain", () => {
   assert.equal(workerFeedbackError("Review round cap reached (2 round(s) configured; requested round 4)."), null);
   assert.equal(workerFeedbackError("Could not prepare the review handoff: HTTP 400"), null);
+  assert.equal(
+    workerFeedbackError("Verification environment error: `blood test` exited 127 — the runner could not find the command in its PATH."),
+    null,
+  );
   assert.equal(workerFeedbackError("assertion failed: C"), "assertion failed: C");
   assert.equal(workerFeedbackError("Review evidence missing for round 2"), "Review evidence missing for round 2");
 });

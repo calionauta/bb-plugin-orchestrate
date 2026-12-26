@@ -107,6 +107,7 @@ export type GoalCardSpec = {
   deps: string[];
   doneWhen: string;
   kind?: string;
+  ui?: boolean;
 };
 
 export type CardAssignment = {
