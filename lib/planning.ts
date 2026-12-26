@@ -777,6 +777,8 @@ export type PlanningRunnerOptions = {
   log?: (message: string) => void;
   /** Called once each time a session saves in a terminal state (complete or failed). */
   onSettled?: (session: PlanningSession) => void;
+  /** Called after a session revision opens a new generation, before the next stage starts. */
+  onRevision?: (session: PlanningSession) => void;
 };
 
 /**
@@ -802,6 +804,7 @@ export class PlanningRunner {
   private readonly pollIntervalMs: number;
   private readonly log: (message: string) => void;
   private readonly onSettled: ((session: PlanningSession) => void) | undefined;
+  private readonly onRevision: ((session: PlanningSession) => void) | undefined;
   private readonly activeLoops = new Set<string>();
   private disposed = false;
 
@@ -812,6 +815,7 @@ export class PlanningRunner {
     this.pollIntervalMs = options.pollIntervalMs ?? 1500;
     this.log = options.log ?? (() => undefined);
     this.onSettled = options.onSettled;
+    this.onRevision = options.onRevision;
   }
 
   /** Stop background polling without changing persisted session state (plugin dispose/reload). */
@@ -1844,6 +1848,7 @@ export class PlanningRunner {
     session.stage = session.plan === null ? "shape" : "interface";
     session.version += 1;
     this.save(session);
+    this.onRevision?.(session);
     await this.advance(id);
     return this.get(id) ?? session;
   }
@@ -1943,6 +1948,7 @@ export class PlanningRunner {
     session.stage = nextStage;
     addReceipt(session, "plan-revision", { feedback, challenge: session.challenge, stage: nextStage }, now);
     this.save(session);
+    this.onRevision?.(session);
     await this.advance(id);
     return this.get(id) ?? session;
   }

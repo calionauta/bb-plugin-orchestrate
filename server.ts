@@ -5031,6 +5031,11 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.warn(`goal structured planning sync failed: ${errorText(error)}`);
       });
     },
+    onRevision: (session) => {
+      void handleBoardGoalPlanningRevision(session).catch((error: unknown) => {
+        bb.log.warn(`goal structured planning revision sync failed: ${errorText(error)}`);
+      });
+    },
   });
 
   async function startPlanningSession(input: {
@@ -8456,6 +8461,29 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     notifyGoalOrigin(outcome.goal, goalSummary(outcome.goal));
     scheduleFollowUpDiscovery(outcome.goal);
     await startNextQueuedGoal(outcome.goal.projectId);
+  }
+
+  /** Put a failed board Goal back into planning when its structured session opens a new generation. */
+  async function handleBoardGoalPlanningRevision(session: PlanningSession): Promise<void> {
+    if (session.origin.kind !== "board" || session.targetId === null) return;
+    const goalId = session.targetId;
+    await enqueue(async () => {
+      const current = goalById(goalId);
+      if (current === undefined || current.origin.kind !== "board") return;
+      if (planningModeOf(current) !== "structured") return;
+      if (current.status === "complete" || current.status === "cancelled") return;
+      current.status = "planning";
+      current.error = null;
+      current.plan = null;
+      current.planVersion = null;
+      current.planMarkdown = null;
+      current.packet = null;
+      current.approval = null;
+      current.planGeneration = session.generation;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      notifyGoalOrigin(current, goalSummary(current));
+    });
   }
 
   async function spawnStructuredGoalPlanning(goal: GoalRecord, projectId: string): Promise<void> {
