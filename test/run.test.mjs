@@ -60,6 +60,11 @@ test("Run plans normalize, lint auto only with commands, and version canonically
   assert.equal(plan.planGeneration, 2);
   assert.equal(planVersionOf(plan.tasks), planVersionOf([task()]));
   assert.equal(canonicalTasksJson(plan.tasks), canonicalTasksJson([task()]));
+  const aliased = normalizeRunPlan(
+    { tasks: [task({ criteriaIds: ["C1"] })], criteria: [criterion({ id: "C1-fence-stale" })] },
+    { planGeneration: 1 },
+  );
+  assert.deepEqual(aliased.tasks[0].criteriaIds, ["C1-fence-stale"]);
 
   const judged = normalizeRunPlan(
     { tasks: [task()], criteria: [criterion({ command: "", verify: "human reads it" })] },

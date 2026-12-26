@@ -212,6 +212,14 @@ export function normalizeRunPlan(
     if (criterionIds.has(criterion.id)) throw new Error(`duplicate criterion id "${criterion.id}"`);
     criterionIds.add(criterion.id);
   }
+  // Planners sometimes shorten `C1-fence-stale` to `C1`; accept the bare prefix only when it resolves to one criterion.
+  for (const task of tasks) {
+    task.criteriaIds = task.criteriaIds.map((id) => {
+      if (criterionIds.has(id)) return id;
+      const matches = [...criterionIds].filter((full) => full.split("-")[0] === id);
+      return matches.length === 1 ? matches[0]! : id;
+    });
+  }
   for (const task of tasks) {
     for (const id of task.criteriaIds) {
       if (!criterionIds.has(id)) throw new Error(`task ${task.id} references unknown criterion "${id}"`);
