@@ -156,6 +156,9 @@ export function FeedPage({ kanvas, projectId }: { kanvas: KanvasState; projectId
     setTypes([]);
     setLastSeenAt(readSeen(projectId));
     void refresh();
+    const onManualRefresh = () => void refresh();
+    window.addEventListener("orchestrate:feed-refresh", onManualRefresh);
+    return () => window.removeEventListener("orchestrate:feed-refresh", onManualRefresh);
   }, [projectId, refresh]);
 
   const sync = useCallback(() => void refresh(), [refresh]);

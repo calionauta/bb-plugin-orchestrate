@@ -164,7 +164,10 @@ export function useKanvas() {
         await refreshOverview(forProject);
         return;
       }
-      if (view === "feed") return;
+      if (view === "feed") {
+        window.dispatchEvent(new Event("orchestrate:feed-refresh"));
+        return;
+      }
       try {
         const result = await rpc.call("kanvas_todo", { projectId: forProject });
         if (forProject !== projectRef.current) return;
@@ -505,6 +508,15 @@ const SETUP_BADGE = {
 
 function RefreshBoardButton({ kanvas }: { kanvas: KanvasState }) {
   const { projectId, refresh } = kanvas;
+  const [refreshing, setRefreshing] = useState(false);
+  const onRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await refresh(projectId);
+    } finally {
+      setRefreshing(false);
+    }
+  };
   return (
     <Button
       type="button"
@@ -512,10 +524,11 @@ function RefreshBoardButton({ kanvas }: { kanvas: KanvasState }) {
       variant="ghost"
       className="size-8 rounded-lg"
       aria-label="Refresh"
-      disabled={projectId === ""}
-      onClick={() => void refresh(projectId)}
+      aria-busy={refreshing}
+      disabled={projectId === "" || refreshing}
+      onClick={() => void onRefresh()}
     >
-      <Icon name="RotateCcw" aria-hidden className="size-4" />
+      <Icon name="RotateCcw" aria-hidden className={`size-4 ${refreshing ? "animate-spin" : ""}`} />
     </Button>
   );
 }
