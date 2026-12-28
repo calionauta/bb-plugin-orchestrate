@@ -2391,6 +2391,14 @@ export default async function plugin(bb: BbPluginApi) {
   const PLAIN_DIRECTIVE_MATCH_TTL_MS = 120_000;
   const DIRECTIVE_ADVICE_TTL_MS = 10 * 60 * 1000;
   const plainDirectiveMatches = new Map<string, { ids: string[]; at: number }>();
+  function clearPlainDirectiveMatch(threadId: string): void {
+    if (!plainDirectiveMatches.delete(threadId)) return;
+    void bb.sdk.threads
+      .updatePluginMetadata({ threadId, set: { executionDirectiveIds: [] } })
+      .catch((cause: unknown) => {
+        bb.log.warn(`execution directive metadata update failed: ${errorText(cause)}`);
+      });
+  }
   type DirectiveAdviceEntry = {
     threadId: string | null;
     projectId: string | null;
@@ -13178,25 +13186,25 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       // Threads spawned by Orchestrate already get execution directives from spawnRole/watcher
       // paths; never classify their follow-up messages again.
       if (watched[threadId] !== undefined) {
-        plainDirectiveMatches.delete(threadId);
+        clearPlainDirectiveMatch(threadId);
         return { action: "proceed" as const };
       }
       const text = ctx.input?.text ?? "";
       if (text.trim() === "" || isOrchestrateCommandText(text)) {
-        plainDirectiveMatches.delete(threadId);
+        clearPlainDirectiveMatch(threadId);
         return { action: "proceed" as const };
       }
       const hasPlain = configCache.executionDirectives.some(
         (directive) => directive.enabled && directive.scopes.plainThread,
       );
       if (!hasPlain) {
-        plainDirectiveMatches.delete(threadId);
+        clearPlainDirectiveMatch(threadId);
         return { action: "proceed" as const };
       }
       const projectId = typeof ctx.project?.id === "string" ? ctx.project.id : null;
       const directiveIds = takeDirectiveAdvice(threadId, text, projectId);
       if (directiveIds === null) {
-        plainDirectiveMatches.delete(threadId);
+        clearPlainDirectiveMatch(threadId);
         return { action: "proceed" as const };
       }
       const enabledIds = directiveIds.filter((id) =>
@@ -13206,7 +13214,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ),
       );
       if (enabledIds.length === 0) {
-        plainDirectiveMatches.delete(threadId);
+        clearPlainDirectiveMatch(threadId);
         return { action: "proceed" as const };
       }
       plainDirectiveMatches.set(threadId, { ids: enabledIds, at: Date.now() });
@@ -13225,7 +13233,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const entry = plainDirectiveMatches.get(threadId);
     if (entry === undefined) return null;
     if (Date.now() - entry.at > PLAIN_DIRECTIVE_MATCH_TTL_MS) {
-      plainDirectiveMatches.delete(threadId);
+      clearPlainDirectiveMatch(threadId);
       return null;
     }
     return plainThreadPrependBlock(configCache.executionDirectives, new Set(entry.ids));
