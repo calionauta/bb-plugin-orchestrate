@@ -235,6 +235,8 @@ export interface OrchestrateConfig {
   coordinatorWakeEnabled: boolean;
   coordinatorWakeCoalesceMinutes: number;
   coordinatorWakeMaxPerHour: number;
+  /** Spawn Orchestrate work threads hidden from the BB sidebar; the coordinator thread stays visible. */
+  hideWorkerThreads: boolean;
   /** User-configured execution directives (plain threads via decision model; Orchestrate workers deterministically). */
   executionDirectives: ExecutionDirective[];
 }
@@ -299,6 +301,7 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   coordinatorWakeEnabled: false,
   coordinatorWakeCoalesceMinutes: 5,
   coordinatorWakeMaxPerHour: 4,
+  hideWorkerThreads: true,
   executionDirectives: cloneExecutionDirectives(DEFAULT_EXECUTION_DIRECTIVES),
 };
 

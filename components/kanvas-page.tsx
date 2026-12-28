@@ -36,13 +36,14 @@ import { Input } from "@/components/ui/input";
 import { GoalLayer, GoalsHistoryDialog, useGoalSurface, type GoalState } from "@/components/goal-ui";
 import { requestOrchestrateSettingsTab } from "@/components/orchestrate-config";
 import { FeedPage } from "@/components/feed-page";
+import { RunningPage } from "@/components/running-page";
 import {
   CoordinatorDialogs,
   type CoordinatorStateView,
 } from "@/components/coordinator-dialogs";
 
 const KANVAS_URL = "/api/v1/plugins/orchestrate/http/kanvas";
-type KanvasView = "overview" | "board" | "feed";
+type KanvasView = "overview" | "board" | "feed" | "running";
 type OverviewFilter = "all" | "needs" | "ready" | "running" | "blocked";
 
 type KanvasTodoResult = {
@@ -150,6 +151,10 @@ export function useKanvas() {
 
   const refresh = useCallback(
     async (forProject: string) => {
+      if (view === "running") {
+        window.dispatchEvent(new Event("orchestrate:running-refresh"));
+        return;
+      }
       if (forProject === ALL_PROJECTS) {
         await refreshOverview(ALL_PROJECTS);
         return;
@@ -250,12 +255,13 @@ export function useKanvas() {
   useEffect(() => {
     if (projectId === "") return;
     if (projectId === ALL_PROJECTS) {
+      if (view === "running") return;
       setOverviewLoaded(false);
       void refreshOverview(ALL_PROJECTS);
       return;
     }
     if (view === "overview") setOverviewLoaded(false);
-    else setCardsLoaded(false);
+    else if (view !== "running") setCardsLoaded(false);
     void refresh(projectId);
   }, [projectId, view, refresh, refreshOverview]);
 
@@ -302,7 +308,11 @@ export function useKanvas() {
     (next: string, taskId: string | null = null, targetView?: KanvasView) => {
       const same = next === projectRef.current;
       const nextView: KanvasView =
-        next === ALL_PROJECTS ? "overview" : (targetView ?? (taskId !== null ? "board" : view));
+        next === ALL_PROJECTS
+          ? view === "running"
+            ? "running"
+            : "overview"
+          : (targetView ?? (taskId !== null ? "board" : view));
       projectRef.current = next;
       setFocusTask(next === ALL_PROJECTS ? null : taskId);
       setViewState(nextView);
@@ -514,57 +524,38 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
   const { projects, projectsLoaded, projectId, actionProjectId, view, setView, chooseProject } = kanvas;
   const all = projectId === ALL_PROJECTS;
   // Board and Feed only exist per project: switching to one picks the header project.
-  const openView = (next: "overview" | "board" | "feed") => {
-    if (all) chooseProject(actionProjectId, null, next);
+  const openView = (next: KanvasView) => {
+    if (all && (next === "board" || next === "feed")) chooseProject(actionProjectId, null, next);
     else setView(next);
   };
+  const viewButton = (next: KanvasView, label: string, icon: string) => (
+    <button
+      key={next}
+      type="button"
+      aria-pressed={view === next}
+      className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+        view === next
+          ? "bg-background font-medium text-foreground shadow-sm"
+          : "text-muted-foreground hover:text-foreground"
+      }`}
+      onClick={() => openView(next)}
+    >
+      <Icon name={icon} aria-hidden className="size-3.5" />
+      {label}
+    </button>
+  );
   return (
     <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
-      {actionProjectId !== "" ? (
+      {all || actionProjectId !== "" ? (
         <div
           role="group"
           aria-label="Kanvas view"
           className="inline-flex h-8 items-center rounded-lg border border-border bg-muted/40 p-0.5"
         >
-          <button
-            type="button"
-            aria-pressed={view === "overview"}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-              view === "overview"
-                ? "bg-background font-medium text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-            onClick={() => openView("overview")}
-          >
-            <Icon name="LayoutList" aria-hidden className="size-3.5" />
-            Overview
-          </button>
-          <button
-            type="button"
-            aria-pressed={view === "board"}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-              view === "board"
-                ? "bg-background font-medium text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-            onClick={() => openView("board")}
-          >
-            <Icon name="Columns" aria-hidden className="size-3.5" />
-            Board
-          </button>
-          <button
-            type="button"
-            aria-pressed={view === "feed"}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-              view === "feed"
-                ? "bg-background font-medium text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-            onClick={() => openView("feed")}
-          >
-            <Icon name="Clock" aria-hidden className="size-3.5" />
-            Feed
-          </button>
+          {viewButton("overview", "Overview", "LayoutList")}
+          {all ? null : viewButton("board", "Board", "Columns")}
+          {all ? null : viewButton("feed", "Feed", "Clock")}
+          {viewButton("running", "Running", "Activity")}
         </div>
       ) : null}
       <Select value={projectId} onValueChange={(next) => chooseProject(next)}>
@@ -3122,6 +3113,13 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
   const [approveDialogOpen, setApproveDialogOpen] = useState(false);
 
   if (projectId === ALL_PROJECTS) {
+    if (view === "running") {
+      return (
+        <GoalLayer goal={goal} view={view}>
+          <RunningPage projectId={ALL_PROJECTS} />
+        </GoalLayer>
+      );
+    }
     return (
       <GoalLayer goal={goal} view={view}>
         <KanvasOverview kanvas={kanvas} goal={goal} />
@@ -3159,6 +3157,14 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
     return (
       <GoalLayer goal={goal} view={view}>
         <FeedPage kanvas={kanvas} projectId={projectId} />
+      </GoalLayer>
+    );
+  }
+
+  if (view === "running") {
+    return (
+      <GoalLayer goal={goal} view={view}>
+        <RunningPage projectId={projectId} />
       </GoalLayer>
     );
   }

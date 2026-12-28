@@ -341,6 +341,7 @@ import {
   type FeedChangeType,
   type FeedEntryView,
 } from "./lib/feed.ts";
+import { roleFromMetadata, selectRunningThreads } from "./lib/active-threads.ts";
 import { INTAKE_GROUP, INTAKE_MAX_TEXT, intakeSpec } from "./lib/intake.ts";
 import {
   AUTO_FOLLOW_MAX_ATTEMPTS,
@@ -1243,6 +1244,7 @@ const executionDirectivesSchema = z.array(executionDirectiveConfigSchema).max(MA
 
 const configViewSchema = z.object({
   watchdogEnabled: z.boolean(),
+  hideWorkerThreads: z.boolean(),
   maxResumeAttempts: z.number().int().min(0).max(20),
   resumePrompt: z.string().max(60000),
   kanvasBoardPath: z.string().max(2000),
@@ -1497,6 +1499,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       count: z.number().int(),
       plans: z.number().int(),
+      running: z.number().int(),
       first: z
         .object({ projectName: z.string(), label: z.string(), title: z.string() })
         .nullable(),
@@ -4089,6 +4092,49 @@ export default async function plugin(bb: BbPluginApi) {
           : null,
       }));
       return jsonResponse({ entries });
+    } catch (error) {
+      return jsonResponse({ error: errorText(error) }, 400);
+    }
+  });
+
+  // shortcut: scans the newest 500 threads (list is newest activity first); paginate if a project ever has more threads than that.
+  bb.http.route("GET", "/running", async (c) => {
+    try {
+      const projectId = c.req.query("projectId")?.trim() ?? "";
+      const projects = await bb.sdk.projects.list({ includePersonal: false });
+      const projectNames = new Map(projects.map((project) => [project.id, project.name]));
+      const listed = await bb.sdk.threads.list({
+        includeHidden: true,
+        limit: 500,
+        ...(projectId === "" ? {} : { projectId }),
+      });
+      const running = selectRunningThreads(
+        listed.map((thread) => ({
+          id: thread.id,
+          title: thread.title ?? thread.titleFallback ?? "Untitled thread",
+          projectId: thread.projectId,
+          projectName: projectNames.get(thread.projectId) ?? "",
+          status: thread.status,
+          visibility: thread.visibility,
+          environmentName: thread.environmentName,
+          updatedAt: thread.updatedAt,
+          role: null as string | null,
+          stage: null as string | null,
+          originPluginId: thread.originPluginId,
+        })),
+      );
+      const threads = await Promise.all(
+        running.map(async ({ originPluginId, ...row }) => {
+          if (originPluginId !== bb.pluginId) return row;
+          try {
+            const metadata = await bb.sdk.threads.getPluginMetadata({ threadId: row.id });
+            return { ...row, ...roleFromMetadata(metadata) };
+          } catch {
+            return row;
+          }
+        }),
+      );
+      return jsonResponse({ threads });
     } catch (error) {
       return jsonResponse({ error: errorText(error) }, 400);
     }
@@ -12233,6 +12279,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     watchdog?: boolean;
     allowInheritFallback?: boolean;
     location?: BoardLocation;
+    visibility?: "visible" | "hidden";
   }): Promise<SpawnResult> {
     const role = roleForSpawn(args.roleName, args.stage);
     const location = args.location ?? (await boardLocation(args.projectId));
@@ -12292,6 +12339,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       },
       prompt,
       ...(args.title !== undefined ? { title: args.title } : {}),
+      visibility: args.visibility ?? (configCache.hideWorkerThreads ? "hidden" : "visible"),
       ...(args.parentThreadId !== null
         ? { parentThreadId: args.parentThreadId, parentNotifications: "auto" as const }
         : {}),
@@ -12574,6 +12622,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   type NeedsBadge = {
     count: number;
     plans: number;
+    running: number;
     first: { projectName: string; label: string; title: string } | null;
     projects: { id: string; name: string }[];
   };
@@ -12611,6 +12660,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               ? null
               : { projectName: oldest.projectName, label: oldest.label, title: oldest.title },
           projects,
+          running: overview.projects
+            .flatMap((project) => project.tasks)
+            .filter((task) => task.state === "doing").length,
         };
         needsBadgeCache.value = value;
         needsBadgeCache.at = Date.now();
@@ -16921,6 +16973,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         projectId: args.projectId,
         parentThreadId: args.parentThreadId,
         allowInheritFallback: true,
+        visibility: "visible",
       });
     } catch (error) {
       revokeCoordinatorRunPolicy(runPolicy?.token);

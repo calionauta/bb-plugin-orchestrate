@@ -787,6 +787,19 @@ export function OrchestrateConfig() {
 
         <TabsContent value="general" className="mt-4 space-y-4">
           <SettingsSection
+            icon="EyeOff"
+            title="Threads"
+            description="Where Orchestrate's own threads show up in the BB sidebar."
+          >
+            <Toggle
+              label="Hide work threads from the sidebar"
+              description="Spawn worker, planning, review and fix threads hidden; the coordinator thread keeps its sidebar entry. Applies to threads spawned after saving."
+              checked={draft.hideWorkerThreads}
+              onCheckedChange={(checked) => update("hideWorkerThreads", checked)}
+            />
+          </SettingsSection>
+
+          <SettingsSection
             icon="RotateCcw"
             title="Watchdog"
             description="Recover watched threads that stop after a thinking-only turn without producing output."
