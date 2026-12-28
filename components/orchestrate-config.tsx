@@ -724,7 +724,7 @@ export function OrchestrateConfig() {
             {!dirty && savedNotice ? <Badge variant="outline">Saved</Badge> : null}
           </div>
           <p className="text-[13px] leading-5 text-muted-foreground">
-            Workflow, routing, detector and prompt defaults for every project.
+            Workflow, routing, advisor and prompt defaults for every project.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -1847,7 +1847,7 @@ export function OrchestrateConfig() {
           </SettingsSection>
           <SettingsSection
             icon="MessageSquare"
-            title="Composer detector"
+            title="Composer advisor"
             description="Advisory checks while you type. Suggestions never block or delay sending."
           >
           <div className="grid gap-3 md:grid-cols-3">
@@ -1881,8 +1881,8 @@ export function OrchestrateConfig() {
             </Field>
           </div>
           <Toggle
-            label="Enable Orchestrate detector in the composer"
-            description="Checks explicit /orchestrate prompts and suggests Orchestrate for suitable drafts after you stop typing. Advisory; never blocks sending. Detector only: execution directives below still match plain threads with the configured decision model when this is off."
+            label="Enable Orchestrate advisor in the composer"
+            description="Evaluates /orchestrate prompts and suggests Orchestrate when it fits after you stop typing. Advisory; never blocks sending. Advisor only: execution directives below still match plain threads with the configured decision model when this is off."
             checked={draft.decisionDetectorEnabled}
             onCheckedChange={(checked) => update("decisionDetectorEnabled", checked)}
           />
@@ -1901,7 +1901,7 @@ export function OrchestrateConfig() {
               />
             </>
           ) : (
-            <InfoCallout>Enable the composer detector above to configure lane and autonomy inference.</InfoCallout>
+            <InfoCallout>Enable the composer advisor above to configure lane and autonomy inference.</InfoCallout>
           )}
           <Field
             label="Extra decision instructions"

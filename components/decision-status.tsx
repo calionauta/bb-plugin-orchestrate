@@ -154,7 +154,7 @@ export function DecisionStatus() {
               ["Endpoint", config.baseUrl || "not set"],
               ["Model", config.model || "not set"],
               ["API key", config.apiKeySet ? "set" : "not set"],
-              ["Composer detector", config.detectorEnabled ? "on" : "off"],
+              ["Orchestrate advisor", config.detectorEnabled ? "on" : "off"],
               ["Threshold", `${Math.round(config.threshold * 100)}%`],
             ].map(([label, value]) => (
               <div key={label} className="flex items-baseline justify-between gap-3 border-border/50 sm:border-b sm:pb-1.5">

@@ -49,13 +49,13 @@ export function OrchestrateDetectorToggle() {
       : !config.configured
         ? "Add a Decision API key in Settings → Orchestrate → Decision model."
         : !config.detectorEnabled
-          ? "Composer detection is off in Settings → Orchestrate → Decision model (detector only)."
+          ? "Composer advice is off in Settings → Orchestrate → Decision model (advisor only)."
           : healthError !== null
-            ? "Composer detection is paused until the decision model works again."
+            ? "Composer advice is paused until the decision model works again."
             : muted
-              ? "Muted for this composer. Click to turn back on."
-              : "Checks /orchestrate prompts and suggests Orchestrate in the composer.";
-  const title = `Orchestrate detector — ${state.toLowerCase()}`;
+              ? "Paused for this composer. Click to resume."
+              : "Evaluates /orchestrate prompts and suggests Orchestrate when it fits. Click to pause.";
+  const title = `Orchestrate advisor — ${state.toLowerCase()}`;
   const description = summary;
 
   let status: string | null = null;
@@ -118,29 +118,32 @@ export function OrchestrateDetectorToggle() {
         </TooltipTrigger>
         <TooltipContent
           side="top"
-          className="p-2.5"
-          style={{ maxWidth: "min(20rem, calc(100vw - 2rem))", whiteSpace: "normal", overflowWrap: "anywhere" }}
+          sideOffset={8}
+          className="w-[22rem] max-w-[calc(100vw-2rem)] p-4 whitespace-normal break-words"
         >
-          <div className="space-y-2 text-xs leading-relaxed">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
+          <div className="space-y-3 text-xs leading-relaxed">
+            <section className="space-y-1.5">
+              <div className="flex items-center gap-2.5">
                 <span
                   aria-hidden
-                  className="size-1.5 shrink-0 rounded-full"
+                  className="size-2 shrink-0 rounded-full ring-2 ring-background"
                   style={{ background: enabled ? "#10b981" : healthError !== null ? "#ef4444" : "#a1a1aa" }}
                 />
-                <span className="font-medium text-foreground">Orchestrate detector</span>
-                <span className="ml-auto shrink-0 whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                <span className="text-[13px] font-semibold tracking-[-0.01em] text-foreground">
+                  Orchestrate advisor
+                </span>
+                <span className="ml-auto shrink-0 whitespace-nowrap rounded-full border border-border/70 bg-muted/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
                   {state}
                 </span>
               </div>
-              <p className="text-muted-foreground">{summary}</p>
-            </div>
-            <div className="space-y-1 border-t border-border pt-1.5">
-              <div className="flex items-center gap-2">
+              <p className="pl-4 text-muted-foreground">{summary}</p>
+            </section>
+            <div className="h-px bg-gradient-to-r from-border/80 via-border/50 to-transparent" />
+            <section className="space-y-1.5">
+              <div className="flex items-center gap-2.5">
                 <span
                   aria-hidden
-                  className="size-1.5 shrink-0 rounded-full"
+                  className="size-2 shrink-0 rounded-full ring-2 ring-background"
                   style={{
                     background: rules.active
                       ? "#10b981"
@@ -149,21 +152,26 @@ export function OrchestrateDetectorToggle() {
                         : "#a1a1aa",
                   }}
                 />
-                <span className="font-medium text-foreground">Execution rules</span>
-                <span className="ml-auto shrink-0 whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                <span className="text-[13px] font-semibold tracking-[-0.01em] text-foreground">
+                  Execution rules
+                </span>
+                <span className="ml-auto shrink-0 whitespace-nowrap rounded-full border border-border/70 bg-muted/50 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
                   {rules.state}
                 </span>
               </div>
-              <p className="text-muted-foreground">{rules.summary}</p>
-            </div>
+              <p className="pl-4 text-muted-foreground">{rules.summary}</p>
+            </section>
             {healthError === null || problem === null ? null : (
-              <div className="rounded-md border border-destructive/25 bg-destructive/5 px-2 py-1.5">
+              <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2">
                 <p className="font-medium text-destructive">{problem.title}</p>
                 <p className="mt-0.5 text-muted-foreground">{problem.hint}</p>
               </div>
             )}
             {status === null ? null : (
-              <p className="border-t border-border pt-1.5 text-muted-foreground">{status}</p>
+              <div className="rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-muted-foreground">
+                <span className="mr-1 font-medium text-foreground">Now</span>
+                {status}
+              </div>
             )}
           </div>
         </TooltipContent>
