@@ -5,9 +5,9 @@ export const ALL_PROJECTS = "__all_projects__";
 // projects or neither open All projects.
 export function kanvasLanding(
   projects: { id: string }[],
-  needs: { count: number; projects: { id: string }[] } | null,
+  needs: { count: number; runningProjects?: string[]; projects: { id: string }[] } | null,
   currentProjectId: string | null = null,
-): { projectId: string; filter: "needs" | "all" } {
+): { projectId: string; filter: "needs" | "running" | "all" } {
   const affected = needs?.projects ?? [];
   const listed = (id: string | null): id is string =>
     id !== null && projects.some((project) => project.id === id);
@@ -17,7 +17,13 @@ export function kanvasLanding(
       : listed(currentProjectId)
         ? currentProjectId
         : ALL_PROJECTS;
-  return { projectId, filter: (needs?.count ?? 0) > 0 ? "needs" : "all" };
+  const running = needs?.runningProjects ?? [];
+  const hasNeeds =
+    projectId === ALL_PROJECTS
+      ? (needs?.count ?? 0) > 0
+      : affected.some((project) => project.id === projectId);
+  const hasRunning = projectId === ALL_PROJECTS ? running.length > 0 : running.includes(projectId);
+  return { projectId, filter: hasNeeds ? "needs" : hasRunning ? "running" : "all" };
 }
 
 // Header actions and the state line always target a project: the scoped one, or the

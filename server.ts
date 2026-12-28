@@ -1499,7 +1499,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       count: z.number().int(),
       plans: z.number().int(),
-      running: z.number().int(),
+      runningProjects: z.array(z.string()),
       first: z
         .object({ projectName: z.string(), label: z.string(), title: z.string() })
         .nullable(),
@@ -12622,7 +12622,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   type NeedsBadge = {
     count: number;
     plans: number;
-    running: number;
+    runningProjects: string[];
     first: { projectName: string; label: string; title: string } | null;
     projects: { id: string; name: string }[];
   };
@@ -12660,9 +12660,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               ? null
               : { projectName: oldest.projectName, label: oldest.label, title: oldest.title },
           projects,
-          running: overview.projects
-            .flatMap((project) => project.tasks)
-            .filter((task) => task.state === "doing").length,
+          runningProjects: overview.projects
+            .filter((project) => project.tasks.some((task) => task.state === "doing"))
+            .map((project) => project.id),
         };
         needsBadgeCache.value = value;
         needsBadgeCache.at = Date.now();

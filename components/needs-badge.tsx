@@ -16,6 +16,7 @@ const needsBadgeContract = defineRpcContract({
     output: z.object({
       count: z.number().int(),
       plans: z.number().int(),
+      runningProjects: z.array(z.string()),
       first: z
         .object({ projectName: z.string(), label: z.string(), title: z.string() })
         .nullable(),
