@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { relativeTime, roleFromMetadata, selectRunningThreads } from "../lib/active-threads.ts";
+import {
+  isWorkingOrchestrateThread,
+  relativeTime,
+  roleFromMetadata,
+  selectRunningThreads,
+} from "../lib/active-threads.ts";
 import { configWithDefaults } from "../lib/config.ts";
 
 test("selectRunningThreads keeps only working statuses, newest activity first", () => {
@@ -15,6 +20,25 @@ test("selectRunningThreads keeps only working statuses, newest activity first", 
   assert.deepEqual(
     rows.map((row) => row.id),
     ["newer", "starting", "older", "stopping"],
+  );
+});
+
+test("isWorkingOrchestrateThread matches only active Orchestrate-owned or coordinator threads", () => {
+  assert.equal(
+    isWorkingOrchestrateThread({ id: "a", status: "active", originPluginId: "orchestrate" }, "orchestrate"),
+    true,
+  );
+  assert.equal(
+    isWorkingOrchestrateThread({ id: "c", status: "starting", originPluginId: null }, "orchestrate", new Set(["c"])),
+    true,
+  );
+  assert.equal(
+    isWorkingOrchestrateThread({ id: "b", status: "idle", originPluginId: "orchestrate" }, "orchestrate"),
+    false,
+  );
+  assert.equal(
+    isWorkingOrchestrateThread({ id: "o", status: "active", originPluginId: "other" }, "orchestrate"),
+    false,
   );
 });
 

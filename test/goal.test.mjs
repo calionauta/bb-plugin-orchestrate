@@ -24,6 +24,7 @@ import { CONFIG_DEFAULTS, configWithDefaults } from "../lib/config.ts";
 import {
   goalAcceptanceIsStale,
   goalAcceptanceReasons,
+  goalIsWorking,
   goalReadyCard,
   goalSummary,
   goalView,
@@ -374,6 +375,16 @@ test("goalSummary reports blocked cards only while the run is actionable", () =>
   assert.doesNotMatch(goalSummary({ ...base, status: "complete" }), /blocked/);
 });
 
+test("goalIsWorking is true only while running or a worker card runs", () => {
+  const card = (status) => ({ status });
+  assert.equal(goalIsWorking({ status: "queued", cards: [] }), false);
+  assert.equal(goalIsWorking({ status: "planning", cards: [] }), false);
+  assert.equal(goalIsWorking({ status: "running", cards: [card("pending")] }), true);
+  assert.equal(goalIsWorking({ status: "awaiting_review", cards: [card("running")] }), true);
+  assert.equal(goalIsWorking({ status: "awaiting_approval", cards: [card("awaiting_review")] }), false);
+  assert.equal(goalIsWorking({ status: "paused", cards: [card("pending")] }), false);
+});
+
 test("serializeBoard follows the canonical Kanvas format", () => {
   const board = {
     kanvas: 99,
@@ -704,6 +715,7 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   });
   const goalId = created.goal.id;
   assert.equal(created.goal.status, "planning");
+  assert.equal((await harness.behavior.callRpc("needs_badge", { fresh: true })).working, false);
   assert.equal(spawnCalls.length, 1);
   assert.equal(spawnCalls[0].pluginMetadata.orchestrateRole, "plan");
   assert.equal(spawnCalls[0].pluginMetadata.orchestrateGoalId, goalId);
@@ -751,6 +763,7 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
 
   const awaiting = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
   assert.equal(awaiting.goal.status, "awaiting_approval");
+  assert.equal((await harness.behavior.callRpc("needs_badge", { fresh: true })).working, false);
   assert.match(awaiting.goal.planMarkdown, /# Goal: Ship feature X/);
   assert.match(awaiting.goal.planMarkdown, /```mermaid/);
   assert.equal(awaiting.goal.progress.total, 2);
@@ -765,6 +778,7 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
 
   const approved = await approveGoalRpc(harness, "p1");
   assert.equal(approved.goal.status, "running");
+  assert.equal((await harness.behavior.callRpc("needs_badge", { fresh: true })).working, true);
   assert.equal(approved.goal.reviewPolicy, "commands-only");
   assert.equal(approved.goal.cards.length, 2);
   const [cardA, cardB] = approved.goal.cards;

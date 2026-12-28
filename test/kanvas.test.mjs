@@ -494,6 +494,7 @@ test("kanvas_overview aggregates active tasks across projects without failing on
   assert.deepEqual(filtered.needs.map((need) => need.id), ["B-01"]);
   const badge = await harness.behavior.callRpc("needs_badge", { fresh: true });
   assert.equal(badge.count, 2);
+  assert.equal(badge.working, false);
   assert.deepEqual(badge.runningProjects, ["p1"]);
   assert.deepEqual(badge.projects, [
     { id: "p1", name: "Alpha" },

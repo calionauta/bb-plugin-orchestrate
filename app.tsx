@@ -16,8 +16,18 @@ import {
   useOrchestrateNeedsBadge,
   useThreadPlanBadges,
 } from "@/components/needs-badge";
+import { mountNavBadgeDecoration } from "@/lib/nav-badge-dom";
 
 export default definePluginApp((app) => {
+  // The host draws nav badges itself; this tags the Orchestrate item and styles the count circle
+  // (top-right) plus our own pulsing working dot (bottom-right) via data-orchestrate-* attributes.
+  app.contentScripts.register({
+    id: "nav-badge-decoration",
+    mount() {
+      return mountNavBadgeDecoration(document);
+    },
+  });
+
   // One sidebar page: the Kanvas board. Flow, roles and stages live in Settings.
   app.slots.navPanel({
     id: "orchestration",

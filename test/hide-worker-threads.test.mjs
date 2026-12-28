@@ -80,6 +80,26 @@ test("work threads spawn hidden by default; hideWorkerThreads off brings them ba
   assert.equal(spawnCalls[1].visibility, "visible");
 });
 
+test("needs_badge working tracks active Orchestrate threads and ignores other work", async () => {
+  const running = await setup({
+    threads: [
+      { id: "orch", status: "active", visibility: "hidden", updatedAt: 10, projectId: "p1", originPluginId: "orchestrate" },
+      { id: "other", status: "active", visibility: "visible", updatedAt: 20, projectId: "p1", originPluginId: "other" },
+    ],
+  });
+  const active = await running.harness.behavior.callRpc("needs_badge", { fresh: true });
+  assert.equal(active.working, true);
+
+  const idle = await setup({
+    threads: [
+      { id: "orch", status: "idle", visibility: "hidden", updatedAt: 10, projectId: "p1", originPluginId: "orchestrate" },
+      { id: "other", status: "active", visibility: "visible", updatedAt: 20, projectId: "p1", originPluginId: "other" },
+    ],
+  });
+  const quiet = await idle.harness.behavior.callRpc("needs_badge", { fresh: true });
+  assert.equal(quiet.working, false);
+});
+
 test("GET /running lists working threads newest first, hidden included, roles only for plugin threads", async () => {
   const threads = [
     { id: "t1", title: "Card worker", status: "active", visibility: "hidden", updatedAt: 100, projectId: "p1", environmentName: "env-a", originPluginId: "orchestrate", titleFallback: null },

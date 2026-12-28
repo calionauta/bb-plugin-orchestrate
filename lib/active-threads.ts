@@ -24,6 +24,18 @@ export function selectRunningThreads<T extends { status: string; updatedAt: numb
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+/** An active thread belongs to Orchestrate when the plugin spawned it or it is a coordinator. */
+export function isWorkingOrchestrateThread(
+  thread: { id: string; status: string; originPluginId?: string | null },
+  pluginId: string,
+  coordinatorThreadIds: ReadonlySet<string> = new Set(),
+): boolean {
+  return (
+    RUNNING_THREAD_STATUSES.includes(thread.status) &&
+    (thread.originPluginId === pluginId || coordinatorThreadIds.has(thread.id))
+  );
+}
+
 export function roleFromMetadata(raw: unknown): { role: string | null; stage: string | null } {
   const root =
     raw && typeof raw === "object" && "metadata" in raw

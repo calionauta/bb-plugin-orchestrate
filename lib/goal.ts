@@ -674,6 +674,14 @@ export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
   return specs;
 }
 
+/** True while a planner or worker is actively working on this Goal/Run. */
+export function goalIsWorking(goal: Pick<GoalRecord, "status" | "cards">): boolean {
+  return (
+    goal.status === "running" ||
+    goal.cards.some((card) => card.status === "running")
+  );
+}
+
 export function goalSummary(goal: GoalRecord): string {
   const view = goalView(goal);
   const blocked = view.status === "blocked" && view.progress.blocked > 0 ? `, ${view.progress.blocked} blocked` : "";

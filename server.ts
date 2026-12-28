@@ -207,6 +207,7 @@ import {
   goalAcceptanceReasons,
   goalReadyCard,
   followUpSpecs,
+  goalIsWorking,
   goalSummary,
   goalView,
   mergeReviewBacklog,
@@ -300,6 +301,7 @@ import { runBbCli } from "./lib/bb-cli.ts";
 import {
   PlanningRunner,
   fitStageArgs,
+  planningSessionIsWorking,
   runPlanFromSession,
   type PlanningExecutor,
   type PlanningOrigin,
@@ -341,7 +343,11 @@ import {
   type FeedChangeType,
   type FeedEntryView,
 } from "./lib/feed.ts";
-import { roleFromMetadata, selectRunningThreads } from "./lib/active-threads.ts";
+import {
+  isWorkingOrchestrateThread,
+  roleFromMetadata,
+  selectRunningThreads,
+} from "./lib/active-threads.ts";
 import { INTAKE_GROUP, INTAKE_MAX_TEXT, intakeSpec } from "./lib/intake.ts";
 import {
   AUTO_FOLLOW_MAX_ATTEMPTS,
@@ -1499,6 +1505,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       count: z.number().int(),
       plans: z.number().int(),
+      working: z.boolean(),
       runningProjects: z.array(z.string()),
       first: z
         .object({ projectName: z.string(), label: z.string(), title: z.string() })
@@ -4935,6 +4942,19 @@ export default async function plugin(bb: BbPluginApi) {
     }),
   );
 
+  // The sidebar badge's working dot follows live Orchestrate threads (workers, planners,
+  // coordinators), including runs that have no Goal record.
+  const publishThreadWorkChanged = (thread: { id: string; originPluginId?: string | null }) => {
+    if (thread.originPluginId === bb.pluginId || coordinatorThreadIds.has(thread.id)) {
+      bb.realtime.publish(CHANGED, { at: Date.now(), threadId: thread.id });
+    }
+  };
+  bb.events.on("thread.active", ({ thread }) => publishThreadWorkChanged(thread));
+  bb.events.on("thread.idle", ({ thread }) => publishThreadWorkChanged(thread));
+  bb.events.on("thread.failed", ({ thread }) => publishThreadWorkChanged(thread));
+  bb.events.on("thread.archived", ({ thread }) => publishThreadWorkChanged(thread));
+  bb.events.on("thread.deleted", ({ thread }) => publishThreadWorkChanged(thread));
+
   async function initKanvasAt(location: BoardLocation) {
     const assets = await kanvasAssets();
     const write = (relativePath: string, content: string) =>
@@ -5177,6 +5197,7 @@ export default async function plugin(bb: BbPluginApi) {
       .run(source, serialized, Date.now());
   }
 
+  const planningBadgeSignals = new Map<string, string>();
   const planningStore: PlanningStore = {
     get(id) {
       const row = stateDb()
@@ -5258,6 +5279,11 @@ export default async function plugin(bb: BbPluginApi) {
           );
         }
       })();
+      const signal = `${session.status}:${session.stage}:${session.waitingFor ?? ""}`;
+      if (planningBadgeSignals.get(session.id) !== signal) {
+        planningBadgeSignals.set(session.id, signal);
+        bb.realtime.publish(CHANGED, { at: Date.now() });
+      }
     },
   };
 
@@ -12626,6 +12652,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   type NeedsBadge = {
     count: number;
     plans: number;
+    working: boolean;
     runningProjects: string[];
     first: { projectName: string; label: string; title: string } | null;
     projects: { id: string; name: string }[];
@@ -12645,8 +12672,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return needsBadgeCache.value;
     }
     if (!fresh && needsBadgeCache.inflight !== null) return needsBadgeCache.inflight;
-    const run = computeKanvasOverview(null)
-      .then((overview) => {
+    let run: Promise<NeedsBadge> | null = null;
+    run = (async (): Promise<NeedsBadge> => {
+      try {
+        const overview = await computeKanvasOverview(null);
         const oldest = overview.needs[0];
         const projects: { id: string; name: string }[] = [];
         for (const need of overview.needs) {
@@ -12654,11 +12683,25 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             projects.push({ id: need.projectId, name: need.projectName });
           }
         }
+        let working =
+          Object.values(goals).some(goalIsWorking) ||
+          planningRunner.list().some(planningSessionIsWorking);
+        if (!working) {
+          try {
+            const listed = await bb.sdk.threads.list({ includeHidden: true, limit: 500 });
+            working = listed.some((thread) =>
+              isWorkingOrchestrateThread(thread, bb.pluginId, coordinatorThreadIds),
+            );
+          } catch (error) {
+            bb.log.warn(`badge thread scan failed: ${errorText(error)}`);
+          }
+        }
         const value: NeedsBadge = {
           count: overview.needs.length,
           plans: overview.needs.filter(
             (need) => need.source === "goal" && need.label === "Plan awaiting approval",
           ).length,
+          working,
           first:
             oldest === undefined
               ? null
@@ -12671,10 +12714,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         needsBadgeCache.value = value;
         needsBadgeCache.at = Date.now();
         return value;
-      })
-      .finally(() => {
-        if (needsBadgeCache.inflight === run) needsBadgeCache.inflight = null;
-      });
+      } finally {
+        if (run !== null && needsBadgeCache.inflight === run) needsBadgeCache.inflight = null;
+      }
+    })();
     needsBadgeCache.inflight = run;
     return run;
   }

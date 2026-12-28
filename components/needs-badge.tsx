@@ -9,6 +9,7 @@ import {
   type ExperimentalThreadRowMetadataProps,
 } from "@get-bb/plugin-sdk/app";
 import { z } from "zod";
+import { needsBadgePresentation, type NeedsBadgeSnapshot } from "@/lib/needs-badge-view";
 
 const needsBadgeContract = defineRpcContract({
   needs_badge: {
@@ -16,6 +17,7 @@ const needsBadgeContract = defineRpcContract({
     output: z.object({
       count: z.number().int(),
       plans: z.number().int(),
+      working: z.boolean(),
       runningProjects: z.array(z.string()),
       first: z
         .object({ projectName: z.string(), label: z.string(), title: z.string() })
@@ -34,12 +36,7 @@ type ThreadPlanBadges = Record<string, { awaitingApproval: boolean }>;
 // Badge on the Orchestrate sidebar entry: counts the cross-project Needs you queue.
 export function useOrchestrateNeedsBadge() {
   const rpc = useRpc<typeof needsBadgeContract>();
-  const [badge, setBadge] = useState<{
-    count: number;
-    plans: number;
-    first: { projectName: string; label: string; title: string } | null;
-    projects: { id: string; name: string }[];
-  } | null>(null);
+  const [badge, setBadge] = useState<NeedsBadgeSnapshot | null>(null);
   const load = useCallback(
     (fresh = false) => {
       void rpc.call("needs_badge", { fresh }).then(setBadge, () => undefined);
@@ -53,7 +50,8 @@ export function useOrchestrateNeedsBadge() {
     "orchestrate-changed",
     useCallback(() => load(true), [load]),
   );
-  // Catch up on changes published while the realtime connection was down.
+  // Catch up on changes published while the realtime connection was down, and poll as a safety
+  // net for thread transitions that do not emit orchestrate-changed.
   const connection = useRealtimeConnectionState();
   const previousConnection = useRef(connection);
   useEffect(() => {
@@ -62,23 +60,28 @@ export function useOrchestrateNeedsBadge() {
     }
     previousConnection.current = connection;
   }, [connection, load]);
-  if (badge === null || badge.count <= 0) return null;
-  const label =
-    badge.count === 1 && badge.plans === 1
-      ? "1 plan awaiting your approval"
-      : badge.plans > 0
-        ? `${badge.count} items awaiting you · ${badge.plans} plan${badge.plans === 1 ? "" : "s"} to approve`
-        : badge.count === 1
-          ? "1 item awaiting you"
-          : `${badge.count} items awaiting you`;
-  const first = badge.first;
-  // Name the oldest waiting item so the tooltip says what the badge is about.
-  const detail =
-    first === null
-      ? ""
-      : ` · ${first.projectName}: ${first.title.length > 64 ? `${first.title.slice(0, 63)}…` : first.title}`;
-  // Default neutral tone renders in bb's standard badge colors (same as the built-in Tasks panel).
-  return { count: badge.count, label: `${label}${detail}` };
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") load();
+    }, 30_000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") load(true);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [load]);
+  useEffect(() => {
+    const root = document.documentElement;
+    if (badge?.working === true) root.dataset.orchestrateWorking = "true";
+    else delete root.dataset.orchestrateWorking;
+    return () => {
+      delete root.dataset.orchestrateWorking;
+    };
+  }, [badge?.working]);
+  return badge === null ? null : needsBadgePresentation(badge);
 }
 
 // Thread row metadata: marks the thread whose plan is waiting for human approval.

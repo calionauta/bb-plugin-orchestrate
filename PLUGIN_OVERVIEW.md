@@ -19,7 +19,7 @@ Both normalize to one linted RunPlan; origin defaults live in Settings, overrida
 - Annotated review: Markdown + Mermaid (pele.run), highlights, markers, comments, Approve / Request changes, 20 annotations; Goal dialog adds Edit inputs; coordinator proposals reuse it.
 - Kanvas board: view/create `kanvas.json`, ready cards, Run card; board Start (`doing`) adopts the card into a real worker thread, persisted across reloads and linked as **Thread** in Overview; failed starts return it to `todo` with a note. Project/all-projects Overview: Needs you/Ready/Running/Blocked filters, batch approvals, chain Goal, archive.
 - Cards tie to their worker thread; a new turn reopens and rechecks it. State lines carry progress, one primary action and a menu without selecting first. Opening a line or Goal title opens the Run room — cards master–detail, findings, final check, delivery and details in tabs; awaiting acceptance shows evidence with Accept / Send back.
-- Sidebar badge counts the Needs you queue; awaiting plans push if enabled.
+- Sidebar badge counts the Needs you queue (black circle, top right) and shows a pulsing green dot (bottom right) while a Run/Goal is executing, a planning workflow is running, or an Orchestrate thread (worker, planner, coordinator) is active; awaiting plans push if enabled.
 
 ## Roles, routing, coordination
 - Roles (provider/model/reasoning/instructions) bind shape, plan, interface, plan-review, worker, review, verify, coordinator and custom stages; task-kind routes pick worker stage/lenses and escalate failed verification.

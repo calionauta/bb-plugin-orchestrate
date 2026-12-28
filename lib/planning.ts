@@ -25,6 +25,11 @@ export type PlanningStageName =
   | "plan-review"
   | "done";
 export type PlanningSessionStatus = "running" | "waiting" | "complete" | "failed" | "cancelled";
+/** True while the planning workflow itself is running; waiting is a human input pause. */
+export function planningSessionIsWorking(session: Pick<PlanningSession, "status">): boolean {
+  return session.status === "running";
+}
+
 export type PlanningWaitingFor =
   | "questions"
   | "first-reaction"
