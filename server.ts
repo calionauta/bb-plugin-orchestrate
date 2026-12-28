@@ -35,6 +35,21 @@ import {
   type PlanningMode,
 } from "./lib/config.ts";
 import {
+  MAX_DIRECTIVE_ENV_VARS,
+  MAX_EXECUTION_DIRECTIVES,
+  applyExecutionDirectivesToPrompt,
+  directiveDecisionCriteria,
+  directiveDecisionQuestionName,
+  executionDirectiveEnv,
+  executionDirectiveProviderIds,
+  executionDirectiveThreshold,
+  isExecutionDirectiveKindSupported,
+  isOrchestrateCommandText,
+  plainThreadPrependBlock,
+  type ExecutionDirective,
+  type ExecutionDirectiveKind,
+} from "./lib/directives.ts";
+import {
   GIT_BASELINE_COMMAND,
   GIT_STATUS_COMMAND,
   gitBranchCommand,
@@ -1198,6 +1213,34 @@ const TOPOLOGY_LANE_LABELS: Record<TopologyLane, string> = {
   full: "use the full lane: shape, plan and critic, human approval, interface when needed, conditional plan review, workers, fresh review and verification",
 };
 
+const executionDirectiveSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("prompt"), text: z.string().max(2000) }),
+  z.object({
+    kind: z.literal("env"),
+    providerId: z.string().max(48),
+    env: z
+      .array(z.object({ name: z.string().max(128), value: z.string().max(500) }))
+      .min(1)
+      .max(MAX_DIRECTIVE_ENV_VARS),
+  }),
+  z.object({
+    kind: z.literal("args"),
+    providerId: z.string().max(48),
+    args: z.array(z.string().max(500)).max(32),
+  }),
+  z.object({ kind: z.literal("setup"), command: z.string().max(2000) }),
+]);
+const executionDirectiveConfigSchema = z.object({
+  id: z.string().max(48),
+  label: z.string().max(80),
+  enabled: z.boolean(),
+  when: z.string().max(500),
+  action: executionDirectiveSchema,
+  scopes: z.object({ plainThread: z.boolean(), orchestrateExecution: z.boolean() }),
+  threshold: z.number().min(0).max(1).nullable(),
+});
+const executionDirectivesSchema = z.array(executionDirectiveConfigSchema).max(MAX_EXECUTION_DIRECTIVES);
+
 const configViewSchema = z.object({
   watchdogEnabled: z.boolean(),
   maxResumeAttempts: z.number().int().min(0).max(20),
@@ -1255,6 +1298,7 @@ const configViewSchema = z.object({
   coordinatorWakeEnabled: z.boolean(),
   coordinatorWakeCoalesceMinutes: z.number().int().min(0).max(60),
   coordinatorWakeMaxPerHour: z.number().int().min(1).max(12),
+  executionDirectives: executionDirectivesSchema,
 });
 
 export const rpcContract = defineRpcContract({
@@ -1381,6 +1425,43 @@ export const rpcContract = defineRpcContract({
       latencyMs: z.number().nullable(),
       error: decisionErrorSchema.nullable(),
     }),
+  },
+  execution_directives_config: {
+    input: z.null(),
+    output: z.object({
+      configured: z.boolean(),
+      threshold: z.number(),
+      plainThread: z.array(z.object({ id: z.string(), label: z.string() })),
+    }),
+  },
+  execution_directives_evaluate: {
+    input: z.object({
+      text: z.string().trim().min(1).max(100000),
+      threadId: z.string().trim().min(1).max(128).optional(),
+      projectId: z.string().trim().min(1).max(128).optional(),
+    }),
+    output: z.union([
+      z.object({
+        status: z.literal("ok"),
+        matches: z.array(
+          z.object({
+            id: z.string(),
+            label: z.string(),
+            confidence: z.number(),
+            threshold: z.number(),
+            actionKind: z.enum(["prompt", "env", "args", "setup"]),
+          }),
+        ),
+        model: z.string(),
+        latencyMs: z.number(),
+      }),
+      z.object({
+        status: z.literal("skipped"),
+        reason: z.enum(["no-directives", "not-configured"]),
+        matches: z.array(z.never()).default([]),
+      }),
+      z.object({ status: z.literal("error"), error: decisionErrorSchema }),
+    ]),
   },
   definition_of_done: {
     input: z.null(),
@@ -2305,6 +2386,101 @@ export default async function plugin(bb: BbPluginApi) {
   let configCache: OrchestrateConfig = configWithDefaults(null);
   let decisionApiKeyCache = "";
 
+  // ---- execution directives state (plain-thread decisions + deterministic worker env) ----
+  const PLAIN_DIRECTIVE_MATCH_TTL_MS = 120_000;
+  const DIRECTIVE_ADVICE_TTL_MS = 10 * 60 * 1000;
+  const plainDirectiveMatches = new Map<string, { ids: string[]; at: number }>();
+  type DirectiveAdviceEntry = {
+    threadId: string | null;
+    projectId: string | null;
+    requestHash: string;
+    directiveIds: string[];
+    at: number;
+  };
+  const directiveAdvice = new Map<string, DirectiveAdviceEntry>();
+  const directiveEnvProvidersRegistered = new Set<string>();
+
+  function pruneDirectiveAdvice(now = Date.now()): void {
+    for (const [key, entry] of directiveAdvice) {
+      if (now - entry.at > DIRECTIVE_ADVICE_TTL_MS) directiveAdvice.delete(key);
+    }
+  }
+
+  function storeDirectiveAdvice(args: {
+    threadId?: string;
+    projectId?: string | null;
+    text: string;
+    directiveIds: string[];
+  }): void {
+    pruneDirectiveAdvice();
+    const requestHash = adviceRequestHash(args.text);
+    const key = args.threadId ?? `pending:${args.projectId ?? "any"}:${requestHash}`;
+    directiveAdvice.set(key, {
+      threadId: args.threadId ?? null,
+      projectId: args.projectId ?? null,
+      requestHash,
+      directiveIds: args.directiveIds,
+      at: Date.now(),
+    });
+  }
+
+  function takeDirectiveAdvice(
+    threadId: string,
+    text: string,
+    projectId: string | null,
+  ): string[] | null {
+    pruneDirectiveAdvice();
+    const requestHash = adviceRequestHash(text);
+    const direct = directiveAdvice.get(threadId);
+    if (direct !== undefined && direct.requestHash === requestHash && direct.threadId === threadId) {
+      directiveAdvice.delete(threadId);
+      return direct.directiveIds;
+    }
+    for (const [key, entry] of directiveAdvice) {
+      if (entry.threadId !== null) continue;
+      if (entry.requestHash !== requestHash) continue;
+      if (entry.projectId !== null && entry.projectId !== projectId) continue;
+      directiveAdvice.delete(key);
+      return entry.directiveIds;
+    }
+    return null;
+  }
+
+  function ensureDirectiveEnvProviders(): void {
+    for (const providerId of executionDirectiveProviderIds(configCache.executionDirectives)) {
+      if (directiveEnvProvidersRegistered.has(providerId)) continue;
+      directiveEnvProvidersRegistered.add(providerId);
+      bb.providers.experimental_contributeEnv(providerId, async (context) => {
+        const threadId = context.threadId;
+        if (threadId === null || threadId === undefined) return [];
+        const plain = plainDirectiveMatches.get(threadId);
+        const plainMatchedIds = new Set(
+          plain !== undefined && Date.now() - plain.at <= PLAIN_DIRECTIVE_MATCH_TTL_MS
+            ? plain.ids
+            : [],
+        );
+        let stage: string | undefined;
+        try {
+          const metadata = await bb.sdk.threads.getPluginMetadata({ threadId });
+          const value = (metadata as Record<string, unknown> | null | undefined)?.orchestrateStage;
+          if (typeof value === "string") stage = value;
+        } catch {
+          // Thread metadata is optional; plain-thread matches still apply without it.
+        }
+        return executionDirectiveEnv(configCache.executionDirectives, {
+          providerId,
+          ...(stage === undefined ? {} : { stage }),
+          plainMatchedIds,
+        }).map((entry) => ({
+          name: entry.name,
+          value: entry.value,
+          reason: `Execution directive "${entry.label}"`,
+          recordValue: false,
+        }));
+      });
+    }
+  }
+
   async function readStoredSecret(): Promise<string> {
     try {
       return (await readFile(SECRET_FILE, "utf8")).trim();
@@ -2393,6 +2569,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   await initConfig();
+  ensureDirectiveEnvProviders();
 
   function validateConfigValues(values: OrchestrateConfig): string | null {
     const placeholders: Partial<Record<ConfigKey, readonly string[]>> = {
@@ -2463,13 +2640,69 @@ export default async function plugin(bb: BbPluginApi) {
     ) {
       return "Coordinator wake hourly cap must be an integer between 1 and 12.";
     }
+    const directiveProblem = validateExecutionDirectiveList(values.executionDirectives);
+    if (directiveProblem !== null) return directiveProblem;
     if (JSON.stringify(values).length > 240000) return "Configuration is too large (max 240 KB).";
+    return null;
+  }
+
+  function validateExecutionDirectiveList(directives: readonly ExecutionDirective[]): string | null {
+    const directiveIds = new Set<string>();
+    const directiveLabels = new Set<string>();
+    for (const directive of directives) {
+      if (!/^[a-z0-9][a-z0-9-]{0,47}$/.test(directive.id)) {
+        return `Execution directive id "${directive.id}" must be a lowercase slug (max 48 chars).`;
+      }
+      if (directiveIds.has(directive.id)) return `Duplicate execution directive id "${directive.id}".`;
+      if (directive.label.trim() === "") return "Execution directive label cannot be empty.";
+      const labelKey = directive.label.trim().toLowerCase();
+      if (directiveLabels.has(labelKey)) return `Duplicate execution directive label "${directive.label}".`;
+      if (directive.when.trim() === "") return `Execution directive "${directive.label}": match condition cannot be empty.`;
+      directiveIds.add(directive.id);
+      directiveLabels.add(labelKey);
+      if (!isExecutionDirectiveKindSupported(directive.action.kind)) {
+        return `Execution directive "${directive.label}": action kind "${directive.action.kind}" requires bb support and cannot be saved yet.`;
+      }
+      if (directive.action.kind === "prompt") {
+        if (directive.action.text.trim() === "") {
+          return `Execution directive "${directive.label}": prompt text cannot be empty.`;
+        }
+      } else if (directive.action.kind === "env") {
+        if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(directive.action.providerId)) {
+          return `Execution directive "${directive.label}": provider id must be a lowercase slug.`;
+        }
+        if (directive.action.env.length === 0) {
+          return `Execution directive "${directive.label}": add at least one environment variable.`;
+        }
+        if (directive.action.env.length > MAX_DIRECTIVE_ENV_VARS) {
+          return `Execution directive "${directive.label}": at most ${MAX_DIRECTIVE_ENV_VARS} environment variables.`;
+        }
+        const envNames = new Set<string>();
+        for (const entry of directive.action.env) {
+          if (!/^[A-Z_][A-Z0-9_]*$/.test(entry.name)) {
+            return `Execution directive "${directive.label}": environment name must be uppercase letters, digits and underscores.`;
+          }
+          if (entry.value.trim() === "") {
+            return `Execution directive "${directive.label}": environment value cannot be empty.`;
+          }
+          if (envNames.has(entry.name)) {
+            return `Execution directive "${directive.label}": duplicate environment variable "${entry.name}".`;
+          }
+          envNames.add(entry.name);
+        }
+      }
+    }
     return null;
   }
 
   async function saveConfig(values: OrchestrateConfig, apiKey?: string | null) {
     return enqueue(async () => {
-      const normalized = configWithDefaults(values as unknown as Partial<OrchestrateConfig>);
+      const rawValues = values as unknown as Partial<OrchestrateConfig>;
+      const rawDirectiveProblem = Array.isArray(rawValues.executionDirectives)
+        ? validateExecutionDirectiveList(rawValues.executionDirectives)
+        : null;
+      if (rawDirectiveProblem !== null) throw new Error(rawDirectiveProblem);
+      const normalized = configWithDefaults(rawValues);
       const problem = validateConfigValues(normalized);
       if (problem !== null) throw new Error(problem);
       const overrides = Object.fromEntries(
@@ -2479,6 +2712,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
       await bb.storage.kv.set(CONFIG_KV_KEY, overrides);
       configCache = normalized;
+      ensureDirectiveEnvProviders();
       scheduleCoordinatorWakeFlush();
       if (apiKey !== undefined) {
         decisionApiKeyCache = apiKey === null ? "" : apiKey.trim();
@@ -3309,6 +3543,95 @@ export default async function plugin(bb: BbPluginApi) {
       const decision = await callDecision(config, kind, decisionStateFor(kind, subject, context));
       recordDecisionHealth(null);
       return { status: "ok", decision };
+    } catch (cause) {
+      const failure = decisionFailureOf(cause, config.baseUrl);
+      const error = { kind: failure.kind, message: failure.message } satisfies DecisionError;
+      recordDecisionHealth(error);
+      return { status: "error", error };
+    }
+  }
+
+  type DirectiveEvaluationMatch = {
+    id: string;
+    label: string;
+    confidence: number;
+    threshold: number;
+    actionKind: ExecutionDirectiveKind;
+  };
+
+  async function evaluateExecutionDirectives(args: {
+    text: string;
+    threadId?: string;
+    projectId?: string | null;
+  }): Promise<
+    | { status: "ok"; matches: DirectiveEvaluationMatch[]; model: string; latencyMs: number }
+    | { status: "skipped"; reason: "no-directives" | "not-configured"; matches: [] }
+    | { status: "error"; error: { kind: DecisionErrorKind; message: string } }
+  > {
+    pruneDirectiveAdvice();
+    const cfg = await getConfig();
+    const candidates = cfg.executionDirectives.filter(
+      (directive) => directive.enabled && directive.scopes.plainThread,
+    );
+    if (candidates.length === 0) {
+      storeDirectiveAdvice({
+        ...(args.threadId === undefined ? {} : { threadId: args.threadId }),
+        projectId: args.projectId ?? null,
+        text: args.text,
+        directiveIds: [],
+      });
+      return { status: "skipped", reason: "no-directives", matches: [] };
+    }
+    let config: DecisionConfig;
+    try {
+      config = decisionConfigOrThrow(await rawDecisionConfig());
+    } catch {
+      return { status: "skipped", reason: "not-configured", matches: [] };
+    }
+    try {
+      const questions: Record<
+        string,
+        { type: "choice"; instructions: string; criteria: Record<string, string> }
+      > = {};
+      const byKey = new Map<string, ExecutionDirective>();
+      candidates.forEach((directive, index) => {
+        const key = directiveDecisionQuestionName(index);
+        byKey.set(key, directive);
+        const extra = config.instructions.trim();
+        questions[key] = {
+          type: "choice",
+          instructions: `Decide whether the user's execution directive "${directive.label}" applies to this request. Answer only from the provided state; do not invent facts outside it.${extra === "" ? "" : ` ${extra}`}`,
+          criteria: directiveDecisionCriteria(directive),
+        };
+      });
+      const { answers, latencyMs } = await systemOneRequest(
+        config,
+        { prompt: args.text.slice(0, 4000) },
+        questions,
+      );
+      const matches: DirectiveEvaluationMatch[] = [];
+      for (const [key, directive] of byKey) {
+        const parsed = choiceAnswerSchema.safeParse(answers[key]);
+        if (!parsed.success || parsed.data.choice !== "apply") continue;
+        const threshold = executionDirectiveThreshold(directive, config.threshold);
+        const confidence = parsed.data.confidence;
+        if (confidence < threshold) continue;
+        matches.push({
+          id: directive.id,
+          label: directive.label,
+          confidence,
+          threshold,
+          actionKind: directive.action.kind,
+        });
+      }
+      recordDecisionHealth(null);
+      storeDirectiveAdvice({
+        ...(args.threadId === undefined ? {} : { threadId: args.threadId }),
+        projectId: args.projectId ?? null,
+        text: args.text,
+        directiveIds: matches.map((match) => match.id),
+      });
+      return { status: "ok", matches, model: config.model, latencyMs };
     } catch (cause) {
       const failure = decisionFailureOf(cause, config.baseUrl);
       const error = { kind: failure.kind, message: failure.message } satisfies DecisionError;
@@ -11880,8 +12203,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             hostId,
             workspace: { type: "unmanaged", path: location.rootPath },
           } as const);
-    const prompt =
+    const basePrompt =
       role.instructions !== "" ? `${role.instructions}\n\n${args.prompt}` : args.prompt;
+    const prompt = applyExecutionDirectivesToPrompt(
+      basePrompt,
+      configCache.executionDirectives,
+      args.stage,
+    );
     let tuple: Awaited<ReturnType<typeof resolveRoleTuple>>;
     try {
       tuple = await resolveRoleTuple(role, args.parentThreadId);
@@ -11919,7 +12247,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ...(args.parentThreadId !== null
         ? { parentThreadId: args.parentThreadId, parentNotifications: "auto" as const }
         : {}),
-      pluginMetadata: { orchestrateRole: role.name, ...args.extraMetadata },
+      pluginMetadata: {
+        orchestrateRole: role.name,
+        ...(args.stage === undefined ? {} : { orchestrateStage: args.stage }),
+        ...args.extraMetadata,
+      },
     });
     const threadId = thread.id;
     if (args.watchdog !== false) {
@@ -12353,6 +12685,17 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     },
     decision_goal_plan: async ({ plan }) => runDecision("goal-plan", plan),
     decision_check: async () => checkDecisionModel(),
+    execution_directives_config: async () => {
+      const raw = await rawDecisionConfig();
+      return {
+        configured: decisionConfigured(raw),
+        threshold: raw.threshold,
+        plainThread: configCache.executionDirectives
+          .filter((directive) => directive.enabled && directive.scopes.plainThread)
+          .map((directive) => ({ id: directive.id, label: directive.label })),
+      };
+    },
+    execution_directives_evaluate: async (args) => evaluateExecutionDirectives(args),
     watch_clear: async () => {
       return enqueue(async () => {
         const cleared = Object.keys(watched).length + Object.keys(orchestrators).length;
@@ -12819,6 +13162,69 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       metrics: await autoFollowMetrics(),
     }),
     auto_follow_set: async (input) => ({ policy: await saveAutoFollowPolicy({ ...input }) }),
+  });
+
+  // ---- execution directives: plain-thread hook + session instruction contribution ----
+  bb.experimental_hooks.on("message.dispatch", async (ctx) => {
+    try {
+      if (ctx.initiator !== "user") return { action: "proceed" as const };
+      if (ctx.originPluginId === bb.pluginId) return { action: "proceed" as const };
+      const threadId = ctx.thread?.id;
+      if (typeof threadId !== "string") return { action: "proceed" as const };
+      // Threads spawned by Orchestrate already get execution directives from spawnRole/watcher
+      // paths; never classify their follow-up messages again.
+      if (watched[threadId] !== undefined) {
+        plainDirectiveMatches.delete(threadId);
+        return { action: "proceed" as const };
+      }
+      const text = ctx.input?.text ?? "";
+      if (text.trim() === "" || isOrchestrateCommandText(text)) {
+        plainDirectiveMatches.delete(threadId);
+        return { action: "proceed" as const };
+      }
+      const hasPlain = configCache.executionDirectives.some(
+        (directive) => directive.enabled && directive.scopes.plainThread,
+      );
+      if (!hasPlain) {
+        plainDirectiveMatches.delete(threadId);
+        return { action: "proceed" as const };
+      }
+      const projectId = typeof ctx.project?.id === "string" ? ctx.project.id : null;
+      const directiveIds = takeDirectiveAdvice(threadId, text, projectId);
+      if (directiveIds === null) {
+        plainDirectiveMatches.delete(threadId);
+        return { action: "proceed" as const };
+      }
+      const enabledIds = directiveIds.filter((id) =>
+        configCache.executionDirectives.some(
+          (directive) =>
+            directive.id === id && directive.enabled && directive.scopes.plainThread,
+        ),
+      );
+      if (enabledIds.length === 0) {
+        plainDirectiveMatches.delete(threadId);
+        return { action: "proceed" as const };
+      }
+      plainDirectiveMatches.set(threadId, { ids: enabledIds, at: Date.now() });
+      void bb.sdk.threads
+        .updatePluginMetadata({ threadId, set: { executionDirectiveIds: enabledIds } })
+        .catch((cause: unknown) => {
+          bb.log.warn(`execution directive metadata update failed: ${errorText(cause)}`);
+        });
+      return { action: "proceed" as const };
+    } catch (cause) {
+      bb.log.warn(`execution directives dispatch hook failed: ${errorText(cause)}`);
+      return { action: "proceed" as const };
+    }
+  });
+  bb.agents.contributeInstructions(({ threadId }) => {
+    const entry = plainDirectiveMatches.get(threadId);
+    if (entry === undefined) return null;
+    if (Date.now() - entry.at > PLAIN_DIRECTIVE_MATCH_TTL_MS) {
+      plainDirectiveMatches.delete(threadId);
+      return null;
+    }
+    return plainThreadPrependBlock(configCache.executionDirectives, new Set(entry.ids));
   });
 
   // ---- agent tools ------------------------------------------------------

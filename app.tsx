@@ -7,6 +7,7 @@ import { definePluginApp } from "@get-bb/plugin-sdk/app";
 import { OrchestrationPage } from "@/components/orchestration-page";
 import { PlanReviewForm } from "@/components/plan-review-form";
 import { OrchestrateDecisionBanner } from "@/components/decision-composer";
+import { ExecutionDirectivesBanner } from "@/components/execution-directives-banner";
 import { OrchestrateDetectorToggle } from "@/components/detector-toggle";
 import { OrchestrateConfig } from "@/components/orchestrate-config";
 import { ThreadTopologyRow } from "@/components/thread-topology";
@@ -53,7 +54,10 @@ export default definePluginApp((app) => {
     id: "decision-gate",
     scopes: ["new-thread", "thread"],
     actions: [{ id: "detector", component: OrchestrateDetectorToggle }],
-    banners: [{ id: "decision-gate-banner", chrome: "bare", component: OrchestrateDecisionBanner }],
+    banners: [
+      { id: "decision-gate-banner", chrome: "bare", component: OrchestrateDecisionBanner },
+      { id: "execution-directives-banner", chrome: "bare", component: ExecutionDirectivesBanner },
+    ],
   });
   app.slots.settingsSection({
     id: "config",
