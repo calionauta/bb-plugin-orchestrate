@@ -494,6 +494,7 @@ test("kanvas_overview aggregates active tasks across projects without failing on
   assert.deepEqual(filtered.needs.map((need) => need.id), ["B-01"]);
   const badge = await harness.behavior.callRpc("needs_badge", { fresh: true });
   assert.equal(badge.count, 2);
+  assert.deepEqual(badge.runningProjects, ["p1"]);
   assert.deepEqual(badge.projects, [
     { id: "p1", name: "Alpha" },
     { id: "p2", name: "Beta" },
@@ -866,6 +867,29 @@ test("kanvasLanding opens from the notification scope and otherwise All projects
   assert.deepEqual(
     kanvasLanding(projects, { count: 1, projects: [{ id: "p2" }] }, "p1"),
     { projectId: "p2", filter: "needs" },
+  );
+  // Without needs, running projects land on Running; otherwise All.
+  assert.deepEqual(
+    kanvasLanding(projects, { count: 0, runningProjects: ["p1", "p2"], projects: [] }),
+    { projectId: ALL_PROJECTS, filter: "running" },
+  );
+  // Running only selects the tab when the landed scope has the running card.
+  assert.deepEqual(
+    kanvasLanding(projects, { count: 0, runningProjects: ["p2"], projects: [] }, "p1"),
+    { projectId: "p1", filter: "all" },
+  );
+  assert.deepEqual(
+    kanvasLanding(projects, { count: 0, runningProjects: ["p1"], projects: [] }, "p1"),
+    { projectId: "p1", filter: "running" },
+  );
+  // A nonzero global needs count does not select Needs you for a scope without them.
+  assert.deepEqual(
+    kanvasLanding(
+      [...projects, { id: "p3" }],
+      { count: 2, projects: [{ id: "p1" }, { id: "p2" }] },
+      "p3",
+    ),
+    { projectId: "p3", filter: "all" },
   );
 });
 
