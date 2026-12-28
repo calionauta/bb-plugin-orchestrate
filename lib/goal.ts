@@ -283,6 +283,8 @@ export type GoalRecord = {
   previousPlanMarkdown?: string | null;
   cards: GoalCardState[];
   protectedFiles: GoalProtectedFile[];
+  /** Commit whose protected-path contents the baseline matches; null when git is unavailable. */
+  protectedBaseHead?: string | null;
   finalChecks: string[];
   verificationCache?: CardVerification[];
   currentWorkerThreadId: string | null;

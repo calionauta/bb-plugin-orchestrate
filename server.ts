@@ -65,6 +65,7 @@ import {
   lastOutputLine,
   parseGitBaseline,
   parseGitStatusPaths,
+  shellQuote,
   type GoalGitPolicy,
   type GoalGitState,
 } from "./lib/git-policy.ts";
@@ -1062,6 +1063,7 @@ const goalRecordSchema = z.object({
   previousPlanMarkdown: z.string().nullable().optional(),
   cards: z.array(goalCardStateSchema),
   protectedFiles: z.array(goalProtectedFileSchema),
+  protectedBaseHead: z.string().nullable().default(null),
   finalChecks: z.array(z.string()),
   verificationCache: z.array(cardVerificationSchema).max(24).default([]),
   currentWorkerThreadId: z.string().nullable(),
@@ -7755,6 +7757,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       };
       const routeProblem = routeProblemForCard(goal, card);
       if (routeProblem !== null) return blockBeforeSpawn(routeProblem);
+      await refreshProtectedBaseline(goal);
       const guardFailure = await guardProtectedFiles(boardLocationOfGoal(goal), goal);
       if (guardFailure !== null) {
         return blockBeforeSpawn(
@@ -7983,6 +7986,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return currentCard !== undefined && currentCard.status === "running" && currentCard.threadId === threadId;
       });
     if (!(await verificationStillOwned())) return;
+    await enqueue(async () => {
+      const current = goalById(goalId);
+      if (
+        current === undefined ||
+        current.id !== goalId ||
+        current.status !== "running" ||
+        current.currentWorkerThreadId !== threadId
+      ) {
+        return;
+      }
+      await refreshProtectedBaseline(current);
+    });
 
     let verification: VerificationOutcome | null = null;
     if (snapshot !== null) {
@@ -8668,6 +8683,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         );
       });
     if (!(await finalStillOwned())) return;
+    await enqueue(async () => {
+      const current = goalById(goalId);
+      if (current === undefined || current.status !== "running" || current.currentWorkerThreadId !== null) return;
+      await refreshProtectedBaseline(current);
+    });
     const finalController = new AbortController();
     let finalCancelled = false;
     let resolveFinalDone!: () => void;
@@ -9693,6 +9713,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     current.planMarkdown = planMarkdown;
     current.cards = draftCards;
     current.protectedFiles = [];
+    current.protectedBaseHead = null;
     storeProtectedSnapshots(current.id, []);
     current.finalChecks = [];
     current.boardError = null;
@@ -9790,6 +9811,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const location = boardLocationOfGoal(current);
       assertProtectedPathsAllowed(location, plan.protectedPaths);
       const protectedFiles = await snapshotProtectedFiles(location, plan.protectedPaths);
+      const protectedBaseHead =
+        plan.protectedPaths.length > 0 ? await protectedHeadAt(location) : null;
       const planVersion = expectedPlanVersion;
       const inputs = runPlanCards(plan);
       const groupName = runGroupName(current.objective, current.origin);
@@ -9906,6 +9929,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       current.plan = plan;
       current.cards = cards;
       current.protectedFiles = protectedFiles;
+      current.protectedBaseHead = protectedBaseHead;
       storeProtectedSnapshots(current.id, protectedFiles);
       const finalChecks =
         plan.finalChecks.length > 0
@@ -10118,29 +10142,65 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return paused;
   }
 
+  async function protectedHeadAt(location: BoardLocation): Promise<string | null> {
+    try {
+      const result = await runHostCommand(location, "git rev-parse HEAD", 15_000);
+      const head = result.exitCode === 0 ? result.output.trim() : "";
+      return head === "" ? null : head;
+    } catch {
+      return null;
+    }
+  }
+
   async function refreshProtectedBaseline(goal: GoalRecord): Promise<void> {
     const paths = goal.plan?.protectedPaths ?? [];
     if (paths.length === 0) return;
-    // Another Goal may have legitimately updated these files while this Goal was blocked/paused.
-    const ownActivityAt = Math.max(
-      goal.approval?.at ?? goal.createdAt,
-      ...goal.cards.map((card) =>
-        Math.max(
-          card.verification?.at ?? 0,
-          card.attemptsLog?.at(-1)?.at ?? 0,
-          card.startedAt ?? 0,
+    const location = boardLocationOfGoal(goal);
+    const head = await protectedHeadAt(location);
+    const otherGoalChanged = (): boolean => {
+      const ownActivityAt = Math.max(
+        goal.approval?.at ?? goal.createdAt,
+        ...goal.cards.map((card) =>
+          Math.max(
+            card.verification?.at ?? 0,
+            card.attemptsLog?.at(-1)?.at ?? 0,
+            card.startedAt ?? 0,
+          ),
         ),
-      ),
-    );
-    const otherChanged = Object.values(goals).some(
-      (other) =>
-        other.id !== goal.id &&
-        other.projectId === goal.projectId &&
-        other.updatedAt > ownActivityAt,
-    );
-    if (!otherChanged) return;
+      );
+      return Object.values(goals).some(
+        (other) =>
+          other.id !== goal.id &&
+          other.projectId === goal.projectId &&
+          other.updatedAt > ownActivityAt,
+      );
+    };
+    if (head !== null) {
+      if (goal.protectedBaseHead === head) return;
+      // Untracked files are checked by the guard; only a clean tracked baseline can be adopted.
+      const untrackedFlag = goal.protectedBaseHead == null ? "" : " --untracked-files=no";
+      const status = await runHostCommand(
+        location,
+        `git status --porcelain${untrackedFlag} -- ${paths.map(shellQuote).join(" ")}`,
+        15_000,
+      );
+      if (status.exitCode !== 0 || status.output.trim() !== "") return;
+      if (goal.protectedBaseHead !== null && goal.protectedBaseHead !== undefined) {
+        const diff = await runHostCommand(
+          location,
+          `git diff --name-only ${shellQuote(goal.protectedBaseHead)} ${shellQuote(head)} -- ${paths.map(shellQuote).join(" ")}`,
+          15_000,
+        );
+        if (diff.exitCode === 0 && diff.output.trim() === "") {
+          goal.protectedBaseHead = head;
+          return;
+        }
+      }
+    } else if (!otherGoalChanged()) {
+      return;
+    }
     try {
-      const protectedFiles = await snapshotProtectedFiles(boardLocationOfGoal(goal), paths);
+      const protectedFiles = await snapshotProtectedFiles(location, paths);
       const previous = new Map(goal.protectedFiles.map((file) => [file.path, file.sha256]));
       const changed = protectedFiles
         .filter((file) => previous.get(file.path) !== file.sha256)
@@ -10149,11 +10209,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         (path) => !protectedFiles.some((file) => file.path === path),
       );
       const changedPaths = [...new Set([...changed, ...removed])];
-      goal.protectedFiles = protectedFiles;
-      storeProtectedSnapshots(goal.id, protectedFiles);
       if (changedPaths.length > 0) {
+        goal.protectedFiles = protectedFiles;
+        storeProtectedSnapshots(goal.id, protectedFiles);
         goal.baselineRefreshNotice = { at: Date.now(), paths: changedPaths };
       }
+      if (head !== null) goal.protectedBaseHead = head;
     } catch (error) {
       bb.log.warn(`could not refresh protected baseline for ${goal.id}: ${errorText(error)}`);
     }
@@ -10200,14 +10261,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (current.status === "awaiting_approval") {
         await discardDraftPreview(current, "the plan was cancelled by the human.");
       }
-      const card = current.cards.find(
-        (item) => item.status === "running" || item.status === "awaiting_review",
-      );
-      if (card !== undefined) {
-        if (card.threadId !== null) threadsToStop.push(card.threadId);
-        card.status = "pending";
-        card.threadId = null;
-        await resetGoalCardBoard(current, card.id);
+      for (const card of current.cards) {
+        if (card.status === "running" || card.status === "awaiting_review") {
+          if (card.threadId !== null) threadsToStop.push(card.threadId);
+          card.status = "pending";
+          card.threadId = null;
+          await resetGoalCardBoard(current, card.id);
+        } else if (card.status === "blocked") {
+          card.status = "pending";
+          card.threadId = null;
+        }
       }
       if (current.plannerThreadId !== null) threadsToStop.push(current.plannerThreadId);
       current.currentWorkerThreadId = null;
@@ -10568,6 +10631,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (current.status !== "blocked") {
         throw new PluginCliError(`${runLabel(current)} is ${current.status}, not blocked.`, {
           code: "goal_not_blocked",
+          ...(current.status === "cancelled"
+            ? {
+                hint: "This Goal was stopped. Start a new Goal or adopt the remaining Kanvas cards with `bb orchestrate chain-adopt --card <id>`.",
+              }
+            : {}),
         });
       }
       for (const card of current.cards) {
@@ -11651,6 +11719,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       current.plannerFeedback = null;
       current.cards = [];
       current.protectedFiles = [];
+      current.protectedBaseHead = null;
       current.finalChecks = [];
       current.updatedAt = Date.now();
       await persistGoals();
