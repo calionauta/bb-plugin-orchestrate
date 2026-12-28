@@ -1056,8 +1056,9 @@ function canonical(b) {
   const out = { kanvas: 1, title: b.title || "" };
   out.groups = b.groups.map((g) => ordered(g, ["id", "name"], ["id", "name"]));
   out.tasks = b.tasks.map((t) => {
-    const o = ordered(t, ["id", "title", "state", "group", "deps", "yolo", "at", "by", "desc", "notes", "started", "yolo_before"], ["id", "title", "state"]);
+    const o = ordered(t, ["id", "title", "state", "group", "deps", "yolo", "at", "by", "desc", "notes", "started", "yolo_before", "history"], ["id", "title", "state"]);
     if (o.notes) o.notes = o.notes.map((n) => ordered(n, ["at", "by", "edited", "text"], ["at", "by", "text"]));
+    if (o.history) o.history = o.history.map((x) => ordered(x, ["at", "by", "from", "to", "thread"], ["at", "by", "from", "to"]));
     return o;
   });
   for (const k of Object.keys(b)) if (!Object.prototype.hasOwnProperty.call(out, k)) put(out, k, b[k]);
@@ -1071,6 +1072,12 @@ function serialize(b) {
 }
 
 const indexOf = (b) => new Map(b.tasks.map((t) => [key(t.id), t]));
+// State moves made in the board, kept in the task's audit history (mirrors record_move in kanvas.py).
+const recordMove = (t, from, to, by = "human", at = nowIso()) => {
+  if (!from || from === to) return;
+  if (!Array.isArray(t.history)) t.history = [];
+  t.history.push({ at, by, from, to });
+};
 const unmetIn = (ix, t) => t.deps.filter((d) => { const x = ix.get(key(d)); return !x || x.state !== "done"; });
 const vstateIn = (ix, t) => (t.state === "todo" && unmetIn(ix, t).length ? "blocked" : t.state);
 
@@ -1131,8 +1138,10 @@ function yoloOn(b, id, before = false) {
     const x = ix.get(k);
     if (!x || x.state === "done" || (x === t ? before : yoloStop(x))) continue;
     if (x !== t) delete x.yolo;
+    const before = x.state;
     if (x.state === "proposed") x.state = "todo";
     else if (x.state === "review" && x !== t) x.state = "done";
+    recordMove(x, before, x.state, "human");
   }
 }
 
@@ -1142,7 +1151,11 @@ function approveJoining(b, before) {
   const ix = indexOf(b);
   for (const k of yoloCoverIn(b).keys()) {
     const x = ix.get(k);
-    if (x && x.state === "proposed" && !before.has(k)) x.state = "todo";
+    if (x && x.state === "proposed" && !before.has(k)) {
+      const was = x.state;
+      x.state = "todo";
+      recordMove(x, was, "todo", "human");
+    }
   }
 }
 
@@ -2542,7 +2555,9 @@ const ops = {
     const starts = state === "doing" && t.state !== "doing";
     if (starts) t.started = { at, by: "human" };
     else if (state === "todo" || state === "proposed") delete t.started;
+    const before = t.state;
     t.state = state;
+    recordMove(t, before, state, "human", at);
     const note = text || (starts ? "Started in the board." : "");
     if (note) addNote(t, note, at);
   },
@@ -2592,7 +2607,7 @@ const ops = {
     const now = seen.map((s) => [b.tasks.find((t) => same(t.id, s.id)), s]).filter(([t]) => t && t.state === "proposed");
     const revised = now.filter(([t, s]) => revisedSince(t, s)).map(([t]) => t.id);
     if (revised.length) throw new Error(`${revised.join(", ")} ${revised.length > 1 ? "were" : "was"} revised since you looked; read the new version first`);
-    for (const [t] of now) t.state = "todo";
+    for (const [t] of now) { const before = t.state; t.state = "todo"; recordMove(t, before, "todo", "human"); }
   },
   // `mode` is "on" (agents do the task too), "before" (agents stop before it) or "off". Stopping before a task
   // of a chain only takes it out; taking it back in approves it, as a link would.

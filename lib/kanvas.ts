@@ -192,7 +192,9 @@ export function materializeCards(
   const groups = board.groups as Array<{ id: string; name?: string }>;
   const tasks = board.tasks as Array<Record<string, unknown>>;
   const groupName = args.groupName;
-  let group = groups.find((item) => String(item.name ?? item.id).toLowerCase() === groupName.toLowerCase());
+  let group = groups.find(
+    (item) => normalizeRunGroupName(String(item.name ?? item.id)) === normalizeRunGroupName(groupName),
+  );
   if (group === undefined) {
     const prefix = suggestGroupPrefix(groupName, groups.map((item) => item.id));
     group = { id: prefix, name: groupName };
@@ -460,6 +462,32 @@ export function addBoardTaskNote(
   task.notes = notes;
 }
 
+/** Append a state transition to the task's audit history (who, when, and the thread when known). */
+export function recordBoardTaskMove(
+  task: Record<string, unknown>,
+  from: string,
+  to: string,
+  by: "agent" | "human",
+  thread?: string,
+): void {
+  if (from === "" || from === to) return;
+  const history = Array.isArray(task.history) ? (task.history as Array<Record<string, unknown>>) : [];
+  const entry: Record<string, unknown> = {
+    at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+    by,
+    from,
+    to,
+  };
+  if (thread !== undefined && thread !== "") entry.thread = thread;
+  history.push(entry);
+  task.history = history;
+}
+
+/** Match legacy "Goal: <objective>" / "Run: <objective>" group names with the neutral ones. */
+export function normalizeRunGroupName(name: string): string {
+  return name.replace(/^(Goal|Run):\s*/i, "").trim().toLowerCase();
+}
+
 // Same canonical order and spacing as assets/kanvas.html `serialize` / kanvas.py `dumps`.
 const STRING_ARRAY = /\[\n\s*("(?:[^"\\\n]|\\.)*"(?:,\n\s*"(?:[^"\\\n]|\\.)*")*)\n\s*\]/g;
 
@@ -499,12 +527,17 @@ function canonicalBoard(board: Record<string, unknown>): Record<string, unknown>
   out.tasks = tasks.map((task) => {
     const ordered = orderedObject(
       task,
-      ["id", "title", "state", "group", "deps", "yolo", "at", "by", "desc", "notes", "started", "yolo_before"],
+      ["id", "title", "state", "group", "deps", "yolo", "at", "by", "desc", "notes", "started", "yolo_before", "history"],
       ["id", "title", "state"],
     );
     if (Array.isArray(ordered.notes)) {
       ordered.notes = (ordered.notes as Array<Record<string, unknown>>).map((note) =>
         orderedObject(note, ["at", "by", "edited", "text"], ["at", "by", "text"]),
+      );
+    }
+    if (Array.isArray(ordered.history)) {
+      ordered.history = (ordered.history as Array<Record<string, unknown>>).map((entry) =>
+        orderedObject(entry, ["at", "by", "from", "to", "thread"], ["at", "by", "from", "to"]),
       );
     }
     return ordered;

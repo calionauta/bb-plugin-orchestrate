@@ -97,7 +97,7 @@ Every active objective is a **Run** record in plugin kv (record key = run id; le
 
 Thread-origin Runs (`/orchestrate`):
 1. The origin thread creates a Run with `orchestrate_run` after choosing lane/autonomy (CLI fallback: `bb orchestrate run create`; it does not spawn a planner). The Run bar and the thread header show `Run: <objective>`, planVersion/planGeneration and board errors; planning does not mutate Kanvas until a plan is submitted.
-2. The origin thread shapes, plans and submits with `orchestrate_run_plan({runId, planGeneration, lane, tasks, criteria, ...})`. The server normalizes and lints the plan (verify-only tasks `files: []` or omitted, `deps`/cycles, task-level `protectedPaths`, optional `command`), computes the canonical `planVersion`, materializes draft Kanvas cards under `Run: <objective>` in `proposed` state (never runnable, no `yolo`), and stores the cards on the Run for the preview; a stale planGeneration, mismatched lane or draft board sync failure is rejected deterministically (`stale_plan_generation` / `lane_mismatch` / `board_sync_failed`) without starting execution.
+2. The origin thread shapes, plans and submits with `orchestrate_run_plan({runId, planGeneration, lane, tasks, criteria, ...})`. The server normalizes and lints the plan (verify-only tasks `files: []` or omitted, `deps`/cycles, task-level `protectedPaths`, optional `command`), computes the canonical `planVersion`, materializes draft Kanvas cards under a Kanvas group named after the objective in `proposed` state (never runnable, no `yolo`), and stores the cards on the Run for the preview; a stale planGeneration, mismatched lane or draft board sync failure is rejected deterministically (`stale_plan_generation` / `lane_mismatch` / `board_sync_failed`) without starting execution.
 3. Human approval (`run_approve` with the current `planVersion` and `planGeneration`; the Run bar and CLI do this) snapshots protected files, re-verifies each draft card still exists in `kanvas.json`, promotes those same IDs from `proposed` to `todo` (`yolo:false`) and starts the runner, which notifies the origin thread. Request-changes/replan/cancel mark old `proposed` drafts `Superseded` with a note before clearing them; no other state or delete is required. Before every spawn the runner guards and restores all protected baselines (drift blocks the card without spawning); after each worker it guards again, requires valid review evidence when `reviewPolicy=lenses`, runs each card's commands plus regressions of green dependencies, retries the same worker once with failure/review feedback then blocks, and runs final checks.
 4. Lane changes: while `planning` or `awaiting_approval`, `run_lane_set`/`run_replan` (or the topology badge) invalidates the pending plan and increments `planGeneration` with a deterministic message. `run_replan` is also allowed while `running`/`paused` only if no card has ever started (old `proposed` drafts are marked `Superseded` with a note, then cleared; post-materialization replan errors as `replan_requires_new_run`); once a card started, lane is locked (`lane_locked`) and a scope change requires a new Run. Terminal Runs are read-only (`run_terminal`); thread topology metadata may still be changed afterwards for the next task, and `direct` cancels the Run and leaves no active Run. A card that is awaiting review is accepted with `run_accept` (judged criteria require a comment citation) or rejected with `run_reject` (blocked with feedback in the card note; Retry blocked re-queues it).
 5. Board drift or a failed CAS write sets `boardError` on the Run (shown in the Run bar) and stays until a later successful board write; the runner keeps Run state authoritative and never silently recomputes from the board. The old per-card **Run card** button (`kanvas_run_card`) remains a legacy manual single-card path outside Runs.
@@ -345,10 +345,20 @@ Projects need Kanvas initialized (`kanvas.json` plus
 shows **Create Kanvas board** instead of the board: it writes the `kanvas init` template
 (`kanvas.json` with `{kanvas:1, title:<folder>, groups:[], tasks:[]}`), installs the vendored
 `kanvas.py`/`kanvas.html`/`SKILL.md` under `.agents/skills/kanvas/` (and `SKILL.md` under
-`.claude/skills/kanvas/`), and creates `AGENTS.md` only if the project has none; existing
-`kanvas.json` and `AGENTS.md` are never overwritten (when `AGENTS.md` lacks the skill line the
-toast shows the line to add). Kanvas recommends committing `kanvas.json` and `.agents/` with the
-project.
+`.claude/skills/kanvas/`), and creates `AGENTS.md` only if the project has none; the one legacy
+line earlier versions wrote there (`Plan and track work on the Kanvas board; follow .agents/skills/kanvas/SKILL.md.`)
+is rewritten in place to the scoped Kanvas line (use the board when the user mentions it or a
+Goal/Run drives the thread), and when `AGENTS.md` lacks the skill line the toast shows the line to
+add; the rest of existing `kanvas.json` and `AGENTS.md` is never overwritten. Kanvas recommends
+committing `kanvas.json` and `.agents/` with the project.
+
+Cards keep a `history` list of state moves (`at`, `by`, `from`, `to`, and `thread` when the CLI ran
+in a BB thread): board clicks and Overview approve/complete record `human`, runner moves record
+`agent`. Goal/Run draft cards materialize under a neutral group named after the objective; legacy
+`Goal: ...`/`Run: ...` groups still match, and the Kanvas CLI warns when a proposal targets a legacy
+or all-done group. The Overview marks approved-unstarted cards **Ready · not started** (nothing runs
+until a Run card, chain/Goal or agent starts one), and the approve dialog warns when an unfinished
+Goal/Run could pick the approved cards up right away.
 
 The **Flow** settings tab shows the pipeline (both lanes in execution order, each stage with its bound
 role and inline role selector), the Roles editor (provider/model/reasoning, inherit checkbox,

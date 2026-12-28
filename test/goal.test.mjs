@@ -770,7 +770,7 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   const [cardA, cardB] = approved.goal.cards;
   assert.equal(cardA.id, "SFX-01");
   assert.equal(cardB.id, "SFX-02");
-  assert.equal(boardGroups()[0].name, "Goal: Ship feature X");
+  assert.equal(boardGroups()[0].name, "Ship feature X");
   const boardA = boardTasks().find((task) => task.id === cardA.id);
   const boardB = boardTasks().find((task) => task.id === cardB.id);
   assert.ok(["todo", "doing"].includes(boardA.state));
@@ -1994,7 +1994,7 @@ test("goal approval restores draft card fields edited on Kanvas before approval"
   const goal = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
   const draftA = goal.cards.find((card) => card.key === "a");
   const draftB = goal.cards.find((card) => card.key === "b");
-  const group = boardGroups().find((item) => item.name.startsWith("Goal: "));
+  const group = boardGroups().find((item) => item.name === "Restore edited drafts");
   const board = JSON.parse(files.get("/repo/kanvas.json"));
   const taskA = board.tasks.find((task) => task.id === draftA.id);
   const taskB = board.tasks.find((task) => task.id === draftB.id);
@@ -3046,7 +3046,7 @@ test("thread-origin Run lifecycle: gates, lint, runner execution, supervised acc
   assert.equal(approved.run.approval.planVersion, submitted.run.planVersion);
   assert.equal(approved.run.approval.planGeneration, 1);
   assert.equal(approved.run.approval.verdict, "approved");
-  const group = env.boardGroups().find((item) => item.name.startsWith("Run: "));
+  const group = env.boardGroups().find((item) => item.name === "Unified run flow");
   assert.ok(group, "Run group materialized on Kanvas");
   const runTask = boardTasks().find((task) => task.group === group.id);
   assert.ok(["todo", "doing"].includes(runTask.state));
@@ -3173,7 +3173,7 @@ test("thread-origin Run lifecycle: gates, lint, runner execution, supervised acc
     "replacing a terminal Run supersedes its old non-done cards",
   );
   assert.equal(
-    env.boardGroups().filter((group) => group.name === "Run: Unified run flow").length,
+    env.boardGroups().filter((group) => group.name === "Unified run flow").length,
     1,
     "materializing the same Run group name must not duplicate the group",
   );
@@ -4335,9 +4335,9 @@ test("T8: an 8-task / 11-criterion verify-only Run plans, reviews, verifies and 
   }, "T8 Run completes");
   assert.equal(completed.progress.green, 8);
   assert.equal(completed.cards.length, 8);
-  const group = boardGroups().find((item) => item.name === "Run: T8 verify-only scale run");
+  const group = boardGroups().find((item) => item.name === "T8 verify-only scale run");
   assert.ok(group);
-  assert.equal(boardGroups().filter((item) => item.name === "Run: T8 verify-only scale run").length, 1);
+  assert.equal(boardGroups().filter((item) => item.name === "T8 verify-only scale run").length, 1);
   const groupTasks = boardTasks().filter((task) => task.group === group.id);
   assert.equal(groupTasks.length, 8);
   assert.equal(groupTasks.find((task) => task.title === "Task 1").state, "done");
@@ -4695,7 +4695,7 @@ test("legacy goal packets migrate into RunPlan idempotently, keep draft IDs and 
   });
   assert.equal(approved2.goal.status, "running");
   const board2 = JSON.parse(env.files.get("/repo/kanvas.json"));
-  const matrixGroup = board2.groups.find((group) => group.name === "Goal: Legacy matrix");
+  const matrixGroup = board2.groups.find((group) => group.name === "Legacy matrix");
   assert.ok(matrixGroup);
   const matrixTasks = board2.tasks.filter((task) => task.group === matrixGroup.id);
   assert.equal(matrixTasks.length, 1);

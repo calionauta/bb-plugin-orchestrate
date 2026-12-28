@@ -107,7 +107,7 @@ import {
   type DecisionOutcome,
 } from "./lib/decision.ts";
 import { stripOrchestrateInvocation } from "./lib/decision-copy.ts";
-import { materializeCards, planKanvasChain, type KanvasChainPlan } from "./lib/kanvas.ts";
+import { materializeCards, normalizeRunGroupName, planKanvasChain, recordBoardTaskMove, type KanvasChainPlan } from "./lib/kanvas.ts";
 import {
   PROTECTED_DIR_MAX_FILES,
   ProtectedFileError,
@@ -1436,6 +1436,7 @@ export const rpcContract = defineRpcContract({
           name: z.string(),
           initialized: z.boolean(),
           boardPath: z.string(),
+          activeRun: z.boolean(),
           error: z.string().nullable(),
           tasks: z.array(
             z.object({
@@ -1474,6 +1475,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       initialized: z.boolean(),
       boardPath: z.string(),
+      activeRun: z.boolean(),
       tasks: z.array(
         z.object({ id: z.string(), title: z.string(), group: z.string().optional() }),
       ),
@@ -1575,6 +1577,7 @@ export const rpcContract = defineRpcContract({
       boardPath: z.string(),
       installed: z.array(z.string()),
       agentsCreated: z.boolean(),
+      agentsUpdated: z.boolean(),
       agentsHint: z.string().nullable(),
     }),
   },
@@ -2178,6 +2181,9 @@ const planArgsSchema = z.object({
 });
 
 const KANVAS_AGENTS_LINE =
+  "Use the Kanvas board (.agents/skills/kanvas/SKILL.md) when the user mentions the board, cards, Kanvas or planning, or when an Orchestrate Goal/Run drives you; do not propose cards for exploratory questions or for work you will implement yourself in the conversation.";
+/** The unconditional line earlier versions added to projects; rewritten in place on init. */
+const KANVAS_LEGACY_AGENTS_LINE =
   "Plan and track work on the Kanvas board; follow .agents/skills/kanvas/SKILL.md.";
 const KANVAS_SKILL_MARKER = ".agents/skills/kanvas/SKILL.md";
 const KANVAS_BOARD_FORMAT = 1;
@@ -4535,11 +4541,15 @@ export default async function plugin(bb: BbPluginApi) {
       created = true;
     }
     let agentsCreated = false;
+    let agentsUpdated = false;
     let agentsHint: string | null = null;
     const agents = await readTextMaybe(location, "AGENTS.md");
     if (agents === null) {
       await write("AGENTS.md", `# Agent instructions\n\n${KANVAS_AGENTS_LINE}\n`);
       agentsCreated = true;
+    } else if (agents.includes(KANVAS_LEGACY_AGENTS_LINE)) {
+      await write("AGENTS.md", agents.replaceAll(KANVAS_LEGACY_AGENTS_LINE, KANVAS_AGENTS_LINE));
+      agentsUpdated = true;
     } else if (!agents.includes(KANVAS_SKILL_MARKER)) {
       const claude = await readTextMaybe(location, "CLAUDE.md");
       if (claude === null || !claude.includes(KANVAS_SKILL_MARKER)) agentsHint = KANVAS_AGENTS_LINE;
@@ -4554,6 +4564,7 @@ export default async function plugin(bb: BbPluginApi) {
         ".claude/skills/kanvas/SKILL.md",
       ],
       agentsCreated,
+      agentsUpdated,
       agentsHint,
     };
   }
@@ -6328,11 +6339,27 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   async function mutateGoalBoard(
     location: BoardLocation,
     mutate: (board: Record<string, unknown>) => void,
+    by: "agent" | "human" = "agent",
   ): Promise<void> {
     for (let attempt = 0; attempt < 5; attempt++) {
       const { board, sha256 } = await readBoardAt(location);
       const mutable = board as unknown as Record<string, unknown>;
+      const beforeStates = new Map<string, string>();
+      for (const task of Array.isArray(mutable.tasks) ? (mutable.tasks as unknown[]) : []) {
+        if (task === null || typeof task !== "object") continue;
+        const record = task as Record<string, unknown>;
+        const id = String(record.id ?? "").toUpperCase();
+        if (id !== "") beforeStates.set(id, String(record.state ?? ""));
+      }
       mutate(mutable);
+      for (const task of Array.isArray(mutable.tasks) ? (mutable.tasks as unknown[]) : []) {
+        if (task === null || typeof task !== "object") continue;
+        const record = task as Record<string, unknown>;
+        const id = String(record.id ?? "").toUpperCase();
+        const from = beforeStates.get(id);
+        const to = typeof record.state === "string" ? record.state : "";
+        if (from !== undefined && from !== "" && from !== to) recordBoardTaskMove(record, from, to, by);
+      }
       const saved = await bb.sdk.files.write({
         ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
         path: location.path,
@@ -9070,8 +9097,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   function runGroupName(objective: string, origin: GoalRecord["origin"]): string {
-    const prefix = origin.kind === "thread" ? "Run" : "Goal";
-    return `${prefix}: ${objective.replace(/\s+/g, " ").trim().slice(0, 48)}`;
+    const theme = objective
+      .replace(/^(Goal|Run):\s*/i, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 48);
+    return theme === "" ? (origin.kind === "thread" ? "Run" : "Goal") : theme;
   }
 
   function runPlanCards(plan: RunPlan): {
@@ -9352,7 +9383,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             ? (board.groups as Array<Record<string, unknown>>)
             : [];
           const group = groups.find(
-            (item) => String(item.name ?? item.id).toLowerCase() === groupName.toLowerCase(),
+            (item) =>
+            normalizeRunGroupName(String(item.name ?? item.id)) === normalizeRunGroupName(groupName),
           );
           if (group === undefined) {
             throw new Error(
@@ -9381,7 +9413,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               delete task.yolo;
             }
           }
-        });
+        }, "human");
         cards = inputs.baseCards.map((card) => ({
           ...card,
           id: idByKey.get(card.key) as string,
@@ -9392,7 +9424,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           ? (existingBoard.groups as Array<Record<string, unknown>>)
           : [];
         const existingGroup = existingGroups.find(
-          (item) => String(item.name ?? item.id).toLowerCase() === groupName.toLowerCase(),
+          (item) =>
+            normalizeRunGroupName(String(item.name ?? item.id)) === normalizeRunGroupName(groupName),
         );
         const existingTasks = Array.isArray(existingBoard.tasks)
           ? (existingBoard.tasks as Array<Record<string, unknown>>)
@@ -9416,7 +9449,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             yoloLeaves: current.origin.kind === "board",
             cards: inputs.boardCards,
           }).ids;
-        });
+        }, "human");
         cards = inputs.baseCards.map((card) => ({
           ...card,
           id: materializedIds[card.key] as string,
@@ -11924,11 +11957,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }> = [];
     const rows = await Promise.all(
       projects.map(async ({ id, name }) => {
+        const activeRun = projectActiveGoals(id).length > 0;
         let location: BoardLocation;
         try {
           location = await boardLocation(id);
         } catch (error) {
-          return { id, name, initialized: false, boardPath: "", error: errorText(error), tasks: [] };
+          return { id, name, initialized: false, boardPath: "", activeRun, error: errorText(error), tasks: [] };
         }
         try {
           const { board } = await readBoardAt(location);
@@ -12019,18 +12053,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             name,
             initialized: true,
             boardPath: location.path,
+            activeRun,
             error: null,
             tasks,
           };
         } catch (error) {
           if (errorText(error).startsWith("No kanvas.json at ")) {
-            return { id, name, initialized: false, boardPath: location.path, error: null, tasks: [] };
+            return { id, name, initialized: false, boardPath: location.path, activeRun, error: null, tasks: [] };
           }
           return {
             id,
             name,
             initialized: true,
             boardPath: location.path,
+            activeRun,
             error: errorText(error),
             tasks: [],
           };
@@ -12380,11 +12416,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ({ board } = await readBoardAt(location));
       } catch (error) {
         if (!errorText(error).startsWith("No kanvas.json at ")) throw error;
-        return { initialized: false, boardPath: location.path, tasks: [], proposed: [], done: [] };
+        return {
+          initialized: false,
+          boardPath: location.path,
+          activeRun: projectActiveGoals(projectId).length > 0,
+          tasks: [],
+          proposed: [],
+          done: [],
+        };
       }
       return {
         initialized: true,
         boardPath: location.path,
+        activeRun: projectActiveGoals(projectId).length > 0,
         tasks: kanvasReadyTasks(board).map((task) => ({
           id: task.id,
           title: task.title,
@@ -12426,7 +12470,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           delete task.started;
           approved += 1;
         }
-      });
+      }, "human");
       return { approved };
     },
     kanvas_complete_tasks: async ({ projectId, taskIds }) => {
@@ -12463,7 +12507,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           completed += 1;
         }
         settledBoard = board;
-      });
+      }, "human");
       if (settledBoard !== null) await reconcileBoardDoneCards(projectId, location, settledBoard);
       return { completed };
     },

@@ -48,6 +48,7 @@ type OverviewFilter = "all" | "needs" | "ready" | "running" | "blocked";
 type KanvasTodoResult = {
   initialized: boolean;
   boardPath: string;
+  activeRun: boolean;
   tasks: { id: string; title: string; group?: string }[];
   proposed: { id: string; title: string }[];
   done: { id: string; title: string; group?: string }[];
@@ -69,6 +70,7 @@ type KanvasOverviewProject = {
   name: string;
   initialized: boolean;
   boardPath: string;
+  activeRun: boolean;
   error: string | null;
   tasks: KanvasOverviewTask[];
 };
@@ -104,6 +106,7 @@ export function useKanvas() {
   const [cardsLoaded, setCardsLoaded] = useState(false);
   const [initialized, setInitialized] = useState<boolean | null>(null);
   const [boardPath, setBoardPath] = useState("");
+  const [activeRun, setActiveRun] = useState(false);
   const [initializing, setInitializing] = useState(false);
   const [selected, setSelected] = useState("");
   const [running, setRunning] = useState(false);
@@ -161,6 +164,7 @@ export function useKanvas() {
         setDone(result.done ?? []);
         setInitialized(result.initialized);
         setBoardPath(result.boardPath);
+        setActiveRun(result.activeRun);
         setLoadError(null);
         setSelected((previous) =>
           result.tasks.some((task) => task.id === previous) ? previous : (result.tasks[0]?.id ?? ""),
@@ -170,6 +174,7 @@ export function useKanvas() {
         setCards([]);
         setProposed([]);
         setDone([]);
+        setActiveRun(false);
         setSelected("");
         setLoadError(errorMessage(cause));
       } finally {
@@ -407,6 +412,7 @@ export function useKanvas() {
     cardsLoaded,
     initialized,
     boardPath,
+    activeRun,
     initializing,
     selected,
     setSelected,
@@ -1925,7 +1931,7 @@ function overviewTaskLabel(task: KanvasOverviewTask): string {
   if (task.state === "review") return "Needs review";
   if (task.state === "doing") return "Doing";
   if (task.state === "blocked" || task.blocked) return "Blocked";
-  if (task.state === "todo") return "Ready";
+  if (task.state === "todo") return "Ready · not started";
   return task.state;
 }
 
@@ -1969,6 +1975,7 @@ type ApprovalProposal = {
   taskId: string;
   id: string;
   title: string;
+  activeRun?: boolean;
 };
 
 const approvalKey = (proposal: ApprovalProposal): string => `${proposal.projectId}\n${proposal.taskId}`;
@@ -1995,6 +2002,13 @@ function ApproveProposalsDialog({
   const selectedProposals = proposals.filter((proposal) => selected.has(approvalKey(proposal)));
   const allSelected = proposals.length > 0 && selectedProposals.length === proposals.length;
   const showProject = new Set(proposals.map((proposal) => proposal.projectName)).size > 1;
+  const activeRunProjects = [
+    ...new Set(
+      selectedProposals
+        .filter((proposal) => proposal.activeRun === true)
+        .map((proposal) => proposal.projectName),
+    ),
+  ];
 
   return (
     <Dialog
@@ -2013,6 +2027,15 @@ function ApproveProposalsDialog({
             proposals are included — reviews and Goal plans stay individual.
           </DialogDescription>
         </DialogHeader>
+        {activeRunProjects.length > 0 ? (
+          <div
+            role="alert"
+            className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
+            {activeRunProjects.join(", ")} {activeRunProjects.length === 1 ? "has" : "have"} an
+            unfinished Goal/Run: approved cards can be picked up by it right away.
+          </div>
+        ) : null}
         <div className="grid gap-2">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
             <span>
@@ -2200,6 +2223,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
             taskId: need.taskId,
             id: need.id,
             title: need.title,
+            activeRun: overview.find((project) => project.id === need.projectId)?.activeRun === true,
           },
         ],
   );
@@ -2378,7 +2402,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
       }
       if (approved > 0) {
         toast.success(`Approved ${approved} proposal${approved === 1 ? "" : "s"}`, {
-          description: "They are now ready to run on their boards.",
+          description: "Nothing runs by itself: an agent, Run card or Goal has to start them.",
         });
       }
       if (failures.length > 0) {
@@ -2504,6 +2528,9 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
         <div className="border-t border-border px-3 py-1.5 text-[11px] text-muted-foreground">
           <span className="font-medium text-foreground">Needs approval</span> = proposed card
           waiting to start.{" "}
+          <span className="font-medium text-foreground">Ready · not started</span> = approved card
+          that nothing has picked up yet; it runs only when you Run it, adopt it in a chain/Goal, or
+          an agent starts it.{" "}
           <span className="font-medium text-foreground">Needs review</span> = finished card waiting
           for your acceptance.{" "}
           <span className="font-medium text-foreground">Goal awaiting acceptance</span> = verified
@@ -3065,6 +3092,7 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
     proposed,
     initialized,
     boardPath,
+    activeRun,
     initializing,
     loadError,
     refresh,
@@ -3214,6 +3242,7 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
     taskId: task.id,
     id: task.id,
     title: task.title,
+    activeRun,
   }));
   const approveProposals = async (items: ApprovalProposal[]) => {
     if (approvingAll || items.length === 0) return;
@@ -3225,7 +3254,7 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
       );
       if (approved > 0) {
         toast.success(`Approved ${approved} card${approved === 1 ? "" : "s"}`, {
-          description: "They are now ready to run on this board.",
+          description: "Nothing runs by itself: an agent, Run card or Goal has to start them.",
         });
       }
       setApproveDialogOpen(false);

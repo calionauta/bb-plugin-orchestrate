@@ -63,6 +63,8 @@ When you need the human's answer before going on, run `ask ID "the question"`, a
 
 ## Planning
 
+Only propose cards when the user asks for a plan on the board, or when a Goal or Run drives you. Design discussion, wireframes, explanations and questions are not a plan: answer them without creating cards. Do not propose cards for work you are about to implement yourself in this conversation — the board tracks work to review, not a second copy of work in flight. If you propose a card and then do the work yourself, `start ID` before you begin and `finish ID -m "..."` when done; if the work is dropped, `withdraw` the proposal so the board stays truthful.
+
 When asked to plan, get to know the work first: what is already there (code, documents, the board itself) and what the user wants from the board. Tasks can be large milestones the user checks now and then, or small steps they follow closely; size them to how the user wants to work, and ask when it is unclear. Propose the plan in one batch:
 
 ```bash
@@ -79,7 +81,7 @@ EOF
 
 `deps` takes task IDs or the titles of earlier tasks in the same batch. A batch is all or nothing. Everything arrives as proposals; ask the human to approve them in the board.
 
-Give each task a `desc` that says what it achieves and what finished means, since the human approves the proposal from it and later reviews the work against it. Groups are areas of work; a group's ID prefix starts every task ID in it (`RS-01`). A new task takes the highest number in its group plus one, so the ID of a rejected or deleted task can come back on the next one: check the title before acting on an old ID.
+Give each task a `desc` that says what it achieves and what finished means, since the human approves the proposal from it and later reviews the work against it. Groups are areas of work; a group's ID prefix starts every task ID in it (`RS-01`). Do not drop new cards into a group left over from an old Goal or Run (`Goal: ...` / `Run: ...`) or one that only has done cards — create a fresh topic group with `add-group`, or leave the group out when it is not a topic. A new task takes the highest number in its group plus one, so the ID of a rejected or deleted task can come back on the next one: check the title before acting on an old ID.
 
 ## Writing for the human
 

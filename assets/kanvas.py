@@ -50,11 +50,14 @@ PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9]{0,5}$")
 UNGROUPED_PREFIX = "G"
 # Keys added after the first release go last: older versions write the keys they do not know after the ones they
 # know, so they write the same file.
-TASK_KEYS = ("id", "title", "state", "group", "deps", "yolo", "at", "by", "desc", "notes", "started", "yolo_before")
+TASK_KEYS = ("id", "title", "state", "group", "deps", "yolo", "at", "by", "desc", "notes", "started", "yolo_before", "history")
 REQUIRED_TASK_KEYS = ("id", "title", "state")
 GROUP_KEYS = ("id", "name")
 NOTE_KEYS = ("at", "by", "edited", "text")
 REQUIRED_NOTE_KEYS = ("at", "by", "text")
+HISTORY_KEYS = ("at", "by", "from", "to", "thread")
+REQUIRED_HISTORY_KEYS = ("at", "by", "from", "to")
+LEGACY_GROUP_RE = re.compile(r"^(Goal|Run):\s", re.I)
 
 # A lock older than STALE_LOCK_AGE was left by a crashed process. Writers wait longer than that, so they break it
 # and go on; a lock is only held while the board is read and written.
@@ -237,6 +240,8 @@ def canonical(board):
         t = _ordered(t, TASK_KEYS, REQUIRED_TASK_KEYS)
         if "notes" in t:
             t["notes"] = [_ordered(n, NOTE_KEYS, REQUIRED_NOTE_KEYS) for n in t["notes"]]
+        if "history" in t:
+            t["history"] = [_ordered(h, HISTORY_KEYS, REQUIRED_HISTORY_KEYS) for h in t["history"]]
         tasks.append(t)
     out["tasks"] = tasks
     for k, v in board.items():
@@ -673,6 +678,17 @@ def add_note(task, text, by):
     task.setdefault("notes", []).append({"at": now_iso(), "by": by, "text": text})
 
 
+def record_move(task, from_state, to_state, by):
+    """Append a state transition to the task's audit history (who, when, and the thread when known)."""
+    if not from_state or from_state == to_state:
+        return
+    entry = {"at": now_iso(), "by": by, "from": from_state, "to": to_state}
+    thread = os.environ.get("BB_THREAD_ID")
+    if thread:
+        entry["thread"] = thread
+    task.setdefault("history", []).append(entry)
+
+
 def started_by(task):
     """Who started the task's current run: an agent, "human" for a start in the board, or None for a run started
     before Kanvas recorded it (mirrored in kanvas.html)."""
@@ -967,6 +983,11 @@ def print_task(board, task):
             edited = f", edited {_when(n['edited'])}" if n.get("edited") else ""
             print(f"  {_when(n.get('at', ''))}  {n.get('by', '?')}{edited}:")
             print(_indent(n.get("text", ""), "    "))
+    if task.get("history"):
+        print("\nHistory:")
+        for h in task["history"]:
+            thread = f" in {h['thread']}" if h.get("thread") else ""
+            print(f"  {_when(h.get('at', ''))}  {h.get('from', '?')} -> {h.get('to', '?')} by {h.get('by', '?')}{thread}")
 
 
 def _when(iso):
@@ -1213,8 +1234,10 @@ def cmd_start(args):
         if vs != "todo" and not took:
             by = started_by(t) if vs == "doing" else None
             raise KanvasError(f"{t['id']} cannot be started: {STATE_HINTS[vs]}" + (f" (started by {by})" if by else ""))
+        before = t["state"]
         t["state"] = "doing"
         t["started"] = {"at": now_iso(), "by": actor(args)}
+        record_move(t, before, "doing", actor(args))
         if note:
             add_note(t, note, actor(args))
         return board, t, took
@@ -1239,7 +1262,9 @@ def cmd_finish(args):
             raise KanvasError(f"{t['id']} is {view_state(t, task_map(board))}; only tasks in progress can be finished")
         add_note(t, summary, actor(args))
         via = yolo_cover(board).get(t["id"].upper())
+        before = t["state"]
         t["state"] = "done" if via and via.upper() != t["id"].upper() else "review"
+        record_move(t, before, t["state"], actor(args))
         tasks = task_map(board)
         reached = [s["id"] for s in board["tasks"] if yolo_stop(s) and s["state"] != "doing"
                    and t["id"].upper() in _upstream(tasks, s) and not unfinished_before(tasks, s)]
@@ -1266,8 +1291,10 @@ def cmd_pause(args):
         t = find_task(board, args.id)
         if t["state"] != "doing":
             raise KanvasError(f"{t['id']} is {view_state(t, task_map(board))}; only tasks in progress can be paused")
+        before = t["state"]
         t["state"] = "todo"
         t.pop("started", None)
+        record_move(t, before, "todo", actor(args))
         if note:
             add_note(t, note, actor(args))
         return t
@@ -1360,17 +1387,35 @@ def cmd_ask(args):
           f"and stop. When they reply, record the answer with `{command_line('note ' + t['id'])}`, which ends the wait.")
 
 
+def stale_group_note(board, group):
+    """Warn when a new proposal lands in a group left over from an old Goal/Run or a finished plan."""
+    if not group:
+        return None
+    name = group.get("name", "")
+    if LEGACY_GROUP_RE.match(name):
+        return (f'Note: group "{name}" is an earlier Orchestrate Goal/Run plan, not a topic. '
+                f'Use a topic group (add-group), or leave the group out, unless you mean to extend that plan.')
+    members = [t for t in board["tasks"] if t.get("group") == group["id"]]
+    if members and all(t.get("state") == "done" for t in members):
+        return (f'Note: group "{name}" has only done cards; create a fresh topic group with add-group '
+                f'instead of adding to an old one.')
+    return None
+
+
 def cmd_propose(args):
     path = board_path(args)
     desc = read_input(args.desc, args.stdin, args.file, "description")
 
     def op(board):
         group = None if args.group in ("-", "") else find_group(board, args.group)
-        return add_task(board, args.title, group, desc, args.deps or [], by=actor(args))
+        note = stale_group_note(board, group)
+        return add_task(board, args.title, group, desc, args.deps or [], by=actor(args)), note
 
-    t = mutate(path, op)
+    t, group_note = mutate(path, op)
     deps = f", depends on {', '.join(t['deps'])}" if t["deps"] else ""
     print(f"Proposed {t['id']}: {t['title']}{deps}. A human must approve it before work starts.")
+    if group_note:
+        print(group_note, file=sys.stderr)
 
 
 def cmd_add_group(args):
@@ -1457,7 +1502,7 @@ def cmd_batch(args):
     groups, items = batch_items(spec)
 
     def op(board):
-        new_groups, new_tasks, titles = [], [], {}
+        new_groups, new_tasks, titles, notes = [], [], {}, []
         for name, prefix in groups:
             group, created = add_group(board, name, prefix)
             if created:
@@ -1468,12 +1513,15 @@ def cmd_batch(args):
                 deps = [resolve_ref(board, r, titles) for r in item["deps"]]
             except KanvasError as e:
                 raise KanvasError(f"Task '{item['title']}': {e}")
+            note = stale_group_note(board, group)
+            if note and note not in notes:
+                notes.append(note)
             t = add_task(board, item["title"], group, item["desc"], deps, by=actor(args))
             titles[t["title"].lower()] = t["id"]
             new_tasks.append(t)
-        return new_groups, new_tasks
+        return new_groups, new_tasks, notes
 
-    new_groups, new_tasks = mutate(path, op)
+    new_groups, new_tasks, notes = mutate(path, op)
     for g in new_groups:
         print(f"+ group {g['name']} [{g['id']}]")
     for t in new_tasks:
@@ -1481,6 +1529,8 @@ def cmd_batch(args):
         print(f"+ {t['id']}  {t['title']}{deps}")
     one = len(new_tasks) == 1
     print(f"Proposed {len(new_tasks)} task{'' if one else 's'}. A human must approve {'it' if one else 'them'} before work starts.")
+    for note in notes:
+        print(note, file=sys.stderr)
 
 
 def cmd_depend(args):

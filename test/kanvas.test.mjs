@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
@@ -417,6 +420,7 @@ test("kanvas_todo reports an uninitialized project instead of failing", async ()
   assert.deepEqual(result, {
     initialized: false,
     boardPath: "/repo/kanvas.json",
+    activeRun: false,
     tasks: [],
     proposed: [],
     done: [],
@@ -465,6 +469,7 @@ test("kanvas_overview aggregates active tasks across projects without failing on
   assert.equal(result.projects.length, 4);
   const byId = Object.fromEntries(result.projects.map((project) => [project.id, project]));
   assert.equal(byId.p1.initialized, true);
+  assert.equal(byId.p1.activeRun, false);
   assert.equal(byId.p1.error, null);
   assert.deepEqual(byId.p1.tasks.map((task) => [task.id, task.state, task.ready, task.blocked]), [
     ["A-01", "todo", true, false],
@@ -570,7 +575,8 @@ test("kanvas_init keeps an existing board and AGENTS.md, and hints the missing l
   const result = await harness.behavior.callRpc("kanvas_init", { projectId: "p1" });
   assert.equal(result.created, false);
   assert.equal(result.agentsCreated, false);
-  assert.match(result.agentsHint, /Plan and track work on the Kanvas board/);
+  assert.match(result.agentsHint, /Use the Kanvas board \(\.agents\/skills\/kanvas\/SKILL\.md\)/);
+  assert.equal(result.agentsUpdated, false);
   assert.equal(files.get("/repo/kanvas.json"), existingBoard);
   assert.equal(files.get("/repo/AGENTS.md"), existingAgents);
   await harness.lifecycle.dispose();
@@ -586,6 +592,80 @@ test("kanvas_init stays quiet when AGENTS.md already points at the skill", async
   assert.equal(result.agentsCreated, false);
   assert.equal(result.agentsHint, null);
   await harness.lifecycle.dispose();
+});
+
+test("kanvas_init rewrites the legacy unconditional AGENTS.md line in place", async () => {
+  const legacy = "# Repo rules\n\nPlan and track work on the Kanvas board; follow .agents/skills/kanvas/SKILL.md.\n\n- keep me\n";
+  const { harness, files } = await setup({ tasks: [], groups: [] }, { "/repo/AGENTS.md": legacy });
+  const result = await harness.behavior.callRpc("kanvas_init", { projectId: "p1" });
+  assert.equal(result.agentsUpdated, true);
+  assert.equal(result.agentsCreated, false);
+  assert.equal(result.agentsHint, null);
+  const updated = files.get("/repo/AGENTS.md");
+  assert.match(updated, /Use the Kanvas board \(\.agents\/skills\/kanvas\/SKILL\.md\)/);
+  assert.ok(!updated.includes("Plan and track work on the Kanvas board"));
+  assert.match(updated, /- keep me/);
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas state moves record audit history with ordered keys", async () => {
+  const { harness, files } = await setup({
+    groups: [],
+    tasks: [
+      { id: "G-01", title: "Proposal", state: "proposed" },
+      { id: "G-02", title: "Review", state: "review" },
+    ],
+  });
+  await harness.behavior.callRpc("kanvas_approve_tasks", { projectId: "p1", taskIds: ["G-01"] });
+  await harness.behavior.callRpc("kanvas_complete_tasks", { projectId: "p1", taskIds: ["G-02"] });
+  const board = JSON.parse(files.get("/repo/kanvas.json"));
+  const approved = board.tasks.find((task) => task.id === "G-01");
+  assert.deepEqual(Object.keys(approved.history[0]), ["at", "by", "from", "to"]);
+  assert.deepEqual(
+    { by: approved.history[0].by, from: approved.history[0].from, to: approved.history[0].to },
+    { by: "human", from: "proposed", to: "todo" },
+  );
+  const done = board.tasks.find((task) => task.id === "G-02");
+  assert.deepEqual(
+    { by: done.history.at(-1).by, from: done.history.at(-1).from, to: done.history.at(-1).to },
+    { by: "human", from: "review", to: "done" },
+  );
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas.py records state moves with the BB thread and warns on legacy Goal groups", (t) => {
+  if (spawnSync("python3", ["--version"]).error) {
+    t.skip("python3 is not installed");
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "kanvas-history-"));
+  const boardPath = join(dir, "kanvas.json");
+  writeFileSync(
+    boardPath,
+    JSON.stringify({
+      kanvas: 1,
+      title: "T",
+      groups: [{ id: "LB", name: "Goal: Legacy" }],
+      tasks: [{ id: "LB-01", title: "Do", state: "todo", group: "LB" }],
+    }),
+  );
+  const script = fileURLToPath(new URL("../assets/kanvas.py", import.meta.url));
+  const env = { ...process.env, BB_THREAD_ID: "thr_test", KANVAS_AGENT: "pi" };
+  const run = (args) => spawnSync("python3", [script, ...args], { cwd: dir, encoding: "utf8", env });
+  assert.equal(run(["start", "LB-01"]).status, 0);
+  const finished = run(["finish", "LB-01", "-m", "done"]);
+  assert.equal(finished.status, 0, finished.stderr);
+  const board = JSON.parse(readFileSync(boardPath, "utf8"));
+  assert.deepEqual(
+    board.tasks[0].history.map((entry) => [entry.at !== undefined, entry.by, entry.from, entry.to, entry.thread]),
+    [
+      [true, "pi", "todo", "doing", "thr_test"],
+      [true, "pi", "doing", "review", "thr_test"],
+    ],
+  );
+  const proposed = run(["propose", "LB", "Another"]);
+  assert.equal(proposed.status, 0, proposed.stderr);
+  assert.match(proposed.stderr, /is an earlier Orchestrate Goal\/Run plan/);
 });
 
 test("kanvasTaskWaitingSince picks proposal creation time and last review activity", () => {
