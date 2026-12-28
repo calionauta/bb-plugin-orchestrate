@@ -281,6 +281,8 @@ When configured with the detector on, advisory checks send the prompt, goal fiel
 - **Scope "Plain conversations"** applies to ordinary human messages: the composer evaluates enabled directives with one batched System One call after the draft settles, shows a `⚡ <name> <confidence>` chip when the match meets the threshold, and the dispatch hook applies the result. Without the model configured or without a settled evaluation, it fails open (no directive).
 - **Scope "Orchestrate execution"** applies deterministically without a decision-model call to worker/retry/Kanban-card/Goal-worker execution stages. Stages `shape`, `plan`, `plan-review`, `interface`, `review`, `review-delta`, `verify`, `acceptance` and `coordinator` never receive execution directives.
 
+The composer detector setting (`decisionDetectorEnabled`) and its mute toggle only affect the Orchestrate detector; plain-thread execution directives still use the configured decision model when the detector is off or muted, and Orchestrate worker directives run deterministically. The composer affordance tooltip reports **Orchestrate detector** and **Execution rules** separately.
+
 The built-in **Modulator build** directive is enabled on a fresh install (or when an existing config has no `executionDirectives` key). Removing all directives is allowed.
 
 ## CLI and agent tools

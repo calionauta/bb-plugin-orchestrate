@@ -1432,6 +1432,7 @@ export const rpcContract = defineRpcContract({
       configured: z.boolean(),
       threshold: z.number(),
       plainThread: z.array(z.object({ id: z.string(), label: z.string() })),
+      orchestrateExecution: z.array(z.object({ id: z.string(), label: z.string() })),
     }),
   },
   execution_directives_evaluate: {
@@ -12692,6 +12693,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         threshold: raw.threshold,
         plainThread: configCache.executionDirectives
           .filter((directive) => directive.enabled && directive.scopes.plainThread)
+          .map((directive) => ({ id: directive.id, label: directive.label })),
+        orchestrateExecution: configCache.executionDirectives
+          .filter((directive) => directive.enabled && directive.scopes.orchestrateExecution)
           .map((directive) => ({ id: directive.id, label: directive.label })),
       };
     },

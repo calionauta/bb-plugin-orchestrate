@@ -1,14 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useComposer, useRealtime, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
+import { useEffect, useRef, useState } from "react";
+import { useComposer, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server";
 import { isOrchestrateInvocation } from "@/lib/decision-copy";
 import type { ExecutionDirectiveKind } from "@/lib/directives";
-
-type DirectivesConfig = {
-  configured: boolean;
-  threshold: number;
-  plainThread: Array<{ id: string; label: string }>;
-};
+import { useExecutionDirectivesConfig } from "@/components/use-execution-directives-config";
 
 type DirectiveMatch = {
   id: string;
@@ -30,28 +25,9 @@ const DIRECTIVE_DEBOUNCE_MS = 600;
 export function ExecutionDirectivesBanner() {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
-  const settings = useSettings();
-  const settingsKey = JSON.stringify(settings.values);
-  const [config, setConfig] = useState<DirectivesConfig | null>(null);
+  const { config } = useExecutionDirectivesConfig();
   const [matches, setMatches] = useState<{ text: string; items: DirectiveMatch[] } | null>(null);
   const seqRef = useRef(0);
-
-  const loadConfig = useCallback(() => {
-    void rpc.call("execution_directives_config", null).then(
-      (next) => setConfig(next as DirectivesConfig),
-      () => {
-        // Keep the last config; sending still works without directive chips.
-      },
-    );
-  }, [rpc]);
-
-  useEffect(() => {
-    loadConfig();
-    window.addEventListener("focus", loadConfig);
-    return () => window.removeEventListener("focus", loadConfig);
-  }, [loadConfig, settingsKey]);
-
-  useRealtime("orchestrate-changed", loadConfig);
 
   const rawText = composer.text;
   const trimmed = rawText.trim();
@@ -108,7 +84,7 @@ export function ExecutionDirectivesBanner() {
       {visible.map((match) => (
         <span
           key={match.id}
-          title={`Execution directive "${match.label}" will apply (confidence ${Math.round(match.confidence * 100)}% ≥ ${Math.round(match.threshold * 100)}%). Action: ${ACTION_KIND_LABELS[match.actionKind]}.`}
+          title={`Execution rule "${match.label}" will apply (confidence ${Math.round(match.confidence * 100)}% ≥ ${Math.round(match.threshold * 100)}%). Action: ${ACTION_KIND_LABELS[match.actionKind]}. Runs independently of the Orchestrate detector.`}
           className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted px-2 py-0.5 font-medium text-muted-foreground"
         >
           <span aria-hidden>⚡</span>

@@ -1882,7 +1882,7 @@ export function OrchestrateConfig() {
           </div>
           <Toggle
             label="Enable Orchestrate detector in the composer"
-            description="Checks explicit /orchestrate prompts and suggests Orchestrate for suitable drafts after you stop typing. Advisory; never blocks sending."
+            description="Checks explicit /orchestrate prompts and suggests Orchestrate for suitable drafts after you stop typing. Advisory; never blocks sending. Detector only: execution directives below still match plain threads with the configured decision model when this is off."
             checked={draft.decisionDetectorEnabled}
             onCheckedChange={(checked) => update("decisionDetectorEnabled", checked)}
           />
@@ -1917,7 +1917,7 @@ export function OrchestrateConfig() {
           <SettingsSection
             icon="Play"
             title="Execution directives"
-            description="User-authored instructions that apply automatically. Plain conversations use the decision model (per message, above its threshold); Orchestrate workers get them deterministically at execution, never in planning, plan-review or reviews."
+            description="User-authored instructions that apply automatically. Plain conversations use the decision model (per message, above its threshold) even when the composer detector is off; Orchestrate workers get them deterministically at execution, never in planning, plan-review or reviews."
             action={
               <Button
                 type="button"

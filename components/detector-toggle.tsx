@@ -1,6 +1,8 @@
 import { useComposer } from "@get-bb/plugin-sdk/app";
 import { decisionTooltipCopy, detectorActive } from "@/lib/decision-copy";
+import { executionRulesStatus } from "@/lib/execution-directives-status";
 import { useDecisionConfig } from "@/components/decision-ui";
+import { useExecutionDirectivesConfig } from "@/components/use-execution-directives-config";
 import {
   setComposerDetectorMuted,
   useComposerDetectorMuted,
@@ -19,6 +21,8 @@ function seconds(ms: number): string {
 export function OrchestrateDetectorToggle() {
   const composer = useComposer();
   const { config } = useDecisionConfig();
+  const { config: directivesConfig } = useExecutionDirectivesConfig();
+  const rules = executionRulesStatus(config, directivesConfig);
   const muted = useComposerDetectorMuted(composer.key);
   const phase = useComposerDetectorPhase(composer.key);
   const healthError = config?.health.state === "error" ? config.health.error : null;
@@ -43,14 +47,14 @@ export function OrchestrateDetectorToggle() {
     config === null
       ? "Reading settings…"
       : !config.configured
-        ? "Add a Decision API key to enable automatic detection."
+        ? "Add a Decision API key in Settings → Orchestrate → Decision model."
         : !config.detectorEnabled
-          ? "Turn it on in Settings → Orchestrate → Decision model."
+          ? "Composer detection is off in Settings → Orchestrate → Decision model (detector only)."
           : healthError !== null
-            ? "Detection is paused until the decision model works again."
+            ? "Composer detection is paused until the decision model works again."
             : muted
               ? "Muted for this composer. Click to turn back on."
-              : "Checks prompts for /orchestrate and suggests it on other drafts. Click to mute.";
+              : "Checks /orchestrate prompts and suggests Orchestrate in the composer.";
   const title = `Orchestrate detector — ${state.toLowerCase()}`;
   const description = summary;
 
@@ -69,7 +73,9 @@ export function OrchestrateDetectorToggle() {
       status = `Waiting for a pause — suggestion check in ${seconds(phase.durationMs)}.`;
     }
   }
-  const label = status === null ? `${title}. ${description}` : `${title}. ${description} Now: ${status}`;
+  const label = `${title}. ${description}${
+    status === null ? "" : ` Now: ${status}`
+  } Execution rules — ${rules.state.toLowerCase()}. ${rules.summary}`;
 
   return (
     <TooltipProvider delayDuration={200}>
@@ -113,21 +119,43 @@ export function OrchestrateDetectorToggle() {
         <TooltipContent
           side="top"
           className="p-2.5"
-          style={{ maxWidth: "min(17rem, calc(100vw - 2rem))", whiteSpace: "normal", overflowWrap: "anywhere" }}
+          style={{ maxWidth: "min(20rem, calc(100vw - 2rem))", whiteSpace: "normal", overflowWrap: "anywhere" }}
         >
-          <div className="space-y-1.5 text-xs leading-relaxed">
-            <div className="flex items-center gap-2">
-              <span
-                aria-hidden
-                className="size-1.5 shrink-0 rounded-full"
-                style={{ background: enabled ? "#10b981" : healthError !== null ? "#ef4444" : "#a1a1aa" }}
-              />
-              <span className="font-medium text-foreground">Orchestrate detector</span>
-              <span className="ml-auto rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                {state}
-              </span>
+          <div className="space-y-2 text-xs leading-relaxed">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden
+                  className="size-1.5 shrink-0 rounded-full"
+                  style={{ background: enabled ? "#10b981" : healthError !== null ? "#ef4444" : "#a1a1aa" }}
+                />
+                <span className="font-medium text-foreground">Orchestrate detector</span>
+                <span className="ml-auto shrink-0 whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  {state}
+                </span>
+              </div>
+              <p className="text-muted-foreground">{summary}</p>
             </div>
-            <p className="text-muted-foreground">{summary}</p>
+            <div className="space-y-1 border-t border-border pt-1.5">
+              <div className="flex items-center gap-2">
+                <span
+                  aria-hidden
+                  className="size-1.5 shrink-0 rounded-full"
+                  style={{
+                    background: rules.active
+                      ? "#10b981"
+                      : rules.state === "Unavailable"
+                        ? "#ef4444"
+                        : "#a1a1aa",
+                  }}
+                />
+                <span className="font-medium text-foreground">Execution rules</span>
+                <span className="ml-auto shrink-0 whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  {rules.state}
+                </span>
+              </div>
+              <p className="text-muted-foreground">{rules.summary}</p>
+            </div>
             {healthError === null || problem === null ? null : (
               <div className="rounded-md border border-destructive/25 bg-destructive/5 px-2 py-1.5">
                 <p className="font-medium text-destructive">{problem.title}</p>
