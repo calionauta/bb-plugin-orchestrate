@@ -46,6 +46,7 @@ import {
   gitCommitCommand,
   gitCommitMessage,
   gitPushCommand,
+  shellQuote,
 } from "../lib/git-policy.ts";
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
@@ -827,7 +828,9 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   );
   await waitFor(() => commands.some((entry) => entry.command === "check-extra"), "final check");
   assert.deepEqual(
-    commands.map((entry) => entry.command).filter((command) => command !== GIT_STATUS_COMMAND),
+    commands
+      .map((entry) => entry.command)
+      .filter((command) => command !== GIT_STATUS_COMMAND && !command.startsWith("git ")),
     ["check-a", "check-b", "check-a", "check-final", "check-extra"],
   );
   const done = await waitFor(async () => {
@@ -881,7 +884,7 @@ test("goal protects files, retries twice, blocks, continues independent cards, a
   await settle(workerC, "completed", { lastAssistantText: "C claims done" });
   await waitFor(() => sendCalls.some((call) => call.threadId === workerC), "worker C retry");
   assert.equal(files.get("/repo/tests/guard.txt"), "guard\n");
-  assert.equal(commands.length, 0);
+  assert.equal(commands.filter((entry) => !entry.command.startsWith("git ")).length, 0);
   assert.match(sendCalls.find((call) => call.threadId === workerC).input[0].text, /restored its approved baseline/);
   assert.equal((await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.cards[0].attempts, 1);
 
@@ -4276,6 +4279,47 @@ test("guard before spawn restores protected drift and blocks without spawning a 
   assert.equal(spawnCalls.length, 1, "no second worker spawned after guard failure");
   assert.match(blockedByGuard.cards[0].lastError, /restored its approved baseline/);
   assert.ok(env.boardTasks()[0].notes.some((note) => /blocked before spawn/.test(note.text)));
+  // Stopping a blocked Goal releases the card so it does not remain "blocked" under a cancelled Run.
+  const stopped = await harness.behavior.callRpc("run_cancel", { runId });
+  assert.equal(stopped.run.status, "cancelled");
+  assert.equal(stopped.run.cards[0].status, "pending");
+  await assert.rejects(
+    () => harness.behavior.callRpc("run_retry_blocked", { runId }),
+    /not blocked/i,
+  );
+});
+
+test("protected guard adopts committed changes when protected paths are clean in git", async () => {
+  const env = await setup({ files: { "/repo/tests/keep.py": "old baseline\n" } });
+  const { harness, spawnCalls, settle, files, queueCommand } = env;
+  const statusCommand = `git status --porcelain --untracked-files=no -- ${shellQuote("tests/keep.py")}`;
+  const diffCommand = `git diff --name-only ${shellQuote("head-1")} ${shellQuote("head-2")} -- ${shellQuote("tests/keep.py")}`;
+  queueCommand(
+    "git rev-parse HEAD",
+    { exitCode: 0, output: "head-1\n" },
+    { exitCode: 0, output: "head-1\n" },
+    { exitCode: 0, output: "head-2\n" },
+    { exitCode: 0, output: "head-2\n" },
+  );
+  queueCommand(statusCommand, { exitCode: 0, output: "" });
+  queueCommand(diffCommand, { exitCode: 0, output: "tests/keep.py\n" });
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  await openGoalWithPacket(env, {
+    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
+    protectedPaths: ["tests/keep.py"],
+  });
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  // Another session commits a new baseline for the protected file while this card runs.
+  files.set("/repo/tests/keep.py", "new committed baseline\n");
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  const done = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" || res.goal.status === "awaiting_acceptance" ? res.goal : null;
+  }, "goal finishes with the committed protected baseline");
+  assert.equal(done.progress.green, 1);
+  assert.equal(files.get("/repo/tests/keep.py"), "new committed baseline\n");
+  await harness.lifecycle.dispose();
 });
 
 test("T8: an 8-task / 11-criterion verify-only Run plans, reviews, verifies and materializes", async () => {
