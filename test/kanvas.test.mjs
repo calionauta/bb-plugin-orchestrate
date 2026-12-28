@@ -421,6 +421,7 @@ test("kanvas_todo reports an uninitialized project instead of failing", async ()
     initialized: false,
     boardPath: "/repo/kanvas.json",
     activeRun: false,
+    toolingOutdated: false,
     tasks: [],
     proposed: [],
     done: [],
@@ -497,6 +498,27 @@ test("kanvas_overview aggregates active tasks across projects without failing on
     { id: "p1", name: "Alpha" },
     { id: "p2", name: "Beta" },
   ]);
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_overview marks cards in legacy Goal/Run groups", async () => {
+  const { harness } = await setup({
+    groups: [
+      { id: "QCU", name: "Goal: Old plan" },
+      { id: "TOP", name: "Topic" },
+    ],
+    tasks: [
+      { id: "QCU-01", title: "Legacy ready", state: "todo", group: "QCU" },
+      { id: "TOP-01", title: "Topic ready", state: "todo", group: "TOP" },
+    ],
+  });
+  const overview = await harness.behavior.callRpc("kanvas_overview", { projectId: "p1" });
+  const legacy = overview.projects[0].tasks.find((task) => task.id === "QCU-01");
+  const topic = overview.projects[0].tasks.find((task) => task.id === "TOP-01");
+  assert.equal(legacy.groupName, "Goal: Old plan");
+  assert.equal(legacy.legacyGroup, true);
+  assert.equal(topic.groupName, "Topic");
+  assert.equal(topic.legacyGroup, undefined);
   await harness.lifecycle.dispose();
 });
 
@@ -605,6 +627,27 @@ test("kanvas_init rewrites the legacy unconditional AGENTS.md line in place", as
   assert.match(updated, /Use the Kanvas board \(\.agents\/skills\/kanvas\/SKILL\.md\)/);
   assert.ok(!updated.includes("Plan and track work on the Kanvas board"));
   assert.match(updated, /- keep me/);
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_todo flags outdated tooling and kanvas_init refreshes it without touching the board", async () => {
+  const legacy = "# Repo rules\n\nPlan and track work on the Kanvas board; follow .agents/skills/kanvas/SKILL.md.\n";
+  const board = { kanvas: 1, title: "Repo", groups: [], tasks: [{ id: "X-1", title: "Keep", state: "todo" }] };
+  const existingBoard = JSON.stringify(board);
+  const { harness, files } = await setup(null, {
+    "/repo/kanvas.json": existingBoard,
+    "/repo/AGENTS.md": legacy,
+  });
+  const before = await harness.behavior.callRpc("kanvas_todo", { projectId: "p1" });
+  assert.equal(before.toolingOutdated, true);
+  const result = await harness.behavior.callRpc("kanvas_init", { projectId: "p1" });
+  assert.equal(result.created, false);
+  assert.equal(result.agentsUpdated, true);
+  assert.equal(files.get("/repo/kanvas.json"), existingBoard);
+  assert.match(files.get("/repo/AGENTS.md"), /Use the Kanvas board \(\.agents\/skills\/kanvas\/SKILL\.md\)/);
+  assert.ok(files.get("/repo/.agents/skills/kanvas/.tooling-version")?.trim().length > 0);
+  const after = await harness.behavior.callRpc("kanvas_todo", { projectId: "p1" });
+  assert.equal(after.toolingOutdated, false);
   await harness.lifecycle.dispose();
 });
 

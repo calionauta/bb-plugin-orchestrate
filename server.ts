@@ -122,7 +122,7 @@ import {
   type DecisionOutcome,
 } from "./lib/decision.ts";
 import { stripOrchestrateInvocation } from "./lib/decision-copy.ts";
-import { materializeCards, normalizeRunGroupName, planKanvasChain, recordBoardTaskMove, type KanvasChainPlan } from "./lib/kanvas.ts";
+import { isLegacyRunGroupName, materializeCards, normalizeRunGroupName, planKanvasChain, recordBoardTaskMove, type KanvasChainPlan } from "./lib/kanvas.ts";
 import {
   PROTECTED_DIR_MAX_FILES,
   ProtectedFileError,
@@ -1526,6 +1526,8 @@ export const rpcContract = defineRpcContract({
               title: z.string(),
               state: z.string(),
               group: z.string().optional(),
+              groupName: z.string().optional(),
+              legacyGroup: z.boolean().optional(),
               kind: z.string().optional(),
               threadId: z.string().optional(),
               ready: z.boolean(),
@@ -1558,6 +1560,7 @@ export const rpcContract = defineRpcContract({
       initialized: z.boolean(),
       boardPath: z.string(),
       activeRun: z.boolean(),
+      toolingOutdated: z.boolean(),
       tasks: z.array(
         z.object({ id: z.string(), title: z.string(), group: z.string().optional() }),
       ),
@@ -3962,6 +3965,45 @@ export default async function plugin(bb: BbPluginApi) {
     return kanvasHtmlPromise;
   }
 
+  const KANVAS_TOOLING_MARKER = ".agents/skills/kanvas/.tooling-version";
+  type KanvasAssets = { html: string; kanvasPy: string; skill: string; version: string };
+  let kanvasAssetsPromise: Promise<KanvasAssets> | null = null;
+  function kanvasAssets(): Promise<KanvasAssets> {
+    kanvasAssetsPromise ??= Promise.all([
+      readPluginAsset("kanvas.html"),
+      readPluginAsset("kanvas.py"),
+      readPluginAsset("SKILL.md"),
+    ])
+      .then(([html, kanvasPy, skill]) => ({
+        html,
+        kanvasPy,
+        skill,
+        version: createHash("sha256")
+          .update(kanvasPy)
+          .update("\0")
+          .update(html)
+          .update("\0")
+          .update(skill)
+          .digest("hex")
+          .slice(0, 16),
+      }))
+      .catch((error: unknown) => {
+        kanvasAssetsPromise = null;
+        throw error;
+      });
+    return kanvasAssetsPromise;
+  }
+
+  async function kanvasToolingOutdated(location: BoardLocation): Promise<boolean> {
+    const [assets, marker, agents] = await Promise.all([
+      kanvasAssets(),
+      readTextMaybe(location, KANVAS_TOOLING_MARKER),
+      readTextMaybe(location, "AGENTS.md"),
+    ]);
+    if (marker?.trim() !== assets.version) return true;
+    return agents !== null && agents.includes(KANVAS_LEGACY_AGENTS_LINE);
+  }
+
   const locationArgs = (location: BoardLocation, relativePath: string) => ({
     ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
     path: join(location.rootPath, relativePath),
@@ -4848,19 +4890,16 @@ export default async function plugin(bb: BbPluginApi) {
   );
 
   async function initKanvasAt(location: BoardLocation) {
-    const [html, kanvasPy, skill] = await Promise.all([
-      readPluginAsset("kanvas.html"),
-      readPluginAsset("kanvas.py"),
-      readPluginAsset("SKILL.md"),
-    ]);
+    const assets = await kanvasAssets();
     const write = (relativePath: string, content: string) =>
       bb.sdk.files.write({ ...locationArgs(location, relativePath), content, createParents: true });
     await Promise.all([
-      write(".agents/skills/kanvas/kanvas.py", kanvasPy),
-      write(".agents/skills/kanvas/kanvas.html", html),
-      write(".agents/skills/kanvas/SKILL.md", skill),
-      write(".claude/skills/kanvas/SKILL.md", skill),
+      write(".agents/skills/kanvas/kanvas.py", assets.kanvasPy),
+      write(".agents/skills/kanvas/kanvas.html", assets.html),
+      write(".agents/skills/kanvas/SKILL.md", assets.skill),
+      write(".claude/skills/kanvas/SKILL.md", assets.skill),
     ]);
+    await write(KANVAS_TOOLING_MARKER, `${assets.version}\n`);
     let created = false;
     if ((await readTextMaybe(location, "kanvas.json")) === null) {
       const template = {
@@ -12345,6 +12384,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               }
             }
           }
+          const groupNames = new Map<string, string>();
+          if (Array.isArray(board.groups)) {
+            for (const rawGroup of board.groups as Array<Record<string, unknown>>) {
+              if (typeof rawGroup.id === "string" && typeof rawGroup.name === "string") {
+                groupNames.set(rawGroup.id, rawGroup.name);
+              }
+            }
+          }
           const tasks = boardTasks(board)
             .filter((task) => task.state !== "done" && task.state !== "cancelled")
             .flatMap((task) => {
@@ -12376,12 +12423,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                   goalId: owner?.goalId ?? null,
                 });
               }
+              const groupName =
+                task.group === undefined ? undefined : groupNames.get(task.group);
               return [
                 {
                   id: task.id,
                   title: task.title,
                   state: task.state,
                   ...(task.group === undefined ? {} : { group: task.group }),
+                  ...(groupName === undefined ? {} : { groupName }),
+                  ...(groupName !== undefined && isLegacyRunGroupName(groupName)
+                    ? { legacyGroup: true }
+                    : {}),
                   ...(task.kind === undefined ? {} : { kind: task.kind }),
                   ...(threadId === null ? {} : { threadId }),
                   ready: task.state === "todo" && unmet.length === 0,
@@ -12775,6 +12828,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           initialized: false,
           boardPath: location.path,
           activeRun: projectActiveGoals(projectId).length > 0,
+          toolingOutdated: false,
           tasks: [],
           proposed: [],
           done: [],
@@ -12784,6 +12838,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         initialized: true,
         boardPath: location.path,
         activeRun: projectActiveGoals(projectId).length > 0,
+        toolingOutdated: await kanvasToolingOutdated(location),
         tasks: kanvasReadyTasks(board).map((task) => ({
           id: task.id,
           title: task.title,

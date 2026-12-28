@@ -488,6 +488,10 @@ export function normalizeRunGroupName(name: string): string {
   return name.replace(/^(Goal|Run):\s*/i, "").trim().toLowerCase();
 }
 
+export function isLegacyRunGroupName(name: string): boolean {
+  return /^(Goal|Run):\s/i.test(name);
+}
+
 // Same canonical order and spacing as assets/kanvas.html `serialize` / kanvas.py `dumps`.
 const STRING_ARRAY = /\[\n\s*("(?:[^"\\\n]|\\.)*"(?:,\n\s*"(?:[^"\\\n]|\\.)*")*)\n\s*\]/g;
 

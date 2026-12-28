@@ -49,6 +49,7 @@ type KanvasTodoResult = {
   initialized: boolean;
   boardPath: string;
   activeRun: boolean;
+  toolingOutdated: boolean;
   tasks: { id: string; title: string; group?: string }[];
   proposed: { id: string; title: string }[];
   done: { id: string; title: string; group?: string }[];
@@ -59,6 +60,8 @@ type KanvasOverviewTask = {
   title: string;
   state: string;
   group?: string;
+  groupName?: string;
+  legacyGroup?: boolean;
   kind?: string;
   threadId?: string;
   ready: boolean;
@@ -106,6 +109,7 @@ export function useKanvas() {
   const [cardsLoaded, setCardsLoaded] = useState(false);
   const [initialized, setInitialized] = useState<boolean | null>(null);
   const [boardPath, setBoardPath] = useState("");
+  const [toolingOutdated, setToolingOutdated] = useState(false);
   const [activeRun, setActiveRun] = useState(false);
   const [initializing, setInitializing] = useState(false);
   const [selected, setSelected] = useState("");
@@ -164,6 +168,7 @@ export function useKanvas() {
         setDone(result.done ?? []);
         setInitialized(result.initialized);
         setBoardPath(result.boardPath);
+        setToolingOutdated(result.toolingOutdated);
         setActiveRun(result.activeRun);
         setLoadError(null);
         setSelected((previous) =>
@@ -174,6 +179,7 @@ export function useKanvas() {
         setCards([]);
         setProposed([]);
         setDone([]);
+        setToolingOutdated(false);
         setActiveRun(false);
         setSelected("");
         setLoadError(errorMessage(cause));
@@ -309,6 +315,7 @@ export function useKanvas() {
       setCardsLoaded(false);
       setInitialized(null);
       setBoardPath("");
+      setToolingOutdated(false);
       setLoadError(null);
       setOverview([]);
       setOverviewLoaded(false);
@@ -377,13 +384,15 @@ export function useKanvas() {
     setInitializing(true);
     try {
       const result = await rpc.call("kanvas_init", { projectId });
-      toast.success(result.created ? "Kanvas board created" : "Kanvas board already existed", {
+      toast.success(result.created ? "Kanvas board created" : "Kanvas files updated", {
         description:
           result.agentsHint !== null
             ? `Add to AGENTS.md: ${result.agentsHint}`
             : result.agentsCreated
               ? "Created kanvas.json, the Kanvas skill and AGENTS.md. Commit them with the project."
-              : "Installed the Kanvas skill. Commit kanvas.json and .agents/ with the project.",
+              : result.agentsUpdated
+                ? "Updated the Kanvas skill and AGENTS.md. Commit them with the project."
+                : "Updated the Kanvas skill files. Commit them with the project.",
       });
       await refresh(projectId);
     } catch (cause) {
@@ -412,6 +421,7 @@ export function useKanvas() {
     cardsLoaded,
     initialized,
     boardPath,
+    toolingOutdated,
     activeRun,
     initializing,
     selected,
@@ -2912,6 +2922,14 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                           >
                             {task.title}
                           </button>
+                          {task.legacyGroup ? (
+                            <span
+                              className="shrink-0 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                              title={task.groupName ?? "Legacy Goal/Run group"}
+                            >
+                              Legacy plan group
+                            </span>
+                          ) : null}
                           <span className="shrink-0 text-[11px] text-muted-foreground">
                             {overviewTaskLabel(task)}
                           </span>
@@ -3092,6 +3110,7 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
     proposed,
     initialized,
     boardPath,
+    toolingOutdated,
     activeRun,
     initializing,
     loadError,
@@ -3195,8 +3214,9 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
                 <span className="text-foreground">{projectName}</span> as an empty board, plus the
                 Kanvas skill in <code className="font-mono text-foreground">.agents/skills/kanvas/</code>{" "}
                 and <code className="font-mono text-foreground">.claude/skills/kanvas/</code> — the
-                same setup as <code className="font-mono text-foreground">kanvas init</code>. Existing
-                files are never overwritten.
+                same setup as <code className="font-mono text-foreground">kanvas init</code>. The board
+                and existing <code className="font-mono text-foreground">AGENTS.md</code> notes are
+                preserved.
               </p>
             </div>
           </div>
@@ -3267,6 +3287,29 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
   return (
     <>
       <GoalLayer goal={goal} view={view}>
+        {toolingOutdated ? (
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-amber-500/10 px-3 py-2 text-xs md:px-4">
+            <Icon name="AlertTriangle" aria-hidden className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span className="min-w-0 flex-1 text-foreground">
+              Kanvas files are out of date. Update the CLI, skill rules and AGENTS.md.
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 shrink-0 rounded-md px-2.5 text-xs"
+              disabled={initializing}
+              onClick={() => void initBoard()}
+            >
+              <Icon
+                name={initializing ? "Loader" : "RotateCcw"}
+                aria-hidden
+                className={`size-3.5 ${initializing ? "animate-spin" : ""}`}
+              />
+              {initializing ? "Updating…" : "Update Kanvas files"}
+            </Button>
+          </div>
+        ) : null}
         {proposed.length > 0 ? (
         <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-muted/30 px-3 py-2 text-xs md:px-4">
           <Icon name="CircleQuestion" aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
