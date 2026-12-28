@@ -4111,7 +4111,7 @@ export default async function plugin(bb: BbPluginApi) {
       const running = selectRunningThreads(
         listed.map((thread) => ({
           id: thread.id,
-          title: thread.title ?? thread.titleFallback ?? "Untitled thread",
+          title: thread.title?.trim() || thread.titleFallback?.trim() || "Untitled thread",
           projectId: thread.projectId,
           projectName: projectNames.get(thread.projectId) ?? "",
           status: thread.status,
@@ -5353,7 +5353,11 @@ export default async function plugin(bb: BbPluginApi) {
     let threadId = session.origin.kind === "thread" ? session.origin.threadId : null;
     if (threadId === null || threadId === "") {
       // shortcut: board-origin planning borrows the project's newest thread as workflow host; give it a dedicated thread once workflows can run without a thread context.
-      const listed = await bb.sdk.threads.list({ projectId: session.projectId, limit: 1 });
+      const listed = await bb.sdk.threads.list({
+        projectId: session.projectId,
+        limit: 1,
+        includeHidden: true,
+      });
       threadId = listed[0]?.id ?? null;
     }
     if (threadId === null || threadId === "") {

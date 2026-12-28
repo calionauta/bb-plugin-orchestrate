@@ -471,6 +471,7 @@ test("coordinator CLI can be called by a BB script automation without a parent t
   assert.equal(firstResult.threadId, "th_1");
   assert.equal(spawnCalls.length, 1);
   assert.equal(spawnCalls[0].parentThreadId ?? null, null);
+  assert.equal(spawnCalls[0].visibility, "visible", "the coordinator stays in the sidebar");
   assert.match(spawnCalls[0].prompt, /Morning check-in/);
   const second = await harness.behavior.runCli(
     ["coordinator", "--project", "p1", "--message", "Next check-in", "--json"],
