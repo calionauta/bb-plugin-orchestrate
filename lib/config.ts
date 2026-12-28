@@ -10,6 +10,12 @@ import {
 } from "./prompts.ts";
 import type { GitBranchPolicy, GitCommitPolicy, GitPushPolicy } from "./git-policy.ts";
 import { normalizeReviewLenses, normalizeTaskRoutes, type ReviewLensDef, type TaskRoute } from "./team.ts";
+import {
+  DEFAULT_EXECUTION_DIRECTIVES,
+  cloneExecutionDirectives,
+  normalizeExecutionDirectives,
+  type ExecutionDirective,
+} from "./directives.ts";
 
 export const DEFAULT_RESUME_PROMPT =
   "Your last turn ended with no output (no text and no tool call). Continue the task from where you stopped; if it is finished, report the result and the evidence.";
@@ -229,6 +235,8 @@ export interface OrchestrateConfig {
   coordinatorWakeEnabled: boolean;
   coordinatorWakeCoalesceMinutes: number;
   coordinatorWakeMaxPerHour: number;
+  /** User-configured execution directives (plain threads via decision model; Orchestrate workers deterministically). */
+  executionDirectives: ExecutionDirective[];
 }
 
 export type ConfigKey = keyof OrchestrateConfig;
@@ -291,6 +299,7 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   coordinatorWakeEnabled: false,
   coordinatorWakeCoalesceMinutes: 5,
   coordinatorWakeMaxPerHour: 4,
+  executionDirectives: cloneExecutionDirectives(DEFAULT_EXECUTION_DIRECTIVES),
 };
 
 export const CONFIG_KEYS = Object.keys(CONFIG_DEFAULTS) as ConfigKey[];
@@ -395,12 +404,21 @@ export const PROMPT_FIELDS: Array<{
 ];
 
 export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | undefined): OrchestrateConfig {
-  const out = { ...CONFIG_DEFAULTS, taskRoutes: normalizeTaskRoutes(null), reviewLenses: normalizeReviewLenses(null) };
+  const out = {
+    ...CONFIG_DEFAULTS,
+    taskRoutes: normalizeTaskRoutes(null),
+    reviewLenses: normalizeReviewLenses(null),
+    executionDirectives: cloneExecutionDirectives(DEFAULT_EXECUTION_DIRECTIVES),
+  };
   if (!raw || typeof raw !== "object") return out;
   out.taskRoutes = normalizeTaskRoutes((raw as Record<string, unknown>).taskRoutes);
   out.reviewLenses = normalizeReviewLenses((raw as Record<string, unknown>).reviewLenses);
+  const rawDirectives = (raw as Record<string, unknown>).executionDirectives;
+  if (Array.isArray(rawDirectives)) {
+    out.executionDirectives = normalizeExecutionDirectives(rawDirectives);
+  }
   for (const key of CONFIG_KEYS) {
-    if (key === "taskRoutes" || key === "reviewLenses") continue;
+    if (key === "taskRoutes" || key === "reviewLenses" || key === "executionDirectives") continue;
     const value = (raw as Record<string, unknown>)[key];
     if (value === undefined || value === null) continue;
     if (typeof CONFIG_DEFAULTS[key] === "boolean") {

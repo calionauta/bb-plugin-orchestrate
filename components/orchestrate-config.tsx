@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
-import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_ProviderIcon as ProviderIcon,
+  experimental_useProviders,
+  useRealtime,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server";
 import {
   CONFIG_DEFAULTS,
@@ -14,6 +19,14 @@ import {
   REVIEW_LENS_NAME,
 } from "@/lib/team";
 import { PLANNING_STRATEGIES } from "@/lib/planning-view";
+import {
+  MAX_DIRECTIVE_ENV_VARS,
+  MAX_EXECUTION_DIRECTIVES,
+  isExecutionDirectiveKindSupported,
+  type ExecutionDirective,
+  type ExecutionDirectiveAction,
+  type ExecutionDirectiveKind,
+} from "@/lib/directives";
 import type { PlanningMode } from "@/lib/config";
 import { DecisionStatus } from "@/components/decision-status";
 import { OrchestrationFlowSettings } from "@/components/flow-settings";
@@ -30,7 +43,15 @@ import {
 } from "@/components/ui/dialog";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
@@ -46,6 +67,49 @@ type Confirm = {
 const PROMPT_TABS = ["Goal & Kanban", "Workflow", "Review"] as const;
 const INLINE_CODE =
   "rounded-md border border-border/60 bg-muted px-1.5 py-0.5 font-mono text-[0.88em] font-medium text-foreground";
+
+const DIRECTIVE_ACTION_GROUPS: Array<{
+  label: string;
+  options: Array<{ kind: ExecutionDirectiveKind; label: string; disabled?: boolean }>;
+}> = [
+  {
+    label: "Model-facing",
+    options: [{ kind: "prompt", label: "Prompt prelude" }],
+  },
+  {
+    label: "Session configuration",
+    options: [
+      { kind: "env", label: "Environment vars" },
+      { kind: "args", label: "CLI arguments", disabled: true },
+      { kind: "setup", label: "Setup command", disabled: true },
+    ],
+  },
+];
+
+const DIRECTIVE_ACTION_HINTS: Record<ExecutionDirectiveKind, string> = {
+  prompt: "Text prepended to the execution prompt. The model reads it; nothing executes by itself.",
+  env: "Variables in the agent process on session launch/resume.",
+  args: "Extra flags in the provider CLI argv, no shell. Requires bb support.",
+  setup: "Shell command before the agent, in the thread's workspace/host. Requires bb support.",
+};
+
+const CUSTOM_PROVIDER_VALUE = "__custom__";
+
+function directiveActionForKind(
+  kind: ExecutionDirectiveKind,
+  previous: ExecutionDirectiveAction,
+): ExecutionDirectiveAction {
+  if (kind === "prompt") return previous.kind === "prompt" ? previous : { kind: "prompt", text: "" };
+  if (kind === "env") {
+    return previous.kind === "env"
+      ? previous
+      : { kind: "env", providerId: "pi", env: [{ name: "", value: "" }] };
+  }
+  if (kind === "args") {
+    return previous.kind === "args" ? previous : { kind: "args", providerId: "pi", args: [""] };
+  }
+  return previous.kind === "setup" ? previous : { kind: "setup", command: "" };
+}
 
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -143,6 +207,92 @@ function Field({
         </span>
       )}
     </label>
+  );
+}
+
+function DirectiveProviderField({
+  providerId,
+  onChange,
+}: {
+  providerId: string;
+  onChange: (providerId: string) => void;
+}) {
+  const providersState = experimental_useProviders();
+  const [manual, setManual] = useState(false);
+  const providers = providersState.providers;
+  const showList = providersState.status === "ready" && providers.length > 0;
+  if (!showList) {
+    return (
+      <Input
+        value={providerId}
+        placeholder="pi"
+        aria-label="Provider id"
+        onChange={(event) => onChange(event.target.value)}
+      />
+    );
+  }
+  const listed = providers.some((provider) => provider.id === providerId);
+  return (
+    <div className="grid gap-2">
+      <Select
+        value={manual ? CUSTOM_PROVIDER_VALUE : providerId}
+        onValueChange={(value) => {
+          if (value === CUSTOM_PROVIDER_VALUE) {
+            setManual(true);
+            return;
+          }
+          setManual(false);
+          onChange(value);
+        }}
+      >
+        <SelectTrigger className="h-9 text-[13px]">
+          <SelectValue placeholder="Choose a provider" />
+        </SelectTrigger>
+        <SelectContent>
+          {providers.map((provider) => (
+            <SelectItem key={provider.id} value={provider.id} className="text-[13px]">
+              <span className="flex items-center gap-2">
+                <ProviderIcon providerKind="agent" provider={provider} className="size-4 shrink-0" />
+                <span>
+                  {provider.displayName}{" "}
+                  <span className="font-mono text-[11px] text-muted-foreground">({provider.id})</span>
+                </span>
+              </span>
+            </SelectItem>
+          ))}
+          {providerId !== "" && !listed && !manual ? (
+            <SelectItem value={providerId} className="text-[13px]">
+              {providerId} (not listed)
+            </SelectItem>
+          ) : null}
+          <SelectItem value={CUSTOM_PROVIDER_VALUE} className="text-[13px]">
+            Other id (advanced)…
+          </SelectItem>
+        </SelectContent>
+      </Select>
+      {manual ? (
+        <div className="flex items-center gap-2">
+          <Input
+            value={providerId}
+            placeholder="pi"
+            aria-label="Provider id"
+            onChange={(event) => onChange(event.target.value)}
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-8 shrink-0 text-xs"
+            onClick={() => {
+              setManual(false);
+              if (!listed) onChange(providers[0]?.id ?? "");
+            }}
+          >
+            Use list
+          </Button>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -1763,6 +1913,336 @@ export function OrchestrateConfig() {
               onChange={(event) => update("decisionInstructions", event.target.value)}
             />
           </Field>
+          </SettingsSection>
+          <SettingsSection
+            icon="Play"
+            title="Execution directives"
+            description="User-authored instructions that apply automatically. Plain conversations use the decision model (per message, above its threshold); Orchestrate workers get them deterministically at execution, never in planning, plan-review or reviews."
+            action={
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 gap-1.5 text-xs"
+                disabled={busy !== null || draft.executionDirectives.length >= MAX_EXECUTION_DIRECTIVES}
+                onClick={() => {
+                  const next: ExecutionDirective = {
+                    id: `directive-${Date.now().toString(36)}`,
+                    label: "New directive",
+                    enabled: true,
+                    when: "Tasks that implement or change repository files (not questions or planning without edits).",
+                    action: { kind: "env", providerId: "pi", env: [{ name: "", value: "" }] },
+                    scopes: { plainThread: true, orchestrateExecution: true },
+                    threshold: null,
+                  };
+                  update("executionDirectives", [...draft.executionDirectives, next]);
+                }}
+              >
+                <Icon name="Plus" className="size-3.5" />
+                Add directive
+              </Button>
+            }
+          >
+            {draft.executionDirectives.length === 0 ? (
+              <InfoCallout>No execution directives configured. Add one to apply instructions automatically.</InfoCallout>
+            ) : (
+              <div className="grid gap-3">
+                {draft.executionDirectives.map((directive, index) => {
+                  const updateDirective = (patch: Partial<ExecutionDirective>) => {
+                    update(
+                      "executionDirectives",
+                      draft.executionDirectives.map((item, itemIndex) =>
+                        itemIndex === index ? { ...item, ...patch } : item,
+                      ),
+                    );
+                  };
+                  return (
+                    <section key={directive.id} className="rounded-lg border border-border/60 bg-background/60 p-3">
+                      <div className="flex flex-wrap items-end gap-3">
+                        <Field label="Name" description="Shown on the composer chip.">
+                          <Input
+                            value={directive.label}
+                            onChange={(event) => updateDirective({ label: event.target.value })}
+                          />
+                        </Field>
+                        <Field label="Threshold" description={`Blank inherits ${draft.decisionThreshold}.`}>
+                          <Input
+                            type="number"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            className="w-28"
+                            placeholder={`${draft.decisionThreshold}`}
+                            value={directive.threshold ?? ""}
+                            onChange={(event) =>
+                              updateDirective({
+                                threshold:
+                                  event.target.value.trim() === ""
+                                    ? null
+                                    : Number(event.target.value),
+                              })
+                            }
+                          />
+                        </Field>
+                        <span className="mb-1 flex items-center gap-2 text-[13px]">
+                          <Checkbox
+                            aria-label={`Enable ${directive.label}`}
+                            checked={directive.enabled}
+                            onCheckedChange={(value) => updateDirective({ enabled: value === true })}
+                          />
+                          Enabled
+                        </span>
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          aria-label={`Remove ${directive.label}`}
+                          className="ml-auto size-9 text-muted-foreground"
+                          disabled={busy !== null}
+                          onClick={() =>
+                            update(
+                              "executionDirectives",
+                              draft.executionDirectives.filter((_, itemIndex) => itemIndex !== index),
+                            )
+                          }
+                        >
+                          <Icon name="Trash" className="size-3.5" />
+                        </Button>
+                      </div>
+                      <div className="mt-3 grid gap-3">
+                        <Field
+                          label="Match condition"
+                          description="Natural-language criterion the decision model uses only for ordinary thread messages (plain conversations)."
+                        >
+                          <Textarea
+                            rows={2}
+                            value={directive.when}
+                            onChange={(event) => updateDirective({ when: event.target.value })}
+                          />
+                        </Field>
+                        <div className="grid gap-3">
+                          <Field
+                            label="Action"
+                            description="Choose what the rule does. Prompt is model-facing; session configuration changes the agent launch."
+                          >
+                            <div className="grid gap-2">
+                              <Select
+                                value={directive.action.kind}
+                                onValueChange={(value) => {
+                                  const nextKind = value as ExecutionDirectiveKind;
+                                  if (
+                                    nextKind === directive.action.kind ||
+                                    !isExecutionDirectiveKindSupported(nextKind)
+                                  ) {
+                                    return;
+                                  }
+                                  updateDirective({
+                                    action: directiveActionForKind(nextKind, directive.action),
+                                  });
+                                }}
+                              >
+                                <SelectTrigger className="h-9 text-[13px]">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {DIRECTIVE_ACTION_GROUPS.map((group) => (
+                                    <SelectGroup key={group.label}>
+                                      <SelectLabel className="text-[11px] uppercase tracking-wide text-muted-foreground">
+                                        {group.label}
+                                      </SelectLabel>
+                                      {group.options.map((option) => (
+                                        <SelectItem
+                                          key={option.kind}
+                                          value={option.kind}
+                                          disabled={option.disabled}
+                                          className="text-[13px]"
+                                        >
+                                          {option.label}
+                                          {option.disabled ? " — requires bb support" : ""}
+                                        </SelectItem>
+                                      ))}
+                                    </SelectGroup>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                              <p className="text-[12px] leading-5 text-muted-foreground">
+                                {DIRECTIVE_ACTION_HINTS[directive.action.kind]}
+                              </p>
+                            </div>
+                          </Field>
+                          {directive.action.kind === "prompt" ? (
+                            <Field
+                              label="Instruction text"
+                              description="Injected into execution prompts (never planning/reviews)."
+                            >
+                              <Textarea
+                                rows={2}
+                                value={directive.action.text}
+                                onChange={(event) =>
+                                  updateDirective({
+                                    action: { kind: "prompt", text: event.target.value },
+                                  })
+                                }
+                              />
+                            </Field>
+                          ) : directive.action.kind === "env" ? (
+                            <div className="grid gap-3">
+                              <Field
+                                label="Provider"
+                                description="bb provider id (not the CLI command). Applied when bb launches or resumes a session for this provider; an already running session keeps its environment."
+                              >
+                                <DirectiveProviderField
+                                  providerId={directive.action.providerId}
+                                  onChange={(providerId) =>
+                                    updateDirective({
+                                      action: { ...directive.action, providerId } as ExecutionDirectiveAction,
+                                    })
+                                  }
+                                />
+                              </Field>
+                              <div className="grid gap-2">
+                                <div className="flex flex-wrap items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <span className="block text-[13px] font-medium text-foreground">
+                                      Environment variables
+                                    </span>
+                                    <span className="block text-[13px] leading-5 text-muted-foreground">
+                                      Variables in the agent process on launch/resume.
+                                    </span>
+                                  </div>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-8 gap-1.5 text-xs"
+                                    disabled={
+                                      busy !== null || directive.action.env.length >= MAX_DIRECTIVE_ENV_VARS
+                                    }
+                                    onClick={() => {
+                                      if (directive.action.kind !== "env") return;
+                                      updateDirective({
+                                        action: {
+                                          ...directive.action,
+                                          env: [...directive.action.env, { name: "", value: "" }],
+                                        },
+                                      });
+                                    }}
+                                  >
+                                    <Icon name="Plus" className="size-3.5" />
+                                    Add variable
+                                  </Button>
+                                </div>
+                                {directive.action.env.map((pair, envIndex) => (
+                                  <div
+                                    key={envIndex}
+                                    className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
+                                  >
+                                    <Input
+                                      aria-label="Env name"
+                                      placeholder="MODULATOR_ROLE"
+                                      value={pair.name}
+                                      onChange={(event) => {
+                                        if (directive.action.kind !== "env") return;
+                                        updateDirective({
+                                          action: {
+                                            ...directive.action,
+                                            env: directive.action.env.map((entry, itemIndex) =>
+                                              itemIndex === envIndex
+                                                ? { ...entry, name: event.target.value }
+                                                : entry,
+                                            ),
+                                          },
+                                        });
+                                      }}
+                                    />
+                                    <Input
+                                      aria-label="Env value"
+                                      placeholder="build"
+                                      value={pair.value}
+                                      onChange={(event) => {
+                                        if (directive.action.kind !== "env") return;
+                                        updateDirective({
+                                          action: {
+                                            ...directive.action,
+                                            env: directive.action.env.map((entry, itemIndex) =>
+                                              itemIndex === envIndex
+                                                ? { ...entry, value: event.target.value }
+                                                : entry,
+                                            ),
+                                          },
+                                        });
+                                      }}
+                                    />
+                                    <Button
+                                      type="button"
+                                      size="icon"
+                                      variant="ghost"
+                                      aria-label={`Remove environment variable ${envIndex + 1}`}
+                                      className="size-9 text-muted-foreground"
+                                      disabled={
+                                        busy !== null ||
+                                        (directive.action.kind === "env" && directive.action.env.length <= 1)
+                                      }
+                                      onClick={() => {
+                                        if (directive.action.kind !== "env") return;
+                                        updateDirective({
+                                          action: {
+                                            ...directive.action,
+                                            env: directive.action.env.filter(
+                                              (_, itemIndex) => itemIndex !== envIndex,
+                                            ),
+                                          },
+                                        });
+                                      }}
+                                    >
+                                      <Icon name="Trash" className="size-3.5" />
+                                    </Button>
+                                  </div>
+                                ))}
+                                <p className="text-[12px] leading-5 text-muted-foreground">
+                                  Do not put credentials here: settings are plain text and values are omitted
+                                  from the timeline.
+                                </p>
+                              </div>
+                            </div>
+                          ) : (
+                            <InfoCallout tone="warning">
+                              {DIRECTIVE_ACTION_HINTS[directive.action.kind]} This kind cannot be saved yet.
+                            </InfoCallout>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-4">
+                          <span className="flex items-center gap-2 text-[13px]">
+                            <Checkbox
+                              aria-label={`Apply ${directive.label} in plain conversations`}
+                              checked={directive.scopes.plainThread}
+                              onCheckedChange={(value) =>
+                                updateDirective({
+                                  scopes: { ...directive.scopes, plainThread: value === true },
+                                })
+                              }
+                            />
+                            Plain conversations (decision model decides)
+                          </span>
+                          <span className="flex items-center gap-2 text-[13px]">
+                            <Checkbox
+                              aria-label={`Apply ${directive.label} in Orchestrate execution`}
+                              checked={directive.scopes.orchestrateExecution}
+                              onCheckedChange={(value) =>
+                                updateDirective({
+                                  scopes: { ...directive.scopes, orchestrateExecution: value === true },
+                                })
+                              }
+                            />
+                            Orchestrate execution (always; workers only; planning/review never)
+                          </span>
+                        </div>
+                      </div>
+                    </section>
+                  );
+                })}
+              </div>
+            )}
           </SettingsSection>
         </TabsContent>
 
