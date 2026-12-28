@@ -84,7 +84,7 @@ export function ExecutionDirectivesBanner() {
       {visible.map((match) => (
         <span
           key={match.id}
-          title={`Execution rule "${match.label}" will apply (confidence ${Math.round(match.confidence * 100)}% ≥ ${Math.round(match.threshold * 100)}%). Action: ${ACTION_KIND_LABELS[match.actionKind]}. Runs independently of the Orchestrate detector.`}
+          title={`Execution rule "${match.label}" will apply (confidence ${Math.round(match.confidence * 100)}% ≥ ${Math.round(match.threshold * 100)}%). Action: ${ACTION_KIND_LABELS[match.actionKind]}. Runs independently of the Orchestrate advisor.`}
           className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-muted px-2 py-0.5 font-medium text-muted-foreground"
         >
           <span aria-hidden>⚡</span>
