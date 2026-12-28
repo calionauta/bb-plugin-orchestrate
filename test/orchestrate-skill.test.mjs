@@ -2,6 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
+test("orchestrate skill and worker prompts keep worktrees out of ~/tmp and never delete their own environment folder", async () => {
+  const skill = await readFile(new URL("../skills/orchestrate/SKILL.md", import.meta.url), "utf8");
+  const matches = skill.match(/Never create a worktree under `~\/tmp`|Worktree isolation never lives under `~\/tmp`/g) ?? [];
+  assert.equal(matches.length, 2, "rule must appear in workflow obligations and worker brief obligations");
+});
+
+test("kanvas card and goal worker default prompts forbid ~/tmp worktrees and deleting the thread environment folder", async () => {
+  const prompts = await import("../lib/prompts.ts");
+  for (const prompt of [prompts.DEFAULT_GOAL_WORKER_PROMPT, prompts.DEFAULT_KANVAS_CARD_PROMPT]) {
+    assert.match(prompt, /Never create a worktree under `~\/tmp` and never delete the folder/);
+  }
+});
+
 test("orchestrate skill forbids the manual review fallback when runner tools exist", async () => {
   const skill = await readFile(new URL("../skills/orchestrate/SKILL.md", import.meta.url), "utf8");
   assert.match(skill, /Never use the manual fallback when the orchestrate runner tools are available/);

@@ -12,7 +12,7 @@ import {
   configWithDefaults,
   migrateLegacyPromptDefaults,
 } from "../lib/config.ts";
-import { DEFAULT_GOAL_PLANNER_PROMPT } from "../lib/prompts.ts";
+import { DEFAULT_GOAL_PLANNER_PROMPT, DEFAULT_GOAL_WORKER_PROMPT, DEFAULT_KANVAS_CARD_PROMPT } from "../lib/prompts.ts";
 
 const bundling = /Task bundling rule: bundle implementation and its tests in the same delivery task/;
 const criteriaIds = /include the test files in the implementation task's files and the criteria they prove in its criteriaIds/;
@@ -142,6 +142,8 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
     interfaceHybridPrompt: ["9fcc9478826c30d839dd4486b2ccb50e944d4cecb738116383622989dae6cfaa"],
     interfaceContrastPrompt: ["7f364aa4b54ada99146efbb5b66774adb43a420e6432dde44c39920adf591962"],
     goalPlannerPrompt: ["440f98f0a56697122a9d78e0e09f7d8bc88b15c4c468b038ef681463a5440dc7"],
+    goalWorkerPrompt: ["80d85c91be8003ba1f6ab4056b55631014b7afe58db6e9c5bdd11d585f847d82"],
+    kanvasCardPrompt: ["828263ce34650447970e91c87065d8ca0f99ccc5f91e31c1f7b0197bf1228dde"],
   };
   for (const [key, hashes] of Object.entries(expected)) {
     for (const hash of hashes) assert.ok(LEGACY_DEFAULT_PROMPT_HASHES[key]?.includes(hash), `${key}: ${hash}`);
