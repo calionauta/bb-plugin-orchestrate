@@ -225,6 +225,10 @@ export interface OrchestrateConfig {
   taskRoutes: TaskRoute[];
   reviewLenses: ReviewLensDef[];
   discoverFollowUps: boolean;
+  /** Shape of follow-up delivery: one grouped follow-up Goal (default) or separate Kanvas cards. */
+  followUpMode: "goal" | "cards";
+  /** Per-project overrides for followUpMode; unlisted projects use the global value. */
+  followUpModeOverrides: Record<string, "goal" | "cards">;
   /** Block a card before spawn when its declared files overlap a card running in the same checkout. */
   overlapGuardEnabled: boolean;
   /** Let workers park a card with a typed escalation (orchestrate_escalate) instead of guessing. */
@@ -303,6 +307,8 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   taskRoutes: [],
   reviewLenses: [],
   discoverFollowUps: false,
+  followUpMode: "goal",
+  followUpModeOverrides: {},
   overlapGuardEnabled: true,
   escalationEnabled: true,
   coordinatorWakeEnabled: false,
@@ -428,6 +434,7 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
     taskRoutes: normalizeTaskRoutes(null),
     reviewLenses: normalizeReviewLenses(null),
     executionDirectives: [] as ExecutionDirective[],
+    followUpModeOverrides: {},
   };
   if (!raw || typeof raw !== "object") return out;
   out.taskRoutes = normalizeTaskRoutes((raw as Record<string, unknown>).taskRoutes);
@@ -436,8 +443,23 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
   if (Array.isArray(rawDirectives)) {
     out.executionDirectives = normalizeExecutionDirectives(rawDirectives);
   }
+  const rawModeOverrides = (raw as Record<string, unknown>).followUpModeOverrides;
+  if (typeof rawModeOverrides === "object" && rawModeOverrides !== null && !Array.isArray(rawModeOverrides)) {
+    for (const [projectId, mode] of Object.entries(rawModeOverrides as Record<string, unknown>)) {
+      const id = projectId.trim();
+      if (id === "" || (mode !== "goal" && mode !== "cards")) continue;
+      (out.followUpModeOverrides as Record<string, "goal" | "cards">)[id] = mode;
+    }
+  }
   for (const key of CONFIG_KEYS) {
-    if (key === "taskRoutes" || key === "reviewLenses" || key === "executionDirectives") continue;
+    if (
+      key === "taskRoutes" ||
+      key === "reviewLenses" ||
+      key === "executionDirectives" ||
+      key === "followUpModeOverrides"
+    ) {
+      continue;
+    }
     const value = (raw as Record<string, unknown>)[key];
     if (value === undefined || value === null) continue;
     if (typeof CONFIG_DEFAULTS[key] === "boolean") {
@@ -464,6 +486,7 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
       ) {
         continue;
       }
+      if (key === "followUpMode" && value !== "goal" && value !== "cards") continue;
       if (key === "goalGitCommit" && value !== "off" && value !== "per-card" && value !== "per-goal") continue;
       if (key === "goalGitBranch" && value !== "off" && value !== "goal") continue;
       if (key === "goalGitPush" && value !== "off" && value !== "branch" && value !== "pr") continue;

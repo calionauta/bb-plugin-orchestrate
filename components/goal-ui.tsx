@@ -937,10 +937,31 @@ function GoalBar({
     void rpc.call("run_followups", { runId: dialogTargetId }).then(
       (result) => {
         setFollowUpsBusy(false);
+        if (result.proposal !== undefined) {
+          toast.success(
+            result.reason === "existing-proposal"
+              ? `Follow-up Goal proposal already pending: ${result.proposal.id}`
+              : `Proposed follow-up Goal ${result.proposal.id}`,
+            {
+              description: `${result.proposal.title} — approve it in the Coordinator panel; no planner starts before approval.`,
+            },
+          );
+          return;
+        }
+        if (result.goal !== undefined) {
+          toast.success(
+            result.reason === "existing"
+              ? `Follow-up Goal already exists: ${result.goal.id}`
+              : `Started follow-up Goal ${result.goal.id}`,
+            { description: result.goal.title },
+          );
+          return;
+        }
+        const staleNote = result.stale !== undefined && result.stale > 0 ? ` · ${result.stale} stale finding${result.stale === 1 ? "" : "s"} skipped` : "";
         toast.success(
           result.created.length === 0
-            ? "No new follow-ups to propose"
-            : `Proposed ${result.created.length} follow-up card${result.created.length === 1 ? "" : "s"} on Kanvas for your approval`,
+            ? `No new follow-ups to propose${result.reason === undefined ? "" : ` (${result.reason})`}${staleNote}`
+            : `Proposed ${result.created.length} follow-up card${result.created.length === 1 ? "" : "s"} on Kanvas for your approval${staleNote}`,
           {
             description:
               result.created.length === 0
@@ -1130,11 +1151,12 @@ function GoalBar({
     >
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle>Propose follow-up cards?</DialogTitle>
+          <DialogTitle>Propose follow-ups?</DialogTitle>
           <DialogDescription>
-            This batch-creates proposed follow-up cards on Kanvas from the review backlog, blocked
-            cards or failure notes. They stay proposed until you approve each one on the board; nothing
-            runs automatically.
+            Uses the effective Follow-up mode for this project (Team → Follow-ups, override per project):
+            a grouped follow-up Goal is queued as a Coordinator proposal and waits for your approval
+            before any planner starts; cards stay proposed on Kanvas until approved. Only Flow →
+            Auto-follow projects start grouped Goals automatically, within its caps.
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

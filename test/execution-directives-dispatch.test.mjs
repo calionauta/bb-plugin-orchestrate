@@ -16,6 +16,17 @@ async function boot() {
       decisionBaseUrl: "https://decision.test/v1",
       decisionModel: "test-model",
       decisionThreshold: 0.7,
+      executionDirectives: [
+        {
+          id: "modulator-build",
+          label: "Modulator build",
+          enabled: true,
+          when: "Implementing a feature",
+          action: { kind: "env", providerId: "pi", env: [{ name: "MODULATOR_ROLE", value: "build" }] },
+          scopes: { plainThread: true, orchestrateExecution: false },
+          threshold: null,
+        },
+      ],
     },
     apiKey: "test-key",
   });

@@ -1096,9 +1096,14 @@ function AutoFollowSection() {
           </>
         }
       >
-        Bounded auto-follow for follow-up proposals left by terminal Runs/Goals. Opt-in per project;
-        plans outside the policy stay waiting for human approval. Shadow mode is the separate
-        <code className="mx-1 rounded bg-muted px-1 py-0.5 font-mono text-[11px]">discoverFollowUps</code>
+        Bounded auto-follow for follow-up Goals left by terminal Runs/Goals. Opt-in per project;
+        plans outside the policy stay waiting for human approval. This policy always starts grouped
+        follow-up Goals for allowlisted projects, regardless of
+        <code className="mx-1 rounded bg-muted px-1 py-0.5 font-mono text-[11px]">followUpMode</code>{" "}
+        or its per-project overrides (Team → Follow-ups); manual or non-allowlisted grouped follow-ups
+        become Coordinator proposals with no planner until you approve them. Automatic discovery of
+        manual follow-ups is the separate{" "}
+        <code className="mx-1 rounded bg-muted px-1 py-0.5 font-mono text-[11px]">discoverFollowUps</code>{" "}
         setting.
       </SectionHeading>
       {error === null ? null : <ErrorNote>{error}</ErrorNote>}

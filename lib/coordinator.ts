@@ -1,11 +1,21 @@
 // Pure coordinator helpers: proposal queue rules and BB automation specs.
 import { createHash } from "node:crypto";
+import type { AutoFollowPolicySnapshot } from "./autofollow.ts";
 import { GOAL_PLAN_INPUT_MAX } from "./goal-inputs.ts";
 import { intakeSpec } from "./intake.ts";
 import { normalizeTaskKind } from "./team.ts";
 
 export type CoordinatorProposalKind = "goal" | "card";
 export type CoordinatorProposalStatus = "pending" | "approved" | "dismissed";
+
+export type CoordinatorFollowUpMeta = {
+  parentRunId: string;
+  items: string[];
+  maxCards: number;
+  policy: AutoFollowPolicySnapshot;
+  deadlineAt: number;
+  maxPerRun: number;
+};
 
 export type CoordinatorProposal = {
   id: string;
@@ -21,6 +31,8 @@ export type CoordinatorProposal = {
   taskKind?: string;
   /** Kanvas card ids a proposed card waits for; applied as `deps` when the card is approved. */
   deps?: string[];
+  /** Present for follow-up Goal proposals: links and caps applied when approved. */
+  followUp?: CoordinatorFollowUpMeta;
   fingerprint: string;
   status: CoordinatorProposalStatus;
   createdAt: number;
@@ -109,6 +121,7 @@ export type ProposalInput = {
   text?: string;
   taskKind?: string;
   deps?: string[];
+  followUp?: CoordinatorFollowUpMeta;
   now?: number;
 };
 
@@ -139,7 +152,17 @@ export function buildProposal(input: ProposalInput): CoordinatorProposal {
       throw new Error(`Proposal planInput is too long (max ${GOAL_PLAN_INPUT_MAX} characters).`);
     }
     const title = oneLine(clean(input.title) || objective, 140);
-    const fingerprint = fingerprintOf(["goal", objective, doneWhen, limits, planInput]);
+    const followUp = input.followUp;
+    const fingerprint = fingerprintOf([
+      "goal",
+      objective,
+      doneWhen,
+      limits,
+      planInput,
+      ...(followUp === undefined
+        ? []
+        : ["followup", followUp.parentRunId, followUp.maxCards.toString(), ...followUp.items]),
+    ]);
     return {
       id: `cp_${fingerprint.slice(0, 8)}_${Math.floor(now / 1000).toString(36)}`,
       projectId,
@@ -150,6 +173,7 @@ export function buildProposal(input: ProposalInput): CoordinatorProposal {
       ...(doneWhen === "" ? {} : { doneWhen }),
       ...(limits === "" ? {} : { limits }),
       ...(planInput === "" ? {} : { planInput }),
+      ...(followUp === undefined ? {} : { followUp }),
       fingerprint,
       status: "pending",
       createdAt: now,
@@ -233,6 +257,7 @@ export function normalizeProposals(raw: unknown): CoordinatorProposalStore {
         ...(planInput === "" ? {} : { planInput }),
         ...(taskKind === "" ? {} : { taskKind }),
         ...(deps.length === 0 ? {} : { deps }),
+        ...(v.kind === "goal" && isFollowUpMeta(v.followUp) ? { followUp: v.followUp } : {}),
         fingerprint: v.fingerprint,
         status: v.status,
         createdAt: v.createdAt,
@@ -243,6 +268,25 @@ export function normalizeProposals(raw: unknown): CoordinatorProposalStore {
     if (list.length > 0) out[projectId] = list.slice(-COORDINATOR_PROPOSAL_MAX_STORED);
   }
   return out;
+}
+
+function isFollowUpMeta(value: unknown): value is CoordinatorFollowUpMeta {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.parentRunId === "string" &&
+    v.parentRunId !== "" &&
+    Array.isArray(v.items) &&
+    v.items.every((item) => typeof item === "string") &&
+    typeof v.maxCards === "number" &&
+    Number.isFinite(v.maxCards) &&
+    typeof v.policy === "object" &&
+    v.policy !== null &&
+    typeof v.deadlineAt === "number" &&
+    Number.isFinite(v.deadlineAt) &&
+    typeof v.maxPerRun === "number" &&
+    Number.isFinite(v.maxPerRun)
+  );
 }
 
 /** Add one proposal per content fingerprint while pending; the rest of the queue is untouched. */
