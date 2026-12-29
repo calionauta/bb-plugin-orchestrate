@@ -1301,7 +1301,7 @@ export function OrchestrateConfig() {
           >
             <Toggle
               label="Group follow-ups into one follow-up Goal"
-              description="Default: one follow-up Goal per Run/Goal (planner revalidates and drops stale items; plans wait for human approval unless Flow → Auto-follow allows auto-approval for this project). Off: separate proposed Kanvas cards."
+              description="Default: one follow-up Goal per Run/Goal (planner revalidates and drops stale items; plans wait for human approval unless Flow → Auto-follow allows auto-approval for this project). Off: separate proposed Kanvas cards for manual/discovery delivery; Flow Auto-follow still starts grouped Goal follow-ups for allowlisted projects."
               checked={draft.followUpMode === "goal"}
               onCheckedChange={(checked) => update("followUpMode", checked ? "goal" : "cards")}
             />

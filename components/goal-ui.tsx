@@ -1139,11 +1139,11 @@ function GoalBar({
     >
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle>Propose follow-up cards?</DialogTitle>
+          <DialogTitle>Propose follow-ups?</DialogTitle>
           <DialogDescription>
-            This batch-creates proposed follow-up cards on Kanvas from the review backlog, blocked
-            cards or failure notes. They stay proposed until you approve each one on the board; nothing
-            runs automatically.
+            Uses the configured Follow-up strategy: one grouped follow-up Goal by default, or proposed
+            Kanvas cards when grouping is off. Cards stay proposed until approved; a follow-up Goal's
+            plan waits for approval unless Flow Auto-follow policy allows auto-approval.
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>
