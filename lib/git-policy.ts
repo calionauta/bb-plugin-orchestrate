@@ -32,6 +32,8 @@ export type GoalGitState = {
   disabled?: boolean;
   baseline: GitBaseline | null;
   branch: string | null;
+  /** Branch checked out before the Goal branch was created; the checkout returns here when the Goal ends. */
+  baseBranch?: string | null;
   commits: GitCommitRecord[];
   pushed: GitPushPolicy | null;
   notes: string[];
@@ -42,6 +44,14 @@ export const GIT_POLICY_OFF: GoalGitPolicy = { commit: "off", branch: "off", pus
 export const GIT_STATUS_MARKER = "__ORCHESTRATE_GIT_STATUS__";
 
 export const GIT_STATUS_COMMAND = "git status --porcelain";
+
+export const GIT_CURRENT_BRANCH_COMMAND = "git rev-parse --abbrev-ref HEAD";
+
+export function parseGitBranchName(output: string): string | null {
+  const line = output.trim().split(/\r?\n/)[0]?.trim() ?? "";
+  if (line === "" || line === "HEAD" || !/^[A-Za-z0-9._/-]+$/.test(line)) return null;
+  return line;
+}
 
 export const GIT_BASELINE_COMMAND = `git rev-parse HEAD 2>/dev/null; printf '%s\\n' '${GIT_STATUS_MARKER}'; git status --porcelain`;
 
@@ -60,7 +70,17 @@ export function shellQuote(value: string): string {
 }
 
 export function gitBranchName(goalId: string): string {
-  return `orchestrate/goal-${goalId.replace(/[^A-Za-z0-9._-]/g, "-")}`;
+  const slug = goalId.replace(/^goal[-/]/, "").replace(/[^A-Za-z0-9._-]/g, "-");
+  return `orchestrate/goal-${slug}`;
+}
+
+export function gitCheckoutCommand(branch: string): string {
+  return `git checkout ${shellQuote(branch)}`;
+}
+
+/** Safe delete: refuses a branch with unmerged commits. */
+export function gitDeleteBranchCommand(branch: string): string {
+  return `git branch -d ${shellQuote(branch)}`;
 }
 
 function unquotePorcelain(path: string): string {

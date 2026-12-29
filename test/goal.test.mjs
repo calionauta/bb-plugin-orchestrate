@@ -39,12 +39,15 @@ import {
 import { buildRunPlanMarkdown, goalPacketToPlan } from "../lib/run.ts";
 import {
   GIT_BASELINE_COMMAND,
+  GIT_CURRENT_BRANCH_COMMAND,
   GIT_STATUS_COMMAND,
   GIT_STATUS_MARKER,
   gitBranchCommand,
   gitBranchName,
+  gitCheckoutCommand,
   gitCommitCommand,
   gitCommitMessage,
+  gitDeleteBranchCommand,
   gitPushCommand,
   shellQuote,
 } from "../lib/git-policy.ts";
@@ -7209,6 +7212,7 @@ test("config git settings opt in per-card commits and Goal branch, skipping pre-
   assert.deepEqual(created.goal.git.policy, { commit: "per-card", branch: "goal", push: "off" });
   const baselineOutput = `abc1234\n${GIT_STATUS_MARKER}\n M src/dirty.ts\n`;
   queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: baselineOutput });
+  queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
   const branch = gitBranchName(goalId);
   queueCommand(gitBranchCommand(branch), { exitCode: 0, output: "Switched to a new branch" });
   await harness.behavior.callAgentTool(
@@ -7246,6 +7250,10 @@ test("config git settings opt in per-card commits and Goal branch, skipping pre-
   assert.equal(done.git.commits[0].cardKey, "a");
   assert.deepEqual(done.plan.tasks[0].files, ["src/a.ts", "src/dirty.ts"]);
   assert.ok(done.git.notes.includes("git: skipped pre-existing dirty path src/dirty.ts"));
+  assert.equal(done.git.baseBranch, "main");
+  assert.ok(done.git.notes.includes("git: back on main"), "the checkout returns to the starting branch");
+  assert.ok(commands.some((entry) => entry.command === gitCheckoutCommand("main")));
+  assert.ok(!commands.some((entry) => entry.command === gitDeleteBranchCommand(branch)), "a branch with commits is kept");
   assert.ok(commands.some((entry) => entry.command === commitCommand));
   assert.ok(commands.some((entry) => entry.command === gitBranchCommand(branch)));
   assert.ok(commands.some((entry) => entry.command === GIT_BASELINE_COMMAND));
@@ -7265,6 +7273,7 @@ test("per-goal git override commits once at finish and pushes the Goal branch; f
   const goalId = created.goal.id;
   const baselineOutput = `def5678\n${GIT_STATUS_MARKER}\n`;
   queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: baselineOutput });
+  queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
   const branch = gitBranchName(goalId);
   queueCommand(gitBranchCommand(branch), { exitCode: 0, output: "Switched to a new branch" });
   await harness.behavior.callAgentTool(
@@ -7298,6 +7307,9 @@ test("per-goal git override commits once at finish and pushes the Goal branch; f
   assert.ok(done.git.notes.some((note) => note.includes("git: push failed (exit 1)")));
   assert.equal(commands.filter((entry) => entry.command.includes("git commit")).length, 1);
   assert.ok(commands.some((entry) => entry.command === gitPushCommand(branch, "branch")));
+  assert.ok(done.git.notes.includes("git: back on main"));
+  assert.ok(done.git.notes.some((note) => note.includes(`git: removed branch ${branch} (no commits)`)));
+  assert.ok(commands.some((entry) => entry.command === gitDeleteBranchCommand(branch)));
   // Per-goal override can also turn a configured policy off.
   await harness.behavior.callRpc("goal_clear", { projectId: "p1" });
   await patchConfig(harness, { goalGitCommit: "per-card" });
@@ -7528,8 +7540,9 @@ test("Goal finish and stop record a worktree note when uncommitted files remain"
     const res = await first.harness.behavior.callRpc("goal_get", { projectId: "p1" });
     return res.goal.status === "complete" ? res.goal : null;
   }, "goal complete");
-  assert.match(done.worktreeNote ?? "", /Working tree still has 2 uncommitted file\(s\)/);
+  assert.match(done.worktreeNote ?? "", /Working tree still has 1 uncommitted file\(s\)/);
   assert.match(done.worktreeNote ?? "", /src\/a\.ts/);
+  assert.doesNotMatch(done.worktreeNote ?? "", /notes\.md/, "undeclared files from other runs are not attributed to this Goal");
   await first.harness.lifecycle.dispose();
 
   const second = await setup({ files: { "/repo/src/b.ts": "b\n" } });
@@ -7546,6 +7559,35 @@ test("Goal finish and stop record a worktree note when uncommitted files remain"
   const stopped = await second.harness.behavior.callRpc("goal_get", { projectId: "p1" });
   assert.match(stopped.goal.worktreeNote ?? "", /Working tree still has 1 uncommitted file\(s\): src\/b\.ts/);
   await second.harness.lifecycle.dispose();
+});
+
+test("stopping a Goal returns the checkout to its branch and drops the empty Goal branch", async () => {
+  const env = await setup({ files: { "/repo/src/a.ts": "a\n" } });
+  const { harness, spawnCalls, commands, queueCommand } = env;
+  const created = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Cancel the delivery",
+    gitCommit: "per-goal",
+    gitBranch: "goal",
+  });
+  const goalId = created.goal.id;
+  queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: `abc1234\n${GIT_STATUS_MARKER}\n` });
+  queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
+  const branch = gitBranchName(goalId);
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] }]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  const stopped = (await harness.behavior.callRpc("goal_stop", { projectId: "p1" })).goal;
+  assert.equal(stopped.status, "cancelled");
+  assert.ok(commands.some((entry) => entry.command === gitCheckoutCommand("main")));
+  assert.ok(commands.some((entry) => entry.command === gitDeleteBranchCommand(branch)));
+  assert.ok(stopped.git.notes.includes("git: back on main"));
+  assert.ok(stopped.git.notes.some((note) => note.includes(`git: removed branch ${branch}`)));
+  await harness.lifecycle.dispose();
 });
 
 test("planningMode auto lets the decision model pick the strategy, with override, threshold and fallback", async () => {

@@ -51,19 +51,24 @@ import {
 } from "./lib/directives.ts";
 import {
   GIT_BASELINE_COMMAND,
+  GIT_CURRENT_BRANCH_COMMAND,
   GIT_STATUS_COMMAND,
   gitBranchCommand,
   gitBranchName,
+  gitCheckoutCommand,
   gitCommitCommand,
   gitCommitMessage,
   gitCommitPaths,
+  gitDeleteBranchCommand,
   gitPathDirty,
   gitPolicyError,
   gitPushCommand,
   inheritedWorktreeNote,
   isNothingToCommit,
   lastOutputLine,
+  normalizeRepoPath,
   parseGitBaseline,
+  parseGitBranchName,
   parseGitStatusPaths,
   shellQuote,
   type GoalGitPolicy,
@@ -1020,6 +1025,7 @@ const goalGitStateSchema = z.object({
     .nullable()
     .default(null),
   branch: z.string().nullable().default(null),
+  baseBranch: z.string().nullable().default(null),
   commits: z
     .array(
       z.object({
@@ -7509,11 +7515,27 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const dirty = parseGitStatusPaths(result.output);
       const baseline = goal.git?.baseline ?? null;
       const fresh = baseline === null ? dirty : dirty.filter((path) => !gitPathDirty(baseline, path));
-      if (fresh.length > 0) {
-        const listed = fresh.slice(0, 10).join(", ");
-        const more = fresh.length > 10 ? ` (+${fresh.length - 10} more)` : "";
-        note = `Working tree still has ${fresh.length} uncommitted file(s)${baseline === null ? "" : " changed since this Goal started"}: ${listed}${more}`;
-      } else if (dirty.length > 0) {
+      const boardPath = boardPathInRepo(goal);
+      const declared = [
+        ...new Set([
+          ...(goal.plan?.tasks ?? []).flatMap((task) => task.files.map(normalizeRepoPath)),
+          ...(boardPath === null ? [] : [normalizeRepoPath(boardPath)]),
+        ]),
+      ];
+      // The checkout is shared with other runs, so only paths this Goal declared count as its change.
+      const own =
+        declared.length === 0
+          ? fresh
+          : fresh.filter((path) =>
+              declared.some(
+                (file) => file === path || file.startsWith(path.endsWith("/") ? path : `${path}/`),
+              ),
+            );
+      if (own.length > 0) {
+        const listed = own.slice(0, 10).join(", ");
+        const more = own.length > 10 ? ` (+${own.length - 10} more)` : "";
+        note = `Working tree still has ${own.length} uncommitted file(s)${baseline === null ? "" : " changed since this Goal started"}: ${listed}${more}`;
+      } else if (dirty.length > 0 && fresh.length === 0) {
         note = `Working tree has ${dirty.length} uncommitted pre-existing file(s), none changed by this Goal`;
       } else {
         note = null;
@@ -7535,9 +7557,53 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     });
   }
 
+  async function enterGoalBranch(goal: GoalRecord, git: GoalGitState, branch: string): Promise<boolean> {
+    try {
+      const result = await runHostCommand(boardLocationOfGoal(goal), gitBranchCommand(branch), 20000);
+      if (result.exitCode === 0) return true;
+      const note = `git: branch ${branch} failed (exit ${result.exitCode}): ${result.output.trim().slice(-200)}`;
+      if (!git.notes.includes(note)) git.notes.push(note);
+      return false;
+    } catch (error) {
+      const note = `git: branch ${branch} failed: ${errorText(error)}`;
+      if (!git.notes.includes(note)) git.notes.push(note);
+      return false;
+    }
+  }
+
+  /** Leave the Goal branch when the Goal ends: switch the shared checkout back to the branch it was on
+   * and drop the branch when it holds no commits. A branch with work stays for review/merge. */
+  async function settleGoalGitCheckout(goal: GoalRecord, git: GoalGitState): Promise<void> {
+    if (git.disabled === true || git.branch === null) return;
+    const branch = git.branch;
+    const base = git.baseBranch ?? null;
+    if (base === null || base === branch) return;
+    const location = boardLocationOfGoal(goal);
+    try {
+      const result = await runHostCommand(location, gitCheckoutCommand(base), 20000);
+      if (result.exitCode !== 0) {
+        git.notes.push(
+          `git: could not switch back to ${base} (exit ${result.exitCode}): ${result.output.trim().slice(-200)}`,
+        );
+        return;
+      }
+      git.notes.push(`git: back on ${base}`);
+      if (git.commits.length === 0) {
+        const deleted = await runHostCommand(location, gitDeleteBranchCommand(branch), 15000);
+        if (deleted.exitCode === 0) git.notes.push(`git: removed branch ${branch} (no commits)`);
+      }
+    } catch (error) {
+      git.notes.push(`git: switch back to ${base} failed: ${errorText(error)}`);
+    }
+  }
+
   async function prepareGoalGit(goal: GoalRecord): Promise<void> {
     const git = goal.git;
-    if (git === undefined || git === null || git.prepared === true) return;
+    if (git === undefined || git === null) return;
+    if (git.prepared === true) {
+      if (git.branch !== null && git.disabled !== true) await enterGoalBranch(goal, git, git.branch);
+      return;
+    }
     git.prepared = true;
     const otherActive = Object.values(goals).some(
       (item) =>
@@ -7572,17 +7638,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (git.policy.branch === "goal") {
       const branch = gitBranchName(goal.id);
       try {
-        const result = await runHostCommand(location, gitBranchCommand(branch), 20000);
-        if (result.exitCode === 0) {
-          git.branch = branch;
-          git.notes.push(`git: on branch ${branch}`);
-        } else {
-          git.notes.push(
-            `git: branch ${branch} failed (exit ${result.exitCode}): ${result.output.trim().slice(-200)}`,
-          );
-        }
+        const current = await runHostCommand(location, GIT_CURRENT_BRANCH_COMMAND, 15000);
+        if (current.exitCode === 0) git.baseBranch = parseGitBranchName(current.output);
       } catch (error) {
-        git.notes.push(`git: branch ${branch} failed: ${errorText(error)}`);
+        git.notes.push(`git: base branch lookup failed: ${errorText(error)}`);
+      }
+      if (await enterGoalBranch(goal, git, branch)) {
+        git.branch = branch;
+        git.notes.push(`git: on branch ${branch}`);
       }
     }
     goal.updatedAt = Date.now();
@@ -7685,6 +7748,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           }
         }
       }
+      await settleGoalGitCheckout(goal, git);
       goal.updatedAt = Date.now();
       await persistGoals();
     });
@@ -9337,6 +9401,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (blockedParent !== undefined) {
         blockedParent.status = "cancelled";
         blockedParent.error = `Superseded by auto-follow follow-up for blocked ${runLabel(blockedParent)} ${blockedParent.id}.`;
+        if (blockedParent.git !== undefined && blockedParent.git !== null) {
+          await settleGoalGitCheckout(blockedParent, blockedParent.git);
+        }
         blockedParent.updatedAt = Date.now();
       } else if (args.origin.kind === "thread") {
         const existing = activeGoal(args.projectId);
@@ -10277,6 +10344,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       current.plannerThreadId = null;
       current.status = "cancelled";
       current.error = "Stopped by the human.";
+      if (current.git !== undefined && current.git !== null) await settleGoalGitCheckout(current, current.git);
       current.updatedAt = Date.now();
       await persistGoals();
       newlyStopped = true;
@@ -11613,6 +11681,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         current.planMarkdown = null;
         current.packet = null;
         current.approval = null;
+        if (current.git !== undefined && current.git !== null) await settleGoalGitCheckout(current, current.git);
         current.updatedAt = Date.now();
         await persistGoals();
         const threadId = originThreadOf(current);

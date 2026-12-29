@@ -226,7 +226,7 @@ Every reset button asks for confirmation first. **Reset all** (confirmed) restor
 | `goalAutonomy` | Default autonomy for board Goals: `auto` (default) or `supervised`. |
 | `goalGitCommit` | Default Git commit policy for Goals and thread Runs: `off` (default, leave changes uncommitted), `per-card` (commit after each card passes) or `per-goal` (one commit when final checks pass). `kanvas.json` is always included; files already dirty before the Goal/Run started are skipped. |
 | `goalGitBranch` | Default Git branch policy for Goals and thread Runs: `off` (default) or `goal` (checkout `orchestrate/goal-<id>` when the first card starts). |
-| `goalGitPush` | Default Git push policy for Goals and thread Runs: `off` (default), `branch` (push the Goal/Run branch after final checks pass) or `pr` (push + `gh pr create --fill`). Requires `goalGitBranch: goal`, and `pr` requires commits; coerced to `off` otherwise. Uses remote `origin`; the Goal branch stays checked out after the Goal ends. |
+| `goalGitPush` | Default Git push policy for Goals and thread Runs: `off` (default), `branch` (push the Goal/Run branch after final checks pass) or `pr` (push + `gh pr create --fill`). Requires `goalGitBranch: goal`, and `pr` requires commits; coerced to `off` otherwise. Uses remote `origin`; when the Goal ends the checkout returns to the branch it started on, and a Goal branch with no commits is deleted (a branch with commits stays for review/merge). |
 | `maxResumeAttempts` | Max times the watchdog nudges one thread (default `2`). |
 
 | `resumePrompt` | Message sent to a thread whose turn ended with no output. |
