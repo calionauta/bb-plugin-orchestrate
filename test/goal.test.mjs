@@ -7215,6 +7215,7 @@ test("config git settings opt in per-card commits and Goal branch, skipping pre-
   queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: baselineOutput });
   queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
   const branch = gitBranchName(goalId);
+  queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: `${branch}\n` });
   queueCommand(gitBranchCommand(branch), { exitCode: 0, output: "Switched to a new branch" });
   queueCommand(gitBranchAheadCommand("main", branch), { exitCode: 0, output: "1\n" });
   await harness.behavior.callAgentTool(
@@ -7278,6 +7279,7 @@ test("per-goal git override commits once at finish and pushes the Goal branch; f
   queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: baselineOutput });
   queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
   const branch = gitBranchName(goalId);
+  queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: `${branch}\n` });
   queueCommand(gitBranchCommand(branch), { exitCode: 0, output: "Switched to a new branch" });
   queueCommand(gitBranchAheadCommand("main", branch), { exitCode: 0, output: "0\n" });
   await harness.behavior.callAgentTool(
@@ -7596,6 +7598,7 @@ test("stopping a Goal returns the checkout to its branch and drops the empty Goa
   queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: `abc1234\n${GIT_STATUS_MARKER}\n` });
   queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
   const branch = gitBranchName(goalId);
+  queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: `${branch}\n` });
   queueCommand(gitBranchAheadCommand("main", branch), { exitCode: 0, output: "0\n" });
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",

@@ -7578,6 +7578,53 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
   }
 
+  function goalCheckoutKey(goal: GoalRecord): string {
+    return `${goal.location.hostId ?? ""}\0${goal.location.rootPath}`;
+  }
+
+  const goalSpawns = new Map<string, Set<Promise<unknown>>>();
+
+  function trackGoalSpawn<T>(goalId: string, spawn: Promise<T>): Promise<T> {
+    const set = goalSpawns.get(goalId) ?? new Set<Promise<unknown>>();
+    set.add(spawn);
+    goalSpawns.set(goalId, set);
+    const done = (): void => {
+      set.delete(spawn);
+      if (set.size === 0) goalSpawns.delete(goalId);
+    };
+    void spawn.then(done, done);
+    return spawn;
+  }
+
+  async function waitForGoalSpawns(goalId: string): Promise<void> {
+    for (;;) {
+      const pending = goalSpawns.get(goalId);
+      if (pending === undefined || pending.size === 0) return;
+      await Promise.allSettled([...pending]);
+    }
+  }
+
+  /** Threads the engine started for a Goal that may still touch its checkout. */
+  async function stopGoalOwnThreads(goal: GoalRecord): Promise<void> {
+    const ids = new Set<string>();
+    const push = (id: string | null | undefined): void => {
+      if (typeof id === "string" && id !== "" && !id.startsWith("starting:")) ids.add(id);
+    };
+    for (const card of goal.cards) push(card.threadId);
+    push(goal.currentWorkerThreadId);
+    push(goal.plannerThreadId);
+    for (const fix of goal.fixThreads ?? []) push(fix.threadId);
+    await Promise.allSettled(
+      [...ids].map(async (threadId) => {
+        try {
+          await bb.sdk.threads.stop({ threadId });
+        } catch (error) {
+          bb.log.warn(`goal thread stop failed: ${errorText(error)}`);
+        }
+      }),
+    );
+  }
+
   /** Leave the Goal branch when the Goal ends: switch the shared checkout back to the branch it was on
    * and drop the branch when it holds no commits. A branch with work stays for review/merge. */
   async function settleGoalGitCheckout(goal: GoalRecord, git: GoalGitState): Promise<void> {
@@ -7586,7 +7633,23 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const base = git.baseBranch ?? null;
     if (base === null || base === branch) return;
     const location = boardLocationOfGoal(goal);
+    const peer = Object.values(goals).some(
+      (item) =>
+        item.id !== goal.id &&
+        !GOAL_TERMINAL_STATUSES.includes(item.status) &&
+        goalCheckoutKey(item) === goalCheckoutKey(goal),
+    );
+    if (peer) {
+      git.notes.push(`git: left checkout unchanged — another active Goal shares this checkout (branch ${branch})`);
+      return;
+    }
     try {
+      const head = await runHostCommand(location, GIT_CURRENT_BRANCH_COMMAND, 15000);
+      const current = head.exitCode === 0 ? parseGitBranchName(head.output) : null;
+      if (current !== branch) {
+        git.notes.push(`git: left checkout on ${current ?? "unknown"} instead of ${branch}`);
+        return;
+      }
       const result = await runHostCommand(location, gitCheckoutCommand(base), 20000);
       if (result.exitCode !== 0) {
         git.notes.push(
@@ -7627,9 +7690,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     git.prepared = true;
     const otherActive = Object.values(goals).some(
       (item) =>
-        item.projectId === goal.projectId &&
         item.id !== goal.id &&
         !GOAL_TERMINAL_STATUSES.includes(item.status) &&
+        goalCheckoutKey(item) === goalCheckoutKey(goal) &&
         item.git !== undefined &&
         item.git !== null &&
         item.git.prepared === true &&
@@ -7737,6 +7800,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   async function finalizeGoalGit(goalId: string): Promise<void> {
+    await waitForGoalSpawns(goalId);
+    const snapshot = goalById(goalId);
+    if (snapshot !== undefined) await stopGoalOwnThreads(snapshot);
     await enqueue(async () => {
       const goal = goalById(goalId);
       const git = goal?.git ?? null;
@@ -7777,14 +7843,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   /** Cards of other Goals currently running in the same checkout (approved Goals share one slot per project,
    * so only a different project on the same folder can hold a concurrent worker). */
   function runningCardClaims(goal: GoalRecord): RunningCardClaim[] {
-    const checkoutKey = (item: GoalRecord): string =>
-      `${item.location.hostId ?? ""}\0${item.location.rootPath}`;
-    const here = checkoutKey(goal);
+    const here = goalCheckoutKey(goal);
     const claims: RunningCardClaim[] = [];
     for (const other of Object.values(goals)) {
       if (other.id === goal.id) continue;
       if (other.status !== "running" || other.currentWorkerThreadId === null) continue;
-      if (checkoutKey(other) !== here) continue;
+      if (goalCheckoutKey(other) !== here) continue;
       const card = other.cards.find((candidate) => candidate.status === "running");
       if (card === undefined) continue;
       const files = declaredFilesForTask(other.plan, card.key);
@@ -7895,7 +7959,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     try {
       const basePrompt = await goalWorkerPrompt(prepared);
       const prompt = prepared.brief === "" ? basePrompt : `${basePrompt}\n\n${prepared.brief}`;
-      const thread = await spawnRole({
+      const thread = await trackGoalSpawn(
+        prepared.goalId,
+        spawnRole({
         stage: prepared.spawnStage,
         projectId,
         parentThreadId: null,
@@ -7905,7 +7971,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         watchdog: false,
         allowInheritFallback: true,
         location: prepared.location,
-      });
+        }),
+      );
       const accepted = await enqueue(async () => {
         const goal = goalById(prepared.goalId);
         if (
@@ -7952,7 +8019,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return true;
       });
       if (!accepted) {
-        void bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
+        await bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
         return;
       }
       const earlySettle = takeEarlySettle(thread.threadId);
@@ -9174,7 +9241,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           current.plannerThreadId = "starting:planner";
         }
       });
-      const thread = await spawnRole({
+      const thread = await trackGoalSpawn(
+        goal.id,
+        spawnRole({
         stage: "plan",
         projectId,
         parentThreadId: null,
@@ -9184,7 +9253,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         watchdog: false,
         allowInheritFallback: true,
         location: boardLocationOfGoal(goal),
-      });
+        }),
+      );
       const accepted = await enqueue(async () => {
         const current = goalById(goalId);
         if (
@@ -9201,7 +9271,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return true;
       });
       if (!accepted) {
-        void bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
+        await bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
         return;
       }
       const earlySettle = takeEarlySettle(thread.threadId);
@@ -9399,7 +9469,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ));
     const activeCode = args.origin.kind === "thread" ? "run_active" : "goal_active";
     const label = args.origin.kind === "thread" ? "Run" : "goal";
-    return enqueue(async () => {
+    const supersededParents: GoalRecord[] = [];
+    const createdRun = await enqueue(async () => {
       const followMeta = args.autoFollow;
       if (followMeta !== undefined) {
         const parent = goals[followMeta.parentRunId];
@@ -9421,9 +9492,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (blockedParent !== undefined) {
         blockedParent.status = "cancelled";
         blockedParent.error = `Superseded by auto-follow follow-up for blocked ${runLabel(blockedParent)} ${blockedParent.id}.`;
-        if (blockedParent.git !== undefined && blockedParent.git !== null) {
-          await settleGoalGitCheckout(blockedParent, blockedParent.git);
-        }
+        supersededParents.push(blockedParent);
         blockedParent.updatedAt = Date.now();
       } else if (args.origin.kind === "thread") {
         const existing = activeGoal(args.projectId);
@@ -9532,6 +9601,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return created;
     });
+    const superseded = supersededParents[0];
+    if (superseded !== undefined) {
+      const parentId = superseded.id;
+      await waitForGoalSpawns(parentId);
+      const snapshot = goalById(parentId);
+      if (snapshot !== undefined) await stopGoalOwnThreads(snapshot);
+      await enqueue(async () => {
+        const parent = goalById(parentId);
+        if (parent === undefined || parent.git === undefined || parent.git === null) return;
+        await settleGoalGitCheckout(parent, parent.git);
+        parent.updatedAt = Date.now();
+        await persistGoals();
+      });
+    }
+    return createdRun;
   }
 
   async function createGoal(args: {
@@ -10360,6 +10444,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }
       }
       if (current.plannerThreadId !== null) threadsToStop.push(current.plannerThreadId);
+      for (const fix of current.fixThreads ?? []) threadsToStop.push(fix.threadId);
       current.currentWorkerThreadId = null;
       current.plannerThreadId = null;
       current.status = "cancelled";
@@ -10379,6 +10464,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }
       }),
     );
+    await waitForGoalSpawns(stopped.id);
     if (newlyStopped) {
       // Only touch the shared checkout after the workers are stopped.
       await enqueue(async () => {
@@ -10838,7 +10924,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         : "",
       "Fix the failing check in the repository without reverting completed work. Do not edit protected files against their baseline. When you finish, reply with a short summary of what changed; the human will run the final check again from the run's state line.",
     ].filter((part) => part !== "");
-    const thread = await spawnRole({
+    const thread = await trackGoalSpawn(
+      current.id,
+      spawnRole({
       stage: "worker",
       projectId: current.projectId,
       parentThreadId: null,
@@ -10848,7 +10936,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       watchdog: false,
       allowInheritFallback: true,
       location,
-    });
+      }),
+    );
     const updated = await enqueue(async () => {
       const latest = goalById(runId);
       if (latest === undefined) return current;
@@ -17425,11 +17514,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       pushThread(current.currentWorkerThreadId);
       pushThread(current.plannerThreadId);
+      for (const fix of current.fixThreads ?? []) pushThread(fix.threadId);
       current.currentWorkerThreadId = null;
       current.plannerThreadId = null;
-      meta.timedOutAt = Date.now();
-      current.status = "blocked";
-      current.error = `Auto-follow time cap reached (${meta.policy?.maxMinutes ?? 0} min); stopped for human review.`;
       current.updatedAt = Date.now();
       await persistGoals();
       return current;
@@ -17446,15 +17533,29 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         bb.log.warn(`auto-follow timeout stop failed: ${errorText(error)}`);
       }
     }
-    const meta = stopped.autoFollow ?? null;
+    await waitForGoalSpawns(stopped.id);
+    const blocked = await enqueue(async () => {
+      const current = goalById(stopped.id);
+      if (current === undefined || goalIsFinished(current.status) || current.status === "blocked") return null;
+      const meta = current.autoFollow ?? null;
+      if (meta === null) return null;
+      meta.timedOutAt = Date.now();
+      current.status = "blocked";
+      current.error = `Auto-follow time cap reached (${meta.policy?.maxMinutes ?? 0} min); stopped for human review.`;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    if (blocked === null) return;
+    const meta = blocked.autoFollow ?? null;
     await recordAutoFollow({
-      parentRunId: meta?.parentRunId ?? stopped.id,
-      projectId: stopped.projectId,
+      parentRunId: meta?.parentRunId ?? blocked.id,
+      projectId: blocked.projectId,
       outcome: "awaiting-human",
       reason: "time-budget",
       timeoutKind: "running",
-      detail: `time cap ${meta?.policy?.maxMinutes ?? 0} min reached; goal ${stopped.id} blocked for human review`,
-      followUpRunId: stopped.id,
+      detail: `time cap ${meta?.policy?.maxMinutes ?? 0} min reached; goal ${blocked.id} blocked for human review`,
+      followUpRunId: blocked.id,
     });
   }
 
