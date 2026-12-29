@@ -590,6 +590,8 @@ export type GoalFollowUpFinding = ReviewBacklogItem & {
   reviewedAt?: number;
   /** git blob hash of the finding's file at review time, when the review captured it. */
   scopeHash?: string;
+  /** Worktree snapshot hash at review time, used when the finding has no single file to anchor. */
+  reviewTreeHash?: string;
 };
 
 export function goalFollowUps(goal: GoalRecord): GoalFollowUpFinding[] {
@@ -600,14 +602,25 @@ export function goalFollowUps(goal: GoalRecord): GoalFollowUpFinding[] {
       for (const item of review.backlog ?? []) {
         const rawFile = (item.file ?? "").trim();
         const file = rawFile.replace(/\\/g, "/").replace(/^\.\//, "");
-        const scopeHash = file === "" ? undefined : review.scopeHashes?.[rawFile] ?? review.scopeHashes?.[file];
+        const cleanFile = file.replace(/:\d+(?::\d+)?$/, "");
+        const scopeHash =
+          cleanFile === ""
+            ? undefined
+            : review.scopeHashes?.[rawFile] ?? review.scopeHashes?.[file] ?? review.scopeHashes?.[cleanFile];
+        const usableHash =
+          scopeHash !== undefined && scopeHash !== "HEAD" && scopeHash !== "unknown" && scopeHash !== "deleted"
+            ? scopeHash
+            : undefined;
+        const reviewTreeHash =
+          usableHash === undefined && typeof review.treeHash === "string" && review.treeHash !== ""
+            ? review.treeHash
+            : undefined;
         const finding: GoalFollowUpFinding = {
           ...item,
           cardKey: card.key,
           ...(typeof review.at === "number" && Number.isFinite(review.at) ? { reviewedAt: review.at } : {}),
-          ...(scopeHash !== undefined && scopeHash !== "HEAD" && scopeHash !== "unknown" && scopeHash !== "deleted"
-            ? { scopeHash }
-            : {}),
+          ...(usableHash === undefined ? {} : { scopeHash: usableHash }),
+          ...(reviewTreeHash === undefined ? {} : { reviewTreeHash }),
         };
         // Collapse the same finding reported by different lenses/rounds; keep the higher severity.
         const key = `${card.key}|${file.toLowerCase()}|${normalizeFollowUpText(item.summary)}`;
@@ -635,23 +648,33 @@ export type FollowUpSpec = {
   file?: string;
   reviewedAt?: number;
   scopeHash?: string;
+  reviewTreeHash?: string;
 };
 
-/** Check a finding against the current git blob hash of its file; unverifiable specs stay for the planner. */
+/** Check a finding against its file hash (preferred) or review snapshot tree hash. */
 export function followUpSpecCurrent(
-  spec: Pick<FollowUpSpec, "file" | "scopeHash">,
+  spec: Pick<FollowUpSpec, "file" | "scopeHash" | "reviewTreeHash">,
   currentHash: (file: string) => string | null,
+  currentTreeHash?: () => string | null,
 ): boolean {
-  if (spec.scopeHash === undefined || spec.file === undefined) return true;
-  const file = spec.file.replace(/:\d+(?::\d+)?$/, "").trim();
-  if (file === "" || file.startsWith("~") || file.startsWith("/") || /^[a-z]+:\/\//i.test(file)) {
-    return true;
+  if (spec.scopeHash !== undefined && spec.file !== undefined) {
+    const file = spec.file.replace(/:\d+(?::\d+)?$/, "").trim();
+    if (file !== "" && !file.startsWith("~") && !file.startsWith("/") && !/^[a-z]+:\/\//i.test(file)) {
+      try {
+        return currentHash(file) === spec.scopeHash;
+      } catch {
+        return false;
+      }
+    }
   }
-  try {
-    return currentHash(file) === spec.scopeHash;
-  } catch {
-    return false;
+  if (spec.reviewTreeHash !== undefined && currentTreeHash !== undefined) {
+    try {
+      return currentTreeHash() === spec.reviewTreeHash;
+    } catch {
+      return false;
+    }
   }
+  return true;
 }
 
 const followUpClip = (value: string, max: number): string => {
@@ -681,7 +704,7 @@ export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
     source: string,
     title: string,
     body: string,
-    extra: Pick<FollowUpSpec, "kind" | "cardId" | "file" | "reviewedAt"> = {},
+    extra: Pick<FollowUpSpec, "kind" | "cardId" | "file" | "reviewedAt" | "scopeHash" | "reviewTreeHash"> = {},
   ): void => {
     const digest = createHash("sha256").update(`${goal.id}|${source}`).digest("hex").slice(0, 12);
     const marker = `[orchestrate-followup:${digest}]`;
@@ -708,6 +731,7 @@ export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
         ...(item.file === undefined ? {} : { file: item.file }),
         ...(item.reviewedAt === undefined ? {} : { reviewedAt: item.reviewedAt }),
         ...(item.scopeHash === undefined ? {} : { scopeHash: item.scopeHash }),
+        ...(item.reviewTreeHash === undefined ? {} : { reviewTreeHash: item.reviewTreeHash }),
       },
     );
   }

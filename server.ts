@@ -3139,18 +3139,60 @@ export default async function plugin(bb: BbPluginApi) {
     return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
   }
 
-  function freshFollowUpSpecs(goal: GoalRecord): { specs: FollowUpSpec[]; stale: number } {
+  function backlogLocalFile(raw: string | undefined): string | null {
+    const file = (raw ?? "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^\.\//, "")
+      .replace(/:\d+(?::\d+)?$/, "");
+    if (file === "" || file.startsWith("~") || file.startsWith("/") || /^[a-z]+:\/\//i.test(file)) return null;
+    return file;
+  }
+
+  function hashLocalBlob(rootPath: string | undefined, file: string): string | null {
+    if (rootPath === undefined || rootPath === "") return null;
+    const base = resolve(rootPath);
+    const full = resolve(base, file);
+    if (full !== base && !full.startsWith(`${base}/`)) return null;
+    try {
+      return gitBlobHashOf(full);
+    } catch {
+      return null;
+    }
+  }
+
+  async function freshFollowUpSpecs(goal: GoalRecord): Promise<{ specs: FollowUpSpec[]; stale: number }> {
     const root = goal.location?.rootPath;
     const base = root === undefined || root === "" ? null : resolve(root);
+    const raw = followUpSpecs(goal);
+    let treeHash: string | null = null;
+    if (
+      base !== null &&
+      raw.some((spec) => spec.scopeHash === undefined && spec.reviewTreeHash !== undefined)
+    ) {
+      try {
+        const snapshot = await inspectWorktreeForGoal(goal);
+        if (snapshot.treeHash !== "") treeHash = snapshot.treeHash;
+      } catch {
+        // Unavailable snapshot means the tree anchor cannot be verified right now.
+      }
+    }
     let stale = 0;
-    const specs = followUpSpecs(goal).filter((spec) => {
+    const specs = raw.filter((spec) => {
       if (base === null) return true;
-      const current = followUpSpecCurrent(spec, (file) => {
-        if (base === null) return null;
-        const full = resolve(base, file);
-        if (full !== base && !full.startsWith(`${base}/`)) return null;
-        return gitBlobHashOf(full);
-      });
+      const current = followUpSpecCurrent(
+        spec,
+        (file) => {
+          const full = resolve(base, file);
+          if (full !== base && !full.startsWith(`${base}/`)) return null;
+          try {
+            return gitBlobHashOf(full);
+          } catch {
+            return null;
+          }
+        },
+        treeHash === null ? undefined : () => treeHash,
+      );
       if (!current) stale += 1;
       return current;
     });
@@ -3329,7 +3371,7 @@ export default async function plugin(bb: BbPluginApi) {
     const current = goals[goal.id] ?? goal;
     const mode = followUpModeFor(current.projectId);
     if (!FOLLOW_UP_STATUSES.has(current.status)) return { created: [], skipped: 0, mode };
-    const { specs: allSpecs, stale } = freshFollowUpSpecs(current);
+    const { specs: allSpecs, stale } = await freshFollowUpSpecs(current);
     if (allSpecs.length === 0) {
       return stale > 0
         ? { created: [], skipped: stale, stale, mode, reason: "stale" }
@@ -12522,6 +12564,28 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(card.review?.backlog ?? []),
         ...backlog,
       ]);
+      const reviewScopeFiles = [...(pending?.scopeFiles ?? [])];
+      const reviewScopeHashes = { ...(pending?.scopeHashes ?? {}) };
+      const unanchored: string[] = [];
+      for (const item of backlog) {
+        const file = backlogLocalFile(item.file);
+        if (file === null) {
+          unanchored.push(item.file ?? "");
+          continue;
+        }
+        if (!reviewScopeFiles.includes(file)) reviewScopeFiles.push(file);
+        const hash = hashLocalBlob(current.location?.rootPath, file);
+        if (hash === null) unanchored.push(file);
+        else reviewScopeHashes[file] = hash;
+      }
+      if (treeHash === null && unanchored.length > 0) {
+        try {
+          const snapshot = await inspectWorktreeForGoal(current);
+          if (snapshot.treeHash !== "") treeHash = snapshot.treeHash;
+        } catch {
+          // No snapshot available; the finding stays unanchored for planner revalidation.
+        }
+      }
       const review = {
         policy: "lenses" as const,
         at: Date.now(),
@@ -12539,12 +12603,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(input.acceptanceFailed === undefined ? {} : { acceptanceFailed: input.acceptanceFailed }),
         ...(mergedBacklog.length === 0 ? {} : { backlog: mergedBacklog }),
         via: pending === null ? ("direct" as const) : ("handoff" as const),
-        ...(pending?.scopeFiles !== undefined && pending.scopeFiles.length > 0
+        ...(reviewScopeFiles.length > 0 || Object.keys(reviewScopeHashes).length > 0
           ? {
-              scopeFiles: pending.scopeFiles,
-              scopeHashes: pending.scopeHashes ?? {},
-              changedFiles: pending.changedFiles ?? [],
-              ...(pending.head === undefined ? {} : { head: pending.head }),
+              scopeFiles: reviewScopeFiles,
+              scopeHashes: reviewScopeHashes,
+              changedFiles: pending?.changedFiles ?? [],
+              ...(pending?.head === undefined ? {} : { head: pending.head }),
             }
           : {}),
       };
@@ -18452,7 +18516,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   async function maybeStartAutoFollow(parent: GoalRecord): Promise<void> {
     const policy = autoFollowPolicy;
-    const { specs } = freshFollowUpSpecs(parent);
+    const { specs } = await freshFollowUpSpecs(parent);
     const parentLive = goalById(parent.id);
     const priorCreated = parentLive === undefined ? 0 : liveAutoFollowChildren(parentLive).length;
     const decision = autoFollowStartDecision({

@@ -177,6 +177,10 @@ test("follow-up specs cover review backlog and blocked cards idempotently", () =
   assert.equal(followUpSpecCurrent(specs[0], () => null), false);
   assert.equal(followUpSpecCurrent({ file: "src/a.ts:12", scopeHash: "x" }, () => "x"), true);
   assert.equal(followUpSpecCurrent({ file: "src/a.ts" }, () => null), true);
+  assert.equal(followUpSpecCurrent({ file: "src/a.ts", reviewTreeHash: "t1" }, () => null, () => "t2"), false);
+  assert.equal(followUpSpecCurrent({ file: "src/a.ts", reviewTreeHash: "t1" }, () => null, () => "t1"), true);
+  assert.equal(followUpSpecCurrent({ reviewTreeHash: "t1" }, () => null, () => "t1"), true);
+  assert.equal(followUpSpecCurrent({ file: "src/a.ts" }, () => null, () => "t1"), true);
   assert.ok(specs.some((spec) => spec.title.includes("Unblock SHP-01: Card A")));
   assert.match(specs.find((spec) => spec.title.includes("Unblock"))?.desc ?? "", /check-a exited 1/);
   assert.match(specs.find((spec) => spec.title.includes("Unblock"))?.desc ?? "", /Attempt trail:\n- #1 failed in worker-ui \(worker-ui, pi\/harness-coding, reasoning high\) 1200 ms/);
