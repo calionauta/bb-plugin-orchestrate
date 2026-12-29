@@ -225,6 +225,8 @@ export interface OrchestrateConfig {
   taskRoutes: TaskRoute[];
   reviewLenses: ReviewLensDef[];
   discoverFollowUps: boolean;
+  /** Shape of follow-up delivery: one grouped follow-up Goal (default) or separate Kanvas cards. */
+  followUpMode: "goal" | "cards";
   /** Block a card before spawn when its declared files overlap a card running in the same checkout. */
   overlapGuardEnabled: boolean;
   /** Let workers park a card with a typed escalation (orchestrate_escalate) instead of guessing. */
@@ -303,6 +305,7 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   taskRoutes: [],
   reviewLenses: [],
   discoverFollowUps: false,
+  followUpMode: "goal",
   overlapGuardEnabled: true,
   escalationEnabled: true,
   coordinatorWakeEnabled: false,
@@ -464,6 +467,7 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
       ) {
         continue;
       }
+      if (key === "followUpMode" && value !== "goal" && value !== "cards") continue;
       if (key === "goalGitCommit" && value !== "off" && value !== "per-card" && value !== "per-goal") continue;
       if (key === "goalGitBranch" && value !== "off" && value !== "goal") continue;
       if (key === "goalGitPush" && value !== "off" && value !== "branch" && value !== "pr") continue;

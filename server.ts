@@ -11,7 +11,7 @@
 // and idle sweep share one unref'd 60 s timer that exists only while one of
 // their settings is on.
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -224,6 +224,7 @@ import {
   runLabel,
   serializeBoard,
   type CardVerification,
+  type FollowUpSpec,
   type GoalCardSpec,
   type GoalCardState,
   type GoalLocation,
@@ -1112,6 +1113,7 @@ const goalRecordSchema = z.object({
       parentRunId: z.string(),
       maxCards: z.number().int().min(1).max(5),
       items: z.array(z.string()).max(12),
+      autoApprove: z.boolean().optional(),
       policy: autoFollowPolicySnapshotSchema.optional(),
       deadlineAt: z.number().nullable().optional(),
       timedOutAt: z.number().nullable().optional(),
@@ -1223,6 +1225,7 @@ const goalViewSchema = z.object({
       parentRunId: z.string(),
       maxCards: z.number().int().min(1).max(5),
       items: z.array(z.string()).max(12),
+      autoApprove: z.boolean().optional(),
       policy: autoFollowPolicySnapshotSchema.optional(),
       deadlineAt: z.number().nullable().optional(),
       timedOutAt: z.number().nullable().optional(),
@@ -1332,6 +1335,7 @@ const configViewSchema = z.object({
   taskRoutes: z.array(taskRouteSchema).max(20),
   reviewLenses: z.array(reviewLensDefSchema).max(MAX_CUSTOM_LENSES),
   discoverFollowUps: z.boolean(),
+  followUpMode: z.enum(["goal", "cards"]),
   overlapGuardEnabled: z.boolean(),
   escalationEnabled: z.boolean(),
   coordinatorWakeEnabled: z.boolean(),
@@ -1914,6 +1918,9 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       created: z.array(z.object({ id: z.string(), title: z.string() })),
       skipped: z.number(),
+      mode: z.enum(["goal", "cards"]).optional(),
+      goal: z.object({ id: z.string(), title: z.string() }).optional(),
+      reason: z.string().optional(),
     }),
   },
   intake: {
@@ -3108,13 +3115,167 @@ export default async function plugin(bb: BbPluginApi) {
     "failed",
   ]);
 
-  async function proposeFollowUps(
-    goal: GoalRecord,
-  ): Promise<{ created: Array<{ id: string; title: string }>; skipped: number }> {
+  type FollowUpDelivery = {
+    created: Array<{ id: string; title: string }>;
+    skipped: number;
+    mode?: "goal" | "cards";
+    goal?: { id: string; title: string };
+    reason?: string;
+  };
+
+  function freshFollowUpSpecs(goal: GoalRecord): FollowUpSpec[] {
+    const root = goal.location?.rootPath;
+    return followUpSpecs(goal).filter((spec) => {
+      if (spec.file === undefined || root === undefined || root === "") return true;
+      const file = spec.file.replace(/:\d+(?::\d+)?$/, "").trim();
+      if (file === "" || file.startsWith("~") || file.startsWith("/") || /^[a-z]+:\/\//i.test(file)) {
+        return true;
+      }
+      const base = resolve(root);
+      const full = resolve(base, file);
+      if (full !== base && !full.startsWith(`${base}/`)) return true;
+      try {
+        const stat = statSync(full);
+        // shortcut: mtime heuristic for stale review findings, upgrade to review treeHash comparison if needed
+        if (
+          spec.reviewedAt !== undefined &&
+          Number.isFinite(spec.reviewedAt) &&
+          stat.mtimeMs > spec.reviewedAt + 1000
+        ) {
+          return false;
+        }
+        return true;
+      } catch {
+        // Missing files cannot be checked reliably across worktrees; keep the finding for the planner to revalidate.
+        return true;
+      }
+    });
+  }
+
+  async function startFollowUpGoal(
+    parent: GoalRecord,
+    specs: FollowUpSpec[],
+    options: { auto: boolean },
+  ): Promise<FollowUpDelivery> {
+    const current = goals[parent.id] ?? parent;
+    const mode = "goal" as const;
+    const existing = Object.values(goals).find(
+      (goal) =>
+        goal.projectId === current.projectId &&
+        goal.autoFollow?.parentRunId === current.id &&
+        goal.status !== "cancelled",
+    );
+    if (existing !== undefined) {
+      return {
+        created: [],
+        skipped: specs.length,
+        mode,
+        goal: { id: existing.id, title: existing.objective },
+        reason: "existing",
+      };
+    }
+    if ((current.autoFollow ?? null) !== null) {
+      return { created: [], skipped: specs.length, mode, reason: "chain" };
+    }
+    const active = Object.values(goals).some(
+      (goal) =>
+        goal.projectId === current.projectId &&
+        goal.id !== current.id &&
+        goal.status !== "cancelled" &&
+        !goalIsFinished(goal.status),
+    );
+    if (active) {
+      return { created: [], skipped: specs.length, mode, reason: "active-run" };
+    }
+    const policy = autoFollowPolicy;
+    const snapshot = autoFollowPolicySnapshot(policy);
+    const items = specs.map((spec) => spec.title).slice(0, 8);
+    const deadlineAt = Date.now() + policy.maxMinutes * 60_000;
+    try {
+      const created = await createRunRecord({
+        projectId: current.projectId,
+        objective: buildAutoFollowObjective(current, items),
+        doneWhen: current.doneWhen,
+        limits: buildAutoFollowLimits(current.id, policy),
+        origin: { kind: "board" },
+        lane: current.lane,
+        autonomy: "supervised",
+        provenance: { config: { source: "default" } },
+        gitPolicy: configuredGitPolicy(),
+        ...(options.auto ? { supersedeBlockedParent: current.id } : {}),
+        autoFollow: {
+          parentRunId: current.id,
+          maxCards: snapshot.maxCards,
+          items,
+          policy: snapshot,
+          deadlineAt,
+          maxPerRun: options.auto ? policy.maxPerRun : 1,
+          autoApprove: options.auto,
+        },
+      });
+      if (options.auto) {
+        scheduleAutoFollowDeadline(created.id);
+        await recordAutoFollow({
+          parentRunId: current.id,
+          projectId: current.projectId,
+          outcome: "created",
+          detail: `follow-up ${created.id}; ${items.length} item(s); maxCards=${snapshot.maxCards}; kinds=${snapshot.kinds.join(",") || "any"}; maxAttempts=${snapshot.maxAttempts}; maxMinutes=${snapshot.maxMinutes}`,
+          followUpRunId: created.id,
+        });
+      } else {
+        bb.log.info(`proposed grouped follow-up goal ${created.id} for run ${current.id} (${items.length} item(s), awaiting human plan approval)`);
+      }
+      await spawnGoalPlanner(created.id, current.projectId);
+      return { created: [], skipped: 0, mode, goal: { id: created.id, title: created.objective } };
+    } catch (error) {
+      const maxPerRunHit =
+        typeof error === "object" &&
+        error !== null &&
+        (error as { code?: unknown }).code === "auto_follow_max_per_run";
+      const reason = maxPerRunHit ? "max-per-run" : "create-failed";
+      if (options.auto) {
+        await recordAutoFollow({
+          parentRunId: current.id,
+          projectId: current.projectId,
+          outcome: "skipped",
+          reason,
+          detail: maxPerRunHit ? "max-per-run" : `create failed: ${errorText(error)}`,
+        });
+      } else {
+        bb.log.warn(`grouped follow-up goal failed for run ${current.id}: ${errorText(error)}`);
+      }
+      return { created: [], skipped: specs.length, mode, reason };
+    }
+  }
+
+  async function proposeFollowUps(goal: GoalRecord): Promise<FollowUpDelivery> {
     const current = goals[goal.id] ?? goal;
-    if (!FOLLOW_UP_STATUSES.has(current.status)) return { created: [], skipped: 0 };
-    const specs = followUpSpecs(current);
-    if (specs.length === 0) return { created: [], skipped: 0 };
+    const mode = configCache.followUpMode;
+    if (!FOLLOW_UP_STATUSES.has(current.status)) return { created: [], skipped: 0, mode };
+    const specs = freshFollowUpSpecs(current);
+    if (specs.length === 0) return { created: [], skipped: 0, mode };
+    if (mode === "goal") {
+      const policy = autoFollowPolicy;
+      const parentLive = goalById(current.id);
+      const priorFromGoal = parentLive?.autoFollowChildren?.length ?? 0;
+      const priorFromLog = autoFollowLog.filter(
+        (entry) => entry.parentRunId === current.id && entry.outcome === "created",
+      ).length;
+      const decision = autoFollowStartDecision({
+        policy,
+        projectId: current.projectId,
+        parent: { id: current.id, isFollowUp: (current.autoFollow ?? null) !== null },
+        specs: specs.length,
+        priorCreated: Math.max(priorFromGoal, priorFromLog),
+        hasActiveRun: Object.values(goals).some(
+          (item) =>
+            item.projectId === current.projectId &&
+            item.id !== current.id &&
+            !goalIsFinished(item.status),
+        ),
+      });
+      return startFollowUpGoal(current, specs, { auto: decision.ok });
+    }
     let created: Array<{ id: string; title: string }> = [];
     let skipped = 0;
     await mutateGoalBoard(boardLocationOfGoal(current), (board) => {
@@ -3132,7 +3293,7 @@ export default async function plugin(bb: BbPluginApi) {
       created = fresh.map((spec) => ({ id: materialized.ids[spec.key] ?? "", title: spec.title }));
     });
     bb.realtime.publish(CHANGED, { at: Date.now() });
-    return { created, skipped };
+    return { created, skipped, mode };
   }
 
   function scheduleFollowUpDiscovery(goal: GoalRecord): void {
@@ -3154,11 +3315,13 @@ export default async function plugin(bb: BbPluginApi) {
     })
       .then(async (target) => {
         if (target === null) return undefined;
-        const { created } = await proposeFollowUps(target.current);
+        if (target.autoFollowEligible) return maybeStartAutoFollow(target.current);
+        const { created, goal: followGoal, reason } = await proposeFollowUps(target.current);
         if (created.length > 0) {
           bb.log.info(`proposed ${created.length} follow-up card(s) for run ${target.current.id}: ${created.map((c) => c.id).join(", ")}`);
+        } else if (followGoal !== undefined && reason === undefined) {
+          bb.log.info(`proposed grouped follow-up goal ${followGoal.id} for run ${target.current.id}`);
         }
-        if (target.autoFollowEligible) return maybeStartAutoFollow(target.current);
         return undefined;
       })
       .catch((error: unknown) => {
@@ -7006,7 +7169,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const autoFollowNote =
       autoFollow === null
         ? ""
-        : `\n\n## Auto-follow source (policy cap: ${autoFollowCap} card(s))\nFix ONLY these follow-up items from ${autoFollow.parentRunId}; do not add unrelated work${autoFollowKindsNote}${autoFollowBudgetNote}:\n${autoFollow.items.map((item) => `- ${item}`).join("\n")}`;
+        : `\n\n## Follow-up source (policy cap: ${autoFollowCap} card(s))\nFix ONLY these follow-up items from ${autoFollow.parentRunId}; do not add unrelated work${autoFollowKindsNote}${autoFollowBudgetNote}. Revalidate each item against the current tree first; drop items already fixed or no longer true instead of planning them:\n${autoFollow.items.map((item) => `- ${item}`).join("\n")}`;
     const startingMaterial = startingMaterialPromptBlock({
       planInput: goal.planInput ?? "",
       attachments: goal.attachments ?? [],
@@ -9552,6 +9715,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       policy: AutoFollowPolicySnapshot;
       deadlineAt: number;
       maxPerRun: number;
+      autoApprove?: boolean;
     };
   }): Promise<GoalRecord> {
     const inputs = normalizeGoalInputs({
@@ -9700,6 +9864,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           parentRunId: followMeta.parentRunId,
           maxCards: followMeta.maxCards,
           items: followMeta.items,
+          autoApprove: followMeta.autoApprove !== false,
           policy: followMeta.policy,
           deadlineAt: followMeta.deadlineAt,
           approved: null,
@@ -14733,7 +14898,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           },
         }),
         followups: cliCommand({
-          summary: "Propose Kanvas follow-up cards from a Run's review backlog, blocked cards or run error (cards start proposed; human approves)",
+          summary: "Propose follow-ups from a Run's review backlog, blocked cards or run error (followUpMode: one grouped follow-up Goal by default, or proposed Kanvas cards)",
           positionals: [{ name: "runId", description: "Run id (defaults to the project's latest run)", required: false }],
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
@@ -14760,9 +14925,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               exitCode: 0,
               stdout: input.options.json
                 ? JSON.stringify(result)
-                : result.created.length === 0
-                  ? "No new follow-ups to propose."
-                  : `Proposed ${result.created.length} follow-up card(s) on Kanvas for human approval: ${result.created.map((card) => `${card.id} ${card.title}`).join(" | ")}`,
+                : result.created.length > 0
+                  ? `Proposed ${result.created.length} follow-up card(s) on Kanvas for human approval: ${result.created.map((card) => `${card.id} ${card.title}`).join(" | ")}`
+                  : result.goal === undefined
+                    ? `No new follow-ups to propose${result.reason === undefined ? "" : ` (${result.reason})`}.`
+                    : result.reason === "existing"
+                      ? `Follow-up goal already exists: ${result.goal.id} ${result.goal.title}`
+                      : `Proposed follow-up goal ${result.goal.id} for human plan approval: ${result.goal.title}`,
             };
           },
         }),
@@ -17920,7 +18089,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   function scheduleAutoFollowDeadline(goalId: string): void {
     clearAutoFollowTimer(goalId);
     const goal = goalById(goalId);
-    if (goal === undefined) return;
+    if (goal === undefined || goal.autoFollow?.autoApprove === false) return;
     const deadlineAt = autoFollowEffectiveDeadline(goal);
     if (deadlineAt === null) return;
     const delay = Math.max(0, deadlineAt - Date.now());
@@ -17941,7 +18110,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const current = goalById(goalId);
       if (current === undefined) return undefined;
       const meta = current.autoFollow ?? null;
-      if (meta === null) return undefined;
+      if (meta === null || meta.autoApprove === false) return undefined;
       if (goalIsFinished(current.status) || current.status === "cancelled") return undefined;
       const deadline = autoFollowEffectiveDeadline(current);
       if (deadline === null) return undefined;
@@ -18043,7 +18212,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }
       }
     }
-    const followGoals = Object.values(goals).filter((goal) => (goal.autoFollow ?? null) !== null);
+    const followGoals = Object.values(goals).filter(
+      (goal) => (goal.autoFollow ?? null) !== null && goal.autoFollow?.autoApprove !== false,
+    );
     const byStatus: Record<string, number> = {};
     let autoApproved = 0;
     let cardCount = 0;
@@ -18137,7 +18308,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   async function maybeStartAutoFollow(parent: GoalRecord): Promise<void> {
     const policy = autoFollowPolicy;
-    const specs = followUpSpecs(parent);
+    const specs = freshFollowUpSpecs(parent);
     const parentLive = goalById(parent.id);
     const priorFromGoal = parentLive?.autoFollowChildren?.length ?? 0;
     const priorFromLog = autoFollowLog.filter(
@@ -18173,52 +18344,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       return;
     }
-    const items = specs.map((spec) => spec.title).slice(0, 8);
-    const snapshot = autoFollowPolicySnapshot(policy);
-    const deadlineAt = Date.now() + policy.maxMinutes * 60_000;
-    try {
-      const created = await createRunRecord({
-        projectId: parent.projectId,
-        objective: buildAutoFollowObjective(parent, items),
-        doneWhen: parent.doneWhen,
-        limits: buildAutoFollowLimits(parent.id, policy),
-        origin: { kind: "board" },
-        lane: parent.lane,
-        autonomy: "supervised",
-        provenance: { config: { source: "default" } },
-        gitPolicy: configuredGitPolicy(),
-        supersedeBlockedParent: parent.id,
-        autoFollow: {
-          parentRunId: parent.id,
-          maxCards: snapshot.maxCards,
-          items,
-          policy: snapshot,
-          deadlineAt,
-          maxPerRun: policy.maxPerRun,
-        },
-      });
-      scheduleAutoFollowDeadline(created.id);
-      await recordAutoFollow({
-        parentRunId: parent.id,
-        projectId: parent.projectId,
-        outcome: "created",
-        detail: `follow-up ${created.id}; ${items.length} item(s); maxCards=${snapshot.maxCards}; kinds=${snapshot.kinds.join(",") || "any"}; maxAttempts=${snapshot.maxAttempts}; maxMinutes=${snapshot.maxMinutes}`,
-        followUpRunId: created.id,
-      });
-      await spawnGoalPlanner(created.id, parent.projectId);
-    } catch (error) {
-      const maxPerRunHit =
-        typeof error === "object" &&
-        error !== null &&
-        (error as { code?: unknown }).code === "auto_follow_max_per_run";
-      await recordAutoFollow({
-        parentRunId: parent.id,
-        projectId: parent.projectId,
-        outcome: "skipped",
-        reason: maxPerRunHit ? "max-per-run" : "create-failed",
-        detail: maxPerRunHit ? "max-per-run" : `create failed: ${errorText(error)}`,
-      });
-    }
+    await startFollowUpGoal(parent, specs, { auto: true });
   }
 
   async function maybeAutoApproveCheckinGoal(goalId: string): Promise<GoalRecord | null> {
@@ -18262,7 +18388,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   async function maybeAutoApproveFollowUp(goal: GoalRecord): Promise<void> {
     const meta = goal.autoFollow ?? null;
-    if (meta === null || (meta.approved ?? null) !== null) return;
+    if (meta === null || meta.autoApprove === false || (meta.approved ?? null) !== null) return;
     if (goal.status !== "awaiting_approval" || goal.plan === null) return;
     const rawSnapshot = normalizeAutoFollowSnapshot(meta.policy);
     if (rawSnapshot === null) {

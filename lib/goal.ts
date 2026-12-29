@@ -194,6 +194,8 @@ export type GoalAutoFollow = {
   parentRunId: string;
   maxCards: number;
   items: string[];
+  /** False when this follow-up Goal waits for human plan approval instead of auto-approval. */
+  autoApprove?: boolean;
   /** Policy snapshot captured when the follow-up Goal was created (creation-time provenance). */
   policy?: {
     kinds: string[];
@@ -580,24 +582,44 @@ export function mergeReviewBacklog(items: ReviewBacklogItem[]): ReviewBacklogIte
   return [...byKey.values()].slice(-30);
 }
 
+const normalizeFollowUpText = (value: string): string =>
+  value.toLowerCase().replace(/\s+/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+function latestReviewAt(goal: GoalRecord, cardKey: string): number | undefined {
+  const card = goal.cards.find((item) => item.key === cardKey);
+  const reviews = [...(card?.reviewHistory ?? []), ...(card?.review ? [card.review] : [])];
+  const at = reviews.at(-1)?.at;
+  return typeof at === "number" && Number.isFinite(at) ? at : undefined;
+}
+
 export function goalFollowUps(goal: GoalRecord): Array<ReviewBacklogItem & { cardKey: string }> {
-  const seen = new Set<string>();
-  const out: Array<ReviewBacklogItem & { cardKey: string }> = [];
+  const byKey = new Map<string, ReviewBacklogItem & { cardKey: string }>();
   for (const card of goal.cards) {
     const reviews = [...(card.reviewHistory ?? []), ...(card.review ? [card.review] : [])];
     for (const review of reviews) {
       for (const item of review.backlog ?? []) {
-        const key = `${card.key}|${item.lens}|${(item.file ?? "").toLowerCase()}|${item.summary.toLowerCase()}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push({ ...item, cardKey: card.key });
+        // Collapse the same finding reported by different lenses/rounds; keep the higher severity.
+        const key = `${card.key}|${(item.file ?? "").trim().toLowerCase()}|${normalizeFollowUpText(item.summary)}`;
+        const existing = byKey.get(key);
+        if (existing === undefined || (existing.severity === "low" && item.severity === "medium")) {
+          byKey.set(key, { ...item, cardKey: card.key });
+        }
       }
     }
   }
-  return out;
+  return [...byKey.values()];
 }
 
-export type FollowUpSpec = { key: string; marker: string; title: string; desc: string };
+export type FollowUpSpec = {
+  key: string;
+  marker: string;
+  title: string;
+  desc: string;
+  kind?: "review" | "unblock" | "error";
+  cardId?: string;
+  file?: string;
+  reviewedAt?: number;
+};
 
 const followUpClip = (value: string, max: number): string => {
   const flat = value.replace(/\s+/g, " ").trim();
@@ -622,27 +644,34 @@ function cardAttemptsTrail(log: CardAttempt[] | undefined): string {
 export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
   const specs: FollowUpSpec[] = [];
   const seen = new Set<string>();
-  const push = (source: string, title: string, body: string): void => {
+  const push = (
+    source: string,
+    title: string,
+    body: string,
+    extra: Pick<FollowUpSpec, "kind" | "cardId" | "file" | "reviewedAt"> = {},
+  ): void => {
     const digest = createHash("sha256").update(`${goal.id}|${source}`).digest("hex").slice(0, 12);
     const marker = `[orchestrate-followup:${digest}]`;
     if (seen.has(marker)) return;
     seen.add(marker);
-    specs.push({ key: `fu-${digest}`, marker, title: followUpClip(title, 140), desc: `${marker}\n${body}`.slice(0, 3800) });
+    specs.push({ key: `fu-${digest}`, marker, title: followUpClip(title, 140), desc: `${marker}\n${body}`.slice(0, 3800), ...extra });
   };
 
   const cardsByKey = new Map(goal.cards.map((card) => [card.key, card]));
   for (const item of goalFollowUps(goal)) {
     const card = cardsByKey.get(item.cardKey);
     const where = [item.file, item.evidence].filter((part): part is string => part !== undefined && part !== "");
+    const reviewedAt = latestReviewAt(goal, item.cardKey);
     push(
-      `review|${item.cardKey}|${item.lens}|${(item.file ?? "").toLowerCase()}|${item.summary}`,
+      `review|${item.cardKey}|${(item.file ?? "").trim().toLowerCase()}|${normalizeFollowUpText(item.summary)}`,
       `Follow up (${item.severity} ${item.lens}): ${item.summary}`,
       [
         `Review backlog (${item.severity} ${item.lens}) from card ${card?.id ?? item.cardKey} in Run ${goal.id}.`,
         ...where.map((part, index) => (index === 0 && item.file !== undefined ? `File: ${part}` : `Evidence: ${part}`)),
         `Finding: ${item.summary}`,
-        "Non-blocking follow-up proposed for human triage. Nothing is scheduled until this card is approved.",
+        "Non-blocking follow-up proposed for human triage. Revalidate against the current tree; drop it if already fixed.",
       ].join("\n"),
+      { kind: "review", ...(item.file === undefined ? {} : { file: item.file }), ...(reviewedAt === undefined ? {} : { reviewedAt }) },
     );
   }
 
@@ -658,6 +687,7 @@ export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
         ...(card.lastError !== null && card.lastError !== "" ? [`Last failure: ${followUpClip(card.lastError, 1200)}`] : []),
         "Proposed follow-up so the blocker can be scoped as its own card. Nothing is scheduled until approved.",
       ].join("\n"),
+      { kind: "unblock", cardId: card.id },
     );
   }
 
@@ -671,6 +701,7 @@ export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
         `Error: ${followUpClip(error, 1200)}`,
         "Proposed follow-up so the failure can be scoped as its own card. Nothing is scheduled until approved.",
       ].join("\n"),
+      { kind: "error" },
     );
   }
   return specs;

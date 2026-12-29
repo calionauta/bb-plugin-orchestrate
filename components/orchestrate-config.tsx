@@ -1296,12 +1296,18 @@ export function OrchestrateConfig() {
           ) : null}
           <SettingsSection
             icon="Plus"
-            title="Follow-up cards"
-            description="Turn leftover work from finished Runs into proposed board cards for your review."
+            title="Follow-ups"
+            description="Turn leftover work from finished Runs into one follow-up Goal or proposed board cards."
           >
             <Toggle
-              label="Propose follow-up cards when a Run blocks or completes"
-              description="Converts non-blocking review backlog items and blocked cards into proposed Kanvas cards. Nothing is scheduled — cards wait for approval, and discovery is idempotent per Run."
+              label="Group follow-ups into one follow-up Goal"
+              description="Default: one follow-up Goal per Run/Goal (planner revalidates and drops stale items; plans wait for human approval unless Flow → Auto-follow allows auto-approval for this project). Off: separate proposed Kanvas cards."
+              checked={draft.followUpMode === "goal"}
+              onCheckedChange={(checked) => update("followUpMode", checked ? "goal" : "cards")}
+            />
+            <Toggle
+              label="Discover follow-ups when a Run blocks or completes"
+              description="Runs follow-up delivery automatically for terminal Runs/Goals. Idempotent per Run; with grouping on it proposes a follow-up Goal, otherwise proposed Kanvas cards."
               checked={draft.discoverFollowUps}
               onCheckedChange={(checked) => update("discoverFollowUps", checked)}
             />

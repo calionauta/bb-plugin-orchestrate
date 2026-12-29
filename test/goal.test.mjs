@@ -5396,7 +5396,7 @@ test("task-kind routes spawn the bound worker stage, escalate after a failed ver
 test("follow-up discovery proposes blocked cards on Kanvas once and stays human-gated", async () => {
   const env = await setup();
   const { harness, spawnCalls, queueCommand, settle, boardTasks, boardGroups } = env;
-  await patchConfig(harness, { discoverFollowUps: true });
+  await patchConfig(harness, { discoverFollowUps: true, followUpMode: "cards" });
   const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Discover blockers" });
   const goalId = created.goal.id;
   await harness.behavior.callAgentTool(
@@ -5512,11 +5512,12 @@ test("auto-follow: blocked parent starts one follow-up goal and auto-approves a 
   });
   assert.equal(typeof followUp.autoFollow.deadlineAt, "number");
   assert.equal(spawnCalls.at(-1).pluginMetadata.orchestrateRole, "plan");
-  assert.match(spawnCalls.at(-1).prompt, /## Auto-follow source \(policy cap: 2 card\(s\)\)/);
+  assert.match(spawnCalls.at(-1).prompt, /## Follow-up source \(policy cap: 2 card\(s\)\)/);
   assert.match(spawnCalls.at(-1).prompt, /Fragile card/);
+  assert.match(spawnCalls.at(-1).prompt, /Revalidate each item against the current tree/);
   assert.ok(
-    boardTasks().some((task) => task.state === "proposed" && String(task.title ?? "").includes("Fragile card")),
-    "the blocked parent's follow-up proposal stays visible on the board",
+    !boardTasks().some((task) => task.state === "proposed" && String(task.title ?? "").includes("Fragile card")),
+    "grouped follow-up creates no duplicate proposed card",
   );
   let state = await harness.behavior.callRpc("auto_follow_get", null);
   assert.ok(
@@ -5677,8 +5678,44 @@ test("auto-follow: kind allowlist and single-attempt cap block on first failure 
   assert.equal(state.metrics.goals.byStatus.blocked, 1);
   assert.equal(state.metrics.goals.cards, 1);
   assert.equal(state.metrics.goals.attempts, 1);
-  assert.ok(state.metrics.shadow.total >= 1);
-  assert.ok(state.metrics.shadow.proposed >= 1);
+  assert.equal(state.metrics.shadow.total, 0);
+  assert.equal(state.metrics.shadow.proposed, 0);
+  await harness.lifecycle.dispose();
+});
+
+test("manual follow-ups default to one human-gated follow-up goal and are idempotent", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, boardTasks } = env;
+  const { goalId } = await createBlockedParent(env, "Manual grouped parent");
+  await waitFor(() => spawnCalls.length >= 2, "parent worker spawns");
+  const beforeProposed = boardTasks().filter((task) => task.state === "proposed").length;
+  const result = await harness.behavior.callRpc("run_followups", { runId: goalId });
+  assert.equal(result.created.length, 0);
+  assert.ok(result.goal?.id, "grouped follow-up goal proposed");
+  const followUp = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(followUp.id, result.goal.id);
+  assert.equal(followUp.autoFollow.parentRunId, goalId);
+  assert.equal(followUp.autoFollow.autoApprove, false);
+  assert.equal(followUp.status, "planning");
+  assert.equal(
+    boardTasks().filter((task) => task.state === "proposed").length,
+    beforeProposed,
+    "no Kanvas card proposal is created in goal mode",
+  );
+  const replay = await harness.behavior.callRpc("run_followups", { runId: goalId });
+  assert.equal(replay.goal.id, followUp.id);
+  assert.equal(replay.reason, "existing");
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(followUp.id, [
+      { key: "fix", title: "Fix fragile check", desc: "Fix A", deps: [], doneWhen: "check-fix" },
+    ]),
+    { threadId: followUp.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.id === followUp.id && res.goal.status === "awaiting_approval" ? res.goal : null;
+  }, "human-gated plan awaits approval");
   await harness.lifecycle.dispose();
 });
 

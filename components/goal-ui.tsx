@@ -937,9 +937,18 @@ function GoalBar({
     void rpc.call("run_followups", { runId: dialogTargetId }).then(
       (result) => {
         setFollowUpsBusy(false);
+        if (result.goal !== undefined) {
+          toast.success(
+            result.reason === "existing"
+              ? `Follow-up Goal already exists: ${result.goal.id}`
+              : `Proposed follow-up Goal ${result.goal.id} for plan approval`,
+            { description: result.goal.title },
+          );
+          return;
+        }
         toast.success(
           result.created.length === 0
-            ? "No new follow-ups to propose"
+            ? `No new follow-ups to propose${result.reason === undefined ? "" : ` (${result.reason})`}`
             : `Proposed ${result.created.length} follow-up card${result.created.length === 1 ? "" : "s"} on Kanvas for your approval`,
           {
             description:

@@ -23,11 +23,11 @@ Both normalize to one linted RunPlan; origin defaults live in Settings, overrida
 
 ## Roles, routing, coordination
 - Roles (provider/model/reasoning/instructions) bind shape, plan, interface, plan-review, worker, review, verify, coordinator and custom stages; task-kind routes pick worker stage/lenses and escalate failed verification.
-- Follow-ups turn review backlog, blocked cards and errors into proposed cards; the Coordinator proposes Goals/cards from the digest and your direction, woken by check-ins or coalesced digests, and lists pending proposals in its dialog.
+- Follow-ups turn review backlog, blocked cards and errors into one grouped follow-up Goal (default; human-approved unless Auto-follow allows) or proposed cards; the Coordinator proposes Goals/cards from the digest and your direction, woken by check-ins or coalesced digests, and lists pending proposals in its dialog.
 - Workers escalate with `orchestrate_escalate` (parks the card for human or coordinator); overlap guard blocks colliding declared files in one checkout.
 - Stall monitor (opt-in): nudges a silent worker thread, parks the card after the nudge cap, wakes the coordinator once on an unanswered coordinator escalation.
 - Idle sweep (opt-in): when the board has nothing ready and no Goal is active, one bounded coordinator wake asks for new card proposals, with cooldowns and a pending-proposal cap.
-- Digest and auto-follow: terminal outcomes append a digest line; auto-follow proposes cards within caps.
+- Digest and auto-follow: terminal outcomes append a digest line; auto-follow starts one grouped follow-up Goal within caps.
 
 ## Settings and integrations
 - Settings: Definition of Done, prompts with reset, roles, planning defaults, decision model, watchdog, coordination, Git, archive.
