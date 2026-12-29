@@ -143,6 +143,7 @@ async function setup() {
   const spawnCalls = [];
   const sendCalls = [];
   const threadStates = new Map();
+  const hooks = { failSpawn: null };
   const files = new Map([
     [
       "/repo/kanvas.json",
@@ -176,6 +177,7 @@ async function setup() {
       },
       threads: {
         spawn: async (args) => {
+          if (hooks.failSpawn !== null && hooks.failSpawn(args)) throw new Error("spawn refused by test hook");
           spawnCalls.push(args);
           return makeThreadResponse({ id: `th_${spawnCalls.length}` });
         },
@@ -216,7 +218,7 @@ async function setup() {
     ],
   });
   const board = () => JSON.parse(files.get("/repo/kanvas.json"));
-  return { harness, bb, files, spawnCalls, sendCalls, threadStates, board };
+  return { harness, bb, files, spawnCalls, sendCalls, threadStates, board, hooks };
 }
 
 test("intake creates one proposed card, dedupes identical text and honours routed kinds", async () => {
@@ -709,6 +711,45 @@ test("coordinator proposals queue in the UI store, approve once and start nothin
   assert.equal(dismissed.proposal.status, "dismissed");
   assert.equal(dismissed.goalId, null);
   assert.equal(spawnCalls.length, beforeSpawns);
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator proposal approval stays decided when the planner fails to start", async () => {
+  const { harness, hooks } = await setup();
+  const started = await harness.behavior.callRpc("coordinator", { projectId: "p1", message: "Propose" });
+  const ctx = { threadId: started.threadId, projectId: "p1", signal: new AbortController().signal };
+  const proposal = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "goal", objective: "Retry-safe approval", doneWhen: "npm run check", projectId: "p1" },
+      ctx,
+    ),
+  );
+  hooks.failSpawn = (args) => args.pluginMetadata?.orchestrateRole === "plan";
+  const approved = await harness.behavior.callRpc("coordinator_proposal_decide", {
+    projectId: "p1",
+    id: proposal.proposal.id,
+    action: "approve",
+  });
+  assert.ok(approved.goalId);
+  assert.equal(approved.proposal.status, "approved");
+  assert.equal(approved.proposal.resultId, approved.goalId);
+
+  const failed = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(failed.id, approved.goalId);
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /Could not start the planner/);
+
+  const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.equal(state.proposals.length, 0, "proposal is no longer pending");
+  await assert.rejects(
+    harness.behavior.callRpc("coordinator_proposal_decide", {
+      projectId: "p1",
+      id: proposal.proposal.id,
+      action: "approve",
+    }),
+    /already approved/,
+  );
   await harness.lifecycle.dispose();
 });
 

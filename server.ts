@@ -1783,7 +1783,10 @@ export const rpcContract = defineRpcContract({
     output: z.object({ goal: goalViewSchema }),
   },
   goal_clear: {
-    input: z.object({ projectId: z.string().trim().min(1).max(128) }),
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      runId: z.string().trim().min(1).max(128).optional(),
+    }),
     output: z.object({ cleared: z.boolean() }),
   },
   run_create: {
@@ -9742,7 +9745,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     gitCommit?: GoalGitPolicy["commit"];
     gitBranch?: GoalGitPolicy["branch"];
     gitPush?: GoalGitPolicy["push"];
-  }): Promise<GoalRecord> {
+  }, options?: { onCreated?: (goal: GoalRecord) => void }): Promise<GoalRecord> {
     const gitPolicy: GoalGitPolicy = {
       commit: args.gitCommit ?? configCache.goalGitCommit,
       branch: args.gitBranch ?? configCache.goalGitBranch,
@@ -9770,6 +9773,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       provenance: { config: { source: "default" } },
       gitPolicy,
     });
+    options?.onCreated?.(goal);
     if (goal.status === "queued") {
       void startNextQueuedGoal(goal.projectId).catch((error: unknown) => {
         bb.log.warn(`queued goal start failed: ${errorText(error)}`);
@@ -13485,7 +13489,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     goal_resume: async ({ projectId }) => ({ goal: goalView(await resumeGoal(projectId)) }),
     goal_stop: async ({ projectId }) => ({ goal: goalView(await stopGoal(projectId)) }),
     goal_retry_blocked: async ({ projectId }) => ({ goal: goalView(await retryBlockedGoal(projectId)) }),
-    goal_clear: async ({ projectId }) => ({ cleared: await clearGoal(projectId) }),
+    goal_clear: async ({ projectId, runId }) => ({ cleared: await clearGoal(projectId, runId) }),
     run_create: async (args) => {
       if (args.originThreadId === undefined) {
         throw new PluginCliError("A thread-origin Run needs the originating thread id.", {
@@ -15577,16 +15581,17 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           },
         }),
         "goal-clear": cliCommand({
-          summary: "Dismiss a finished/failed/cancelled Run/Goal",
+          summary: "Dismiss a finished/failed/cancelled Run/Goal, or a queued Goal with --runId",
           options: {
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            runId: { type: "string", description: "Run/Goal id to clear even while another Goal is active" },
             ...jsonOption,
           },
           async run(input, context) {
             rejectCoordinatorHumanControl(context.threadId, "bb orchestrate goal-clear");
             const projectId = input.options.project ?? context.projectId;
             if (projectId === undefined) throw new PluginCliError("No project id available", { code: "project_required" });
-            const cleared = await clearGoal(projectId);
+            const cleared = await clearGoal(projectId, input.options.runId);
             return {
               exitCode: 0,
               stdout: input.options.json ? JSON.stringify({ cleared }) : cleared ? "Run/Goal cleared." : "No Run/Goal to clear.",
@@ -17034,16 +17039,27 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             { code: "plan_unbound", hint: "Open Flow → Pipeline → Plan, bind a role, save, then retry." },
           );
         }
-        const goal = await createGoal({
-          projectId: proposal.projectId,
-          objective: proposal.objective ?? "",
-          ...(proposal.doneWhen === undefined ? {} : { doneWhen: proposal.doneWhen }),
-          ...(proposal.limits === undefined ? {} : { limits: proposal.limits }),
-          ...(proposal.planInput === undefined ? {} : { planInput: proposal.planInput }),
-          originThreadId: proposal.threadId,
-          autonomy: args.autonomy ?? "auto",
-        });
-        goalId = goal.id;
+        const created: { goal?: GoalRecord } = {};
+        try {
+          const goal = await createGoal(
+            {
+              projectId: proposal.projectId,
+              objective: proposal.objective ?? "",
+              ...(proposal.doneWhen === undefined ? {} : { doneWhen: proposal.doneWhen }),
+              ...(proposal.limits === undefined ? {} : { limits: proposal.limits }),
+              ...(proposal.planInput === undefined ? {} : { planInput: proposal.planInput }),
+              originThreadId: proposal.threadId,
+              autonomy: args.autonomy ?? "auto",
+            },
+            { onCreated: (goal) => { created.goal = goal; } },
+          );
+          goalId = goal.id;
+        } catch (error) {
+          // The Goal record exists (planner spawn failed after it was persisted):
+          // keep the proposal approved so approving it again cannot create a second Goal.
+          if (created.goal === undefined) throw error;
+          goalId = created.goal.id;
+        }
       } else {
         const result = await createIntake({
           projectId: proposal.projectId,

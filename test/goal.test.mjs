@@ -8197,3 +8197,22 @@ test("kanvas_overview exposes the worker thread of a running Goal card", async (
   assert.equal(task.threadId, card.workerThreadId);
   await harness.lifecycle.dispose();
 });
+
+test("goal_clear with runId removes a queued Goal while another Goal is active", async () => {
+  const { harness } = await setup();
+  const first = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Active goal" });
+  const second = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Queued duplicate" });
+  assert.equal(second.goal.status, "queued");
+  await assert.rejects(
+    harness.behavior.callRpc("goal_clear", { projectId: "p1" }),
+    /stop it before clearing/,
+  );
+  assert.deepEqual(
+    await harness.behavior.callRpc("goal_clear", { projectId: "p1", runId: second.goal.id }),
+    { cleared: true },
+  );
+  const current = await harness.behavior.callRpc("run_get", { projectId: "p1" });
+  assert.equal(current.run.id, first.goal.id);
+  assert.equal(current.queued.length, 0);
+  await harness.lifecycle.dispose();
+});
