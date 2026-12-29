@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import {
   FEED_CHANGE_LABELS,
   FEED_SENTENCE_MAX,
+  aggregateFeedType,
   countFeedTypes,
   feedDayKey,
   feedEntryId,
+  feedGoalEntryId,
   feedImageType,
   feedSeenKey,
   feedSentenceFromMessage,
@@ -15,6 +17,8 @@ import {
   normalizeFeedScreenshot,
   normalizeFeedSentence,
   splitFeedSinceLastLook,
+  summarizeFeedSentences,
+  summarizeGoalFeedEntries,
 } from "../lib/feed.ts";
 
 test("feed sentence is one collapsed line cut to the feed length", () => {
@@ -84,4 +88,59 @@ test("feed splits at the last-looked marker and groups by local day", () => {
   ]);
   assert.equal(feedDayKey(earlierToday), "2026-12-25");
   assert.equal(feedSeenKey("p1"), "orchestrate:feed-seen:p1");
+});
+
+test("goal rows summarize every finished card of one Goal and keep standalone cards separate", () => {
+  assert.equal(feedGoalEntryId("goal1"), "goal1:__goal__");
+  assert.equal(
+    aggregateFeedType([{ type: "new" }, { type: "fix" }, { type: "fix" }]),
+    "fix",
+  );
+  assert.equal(aggregateFeedType([{ type: "routine" }, { type: "new" }]), "new");
+  assert.equal(summarizeFeedSentences(["Only this card."]), "Only this card.");
+  assert.equal(summarizeFeedSentences(["First.", "First."]), "First.");
+
+  const base = {
+    projectId: "p1",
+    runId: "goal1",
+    runLabel: "Goal",
+    runTitle: "Ship the feed change",
+    threadId: null,
+    hasScreenshot: false,
+  };
+  const card = (overrides) => ({
+    ...base,
+    id: "goal1:a",
+    at: 100,
+    cardId: "A",
+    cardTitle: "Card A",
+    sentence: "First card done.",
+    type: "new",
+    ...overrides,
+  });
+  const summary = summarizeGoalFeedEntries(
+    [
+      card({ id: "goal1:b", at: 300, cardId: "B", cardTitle: "Card B", sentence: "Second card done.", type: "fix" }),
+      card({ id: "goal1:a", at: 100, hasScreenshot: true }),
+    ],
+    "Ship the feed change",
+  );
+  assert.equal(summary?.id, "goal1:__goal__");
+  assert.equal(summary?.kind, "goal");
+  assert.equal(summary?.cardTitle, "Ship the feed change");
+  assert.equal(summary?.at, 300);
+  assert.equal(summary?.cardCount, 2);
+  assert.equal(summary?.type, "new");
+  assert.equal(summary?.sentence, "2 cards — First card done.; Second card done.");
+  assert.equal(summary?.hasScreenshot, true);
+  assert.equal(summary?.screenshotId, "goal1:a");
+  assert.equal(summary?.threadId, null);
+
+  const truncated = summarizeFeedSentences(["A".repeat(150), "B".repeat(150)]);
+  assert.equal(truncated.length <= FEED_SENTENCE_MAX, true);
+  assert.equal(truncated.endsWith("…"), true);
+
+  const single = summarizeGoalFeedEntries([card({})], "Only goal");
+  assert.equal(single?.sentence, "First card done.");
+  assert.equal(single?.cardCount, 1);
 });

@@ -13,7 +13,7 @@ Both normalize to one linted RunPlan; origin defaults live in Settings and overr
 - Thread Runs and board Goals share record, lifecycle and proof model. Board Goals default to `queue` (FIFO) or `--start parallel`; approved ones share one worker slot.
 - Runner restores protected files, runs `doneWhen`, rechecks green cards, retries once, blocks while others continue, then final checks; supervised/judged pauses for Accept/Reject with citations. Chain adoption runs `todo` cards in order; without `--finalCheck` no shell check runs and legacy prose `doneWhen` migrates out.
 - History archives in SQLite and restores with dependencies; Runs/Goals keep evidence.
-- Finished cards feed `GET /feed?projectId=<id>`; Feed tab shows a day-grouped timeline with "Since you last looked".
+- Feed `GET /feed?projectId=<id>`: Goal/Run summaries + individual cards; day-grouped tab with "Since you last looked".
 
 ## Planning and board
 - Annotated review: Markdown + Mermaid, highlights, comments, Approve / Request changes, 20 annotations; Goal dialog adds Edit inputs.

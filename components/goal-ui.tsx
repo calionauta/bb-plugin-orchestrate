@@ -838,7 +838,8 @@ export function GoalsHistoryDialog({
 }
 
 export type GoalSurface = {
-  openRunRoom: (runId: string) => void;
+  /** Opens the Run room and reports whether this Goal layer knows the run. */
+  openRunRoom: (runId: string) => boolean;
   openResultDialog: (runId: string) => void;
   openPlanDialog: (runId: string) => void;
 };
@@ -1095,10 +1096,12 @@ function GoalBar({
         previousFocusRef.current =
           document.activeElement instanceof HTMLElement ? document.activeElement : null;
         setRoomOpen(true);
-        return;
+        return true;
       }
       const target = findRun(runId);
-      if (target !== undefined) openRoom(target);
+      if (target === undefined) return false;
+      openRoom(target);
+      return true;
     },
     openResultDialog: (runId) => {
       if (findRun(runId) === undefined) return;

@@ -8024,21 +8024,24 @@ test("finished Goal cards write one feed entry from the worker's sentence, type 
   const { entries } = await feedResponse.json();
   assert.equal(entries.length, 1);
   const entry = entries[0];
+  assert.equal(entry.kind, "goal");
+  assert.equal(entry.cardCount, 1);
   assert.equal(entry.projectId, "p1");
   assert.equal(entry.cardId, cardId);
-  assert.equal(entry.cardTitle, "Feed entries");
+  assert.equal(entry.cardTitle, "Ship the feed");
   assert.equal(entry.runId, goalId);
   assert.equal(entry.runLabel, "Goal");
   assert.equal(entry.sentence, "Adds a feed that shows what each finished card changed for the user.");
   assert.equal(entry.type, "fix");
-  assert.equal(entry.threadId, worker);
+  assert.equal(entry.threadId, null);
   assert.equal(typeof entry.at, "number");
   assert.equal(entry.hasScreenshot, true);
+  assert.equal(entry.screenshotId, `${goalId}:a`);
   assert.match(entry.screenshotUrl, /\/api\/v1\/plugins\/orchestrate\/http\/feed-image\?projectId=p1&id=/);
 
   const imageResponse = await harness.fetchHttp(
     "GET",
-    `/feed-image?projectId=p1&id=${encodeURIComponent(entry.id)}`,
+    `/feed-image?projectId=p1&id=${encodeURIComponent(entry.screenshotId)}`,
   );
   assert.equal(imageResponse.status, 200);
   assert.equal(imageResponse.headers.get("content-type"), "image/gif");
@@ -8053,10 +8056,11 @@ test("finished Goal cards write one feed entry from the worker's sentence, type 
   const afterArchive = await (await harness.fetchHttp("GET", "/feed?projectId=p1")).json();
   assert.equal(afterArchive.entries.length, 1);
   assert.equal(afterArchive.entries[0].sentence, entry.sentence);
+  assert.equal(afterArchive.entries[0].cardTitle, "Ship the feed");
   assert.equal(afterArchive.entries[0].hasScreenshot, true);
   const imageAfterArchive = await harness.fetchHttp(
     "GET",
-    `/feed-image?projectId=p1&id=${encodeURIComponent(entry.id)}`,
+    `/feed-image?projectId=p1&id=${encodeURIComponent(entry.screenshotId)}`,
   );
   assert.equal(imageAfterArchive.status, 200);
   await harness.lifecycle.dispose();

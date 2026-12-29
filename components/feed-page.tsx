@@ -15,6 +15,7 @@ import {
 import { EmptyState } from "@/components/ui/empty-state";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useGoalSurface } from "@/components/goal-ui";
 import type { KanvasState } from "@/components/kanvas-page";
 
 const FEED_URL = "/api/v1/plugins/orchestrate/http/feed";
@@ -55,7 +56,13 @@ function FeedRow({ entry, onOpen }: { entry: FeedRowEntry; onOpen: (entry: FeedR
       <button
         type="button"
         className="flex w-full items-start gap-3 px-3 py-2.5 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        title={entry.threadId !== null ? `Open the thread for ${entry.cardTitle}` : `Open ${entry.cardTitle}`}
+        title={
+          entry.kind === "goal"
+            ? `Open this ${entry.runLabel}`
+            : entry.threadId !== null
+              ? `Open the thread for ${entry.cardTitle}`
+              : `Open ${entry.cardTitle}`
+        }
         onClick={() => onOpen(entry)}
       >
         {entry.screenshotUrl !== null ? (
@@ -81,7 +88,9 @@ function FeedRow({ entry, onOpen }: { entry: FeedRowEntry; onOpen: (entry: FeedR
             {entry.sentence}
           </span>
           <span className="text-[11px] tabular-nums text-muted-foreground">
-            {entry.runLabel} · {timeLabel(entry.at)}
+            {entry.runLabel}
+            {entry.kind === "goal" && (entry.cardCount ?? 1) > 1 ? ` · ${entry.cardCount} cards` : ""} ·{" "}
+            {timeLabel(entry.at)}
           </span>
         </span>
       </button>
@@ -116,6 +125,7 @@ function FeedSection({
 /** Sidebar page view: a quiet timeline of finished card entries for the project. */
 export function FeedPage({ kanvas, projectId }: { kanvas: KanvasState; projectId: string }) {
   const navigate = useBbNavigate();
+  const goalSurface = useGoalSurface();
   const [entries, setEntries] = useState<FeedRowEntry[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -171,6 +181,11 @@ export function FeedPage({ kanvas, projectId }: { kanvas: KanvasState; projectId
   }, [connection, sync]);
 
   const openEntry = (entry: FeedRowEntry) => {
+    if (entry.kind === "goal") {
+      if (goalSurface?.openRunRoom(entry.runId) === true) return;
+      kanvas.chooseProject(entry.projectId, entry.cardId, "board");
+      return;
+    }
     if (entry.threadId !== null) {
       navigate.toThread(entry.threadId, { split: true });
       return;
@@ -193,9 +208,10 @@ export function FeedPage({ kanvas, projectId }: { kanvas: KanvasState; projectId
         <header className="grid gap-1">
           <h1 className="text-sm font-semibold text-foreground">Feed — what changed</h1>
           <p className="text-xs leading-5 text-muted-foreground">
-            One line per finished card, written by its worker, with change type and optional
-            screenshot. This is the human changelog of shipped card work — open a row for the card
-            or its thread; whole-run evidence and archive live in Goals history.
+            One row per finished Goal or Run summarizing its cards, plus one row per Kanvas card
+            run on its own — written by its worker, with change type and optional screenshot. This
+            is the human changelog of shipped work: open a Goal row for its Run room, or a card row
+            for its card or thread; whole-run evidence and archive live in Goals history.
           </p>
         </header>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -246,7 +262,7 @@ export function FeedPage({ kanvas, projectId }: { kanvas: KanvasState; projectId
           <div className="rounded-xl border border-dashed border-border px-4 py-10">
             <EmptyState
               icon="CircleCheck"
-              message="No finished work yet. Cards a Goal or Run finishes show up here."
+              message="No finished work yet. Finished Goals, Runs and individually run Kanvas cards show up here."
               className="justify-center"
             />
           </div>

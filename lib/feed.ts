@@ -26,10 +26,85 @@ export type FeedEntryView = {
   type: FeedChangeType;
   threadId: string | null;
   hasScreenshot: boolean;
+  /** "goal" on the aggregated row for one Goal/Run; "card" on a standalone Kanvas card run. */
+  kind?: "goal" | "card";
+  /** Goal/Run objective stored on newer card entries so the summary title survives archive. */
+  runTitle?: string;
+  cardCount?: number;
+  /** Entry id whose stored image this row shows (a Goal row reuses its newest card screenshot). */
+  screenshotId?: string | null;
 };
 
 export function feedEntryId(goalId: string, cardKey: string): string {
   return `${goalId}:${cardKey}`;
+}
+
+export function feedGoalEntryId(runId: string): string {
+  return `${runId}:__goal__`;
+}
+
+/** The badge for a Goal row: its most common card type, ties favouring new, then fix. */
+export function aggregateFeedType(entries: readonly { type: FeedChangeType }[]): FeedChangeType {
+  const counts: Record<FeedChangeType, number> = { new: 0, fix: 0, routine: 0 };
+  for (const entry of entries) counts[entry.type] += 1;
+  let best: FeedChangeType = "new";
+  for (const type of ["new", "fix", "routine"] as const) {
+    if (counts[type] > counts[best]) best = type;
+  }
+  return best;
+}
+
+/** A Goal row's one-line summary: the lone card sentence, or every card sentence in order within the feed limit. */
+export function summarizeFeedSentences(sentences: readonly string[]): string {
+  const unique: string[] = [];
+  for (const sentence of sentences) {
+    const clean = normalizeFeedSentence(sentence);
+    if (clean !== "" && !unique.includes(clean)) unique.push(clean);
+  }
+  if (unique.length === 0) return "";
+  if (unique.length === 1) return unique[0];
+  let text = `${unique.length} cards — `;
+  for (let index = 0; index < unique.length; index += 1) {
+    const part = unique[index];
+    const separator = index === 0 ? "" : "; ";
+    const room = FEED_SENTENCE_MAX - text.length - separator.length;
+    if (room < 12) break;
+    if (part.length <= room) {
+      text += separator + part;
+      continue;
+    }
+    text += `${separator}${part.slice(0, Math.max(0, room - 1)).trimEnd()}…`;
+    return text;
+  }
+  return text.length < FEED_SENTENCE_MAX ? text : `${text.slice(0, FEED_SENTENCE_MAX - 1)}…`;
+}
+
+/** Collapses every finished card of one Goal/Run into the single Goal row the feed shows. */
+export function summarizeGoalFeedEntries(
+  entries: readonly FeedEntryView[],
+  runTitle: string,
+): FeedEntryView | null {
+  if (entries.length === 0) return null;
+  const ordered = [...entries].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+  const latest = ordered[ordered.length - 1];
+  const withScreenshot = [...ordered].reverse().find((entry) => entry.hasScreenshot);
+  const title = runTitle.trim() || latest.runTitle?.trim() || latest.cardTitle;
+  return {
+    id: feedGoalEntryId(latest.runId),
+    projectId: latest.projectId,
+    at: latest.at,
+    cardId: latest.cardId,
+    cardTitle: title,
+    runId: latest.runId,
+    runLabel: latest.runLabel,
+    sentence: summarizeFeedSentences(ordered.map((entry) => entry.sentence)) || normalizeFeedSentence(title),
+    type: aggregateFeedType(ordered),
+    threadId: null,
+    hasScreenshot: withScreenshot !== undefined,
+    kind: "goal",
+    cardCount: ordered.length,
+    ...(withScreenshot === undefined ? {} : { screenshotId: withScreenshot.id }),
+  };
 }
 
 export const FEED_CHANGE_LABELS: Record<FeedChangeType, string> = {

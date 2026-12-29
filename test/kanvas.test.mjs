@@ -259,6 +259,89 @@ test("kanvas_run_card spawns at the worker stage once and refuses a repeat", asy
   await harness.lifecycle.dispose();
 });
 
+test("a finished standalone card worker writes one Card feed row", async () => {
+  const { harness, files, settle } = await setup(
+    {
+      tasks: [{ id: "G-01", title: "Run me", state: "todo" }],
+      groups: [],
+    },
+    { "/repo/screenshots/after.gif": "GIF89a-like-image-bytes" },
+  );
+  const spawned = await harness.behavior.callRpc("kanvas_run_card", {
+    taskId: "G-01",
+    projectId: "p1",
+  });
+  assert.equal(spawned.threadId, "th_child");
+  const ctx = { projectId: "p1", signal: new AbortController().signal, threadId: "th_child" };
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_feed_entry",
+      { taskKey: "OTHER", sentence: "Not this card.", type: "new" },
+      ctx,
+    ),
+    /not the Kanvas card/,
+  );
+  const saved = await harness.behavior.callAgentTool(
+    "orchestrate_feed_entry",
+    {
+      taskKey: "G-01",
+      sentence: "Adds the login form.",
+      type: "fix",
+      screenshot: "screenshots/after.gif",
+    },
+    ctx,
+  );
+  assert.equal(JSON.parse(saved).saved, true);
+  const board = JSON.parse(files.get("/repo/kanvas.json"));
+  board.tasks[0].state = "review";
+  board.tasks[0].notes = [{ at: "2026-01-01T00:00:00.000Z", by: "agent", text: "Finished the card." }];
+  files.set("/repo/kanvas.json", JSON.stringify(board));
+  await settle("th_child", "completed", { lastAssistantText: "Done.\nDetails." });
+  const { entries } = await (await harness.fetchHttp("GET", "/feed?projectId=p1")).json();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].kind, "card");
+  assert.equal(entries[0].runLabel, "Card");
+  assert.equal(entries[0].cardTitle, "Run me");
+  assert.equal(entries[0].sentence, "Adds the login form.");
+  assert.equal(entries[0].type, "fix");
+  assert.equal(entries[0].threadId, "th_child");
+  assert.equal(entries[0].hasScreenshot, true);
+  assert.match(entries[0].screenshotUrl, /\/feed-image\?projectId=p1&id=/);
+  const image = await harness.fetchHttp(
+    "GET",
+    entries[0].screenshotUrl.slice(entries[0].screenshotUrl.indexOf("/feed-image")),
+  );
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get("content-type"), "image/gif");
+  const after = JSON.parse(files.get("/repo/kanvas.json")).tasks[0];
+  assert.equal(after.state, "review");
+  assert.equal(after.started, undefined);
+  await harness.lifecycle.dispose();
+});
+
+test("a standalone card worker without a feed draft falls back to its last message", async () => {
+  const { harness, files, settle } = await setup({
+    tasks: [{ id: "G-02", title: "Quiet run", state: "todo" }],
+    groups: [],
+  });
+  const spawned = await harness.behavior.callRpc("kanvas_run_card", {
+    taskId: "G-02",
+    projectId: "p1",
+  });
+  assert.equal(spawned.threadId, "th_child");
+  const board = JSON.parse(files.get("/repo/kanvas.json"));
+  board.tasks[0].state = "review";
+  files.set("/repo/kanvas.json", JSON.stringify(board));
+  await settle("th_child", "completed", { lastAssistantText: "Fixes the redirect.\nDetails." });
+  const { entries } = await (await harness.fetchHttp("GET", "/feed?projectId=p1")).json();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].kind, "card");
+  assert.equal(entries[0].sentence, "Fixes the redirect.");
+  assert.equal(entries[0].type, "new");
+  assert.equal(entries[0].hasScreenshot, false);
+  await harness.lifecycle.dispose();
+});
+
 test("a board Start (doing by human) is adopted into a real worker thread", async () => {
   const { harness, spawnCalls, files } = await setup({
     tasks: [{ id: "B-01", title: "Board start", state: "todo", deps: [] }],

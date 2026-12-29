@@ -370,6 +370,7 @@ import {
   feedSentenceFromMessage,
   normalizeFeedScreenshot,
   normalizeFeedSentence,
+  summarizeGoalFeedEntries,
   type CardFeedDraft,
   type FeedChangeType,
   type FeedEntryView,
@@ -633,7 +634,7 @@ const cardFeedDraftSchema = z.object({
   at: z.number(),
 });
 const runFeedInputSchema = z.object({
-  runId: z.string().trim().min(1).max(128),
+  runId: z.string().trim().min(1).max(128).optional(),
   taskKey: z.string().trim().min(1).max(64),
   sentence: z.string().trim().min(1).max(FEED_SENTENCE_MAX),
   type: z.enum(["new", "fix", "routine"]),
@@ -2385,6 +2386,8 @@ const spawnedCardClaimSchema = z.object({
     path: z.string(),
   }),
   cardId: z.string(),
+  projectId: z.string().optional(),
+  feed: cardFeedDraftSchema.nullable().optional(),
 });
 const GOALS_KEY = "goals";
 const RUNS_KEY = "runs";
@@ -4297,7 +4300,13 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   const WATCH_HOLD_MS = 25_000;
-  type SpawnedCardClaim = { threadId: string; location: BoardLocation; cardId: string };
+  type SpawnedCardClaim = {
+    threadId: string;
+    location: BoardLocation;
+    cardId: string;
+    projectId?: string;
+    feed?: CardFeedDraft | null;
+  };
   const spawnedCards = new Map<string, SpawnedCardClaim>();
   const startingCardWorkers = new Set<string>();
 
@@ -4317,13 +4326,29 @@ export default async function plugin(bb: BbPluginApi) {
     return persistSpawnedCardsQueue;
   }
 
-  async function releaseSpawnedCardClaims(threadId: string): Promise<void> {
+  async function resolveClaimProjectId(claim: SpawnedCardClaim): Promise<string | undefined> {
+    if (claim.projectId !== undefined) return claim.projectId;
+    try {
+      const projects = await bb.sdk.projects.list();
+      for (const project of projects) {
+        const full = await bb.sdk.projects.get({ projectId: project.id });
+        const sources = (full.sources ?? []) as Array<{ path?: unknown }>;
+        if (sources.some((source) => source.path === claim.location.rootPath)) return project.id;
+      }
+    } catch {
+      // Legacy claim without projectId: skip rather than guess the project.
+    }
+    return undefined;
+  }
+
+  async function releaseSpawnedCardClaims(threadId: string, lastAssistantText = ""): Promise<void> {
     const claims = [...spawnedCards.entries()].filter(([, claim]) => claim.threadId === threadId);
     if (claims.length === 0) return;
     const releasedKeys: string[] = [];
     for (const [key, claim] of claims) {
       let keep = false;
       let released = false;
+      const finished: { card: { title: string; note: string } | null } = { card: null };
       try {
         await mutateGoalBoard(claim.location, (fresh) => {
           const freshTask = boardTaskObject(fresh, claim.cardId);
@@ -4347,12 +4372,37 @@ export default async function plugin(bb: BbPluginApi) {
               `Worker thread ${threadId} ended while this card was still doing; returned to todo.`,
             );
           } else if (boardClaim) {
+            if (freshTask.state === "done" || freshTask.state === "review") {
+              const notes = Array.isArray(freshTask.notes)
+                ? (freshTask.notes as Array<Record<string, unknown>>)
+                : [];
+              const lastNote = notes[notes.length - 1];
+              finished.card = {
+                title: String(freshTask.title ?? claim.cardId),
+                note: typeof lastNote?.text === "string" ? lastNote.text : "",
+              };
+            }
             delete freshTask.started;
           }
         });
         released = true;
       } catch (error) {
         bb.log.warn(`could not release spawned card claim for ${claim.cardId}: ${errorText(error)}`);
+      }
+      if (released && finished.card !== null) {
+        const projectId = await resolveClaimProjectId(claim);
+        if (projectId !== undefined) {
+          await recordStandaloneCardFeed({
+            projectId,
+            threadId,
+            cardId: claim.cardId,
+            cardTitle: finished.card.title,
+            location: claim.location,
+            draft: claim.feed ?? null,
+            fallbackSentence:
+              feedSentenceFromMessage(lastAssistantText) || feedSentenceFromMessage(finished.card.note),
+          });
+        }
       }
       if (!keep && released) releasedKeys.push(key);
     }
@@ -4508,7 +4558,7 @@ export default async function plugin(bb: BbPluginApi) {
       const entries = readFeedEntries(projectId).map((entry) => ({
         ...entry,
         screenshotUrl: entry.hasScreenshot
-          ? `/api/v1/plugins/orchestrate/http/feed-image?projectId=${encodeURIComponent(projectId)}&id=${encodeURIComponent(entry.id)}`
+          ? `/api/v1/plugins/orchestrate/http/feed-image?projectId=${encodeURIComponent(projectId)}&id=${encodeURIComponent(entry.screenshotId ?? entry.id)}`
           : null,
       }));
       return jsonResponse({ entries });
@@ -4997,7 +5047,10 @@ export default async function plugin(bb: BbPluginApi) {
 
   // ---- settle handler ---------------------------------------------------
   async function handleSettled(event: PluginThreadSettledEvent): Promise<void> {
-    await releaseSpawnedCardClaims(event.thread.id);
+    await releaseSpawnedCardClaims(
+      event.thread.id,
+      event.outcome === "completed" ? (event.lastAssistantText ?? "") : "",
+    );
     clearCoordinatorRunPoliciesForThread(event.thread.id);
     if (await handleGoalSettled(event)) return;
     const cfg = await getConfig();
@@ -5446,18 +5499,94 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   // ---- feed entries -----------------------------------------------------
-  // One row per finished Goal/Run card; independent from goal/card archive tables so entries stay readable.
+  // Card rows are stored per finished task; reads collapse every card of one Goal/Run into a single
+  // Goal row, while standalone Kanvas card runs stay as individual card rows.
+  function archivedFeedRunTitle(projectId: string, runId: string): string | null {
+    try {
+      const row = stateDb()
+        .prepare("SELECT payload FROM archive_goals WHERE project_id = ? AND goal_id = ?")
+        .get(projectId, runId) as { payload: string } | undefined;
+      if (row === undefined) return null;
+      const parsed = goalRecordSchema.safeParse(JSON.parse(row.payload));
+      return parsed.success ? parsed.data.objective : null;
+    } catch {
+      return null;
+    }
+  }
+
   function readFeedEntries(projectId: string): FeedEntryView[] {
     const rows = stateDb()
       .prepare("SELECT payload FROM feed_entries WHERE project_id = ? ORDER BY at DESC, id ASC")
       .all(projectId) as Array<{ payload: string }>;
-    return rows.map((row) => {
-      const entry = JSON.parse(row.payload) as FeedEntryView;
-      return {
-        ...entry,
-        hasScreenshot: entry.hasScreenshot === true,
-      };
-    });
+    const goalCards = new Map<string, FeedEntryView[]>();
+    const out: FeedEntryView[] = [];
+    for (const row of rows) {
+      const parsed = JSON.parse(row.payload) as FeedEntryView;
+      const entry = { ...parsed, hasScreenshot: parsed.hasScreenshot === true };
+      if (entry.kind === "card") {
+        out.push(entry);
+        continue;
+      }
+      const group = goalCards.get(entry.runId);
+      if (group === undefined) goalCards.set(entry.runId, [entry]);
+      else group.push(entry);
+    }
+    for (const [runId, group] of goalCards) {
+      const storedTitle = group.find((entry) => typeof entry.runTitle === "string" && entry.runTitle.trim() !== "")
+        ?.runTitle;
+      const title = storedTitle ?? goals[runId]?.objective ?? archivedFeedRunTitle(projectId, runId) ?? "";
+      const summary = summarizeGoalFeedEntries(group, title);
+      if (summary !== null) out.push(summary);
+    }
+    return out.sort((a, b) => b.at - a.at || a.id.localeCompare(b.id));
+  }
+
+  async function recordStandaloneCardFeed(args: {
+    projectId: string;
+    threadId: string;
+    cardId: string;
+    cardTitle: string;
+    location: { hostId: string | null | undefined; rootPath: string };
+    draft: CardFeedDraft | null;
+    fallbackSentence: string;
+  }): Promise<void> {
+    const sentence =
+      normalizeFeedSentence(args.draft?.sentence ?? "") ||
+      normalizeFeedSentence(args.fallbackSentence) ||
+      normalizeFeedSentence(args.cardTitle) ||
+      normalizeFeedSentence(args.cardId);
+    const type: FeedChangeType = args.draft?.type ?? "new";
+    const screenshot = args.draft?.screenshot
+      ? await readFeedScreenshotBytes(args.location, args.draft.screenshot)
+      : null;
+    const at = Date.now();
+    const id = `card:${args.projectId}:${args.cardId}`;
+    const entry: FeedEntryView = {
+      id,
+      projectId: args.projectId,
+      at,
+      cardId: args.cardId,
+      cardTitle: args.cardTitle,
+      runId: `card:${args.cardId}`,
+      runLabel: "Card",
+      sentence,
+      type,
+      threadId: args.threadId,
+      hasScreenshot: screenshot !== null,
+      kind: "card",
+    };
+    stateDb()
+      .prepare(
+        "INSERT INTO feed_entries (id, project_id, at, payload, screenshot_type, screenshot_data) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, at = excluded.at, payload = excluded.payload, screenshot_type = excluded.screenshot_type, screenshot_data = excluded.screenshot_data",
+      )
+      .run(
+        id,
+        entry.projectId,
+        at,
+        JSON.stringify(entry),
+        screenshot?.type ?? null,
+        screenshot?.data ?? null,
+      );
   }
 
   function readFeedScreenshot(projectId: string, id: string): { type: string; data: Buffer } | null {
@@ -5469,14 +5598,15 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function readFeedScreenshotBytes(
-    goal: GoalRecord,
+    location: { hostId: string | null | undefined; rootPath: string },
     ref: string,
   ): Promise<{ type: string; data: string } | null> {
+    const hostId = location.hostId ?? null;
     try {
       const file = await bb.sdk.files.read({
-        ...(goal.location.hostId === null ? {} : { hostId: goal.location.hostId }),
-        path: join(goal.location.rootPath, ref),
-        rootPath: goal.location.rootPath,
+        ...(hostId === null ? {} : { hostId }),
+        path: join(location.rootPath, ref),
+        rootPath: location.rootPath,
       });
       const bytes =
         file.contentEncoding === "base64" ? Buffer.from(file.content, "base64") : Buffer.from(file.content);
@@ -5510,7 +5640,7 @@ export default async function plugin(bb: BbPluginApi) {
     const type: FeedChangeType = draft?.type ?? "new";
     const at = Date.now();
     const id = feedEntryId(goal.id, card.key);
-    const screenshot = draft?.screenshot ? await readFeedScreenshotBytes(goal, draft.screenshot) : null;
+    const screenshot = draft?.screenshot ? await readFeedScreenshotBytes(goal.location, draft.screenshot) : null;
     const entry: FeedEntryView = {
       id,
       projectId: goal.projectId,
@@ -5519,6 +5649,7 @@ export default async function plugin(bb: BbPluginApi) {
       cardTitle: card.title,
       runId: goal.id,
       runLabel: runLabel(goal),
+      runTitle: goal.objective,
       sentence,
       type,
       threadId: card.workerThreadId ?? card.threadId ?? null,
@@ -5538,15 +5669,10 @@ export default async function plugin(bb: BbPluginApi) {
       );
   }
 
-  async function recordRunCardFeed(
-    input: z.infer<typeof runFeedInputSchema>,
-    threadId: string | null,
-  ): Promise<GoalRecord> {
-    if (threadId === null) {
-      throw new PluginCliError("The feed entry must be reported from the task's worker thread.", {
-        code: "thread_required",
-      });
-    }
+  function normalizeFeedDraft(input: {
+    sentence: string;
+    screenshot?: string;
+  }): { sentence: string; screenshot: string | null } {
     const sentence = normalizeFeedSentence(input.sentence);
     if (sentence === "") {
       throw new PluginCliError("The feed sentence must not be empty.", { code: "feed_sentence_invalid" });
@@ -5561,6 +5687,48 @@ export default async function plugin(bb: BbPluginApi) {
         );
       }
     }
+    return { sentence, screenshot };
+  }
+
+  async function recordStandaloneCardFeedDraft(
+    input: z.infer<typeof runFeedInputSchema>,
+    threadId: string | null,
+  ): Promise<string> {
+    if (threadId === null) {
+      throw new PluginCliError("The feed entry must be reported from the card's worker thread.", {
+        code: "thread_required",
+      });
+    }
+    const { sentence, screenshot } = normalizeFeedDraft(input);
+    return enqueue(async () => {
+      const entry = [...spawnedCards.entries()].find(([, claim]) => claim.threadId === threadId);
+      if (entry === undefined) {
+        throw new PluginCliError("Only an active worker thread may record its feed entry.", {
+          code: "feed_not_owner",
+        });
+      }
+      const [, claim] = entry;
+      if (claim.cardId.toLowerCase() !== input.taskKey.toLowerCase()) {
+        throw new PluginCliError(`Task ${input.taskKey} is not the Kanvas card in this worker thread.`, {
+          code: "feed_task_not_found",
+        });
+      }
+      claim.feed = { sentence, type: input.type, screenshot, at: Date.now() };
+      await persistSpawnedCards();
+      return `Feed entry saved for card ${claim.cardId} (${input.type}).`;
+    });
+  }
+
+  async function recordRunCardFeed(
+    input: z.infer<typeof runFeedInputSchema> & { runId: string },
+    threadId: string | null,
+  ): Promise<GoalRecord> {
+    if (threadId === null) {
+      throw new PluginCliError("The feed entry must be reported from the task's worker thread.", {
+        code: "thread_required",
+      });
+    }
+    const { sentence, screenshot } = normalizeFeedDraft(input);
     return enqueue(async () => {
       const current = requireRunById(input.runId);
       if (current.status !== "running" || current.currentWorkerThreadId !== threadId) {
@@ -7578,7 +7746,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       },
       KANVAS_CARD_PLACEHOLDERS,
     );
-    return appendDefinitionOfDone(rendered, (await sharedDefinitionOfDone()).text);
+    const feedLine = rendered.includes("orchestrate_feed_entry")
+      ? ""
+      : `\n- Before you finish, call \`orchestrate_feed_entry\` with taskKey \`${args.task.id}\` (omit runId) with a plain one-line sentence telling the user what changed (not the code), the change type you choose (\`new\` for new or changed, \`fix\` for a fix, \`routine\` for maintenance), and a repo-relative screenshot path when the card changed something visible.`;
+    return appendDefinitionOfDone(`${rendered}${feedLine}`, (await sharedDefinitionOfDone()).text);
   }
 
   async function spawnKanvasCardWorker(args: {
@@ -7628,7 +7799,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         extraMetadata: { kanvasCardId: args.task.id },
         location: args.location,
       });
-      spawnedCards.set(key, { threadId: thread.threadId, location: args.location, cardId: args.task.id });
+      spawnedCards.set(key, {
+        threadId: thread.threadId,
+        location: args.location,
+        cardId: args.task.id,
+        projectId: args.projectId,
+      });
       await persistSpawnedCards();
       if (args.claimBoard) {
         try {
@@ -14475,7 +14651,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_feed_entry",
     description:
-      "Record the product feed entry for the active Run or Goal task you are finishing. Only the task's current worker thread may call it while the task is running. Give a plain one-line sentence telling the user what changed (not the code), the change type you choose (new = new or changed, fix = fixes a bug, routine = maintenance), and an optional repo-relative screenshot path when the card changed something visible. The runner writes one feed entry when the card finishes; entries stay readable after the card and Goal are archived.",
+      "Record the product feed entry for the active Run/Goal task or individually run Kanvas card you are finishing. Only the task's current worker thread may call it while the task is running. For a Run/Goal task pass runId and taskKey; for a Kanvas card run individually pass taskKey (the card id) and omit runId. Give a plain one-line sentence telling the user what changed (not the code), the change type you choose (new = new or changed, fix = fixes a bug, routine = maintenance), and an optional repo-relative screenshot path when the card changed something visible. The runner writes the feed entry when the card finishes; entries stay readable after the card, Goal and Run are archived.",
     presentation: {
       label: { pending: "Recording feed entry", completed: "Recorded feed entry" },
     },
@@ -14484,7 +14660,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (context.threadId === undefined) {
         throw new Error("orchestrate_feed_entry must run inside the task's worker thread.");
       }
-      const run = await recordRunCardFeed(input, context.threadId);
+      if (input.runId === undefined) {
+        const message = await recordStandaloneCardFeedDraft(input, context.threadId);
+        return JSON.stringify({ saved: true, message });
+      }
+      const run = await recordRunCardFeed({ ...input, runId: input.runId }, context.threadId);
       return JSON.stringify({
         saved: true,
         message: `Feed entry saved for task ${input.taskKey} (${input.type}).`,
