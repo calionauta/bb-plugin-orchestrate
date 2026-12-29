@@ -5683,28 +5683,48 @@ test("auto-follow: kind allowlist and single-attempt cap block on first failure 
   await harness.lifecycle.dispose();
 });
 
-test("manual follow-ups default to one human-gated follow-up goal and are idempotent", async () => {
+test("manual follow-ups queue a Coordinator proposal, then create a human-gated follow-up goal on approval", async () => {
   const env = await setup();
   const { harness, spawnCalls, boardTasks } = env;
   const { goalId } = await createBlockedParent(env, "Manual grouped parent");
   await waitFor(() => spawnCalls.length >= 2, "parent worker spawns");
   const beforeProposed = boardTasks().filter((task) => task.state === "proposed").length;
+  const beforeSpawns = spawnCalls.length;
   const result = await harness.behavior.callRpc("run_followups", { runId: goalId });
   assert.equal(result.created.length, 0);
-  assert.ok(result.goal?.id, "grouped follow-up goal proposed");
-  const followUp = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
-  assert.equal(followUp.id, result.goal.id);
-  assert.equal(followUp.autoFollow.parentRunId, goalId);
-  assert.equal(followUp.autoFollow.autoApprove, false);
-  assert.equal(followUp.status, "planning");
+  assert.ok(result.proposal?.id, "grouped follow-up Goal queued as Coordinator proposal");
+  assert.equal(result.goal, undefined, "no Goal exists before proposal approval");
+  assert.equal(spawnCalls.length, beforeSpawns, "no planner starts before approval");
+  assert.equal(
+    (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.id,
+    goalId,
+    "latest goal is still the parent before approval",
+  );
   assert.equal(
     boardTasks().filter((task) => task.state === "proposed").length,
     beforeProposed,
     "no Kanvas card proposal is created in goal mode",
   );
+  const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  const pending = state.proposals.find((proposal) => proposal.id === result.proposal.id);
+  assert.ok(pending, "follow-up proposal is visible in Coordinator state");
+  assert.match(pending.title, /Follow-up/);
   const replay = await harness.behavior.callRpc("run_followups", { runId: goalId });
-  assert.equal(replay.goal.id, followUp.id);
-  assert.equal(replay.reason, "existing");
+  assert.equal(replay.proposal.id, result.proposal.id);
+  assert.equal(replay.reason, "existing-proposal");
+  assert.equal(spawnCalls.length, beforeSpawns, "replay starts no planner");
+  const approved = await harness.behavior.callRpc("coordinator_proposal_decide", {
+    projectId: "p1",
+    id: result.proposal.id,
+    action: "approve",
+  });
+  assert.ok(approved.goalId, "approval creates the grouped follow-up Goal");
+  assert.equal(spawnCalls.length, beforeSpawns + 1, "approval starts the planner");
+  const followUp = (await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(followUp.id, approved.goalId);
+  assert.equal(followUp.autoFollow.parentRunId, goalId);
+  assert.equal(followUp.autoFollow.autoApprove, false);
+  assert.equal(followUp.status, "planning");
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
     packet(followUp.id, [
@@ -5716,6 +5736,35 @@ test("manual follow-ups default to one human-gated follow-up goal and are idempo
     const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
     return res.goal.id === followUp.id && res.goal.status === "awaiting_approval" ? res.goal : null;
   }, "human-gated plan awaits approval");
+  await harness.lifecycle.dispose();
+});
+
+test("per-project followUpMode override chooses mode and skips findings already proposed as cards", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, boardTasks } = env;
+  await patchConfig(harness, { followUpMode: "cards", followUpModeOverrides: { p1: "goal" } });
+  const { goalId } = await createBlockedParent(env, "Override parent");
+  await waitFor(() => spawnCalls.length >= 2, "parent worker spawns");
+  const beforeProposed = boardTasks().filter((task) => task.state === "proposed").length;
+  const proposedGoal = await harness.behavior.callRpc("run_followups", { runId: goalId });
+  assert.ok(proposedGoal.proposal?.id, "override to goal queues a Coordinator proposal");
+  assert.equal(proposedGoal.created.length, 0);
+  await harness.behavior.callRpc("coordinator_proposal_decide", {
+    projectId: "p1",
+    id: proposedGoal.proposal.id,
+    action: "dismiss",
+  });
+  await patchConfig(harness, { followUpModeOverrides: { p1: "cards" } });
+  const cardResult = await harness.behavior.callRpc("run_followups", { runId: goalId });
+  assert.equal(cardResult.created.length, 1, "override to cards proposes a Kanvas card");
+  assert.equal(cardResult.proposal, undefined);
+  assert.equal(boardTasks().filter((task) => task.state === "proposed").length, beforeProposed + 1);
+  await patchConfig(harness, { followUpModeOverrides: { p1: "goal" } });
+  const replayGoal = await harness.behavior.callRpc("run_followups", { runId: goalId });
+  assert.equal(replayGoal.created.length, 0);
+  assert.equal(replayGoal.proposal, undefined, "existing Kanvas follow-up marker suppresses duplicate goal proposal");
+  assert.equal(replayGoal.reason, "existing");
+  assert.equal(boardTasks().filter((task) => task.state === "proposed").length, beforeProposed + 1);
   await harness.lifecycle.dispose();
 });
 

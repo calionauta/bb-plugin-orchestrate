@@ -585,24 +585,39 @@ export function mergeReviewBacklog(items: ReviewBacklogItem[]): ReviewBacklogIte
 const normalizeFollowUpText = (value: string): string =>
   value.toLowerCase().replace(/\s+/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
-function latestReviewAt(goal: GoalRecord, cardKey: string): number | undefined {
-  const card = goal.cards.find((item) => item.key === cardKey);
-  const reviews = [...(card?.reviewHistory ?? []), ...(card?.review ? [card.review] : [])];
-  const at = reviews.at(-1)?.at;
-  return typeof at === "number" && Number.isFinite(at) ? at : undefined;
-}
+export type GoalFollowUpFinding = ReviewBacklogItem & {
+  cardKey: string;
+  reviewedAt?: number;
+  /** git blob hash of the finding's file at review time, when the review captured it. */
+  scopeHash?: string;
+};
 
-export function goalFollowUps(goal: GoalRecord): Array<ReviewBacklogItem & { cardKey: string }> {
-  const byKey = new Map<string, ReviewBacklogItem & { cardKey: string }>();
+export function goalFollowUps(goal: GoalRecord): GoalFollowUpFinding[] {
+  const byKey = new Map<string, GoalFollowUpFinding>();
   for (const card of goal.cards) {
     const reviews = [...(card.reviewHistory ?? []), ...(card.review ? [card.review] : [])];
     for (const review of reviews) {
       for (const item of review.backlog ?? []) {
+        const rawFile = (item.file ?? "").trim();
+        const file = rawFile.replace(/\\/g, "/").replace(/^\.\//, "");
+        const scopeHash = file === "" ? undefined : review.scopeHashes?.[rawFile] ?? review.scopeHashes?.[file];
+        const finding: GoalFollowUpFinding = {
+          ...item,
+          cardKey: card.key,
+          ...(typeof review.at === "number" && Number.isFinite(review.at) ? { reviewedAt: review.at } : {}),
+          ...(scopeHash !== undefined && scopeHash !== "HEAD" && scopeHash !== "unknown" && scopeHash !== "deleted"
+            ? { scopeHash }
+            : {}),
+        };
         // Collapse the same finding reported by different lenses/rounds; keep the higher severity.
-        const key = `${card.key}|${(item.file ?? "").trim().toLowerCase()}|${normalizeFollowUpText(item.summary)}`;
+        const key = `${card.key}|${file.toLowerCase()}|${normalizeFollowUpText(item.summary)}`;
         const existing = byKey.get(key);
-        if (existing === undefined || (existing.severity === "low" && item.severity === "medium")) {
-          byKey.set(key, { ...item, cardKey: card.key });
+        if (
+          existing === undefined ||
+          (existing.severity === "low" && item.severity === "medium") ||
+          (existing.scopeHash === undefined && finding.scopeHash !== undefined)
+        ) {
+          byKey.set(key, finding);
         }
       }
     }
@@ -619,7 +634,25 @@ export type FollowUpSpec = {
   cardId?: string;
   file?: string;
   reviewedAt?: number;
+  scopeHash?: string;
 };
+
+/** Check a finding against the current git blob hash of its file; unverifiable specs stay for the planner. */
+export function followUpSpecCurrent(
+  spec: Pick<FollowUpSpec, "file" | "scopeHash">,
+  currentHash: (file: string) => string | null,
+): boolean {
+  if (spec.scopeHash === undefined || spec.file === undefined) return true;
+  const file = spec.file.replace(/:\d+(?::\d+)?$/, "").trim();
+  if (file === "" || file.startsWith("~") || file.startsWith("/") || /^[a-z]+:\/\//i.test(file)) {
+    return true;
+  }
+  try {
+    return currentHash(file) === spec.scopeHash;
+  } catch {
+    return false;
+  }
+}
 
 const followUpClip = (value: string, max: number): string => {
   const flat = value.replace(/\s+/g, " ").trim();
@@ -661,7 +694,6 @@ export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
   for (const item of goalFollowUps(goal)) {
     const card = cardsByKey.get(item.cardKey);
     const where = [item.file, item.evidence].filter((part): part is string => part !== undefined && part !== "");
-    const reviewedAt = latestReviewAt(goal, item.cardKey);
     push(
       `review|${item.cardKey}|${(item.file ?? "").trim().toLowerCase()}|${normalizeFollowUpText(item.summary)}`,
       `Follow up (${item.severity} ${item.lens}): ${item.summary}`,
@@ -671,7 +703,12 @@ export function followUpSpecs(goal: GoalRecord): FollowUpSpec[] {
         `Finding: ${item.summary}`,
         "Non-blocking follow-up proposed for human triage. Revalidate against the current tree; drop it if already fixed.",
       ].join("\n"),
-      { kind: "review", ...(item.file === undefined ? {} : { file: item.file }), ...(reviewedAt === undefined ? {} : { reviewedAt }) },
+      {
+        kind: "review",
+        ...(item.file === undefined ? {} : { file: item.file }),
+        ...(item.reviewedAt === undefined ? {} : { reviewedAt: item.reviewedAt }),
+        ...(item.scopeHash === undefined ? {} : { scopeHash: item.scopeHash }),
+      },
     );
   }
 

@@ -14,7 +14,7 @@ import {
   taskUsesUiLens,
   withStageInstructions,
 } from "../lib/team.ts";
-import { followUpSpecs } from "../lib/goal.ts";
+import { followUpSpecCurrent, followUpSpecs } from "../lib/goal.ts";
 import { ledgerRecord, ledgerReject, ledgerSummaries, normalizeLedger } from "../lib/ledger.ts";
 
 test("task kinds normalize to routed slugs and generic lenses are preserved", () => {
@@ -143,6 +143,8 @@ test("follow-up specs cover review backlog and blocked cards idempotently", () =
           },
         ],
         review: {
+          policy: "lenses",
+          at: 123,
           verdict: "passed_with_findings",
           summary: "ok",
           citations: ["src/a.ts:1"],
@@ -151,7 +153,8 @@ test("follow-up specs cover review backlog and blocked cards idempotently", () =
             { lens: "ui", severity: "medium", file: "src/a.ts", summary: "tighten spacing" },
             { lens: "correctness", severity: "low", file: "src/a.ts", summary: "tighten spacing" },
           ],
-          reviewedAt: 1,
+          scopeFiles: ["src/a.ts"],
+          scopeHashes: { "src/a.ts": "a".repeat(40) },
           round: 1,
         },
       },
@@ -167,6 +170,13 @@ test("follow-up specs cover review backlog and blocked cards idempotently", () =
   assert.match(specs[0].desc, /src\/a\.ts/);
   assert.match(specs[0].desc, /medium ui/);
   assert.doesNotMatch(specs[0].desc, /low correctness/);
+  assert.equal(specs[0].scopeHash, "a".repeat(40));
+  assert.equal(specs[0].reviewedAt, 123);
+  assert.equal(followUpSpecCurrent(specs[0], (file) => (file === "src/a.ts" ? "a".repeat(40) : null)), true);
+  assert.equal(followUpSpecCurrent(specs[0], () => "b".repeat(40)), false);
+  assert.equal(followUpSpecCurrent(specs[0], () => null), false);
+  assert.equal(followUpSpecCurrent({ file: "src/a.ts:12", scopeHash: "x" }, () => "x"), true);
+  assert.equal(followUpSpecCurrent({ file: "src/a.ts" }, () => null), true);
   assert.ok(specs.some((spec) => spec.title.includes("Unblock SHP-01: Card A")));
   assert.match(specs.find((spec) => spec.title.includes("Unblock"))?.desc ?? "", /check-a exited 1/);
   assert.match(specs.find((spec) => spec.title.includes("Unblock"))?.desc ?? "", /Attempt trail:\n- #1 failed in worker-ui \(worker-ui, pi\/harness-coding, reasoning high\) 1200 ms/);

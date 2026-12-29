@@ -384,6 +384,50 @@ function readRequestedSettingsTab(): SettingsTabRequest {
   return requestedSettingsTab ?? { tab: "general" };
 }
 
+function parseFollowUpModeOverrides(text: string): Record<string, "goal" | "cards"> {
+  const out: Record<string, "goal" | "cards"> = {};
+  for (const part of text.split(/[\n,]+/)) {
+    const match = part.trim().match(/^([^=:\s]+)\s*[=:]\s*(goal|cards)$/i);
+    if (match === null) continue;
+    out[match[1]] = match[2].toLowerCase() as "goal" | "cards";
+  }
+  return out;
+}
+
+function formatFollowUpModeOverrides(value: Record<string, "goal" | "cards">): string {
+  return Object.entries(value)
+    .map(([projectId, mode]) => `${projectId}=${mode}`)
+    .join(", ");
+}
+
+function FollowUpOverridesInput(props: {
+  value: Record<string, "goal" | "cards">;
+  onChange: (value: Record<string, "goal" | "cards">) => void;
+}) {
+  const canonical = formatFollowUpModeOverrides(props.value);
+  const [text, setText] = useState(canonical);
+  useEffect(() => {
+    if (formatFollowUpModeOverrides(parseFollowUpModeOverrides(text)) !== canonical) setText(canonical);
+    // Only react to external config changes, never to the user's in-progress typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canonical]);
+  return (
+    <Field
+      label="Per-project Follow-up mode overrides"
+      description="Optional projectId=mode pairs separated by commas or new lines (goal or cards). Unlisted projects use the toggle above."
+    >
+      <Input
+        value={text}
+        placeholder="proj_abc=cards, proj_def=goal"
+        onChange={(event) => {
+          setText(event.target.value);
+          props.onChange(parseFollowUpModeOverrides(event.target.value));
+        }}
+      />
+    </Field>
+  );
+}
+
 export function OrchestrateConfig() {
   const rpc = useRpc<typeof rpcContract>();
   const [initialRequest] = useState<SettingsTabRequest>(readRequestedSettingsTab);
@@ -1307,10 +1351,22 @@ export function OrchestrateConfig() {
             />
             <Toggle
               label="Discover follow-ups when a Run blocks or completes"
-              description="Runs follow-up delivery automatically for terminal Runs/Goals. Idempotent per Run; with grouping on it proposes a follow-up Goal, otherwise proposed Kanvas cards."
+              description="Runs follow-up delivery automatically for terminal Runs/Goals. Idempotent per Run; with grouping on it queues a follow-up Goal Coordinator proposal, otherwise proposed Kanvas cards."
               checked={draft.discoverFollowUps}
               onCheckedChange={(checked) => update("discoverFollowUps", checked)}
             />
+            <FollowUpOverridesInput
+              value={draft.followUpModeOverrides}
+              onChange={(value) => update("followUpModeOverrides", value)}
+            />
+            <p className="text-[12px] leading-5 text-muted-foreground">
+              Effective behavior: Flow → Auto-follow allowlisted projects start grouped follow-up Goals
+              automatically within the policy caps and auto-approve their plans. Every other project uses
+              the mode above:{" "}
+              {draft.followUpMode === "goal"
+                ? "a grouped follow-up Goal Coordinator proposal that waits for your approval before any planner starts."
+                : "proposed Kanvas cards that wait for your approval."}
+            </p>
           </SettingsSection>
           <SettingsSection
             icon="Workflow"
