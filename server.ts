@@ -7596,6 +7596,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return spawn;
   }
 
+  function activeGoalOnCheckout(goal: GoalRecord): GoalRecord | undefined {
+    return Object.values(goals).find(
+      (item) =>
+        item.id !== goal.id &&
+        !GOAL_TERMINAL_STATUSES.includes(item.status) &&
+        goalCheckoutKey(item) === goalCheckoutKey(goal),
+    );
+  }
+
   async function waitForGoalSpawns(goalId: string): Promise<void> {
     for (;;) {
       const pending = goalSpawns.get(goalId);
@@ -7604,8 +7613,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
   }
 
-  /** Threads the engine started for a Goal that may still touch its checkout. */
-  async function stopGoalOwnThreads(goal: GoalRecord): Promise<void> {
+  function goalOwnedThreadIds(goal: GoalRecord): string[] {
     const ids = new Set<string>();
     const push = (id: string | null | undefined): void => {
       if (typeof id === "string" && id !== "" && !id.startsWith("starting:")) ids.add(id);
@@ -7614,8 +7622,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     push(goal.currentWorkerThreadId);
     push(goal.plannerThreadId);
     for (const fix of goal.fixThreads ?? []) push(fix.threadId);
+    return [...ids];
+  }
+
+  async function stopGoalOwnThreads(goal: GoalRecord): Promise<void> {
     await Promise.allSettled(
-      [...ids].map(async (threadId) => {
+      goalOwnedThreadIds(goal).map(async (threadId) => {
         try {
           await bb.sdk.threads.stop({ threadId });
         } catch (error) {
@@ -7623,6 +7635,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }
       }),
     );
+  }
+
+  /** Stop every live thread the Goal owns and drain in-flight spawn lifecycles before touching the shared
+   * checkout; loops because a late spawn can record a new thread while stopping. */
+  async function quiesceGoal(goalId: string): Promise<void> {
+    const stopped = new Set<string>();
+    for (;;) {
+      await waitForGoalSpawns(goalId);
+      const snapshot = goalById(goalId);
+      if (snapshot === undefined) return;
+      const pending = goalOwnedThreadIds(snapshot).filter((id) => !stopped.has(id));
+      if (pending.length === 0 && (goalSpawns.get(goalId)?.size ?? 0) === 0) return;
+      for (const id of pending) stopped.add(id);
+      await stopGoalOwnThreads(snapshot);
+    }
   }
 
   /** Leave the Goal branch when the Goal ends: switch the shared checkout back to the branch it was on
@@ -7633,13 +7660,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const base = git.baseBranch ?? null;
     if (base === null || base === branch) return;
     const location = boardLocationOfGoal(goal);
-    const peer = Object.values(goals).some(
-      (item) =>
-        item.id !== goal.id &&
-        !GOAL_TERMINAL_STATUSES.includes(item.status) &&
-        goalCheckoutKey(item) === goalCheckoutKey(goal),
-    );
-    if (peer) {
+    if (activeGoalOnCheckout(goal) !== undefined) {
       git.notes.push(`git: left checkout unchanged — another active Goal shares this checkout (branch ${branch})`);
       return;
     }
@@ -7684,7 +7705,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const git = goal.git;
     if (git === undefined || git === null) return;
     if (git.prepared === true) {
-      if (git.branch !== null && git.disabled !== true) await enterGoalBranch(goal, git, git.branch);
+      if (git.branch !== null && git.disabled !== true) {
+        if (activeGoalOnCheckout(goal) !== undefined) {
+          const note = `git: branch ${git.branch} not re-entered — another active Goal shares this checkout`;
+          if (!git.notes.includes(note)) git.notes.push(note);
+        } else {
+          await enterGoalBranch(goal, git, git.branch);
+        }
+      }
       return;
     }
     git.prepared = true;
@@ -7800,9 +7828,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   async function finalizeGoalGit(goalId: string): Promise<void> {
-    await waitForGoalSpawns(goalId);
-    const snapshot = goalById(goalId);
-    if (snapshot !== undefined) await stopGoalOwnThreads(snapshot);
+    await quiesceGoal(goalId);
     await enqueue(async () => {
       const goal = goalById(goalId);
       const git = goal?.git ?? null;
@@ -7961,67 +7987,71 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const prompt = prepared.brief === "" ? basePrompt : `${basePrompt}\n\n${prepared.brief}`;
       const thread = await trackGoalSpawn(
         prepared.goalId,
-        spawnRole({
-        stage: prepared.spawnStage,
-        projectId,
-        parentThreadId: null,
-        prompt,
-        title: `${prepared.card.id} ${prepared.card.title}`.slice(0, 120),
-        extraMetadata: { orchestrateGoalId: prepared.goalId, orchestrateGoalCard: prepared.card.key },
-        watchdog: false,
-        allowInheritFallback: true,
-        location: prepared.location,
-        }),
-      );
-      const accepted = await enqueue(async () => {
-        const goal = goalById(prepared.goalId);
-        if (
-          goal === undefined ||
-          goal.status !== "running" ||
-          goal.currentWorkerThreadId !== `starting:${prepared.card.key}`
-        ) {
-          return false;
-        }
-        const card = goal.cards.find((item) => item.key === prepared.card.key);
-        if (card === undefined || card.status !== "running") return false;
-        card.threadId = thread.threadId;
-        card.workerThreadId = thread.threadId;
-        card.assignment = {
-          kind: taskKindForCard(goal, { key: card.key, kind: card.kind }),
-          stage: prepared.spawnStage,
-          role: thread.role,
-          providerId: thread.providerId,
-          model: thread.model,
-          reasoningLevel: thread.reasoningLevel,
-        };
-        card.startedAt = Date.now();
-        card.durationMs = null;
-        if (prepared.spawnStage !== prepared.baseStage) {
-          const attempt = card.attempts + 1;
-          const last = (card.teamEscalations ?? [])[(card.teamEscalations ?? []).length - 1];
-          if (last === undefined || last.attempt !== attempt || last.toStage !== prepared.spawnStage) {
-            const trail = [
-              ...(card.teamEscalations ?? []),
-              {
-                at: Date.now(),
-                attempt,
-                fromStage: prepared.baseStage,
-                toStage: prepared.spawnStage,
-                trigger: "failed-verification" as const,
-              },
-            ];
-            card.teamEscalations = trail.slice(-8);
+        (async () => {
+          const spawned = await spawnRole({
+            stage: prepared.spawnStage,
+            projectId,
+            parentThreadId: null,
+            prompt,
+            title: `${prepared.card.id} ${prepared.card.title}`.slice(0, 120),
+            extraMetadata: { orchestrateGoalId: prepared.goalId, orchestrateGoalCard: prepared.card.key },
+            watchdog: false,
+            allowInheritFallback: true,
+            location: prepared.location,
+          });
+          const accepted = await enqueue(async () => {
+            const goal = goalById(prepared.goalId);
+            if (
+              goal === undefined ||
+              goal.status !== "running" ||
+              goal.currentWorkerThreadId !== `starting:${prepared.card.key}`
+            ) {
+              return false;
+            }
+            const card = goal.cards.find((item) => item.key === prepared.card.key);
+            if (card === undefined || card.status !== "running") return false;
+            card.threadId = spawned.threadId;
+            card.workerThreadId = spawned.threadId;
+            card.assignment = {
+              kind: taskKindForCard(goal, { key: card.key, kind: card.kind }),
+              stage: prepared.spawnStage,
+              role: spawned.role,
+              providerId: spawned.providerId,
+              model: spawned.model,
+              reasoningLevel: spawned.reasoningLevel,
+            };
+            card.startedAt = Date.now();
+            card.durationMs = null;
+            if (prepared.spawnStage !== prepared.baseStage) {
+              const attempt = card.attempts + 1;
+              const last = (card.teamEscalations ?? [])[(card.teamEscalations ?? []).length - 1];
+              if (last === undefined || last.attempt !== attempt || last.toStage !== prepared.spawnStage) {
+                const trail = [
+                  ...(card.teamEscalations ?? []),
+                  {
+                    at: Date.now(),
+                    attempt,
+                    fromStage: prepared.baseStage,
+                    toStage: prepared.spawnStage,
+                    trigger: "failed-verification" as const,
+                  },
+                ];
+                card.teamEscalations = trail.slice(-8);
+              }
+            }
+            goal.currentWorkerThreadId = spawned.threadId;
+            goal.updatedAt = Date.now();
+            await persistGoals();
+            return true;
+          });
+          if (!accepted) {
+            await bb.sdk.threads.stop({ threadId: spawned.threadId }).catch(() => {});
+            return null;
           }
-        }
-        goal.currentWorkerThreadId = thread.threadId;
-        goal.updatedAt = Date.now();
-        await persistGoals();
-        return true;
-      });
-      if (!accepted) {
-        await bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
-        return;
-      }
+          return spawned;
+        })(),
+      );
+      if (thread === null) return;
       const earlySettle = takeEarlySettle(thread.threadId);
       if (earlySettle !== undefined) {
         void handleGoalSettled(earlySettle).catch((error: unknown) => {
@@ -9243,37 +9273,41 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       });
       const thread = await trackGoalSpawn(
         goal.id,
-        spawnRole({
-        stage: "plan",
-        projectId,
-        parentThreadId: null,
-        prompt: await goalPlannerPrompt(goal),
-        title: `Goal plan: ${goalShort(goal.objective, 48)}`,
-        extraMetadata: { orchestrateGoalId: goal.id },
-        watchdog: false,
-        allowInheritFallback: true,
-        location: boardLocationOfGoal(goal),
-        }),
+        (async () => {
+          const spawned = await spawnRole({
+            stage: "plan",
+            projectId,
+            parentThreadId: null,
+            prompt: await goalPlannerPrompt(goal),
+            title: `Goal plan: ${goalShort(goal.objective, 48)}`,
+            extraMetadata: { orchestrateGoalId: goal.id },
+            watchdog: false,
+            allowInheritFallback: true,
+            location: boardLocationOfGoal(goal),
+          });
+          const accepted = await enqueue(async () => {
+            const current = goalById(goalId);
+            if (
+              current === undefined ||
+              current.id !== goalId ||
+              current.status !== "planning" ||
+              current.plannerThreadId !== "starting:planner"
+            ) {
+              return false;
+            }
+            current.plannerThreadId = spawned.threadId;
+            current.updatedAt = Date.now();
+            await persistGoals();
+            return true;
+          });
+          if (!accepted) {
+            await bb.sdk.threads.stop({ threadId: spawned.threadId }).catch(() => {});
+            return null;
+          }
+          return spawned;
+        })(),
       );
-      const accepted = await enqueue(async () => {
-        const current = goalById(goalId);
-        if (
-          current === undefined ||
-          current.id !== goalId ||
-          current.status !== "planning" ||
-          current.plannerThreadId !== "starting:planner"
-        ) {
-          return false;
-        }
-        current.plannerThreadId = thread.threadId;
-        current.updatedAt = Date.now();
-        await persistGoals();
-        return true;
-      });
-      if (!accepted) {
-        await bb.sdk.threads.stop({ threadId: thread.threadId }).catch(() => {});
-        return;
-      }
+      if (thread === null) return;
       const earlySettle = takeEarlySettle(thread.threadId);
       if (earlySettle !== undefined) {
         void handleGoalSettled(earlySettle).catch((error: unknown) => {
@@ -9604,9 +9638,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const superseded = supersededParents[0];
     if (superseded !== undefined) {
       const parentId = superseded.id;
-      await waitForGoalSpawns(parentId);
-      const snapshot = goalById(parentId);
-      if (snapshot !== undefined) await stopGoalOwnThreads(snapshot);
+      await quiesceGoal(parentId);
       await enqueue(async () => {
         const parent = goalById(parentId);
         if (parent === undefined || parent.git === undefined || parent.git === null) return;
@@ -10464,7 +10496,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }
       }),
     );
-    await waitForGoalSpawns(stopped.id);
+    await quiesceGoal(stopped.id);
     if (newlyStopped) {
       // Only touch the shared checkout after the workers are stopped.
       await enqueue(async () => {
@@ -10926,27 +10958,31 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     ].filter((part) => part !== "");
     const thread = await trackGoalSpawn(
       current.id,
-      spawnRole({
-      stage: "worker",
-      projectId: current.projectId,
-      parentThreadId: null,
-      prompt: parts.join("\n\n"),
-      title: `Fix final check: ${goalShort(current.objective, 48)}`,
-      extraMetadata: { orchestrateGoalId: current.id, orchestrateFixFor: current.id },
-      watchdog: false,
-      allowInheritFallback: true,
-      location,
-      }),
+      (async () => {
+        const spawned = await spawnRole({
+          stage: "worker",
+          projectId: current.projectId,
+          parentThreadId: null,
+          prompt: parts.join("\n\n"),
+          title: `Fix final check: ${goalShort(current.objective, 48)}`,
+          extraMetadata: { orchestrateGoalId: current.id, orchestrateFixFor: current.id },
+          watchdog: false,
+          allowInheritFallback: true,
+          location,
+        });
+        const accepted = await enqueue(async () => {
+          const latest = goalById(runId);
+          if (latest === undefined || latest.status !== "blocked") return false;
+          latest.fixThreads = [...(latest.fixThreads ?? []), { threadId: spawned.threadId, at: Date.now() }].slice(-5);
+          latest.updatedAt = Date.now();
+          await persistGoals();
+          return true;
+        });
+        if (!accepted) await bb.sdk.threads.stop({ threadId: spawned.threadId }).catch(() => {});
+        return spawned;
+      })(),
     );
-    const updated = await enqueue(async () => {
-      const latest = goalById(runId);
-      if (latest === undefined) return current;
-      latest.fixThreads = [...(latest.fixThreads ?? []), { threadId: thread.threadId, at: Date.now() }].slice(-5);
-      latest.updatedAt = Date.now();
-      await persistGoals();
-      return latest;
-    });
-    return { run: updated, threadId: thread.threadId };
+    return { run: goalById(runId) ?? current, threadId: thread.threadId };
   }
 
   async function clearGoal(projectId: string, expectedRunId?: string): Promise<boolean> {
@@ -17533,7 +17569,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         bb.log.warn(`auto-follow timeout stop failed: ${errorText(error)}`);
       }
     }
-    await waitForGoalSpawns(stopped.id);
+    await quiesceGoal(stopped.id);
     const blocked = await enqueue(async () => {
       const current = goalById(stopped.id);
       if (current === undefined || goalIsFinished(current.status) || current.status === "blocked") return null;
