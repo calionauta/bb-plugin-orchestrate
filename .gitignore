@@ -6,3 +6,6 @@ node_modules
 .claude/
 /AGENTS.md
 /kanvas.json
+
+# Stelow workflow workspace artifacts (local; not part of the plugin)
+.stelow/
