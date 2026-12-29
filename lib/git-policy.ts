@@ -49,7 +49,16 @@ export const GIT_CURRENT_BRANCH_COMMAND = "git rev-parse --abbrev-ref HEAD";
 
 export function parseGitBranchName(output: string): string | null {
   const line = output.trim().split(/\r?\n/)[0]?.trim() ?? "";
-  if (line === "" || line === "HEAD" || !/^[A-Za-z0-9._/-]+$/.test(line)) return null;
+  // Git branch names may hold '+', '@', '=' and non-ASCII; reject only whitespace, control chars and ref syntax.
+  if (
+    line === "" ||
+    line === "HEAD" ||
+    /[\s\u0000-\u001f\u007f~^:?*\[\]\\]/.test(line) ||
+    line.includes("@{") ||
+    line.includes("..")
+  ) {
+    return null;
+  }
   return line;
 }
 
@@ -81,6 +90,10 @@ export function gitCheckoutCommand(branch: string): string {
 /** Safe delete: refuses a branch with unmerged commits. */
 export function gitDeleteBranchCommand(branch: string): string {
   return `git branch -d ${shellQuote(branch)}`;
+}
+
+export function gitBranchAheadCommand(base: string, branch: string): string {
+  return `git rev-list --count ${shellQuote(base)}..${shellQuote(branch)}`;
 }
 
 function unquotePorcelain(path: string): string {

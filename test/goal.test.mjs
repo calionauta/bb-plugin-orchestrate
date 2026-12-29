@@ -42,6 +42,7 @@ import {
   GIT_CURRENT_BRANCH_COMMAND,
   GIT_STATUS_COMMAND,
   GIT_STATUS_MARKER,
+  gitBranchAheadCommand,
   gitBranchCommand,
   gitBranchName,
   gitCheckoutCommand,
@@ -7215,6 +7216,7 @@ test("config git settings opt in per-card commits and Goal branch, skipping pre-
   queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
   const branch = gitBranchName(goalId);
   queueCommand(gitBranchCommand(branch), { exitCode: 0, output: "Switched to a new branch" });
+  queueCommand(gitBranchAheadCommand("main", branch), { exitCode: 0, output: "1\n" });
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
     packet(goalId, [
@@ -7254,6 +7256,7 @@ test("config git settings opt in per-card commits and Goal branch, skipping pre-
   assert.ok(done.git.notes.includes("git: back on main"), "the checkout returns to the starting branch");
   assert.ok(commands.some((entry) => entry.command === gitCheckoutCommand("main")));
   assert.ok(!commands.some((entry) => entry.command === gitDeleteBranchCommand(branch)), "a branch with commits is kept");
+  assert.ok(done.git.notes.includes(`git: kept branch ${branch} (1 commit(s) ahead of main)`));
   assert.ok(commands.some((entry) => entry.command === commitCommand));
   assert.ok(commands.some((entry) => entry.command === gitBranchCommand(branch)));
   assert.ok(commands.some((entry) => entry.command === GIT_BASELINE_COMMAND));
@@ -7276,6 +7279,7 @@ test("per-goal git override commits once at finish and pushes the Goal branch; f
   queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
   const branch = gitBranchName(goalId);
   queueCommand(gitBranchCommand(branch), { exitCode: 0, output: "Switched to a new branch" });
+  queueCommand(gitBranchAheadCommand("main", branch), { exitCode: 0, output: "0\n" });
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
     packet(goalId, [
@@ -7559,6 +7563,24 @@ test("Goal finish and stop record a worktree note when uncommitted files remain"
   const stopped = await second.harness.behavior.callRpc("goal_get", { projectId: "p1" });
   assert.match(stopped.goal.worktreeNote ?? "", /Working tree still has 1 uncommitted file\(s\): src\/b\.ts/);
   await second.harness.lifecycle.dispose();
+
+  const third = await setup({ files: { "/repo/src/c.ts": "c\n" } });
+  const c = await third.harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Note undeclared" });
+  await third.harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(c.goal.id, [{ key: "c", title: "Card C", desc: "Do C", deps: [], doneWhen: "check-c", files: ["src/c.ts"] }]),
+    { threadId: c.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(third.harness, "p1");
+  await waitFor(() => third.spawnCalls.length === 2, "worker spawn");
+  third.queueCommand(GIT_STATUS_COMMAND, { exitCode: 0, output: " M src/x.ts\n" });
+  await third.harness.behavior.callRpc("goal_stop", { projectId: "p1" });
+  const undeclared = await third.harness.behavior.callRpc("goal_get", { projectId: "p1" });
+  assert.match(
+    undeclared.goal.worktreeNote ?? "",
+    /Working tree still has 1 uncommitted file\(s\), none declared by this Goal: src\/x\.ts/,
+  );
+  await third.harness.lifecycle.dispose();
 });
 
 test("stopping a Goal returns the checkout to its branch and drops the empty Goal branch", async () => {
@@ -7574,6 +7596,7 @@ test("stopping a Goal returns the checkout to its branch and drops the empty Goa
   queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: `abc1234\n${GIT_STATUS_MARKER}\n` });
   queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
   const branch = gitBranchName(goalId);
+  queueCommand(gitBranchAheadCommand("main", branch), { exitCode: 0, output: "0\n" });
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
     packet(goalId, [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] }]),

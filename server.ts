@@ -53,6 +53,7 @@ import {
   GIT_BASELINE_COMMAND,
   GIT_CURRENT_BRANCH_COMMAND,
   GIT_STATUS_COMMAND,
+  gitBranchAheadCommand,
   gitBranchCommand,
   gitBranchName,
   gitCheckoutCommand,
@@ -7522,7 +7523,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           ...(boardPath === null ? [] : [normalizeRepoPath(boardPath)]),
         ]),
       ];
-      // The checkout is shared with other runs, so only paths this Goal declared count as its change.
+      // The checkout is shared with other runs, so declared paths name this Goal's changes first;
+      // undeclared fresh paths are still reported because they may be the Goal's uncommitted work.
       const own =
         declared.length === 0
           ? fresh
@@ -7534,8 +7536,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (own.length > 0) {
         const listed = own.slice(0, 10).join(", ");
         const more = own.length > 10 ? ` (+${own.length - 10} more)` : "";
-        note = `Working tree still has ${own.length} uncommitted file(s)${baseline === null ? "" : " changed since this Goal started"}: ${listed}${more}`;
-      } else if (dirty.length > 0 && fresh.length === 0) {
+        const extra = fresh.length - own.length;
+        note = `Working tree still has ${own.length} uncommitted file(s)${baseline === null ? "" : " changed since this Goal started"}: ${listed}${more}${extra > 0 ? ` (+${extra} other uncommitted path(s) in this shared checkout)` : ""}`;
+      } else if (fresh.length > 0) {
+        const listed = fresh.slice(0, 10).join(", ");
+        const more = fresh.length > 10 ? ` (+${fresh.length - 10} more)` : "";
+        note = `Working tree still has ${fresh.length} uncommitted file(s)${baseline === null ? "" : " changed since this Goal started"}, none declared by this Goal: ${listed}${more}`;
+      } else if (dirty.length > 0) {
         note = `Working tree has ${dirty.length} uncommitted pre-existing file(s), none changed by this Goal`;
       } else {
         note = null;
@@ -7588,9 +7595,22 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return;
       }
       git.notes.push(`git: back on ${base}`);
-      if (git.commits.length === 0) {
+      let ahead: number | null = null;
+      try {
+        const count = await runHostCommand(location, gitBranchAheadCommand(base, branch), 15000);
+        const parsed = count.exitCode === 0 ? Number.parseInt(count.output.trim(), 10) : Number.NaN;
+        if (Number.isInteger(parsed) && parsed >= 0) ahead = parsed;
+      } catch {
+        ahead = null;
+      }
+      if (ahead === null) {
+        git.notes.push(`git: kept branch ${branch} (could not count commits ahead of ${base})`);
+      } else if (ahead === 0) {
         const deleted = await runHostCommand(location, gitDeleteBranchCommand(branch), 15000);
         if (deleted.exitCode === 0) git.notes.push(`git: removed branch ${branch} (no commits)`);
+        else git.notes.push(`git: could not remove branch ${branch} (exit ${deleted.exitCode})`);
+      } else {
+        git.notes.push(`git: kept branch ${branch} (${ahead} commit(s) ahead of ${base})`);
       }
     } catch (error) {
       git.notes.push(`git: switch back to ${base} failed: ${errorText(error)}`);
@@ -10344,19 +10364,30 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       current.plannerThreadId = null;
       current.status = "cancelled";
       current.error = "Stopped by the human.";
-      if (current.git !== undefined && current.git !== null) await settleGoalGitCheckout(current, current.git);
       current.updatedAt = Date.now();
       await persistGoals();
       newlyStopped = true;
       return current;
     });
     cancelVerification(stopped.id);
-    for (const threadId of threadsToStop) {
-      void bb.sdk.threads.stop({ threadId }).catch((error: unknown) => {
-        bb.log.warn(`goal stop failed: ${errorText(error)}`);
-      });
-    }
+    await Promise.allSettled(
+      threadsToStop.map(async (threadId) => {
+        try {
+          await bb.sdk.threads.stop({ threadId });
+        } catch (error) {
+          bb.log.warn(`goal stop failed: ${errorText(error)}`);
+        }
+      }),
+    );
     if (newlyStopped) {
+      // Only touch the shared checkout after the workers are stopped.
+      await enqueue(async () => {
+        const current = goalById(stopped.id);
+        if (current === undefined || current.git === undefined || current.git === null) return;
+        await settleGoalGitCheckout(current, current.git);
+        current.updatedAt = Date.now();
+        await persistGoals();
+      });
       const planning = boardGoalPlanningSession(stopped.id, projectId);
       if (planning !== null && (planning.status === "running" || planning.status === "waiting")) {
         void planningRunner.cancel(planning.id).catch((error: unknown) => {

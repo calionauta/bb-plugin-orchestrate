@@ -5,6 +5,7 @@ import {
   GIT_BASELINE_COMMAND,
   GIT_CURRENT_BRANCH_COMMAND,
   GIT_STATUS_MARKER,
+  gitBranchAheadCommand,
   gitBranchCommand,
   gitBranchName,
   gitCheckoutCommand,
@@ -43,9 +44,14 @@ test("git commands quote user text and sanitize branch names", () => {
   assert.equal(gitBranchName("goal/weird name"), "orchestrate/goal-weird-name");
   assert.equal(GIT_CURRENT_BRANCH_COMMAND, "git rev-parse --abbrev-ref HEAD");
   assert.equal(parseGitBranchName("main\n"), "main");
+  assert.equal(parseGitBranchName("release/1.0+rc1"), "release/1.0+rc1");
+  assert.equal(parseGitBranchName("user@host"), "user@host");
+  assert.equal(parseGitBranchName("feature/ção"), "feature/ção");
   assert.equal(parseGitBranchName("HEAD\n"), null);
   assert.equal(parseGitBranchName(""), null);
   assert.equal(parseGitBranchName("fatal: not a git repository"), null);
+  assert.equal(parseGitBranchName("bad..name"), null);
+  assert.equal(gitBranchAheadCommand("main", "orchestrate/goal-g1"), "git rev-list --count 'main'..'orchestrate/goal-g1'");
   assert.equal(gitCheckoutCommand("main"), "git checkout 'main'");
   assert.equal(gitDeleteBranchCommand("orchestrate/goal-g1"), "git branch -d 'orchestrate/goal-g1'");
   assert.equal(
