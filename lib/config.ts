@@ -235,6 +235,15 @@ export interface OrchestrateConfig {
   coordinatorWakeEnabled: boolean;
   coordinatorWakeCoalesceMinutes: number;
   coordinatorWakeMaxPerHour: number;
+  /** Nudge a silent worker thread, then park the card; wake the coordinator on unanswered escalations. */
+  stallScanEnabled: boolean;
+  stallMinutes: number;
+  stallMaxNudges: number;
+  /** Ask the coordinator to look for new work when the board has nothing ready and no Goal is active. */
+  idleSweepEnabled: boolean;
+  idleSweepEveryMinutes: number;
+  idleSweepIdleMinutes: number;
+  idleSweepMaxProposals: number;
   /** Spawn Orchestrate work threads hidden from the BB sidebar; the coordinator thread stays visible. */
   hideWorkerThreads: boolean;
   /** User-configured execution directives (plain threads via decision model; Orchestrate workers deterministically). */
@@ -301,6 +310,13 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   coordinatorWakeEnabled: false,
   coordinatorWakeCoalesceMinutes: 5,
   coordinatorWakeMaxPerHour: 4,
+  stallScanEnabled: false,
+  stallMinutes: 20,
+  stallMaxNudges: 2,
+  idleSweepEnabled: false,
+  idleSweepEveryMinutes: 80,
+  idleSweepIdleMinutes: 30,
+  idleSweepMaxProposals: 5,
   hideWorkerThreads: true,
   executionDirectives: cloneExecutionDirectives(DEFAULT_EXECUTION_DIRECTIVES),
 };

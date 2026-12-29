@@ -249,6 +249,7 @@ export function normalizeProposals(raw: unknown): CoordinatorProposalStore {
 export function addProposal(
   store: CoordinatorProposalStore,
   input: ProposalInput,
+  options: { pendingCeiling?: number | null } = {},
 ): { store: CoordinatorProposalStore; proposal: CoordinatorProposal; created: boolean } {
   const proposal = buildProposal(input);
   const list = store[proposal.projectId] ?? [];
@@ -260,6 +261,12 @@ export function addProposal(
   if (pending >= COORDINATOR_PROPOSAL_MAX_PENDING) {
     throw new Error(
       `Too many pending coordinator proposals (${pending}). Approve or dismiss them before proposing more.`,
+    );
+  }
+  const ceiling = options.pendingCeiling ?? COORDINATOR_PROPOSAL_MAX_PENDING;
+  if (pending >= ceiling) {
+    throw new Error(
+      `Idle sweep proposed-card budget reached (${pending} pending, ceiling ${ceiling}). Approve or dismiss a proposal before proposing more.`,
     );
   }
   let id = proposal.id;

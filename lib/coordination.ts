@@ -1,6 +1,7 @@
 // Pure coordination helpers: worker escalations, running-card overlap claims and the
 // coalesced coordinator event-wake queue. No I/O; the server owns timers and threads.
 import { fileOverlap } from "./run.ts";
+import { IDLE_SWEEP_KIND } from "./sweep.ts";
 
 export const ESCALATION_KINDS = ["question", "scope-decision", "conflict"] as const;
 export type EscalationKind = (typeof ESCALATION_KINDS)[number];
@@ -50,6 +51,11 @@ const ESCALATION_WAIT_PREFIXES = ["Waiting for a human answer", "Waiting for the
 export function isEscalationWait(lastError: string | null | undefined): boolean {
   const text = (lastError ?? "").trim();
   return ESCALATION_WAIT_PREFIXES.some((prefix) => text.startsWith(prefix));
+}
+
+/** True when a card's lastError is an escalation parked for the coordinator. */
+export function isCoordinatorEscalationWait(lastError: string | null | undefined): boolean {
+  return (lastError ?? "").trim().startsWith(ESCALATION_WAIT_PREFIXES[1]);
 }
 
 /** The escalation note and the last Kanvas note written after it (the human/coordinator answer). */
@@ -185,15 +191,24 @@ const oneLine = (value: string, max: number): string => {
 /** Message body sent to the coordinator thread for one coalesced batch. */
 export function renderCoordinatorWakePrompt(batch: CoordinatorWakeBatch): string {
   const lines = batch.events.map((event) => {
+    if (event.kind === IDLE_SWEEP_KIND) {
+      return `- [${IDLE_SWEEP_KIND}] ${event.projectId}: ${oneLine(event.text, 500)}`;
+    }
     const target =
       event.cardId !== ""
         ? `card ${event.cardId} (${event.cardKey}) "${event.cardTitle}"`
         : `"${event.cardTitle}"`;
     return `- [${event.kind}] ${event.goalLabel} ${event.goalId}, ${target}: ${oneLine(event.text, 500)}`;
   });
+  const sweepLine = batch.events.some((event) => event.kind === IDLE_SWEEP_KIND)
+    ? [
+        "For an idle-sweep event: inspect the project and propose new cards with orchestrate_propose, at most the stated number; do not edit files or start work.",
+      ]
+    : [];
   return [
     `Events since the last check-in (${batch.events.length}):`,
     ...lines,
     "Answer each card with a Kanvas note (`python .agents/skills/kanvas/kanvas.py note <ID> -m \"...\"`) or propose follow-up work with orchestrate_propose. Plan approval, starting work and accepting results stay with the human.",
+    ...sweepLine,
   ].join("\n");
 }

@@ -7,7 +7,9 @@
 // The watchdog is purely event-driven: an event handler checks an in-memory
 // map that is loaded from kv at startup and persisted on change. With no
 // watched threads it does nothing — no timers, no background service, nothing
-// left running once the last watched thread settles.
+// left running once the last watched thread settles. The opt-in stall monitor
+// and idle sweep share one unref'd 60 s timer that exists only while one of
+// their settings is on.
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -291,6 +293,7 @@ import {
   escalationLastError,
   escalationNoteText,
   firstClaimOverlap,
+  isCoordinatorEscalationWait,
   isEscalationWait,
   nextCoordinatorWakeAt,
   normalizeEscalation,
@@ -304,6 +307,25 @@ import {
   type EscalationTarget,
   type RunningCardClaim,
 } from "./lib/coordination.ts";
+import {
+  normalizeStallState,
+  nudgeStillValid,
+  stallScan,
+  wakeStillValid,
+  type StallAction,
+  type StallObservation,
+  type StallState,
+} from "./lib/stall.ts";
+import {
+  IDLE_SWEEP_KIND,
+  idleSweepDue,
+  normalizeIdleSweepState,
+  renderIdleSweepRequest,
+  sweepBudgetExhausted,
+  sweepEntryFor,
+  type IdleSweepProject,
+  type IdleSweepState,
+} from "./lib/sweep.ts";
 import { runBbCli } from "./lib/bb-cli.ts";
 import {
   PlanningRunner,
@@ -1315,6 +1337,13 @@ const configViewSchema = z.object({
   coordinatorWakeEnabled: z.boolean(),
   coordinatorWakeCoalesceMinutes: z.number().int().min(0).max(60),
   coordinatorWakeMaxPerHour: z.number().int().min(1).max(12),
+  stallScanEnabled: z.boolean(),
+  stallMinutes: z.number().int().min(1).max(240),
+  stallMaxNudges: z.number().int().min(0).max(5),
+  idleSweepEnabled: z.boolean(),
+  idleSweepEveryMinutes: z.number().int().min(10).max(1440),
+  idleSweepIdleMinutes: z.number().int().min(5).max(1440),
+  idleSweepMaxProposals: z.number().int().min(1).max(20),
   executionDirectives: executionDirectivesSchema,
 });
 
@@ -1342,6 +1371,17 @@ export const rpcContract = defineRpcContract({
   stages_save: {
     input: z.object({ bindings: z.array(stageBindingSchema) }),
     output: z.object({ bindings: z.array(stageBindingSchema) }),
+  },
+  coordination_tick: {
+    input: z.object({ now: z.number().optional() }).nullable(),
+    output: z.object({
+      stall: z.object({
+        actions: z.array(
+          z.object({ kind: z.string(), key: z.string(), goalId: z.string(), cardId: z.string() }),
+        ),
+      }),
+      sweep: z.object({ due: z.array(z.string()) }),
+    }),
   },
   watch_list: {
     input: z.null(),
@@ -2671,6 +2711,33 @@ export default async function plugin(bb: BbPluginApi) {
     ) {
       return "Coordinator wake hourly cap must be an integer between 1 and 12.";
     }
+    if (!Number.isInteger(values.stallMinutes) || values.stallMinutes < 1 || values.stallMinutes > 240) {
+      return "Stall monitor silence window must be an integer between 1 and 240 minutes.";
+    }
+    if (!Number.isInteger(values.stallMaxNudges) || values.stallMaxNudges < 0 || values.stallMaxNudges > 5) {
+      return "Stall monitor nudges must be an integer between 0 and 5.";
+    }
+    if (
+      !Number.isInteger(values.idleSweepEveryMinutes) ||
+      values.idleSweepEveryMinutes < 10 ||
+      values.idleSweepEveryMinutes > 1440
+    ) {
+      return "Idle sweep cooldown after a productive sweep must be an integer between 10 and 1440 minutes.";
+    }
+    if (
+      !Number.isInteger(values.idleSweepIdleMinutes) ||
+      values.idleSweepIdleMinutes < 5 ||
+      values.idleSweepIdleMinutes > 1440
+    ) {
+      return "Idle sweep cooldown after an empty sweep must be an integer between 5 and 1440 minutes.";
+    }
+    if (
+      !Number.isInteger(values.idleSweepMaxProposals) ||
+      values.idleSweepMaxProposals < 1 ||
+      values.idleSweepMaxProposals > 20
+    ) {
+      return "Idle sweep proposal cap must be an integer between 1 and 20.";
+    }
     const directiveProblem = validateExecutionDirectiveList(values.executionDirectives);
     if (directiveProblem !== null) return directiveProblem;
     if (JSON.stringify(values).length > 240000) return "Configuration is too large (max 240 KB).";
@@ -2745,6 +2812,7 @@ export default async function plugin(bb: BbPluginApi) {
       configCache = normalized;
       ensureDirectiveEnvProviders();
       scheduleCoordinatorWakeFlush();
+      refreshCoordinationTimer();
       if (apiKey !== undefined) {
         decisionApiKeyCache = apiKey === null ? "" : apiKey.trim();
         await writeStoredSecret(decisionApiKeyCache);
@@ -2771,6 +2839,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   const PROJECT_DIGEST_KEY = "project-digest:v1";
+  const STALL_STATE_KEY = "stall-state:v1";
+  const IDLE_SWEEP_STATE_KEY = "idle-sweep-state:v1";
   const PROJECT_DIGEST_CLEARED_KEY = "project-digest-cleared:v1";
   let projectDigest: ProjectDigest = {};
   let projectDigestCleared: DigestCleared = {};
@@ -2798,6 +2868,11 @@ export default async function plugin(bb: BbPluginApi) {
   let coordinatorWakeQueue: CoordinatorWakeQueue = emptyCoordinatorWakeQueue();
   let coordinatorWakeTimer: ReturnType<typeof setTimeout> | undefined;
   let coordinatorProposals: CoordinatorProposalStore = {};
+  let stallState: StallState = {};
+  let idleSweepState: IdleSweepState = {};
+  let coordinationTimer: ReturnType<typeof setInterval> | undefined;
+  let coordinationTickRunning = false;
+  refreshCoordinationTimer();
   let coordinatorCheckins: CoordinatorCheckinStore = {};
   const coordinatorRunPolicies = new Map<
     string,
@@ -6017,7 +6092,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     projectId: string,
     cardKey: string,
     reason: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const applied = await enqueue(async () => {
       const current = goals[runId];
       if (current === undefined || current.projectId !== projectId || current.status !== "running") {
@@ -6035,7 +6110,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return { goal: current, card };
     });
-    if (applied === null) return;
+    if (applied === null) return false;
     await updateGoalBoard(
       applied.goal,
       (board) => {
@@ -6051,6 +6126,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const label = runLabel(applied.goal);
     notifyGoalOrigin(applied.goal, `${label} ${applied.goal.id}: card ${applied.card.key} blocked: ${reason}`);
     requestKick(projectId);
+    return true;
   }
 
   /** Park a running card (or just note any active card) with a typed escalation to the human or coordinator. */
@@ -13055,6 +13131,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         maxResumeAttempts: maxAttemptsOf(cfg.maxResumeAttempts),
       };
     },
+    coordination_tick: async (args) => runCoordinationTick(args?.now ?? Date.now()),
     decision_config: async () => decisionConfigView(),
     decision_invocation: async ({ text }) => runDecision("invocation", text),
     decision_run_config: async ({ text }) => runDecisionRunConfig(text, "", true, true),
@@ -16741,7 +16818,24 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     let result: ReturnType<typeof addProposal>;
     try {
-      result = addProposal(coordinatorProposals, input);
+      const projectProposals = coordinatorProposals[args.projectId] ?? [];
+      const sweepEntry = idleSweepState[args.projectId];
+      const createdSinceSweep =
+        sweepEntry === undefined
+          ? 0
+          : projectProposals.filter((proposal) => proposal.createdAt > sweepEntry.lastAt).length;
+      const pendingNow = projectProposals.filter((proposal) => proposal.status === "pending").length;
+      const sweepSpent = sweepBudgetExhausted({
+        state: idleSweepState,
+        projectId: args.projectId,
+        now: Date.now(),
+        enabled: configCache.idleSweepEnabled,
+        everyMinutes: configCache.idleSweepEveryMinutes,
+        createdSinceSweep,
+      });
+      result = addProposal(coordinatorProposals, input, {
+        pendingCeiling: sweepSpent ? pendingNow : null,
+      });
     } catch (error) {
       throw new PluginCliError(errorText(error), { code: "proposal_invalid" });
     }
@@ -17350,6 +17444,274 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     scheduleCoordinatorWakeFlush();
   }
 
+  // ---- stall monitor + idle sweep -----------------------------------------
+  // Both opt-in; one unref'd 60 s timer that only exists while a setting is on.
+  const COORDINATION_TICK_MS = 60_000;
+
+  function refreshCoordinationTimer(): void {
+    const wanted = configCache.stallScanEnabled || configCache.idleSweepEnabled;
+    if (!wanted) {
+      if (coordinationTimer !== undefined) {
+        clearInterval(coordinationTimer);
+        coordinationTimer = undefined;
+      }
+      return;
+    }
+    if (coordinationTimer !== undefined) return;
+    coordinationTimer = setInterval(() => {
+      if (coordinationTickRunning) return;
+      coordinationTickRunning = true;
+      runCoordinationTick(Date.now())
+        .catch((error: unknown) => bb.log.warn(`coordination tick failed: ${errorText(error)}`))
+        .finally(() => {
+          coordinationTickRunning = false;
+        });
+    }, COORDINATION_TICK_MS);
+    coordinationTimer.unref();
+  }
+
+  async function collectStallObservations(): Promise<StallObservation[]> {
+    const observations: StallObservation[] = [];
+    for (const goal of Object.values(goals)) {
+      const goalLabel = runLabel(goal);
+      for (const card of goal.cards) {
+        const base = {
+          key: `${goal.id}:${card.key}`,
+          goalId: goal.id,
+          projectId: goal.projectId,
+          goalLabel,
+          cardId: card.id,
+          cardKey: card.key,
+          cardTitle: card.title,
+          goalStatus: goal.status,
+          cardStatus: card.status,
+          lastError: card.lastError,
+        };
+        if (goal.status === "running" && card.status === "running") {
+          const threadId = card.threadId ?? null;
+          let lastActivityAt: number | null = card.startedAt ?? null;
+          if (threadId !== null) {
+            try {
+              const thread = await bb.sdk.threads.get({ threadId });
+              const updatedAt = typeof thread.updatedAt === "number" ? thread.updatedAt : 0;
+              lastActivityAt = Math.max(lastActivityAt ?? 0, updatedAt);
+            } catch {
+              // Thread gone: the card start time still ages it out and parks it.
+            }
+          }
+          observations.push({ ...base, threadId, lastActivityAt });
+          continue;
+        }
+        if (card.status === "blocked" && isCoordinatorEscalationWait(card.lastError)) {
+          observations.push({ ...base, threadId: null, lastActivityAt: null });
+        }
+      }
+    }
+    return observations;
+  }
+
+  async function runStallScan(now: number): Promise<StallAction[]> {
+    const cfg = await getConfig();
+    if (!cfg.stallScanEnabled) return [];
+    const raw = await collectStallObservations();
+    // A coordinator wake that cannot be queued burns no state: skip blocked observations
+    // while coordinator wakes are off or the project has no usable coordinator thread.
+    const wakeUsable = new Map<string, boolean>();
+    const observations: StallObservation[] = [];
+    for (const obs of raw) {
+      if (obs.cardStatus === "blocked") {
+        if (!cfg.coordinatorWakeEnabled) continue;
+        if (!wakeUsable.has(obs.projectId)) {
+          const stored = coordinatorThreads[obs.projectId];
+          let usable = false;
+          if (stored !== undefined) {
+            try {
+              usable = await coordinatorThreadUsable(stored);
+            } catch {
+              usable = false;
+            }
+          }
+          wakeUsable.set(obs.projectId, usable);
+        }
+        if (wakeUsable.get(obs.projectId) !== true) continue;
+      }
+      observations.push(obs);
+    }
+    const result = stallScan({
+      now,
+      policy: { enabled: true, minutes: cfg.stallMinutes, maxNudges: cfg.stallMaxNudges },
+      observations,
+      state: stallState,
+    });
+    const prevState = stallState;
+    let nextState = result.state;
+    const restore = (key: string): void => {
+      // An action that never landed must not spend the card's window or nudge count.
+      const copy = { ...nextState };
+      const previous = prevState[key];
+      if (previous === undefined) delete copy[key];
+      else copy[key] = previous;
+      nextState = copy;
+    };
+    const applied: StallAction[] = [];
+    for (const action of result.actions) {
+      if (action.kind === "nudge-worker") {
+        const valid = await enqueue(async () => {
+          const goal = goals[action.goalId];
+          const card = goal?.cards.find((item) => item.key === action.cardKey);
+          if (goal === undefined || card === undefined) return false;
+          return nudgeStillValid(action, {
+            goalStatus: goal.status,
+            cardStatus: card.status,
+            threadId: card.threadId ?? null,
+          });
+        });
+        if (!valid || action.threadId === null) {
+          restore(action.key);
+          continue;
+        }
+        try {
+          await sendText(action.threadId, action.note);
+          applied.push(action);
+        } catch (error) {
+          restore(action.key);
+          bb.log.warn(`stall nudge failed for ${action.threadId}: ${errorText(error)}`);
+        }
+      } else if (action.kind === "park-worker") {
+        if (await blockCardWithReason(action.goalId, action.projectId, action.cardKey, action.note)) {
+          applied.push(action);
+        } else {
+          restore(action.key);
+        }
+      } else if (action.kind === "wake-coordinator") {
+        const valid = await enqueue(async () => {
+          const goal = goals[action.goalId];
+          const card = goal?.cards.find((item) => item.key === action.cardKey);
+          if (goal === undefined || card === undefined) return false;
+          return wakeStillValid(action, {
+            goalStatus: goal.status,
+            cardStatus: card.status,
+            lastError: card.lastError,
+          });
+        });
+        if (!valid) {
+          // The escalation moved on while scanning: do not burn the once-per-escalation mark.
+          restore(action.key);
+          continue;
+        }
+        enqueueCoordinatorEvent({
+          projectId: action.projectId,
+          goalId: action.goalId,
+          goalLabel: action.goalLabel,
+          cardId: action.cardId,
+          cardKey: action.cardKey,
+          cardTitle: action.cardTitle,
+          kind: "escalation-stalled",
+          text: action.note,
+        });
+        applied.push(action);
+      }
+    }
+    stallState = nextState;
+    await bb.storage.kv.set(STALL_STATE_KEY, stallState);
+    return applied;
+  }
+
+  async function runIdleSweep(now: number): Promise<string[]> {
+    const cfg = await getConfig();
+    if (!cfg.idleSweepEnabled || !cfg.coordinatorWakeEnabled) return [];
+    // An undelivered sweep entry with no matching event left in the wake queue can never be
+    // confirmed (queue overflow evicted it, or the entry outlived the queue): drop it.
+    const inFlight = new Set(
+      Object.entries(coordinatorWakeQueue.pending)
+        .filter(([, pending]) => pending.events.some((event) => event.kind === IDLE_SWEEP_KIND))
+        .map(([projectId]) => projectId),
+    );
+    const orphans = Object.entries(idleSweepState)
+      .filter(([projectId, entry]) => entry.delivered !== true && !inFlight.has(projectId))
+      .map(([projectId]) => projectId);
+    if (orphans.length > 0) await rollbackUndeliveredSweeps(orphans);
+    const projects: IdleSweepProject[] = [];
+    for (const [projectId, stored] of Object.entries(coordinatorThreads)) {
+      let idle = false;
+      try {
+        if (!(await coordinatorThreadUsable(stored))) throw new Error("coordinator thread unusable");
+        const location = await boardLocation(projectId);
+        const { board } = await readBoardAt(location);
+        const activeGoal = Object.values(goals).some(
+          (goal) =>
+            goal.projectId === projectId &&
+            (goal.status === "running" ||
+              goal.status === "queued" ||
+              goal.status === "planning" ||
+              goal.status === "awaiting_approval"),
+        );
+        idle = !activeGoal && !boardTasks(board).some((task) => task.state === "todo" || task.state === "doing");
+      } catch {
+        // No readable board: not a sweep candidate.
+      }
+      const proposals = coordinatorProposals[projectId] ?? [];
+      projects.push({
+        projectId,
+        idle,
+        pendingProposals: proposals.filter((proposal) => proposal.status === "pending").length,
+        lastProposalAt: proposals.reduce((max, proposal) => Math.max(max, proposal.createdAt), 0),
+      });
+    }
+    const { due } = idleSweepDue({
+      now,
+      policy: {
+        enabled: true,
+        everyMinutes: cfg.idleSweepEveryMinutes,
+        idleMinutes: cfg.idleSweepIdleMinutes,
+        maxProposals: cfg.idleSweepMaxProposals,
+      },
+      state: idleSweepState,
+      projects,
+    });
+    if (due.length === 0) return due;
+    const next: IdleSweepState = { ...idleSweepState };
+    for (const projectId of due) {
+      const proposals = coordinatorProposals[projectId] ?? [];
+      next[projectId] = sweepEntryFor({
+        now,
+        previous: idleSweepState[projectId],
+        proposalCreatedAt: proposals.map((proposal) => proposal.createdAt),
+        maxProposals: cfg.idleSweepMaxProposals,
+      });
+      enqueueCoordinatorEvent({
+        projectId,
+        goalId: "",
+        goalLabel: "board",
+        cardId: "",
+        cardKey: "",
+        cardTitle: "Idle board",
+        kind: IDLE_SWEEP_KIND,
+        text: renderIdleSweepRequest(cfg.idleSweepMaxProposals),
+        at: now,
+      });
+    }
+    idleSweepState = next;
+    await bb.storage.kv.set(IDLE_SWEEP_STATE_KEY, idleSweepState);
+    return due;
+  }
+
+  async function runCoordinationTick(now: number) {
+    const actions = await runStallScan(now);
+    const due = await runIdleSweep(now);
+    return {
+      stall: {
+        actions: actions.map((action) => ({
+          kind: action.kind,
+          key: action.key,
+          goalId: action.goalId,
+          cardId: action.cardId,
+        })),
+      },
+      sweep: { due },
+    };
+  }
+
   function coordinatorWakeDelayMs(now: number): number | null {
     if (!configCache.coordinatorWakeEnabled) return null;
     const dueAt = nextCoordinatorWakeAt(
@@ -17378,10 +17740,46 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (typeof coordinatorWakeTimer === "object" && "unref" in coordinatorWakeTimer) coordinatorWakeTimer.unref();
   }
 
+  // An idle sweep is recorded at dispatch as undelivered; only a batch that reached the
+  // coordinator thread confirms it. A dropped or failed batch rolls the entry back so the
+  // next tick can dispatch the sweep again.
+  async function rollbackUndeliveredSweeps(projectIds: readonly string[]): Promise<void> {
+    const next = { ...idleSweepState };
+    let changed = false;
+    for (const projectId of projectIds) {
+      const entry = next[projectId];
+      if (entry !== undefined && entry.delivered !== true) {
+        delete next[projectId];
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    idleSweepState = next;
+    await bb.storage.kv.set(IDLE_SWEEP_STATE_KEY, idleSweepState);
+  }
+
+  async function confirmSweepDelivered(batch: CoordinatorWakeBatch): Promise<void> {
+    if (!batch.events.some((event) => event.kind === IDLE_SWEEP_KIND)) return;
+    const entry = idleSweepState[batch.projectId];
+    if (entry === undefined || entry.delivered === true) return;
+    const next = { ...idleSweepState, [batch.projectId]: { ...entry, delivered: true } };
+    idleSweepState = next;
+    await bb.storage.kv.set(IDLE_SWEEP_STATE_KEY, next);
+  }
+
+  async function rollbackSweepDispatch(batch: CoordinatorWakeBatch): Promise<void> {
+    if (!batch.events.some((event) => event.kind === IDLE_SWEEP_KIND)) return;
+    await rollbackUndeliveredSweeps([batch.projectId]);
+  }
+
   async function flushCoordinatorWakes(): Promise<void> {
     const cfg = await getConfig();
     if (!cfg.coordinatorWakeEnabled) {
+      const sweptProjects = Object.entries(coordinatorWakeQueue.pending)
+        .filter(([, pending]) => pending.events.some((event) => event.kind === IDLE_SWEEP_KIND))
+        .map(([projectId]) => projectId);
       coordinatorWakeQueue = { ...coordinatorWakeQueue, pending: {} };
+      await rollbackUndeliveredSweeps(sweptProjects);
       return;
     }
     const taken = takeDueCoordinatorWakes(coordinatorWakeQueue, Date.now(), {
@@ -17393,22 +17791,26 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       bb.log.warn(
         `coordinator wake dropped for ${batch.projectId}: hourly cap (${cfg.coordinatorWakeMaxPerHour}) reached`,
       );
+      await rollbackSweepDispatch(batch);
     }
     for (const batch of taken.due) {
+      let delivered = false;
       try {
-        await wakeCoordinatorWithBatch(batch);
+        delivered = await wakeCoordinatorWithBatch(batch);
       } catch (error) {
         bb.log.warn(`coordinator wake failed for ${batch.projectId} (${errorText(error)})`);
       }
+      if (delivered) await confirmSweepDelivered(batch);
+      else await rollbackSweepDispatch(batch);
     }
     scheduleCoordinatorWakeFlush();
   }
 
-  async function wakeCoordinatorWithBatch(batch: CoordinatorWakeBatch): Promise<void> {
+  async function wakeCoordinatorWithBatch(batch: CoordinatorWakeBatch): Promise<boolean> {
     const stored = coordinatorThreads[batch.projectId];
     if (stored === undefined || !(await coordinatorThreadUsable(stored))) {
       bb.log.warn(`coordinator wake skipped for ${batch.projectId}: no usable coordinator thread`);
-      return;
+      return false;
     }
     const message = renderCoordinatorWakePrompt(batch);
     try {
@@ -17416,7 +17818,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await sendText(stored.threadId, prompt);
     } catch (error) {
       bb.log.warn(`coordinator wake failed for ${stored.threadId} (${errorText(error)})`);
-      return;
+      return false;
     }
     const nextThreads = {
       ...coordinatorThreads,
@@ -17424,6 +17826,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     };
     coordinatorThreads = nextThreads;
     await bb.storage.kv.set(COORDINATOR_THREADS_KEY, nextThreads);
+    return true;
   }
 
   const AUTO_FOLLOW_SOURCE = "auto-follow";
@@ -18016,6 +18419,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     for (const record of Object.values(coordinatorThreads)) coordinatorThreadIds.add(record.threadId);
     coordinatorProposals = normalizeProposals(await bb.storage.kv.get<unknown>(COORDINATOR_PROPOSALS_KEY));
     coordinatorCheckins = normalizeCheckins(await bb.storage.kv.get<unknown>(COORDINATOR_CHECKINS_KEY));
+    stallState = normalizeStallState(await bb.storage.kv.get<unknown>(STALL_STATE_KEY));
+    idleSweepState = normalizeIdleSweepState(await bb.storage.kv.get<unknown>(IDLE_SWEEP_STATE_KEY));
+    // The wake queue is in memory only: a sweep still in flight at shutdown can never be
+    // confirmed, so drop its entry and let the next tick dispatch it again.
+    idleSweepState = Object.fromEntries(
+      Object.entries(idleSweepState).filter(([, entry]) => entry.delivered === true),
+    );
 
     const rawWatched = await bb.storage.kv.get<unknown>(WATCHED_KEY);
     const parsedWatched = watchedSchema.safeParse(rawWatched);
@@ -18446,6 +18856,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   bb.onDispose(() => {
+    if (coordinationTimer !== undefined) clearInterval(coordinationTimer);
+    coordinationTimer = undefined;
     planningRunner.dispose();
     for (const timer of autoFollowTimers.values()) clearTimeout(timer);
     autoFollowTimers.clear();

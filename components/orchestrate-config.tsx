@@ -876,6 +876,96 @@ export function OrchestrateConfig() {
           </SettingsSection>
 
           <SettingsSection
+            icon="Workflow"
+            title="Stall monitor"
+            description="Nudge a silent worker thread, then park the card; wake the coordinator when an escalation goes unanswered. Costs turns: off by default."
+          >
+            <Toggle
+              label="Stall monitor enabled"
+              description="Check running cards and parked coordinator escalations every minute for silence past the window."
+              checked={draft.stallScanEnabled}
+              onCheckedChange={(checked) => update("stallScanEnabled", checked)}
+            />
+            <div className="grid gap-4 md:grid-cols-2">
+              <Field
+                label="Silence window (minutes)"
+                description="No worker activity for this long counts as a stall (1–240)."
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  max={240}
+                  value={draft.stallMinutes}
+                  onChange={(event) => update("stallMinutes", Number(event.target.value))}
+                />
+              </Field>
+              <Field
+                label="Max nudges before parking"
+                description="How many nudges a silent worker gets before the card is parked (0–5)."
+              >
+                <Input
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={draft.stallMaxNudges}
+                  onChange={(event) => update("stallMaxNudges", Number(event.target.value))}
+                />
+              </Field>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
+            icon="Workflow"
+            title="Idle sweep"
+            description="When the board has no ready card and no Goal is active, ask the coordinator to look for new work. Needs the coordinator wake enabled; off by default."
+          >
+            <Toggle
+              label="Idle sweep enabled"
+              description="Wake the coordinator with a bounded request to propose new Kanvas cards while the board is idle."
+              checked={draft.idleSweepEnabled}
+              onCheckedChange={(checked) => update("idleSweepEnabled", checked)}
+            />
+            <div className="grid gap-4 md:grid-cols-3">
+              <Field
+                label="Cooldown after proposals (minutes)"
+                description="Wait this long after a sweep that proposed cards (10–1440)."
+              >
+                <Input
+                  type="number"
+                  min={10}
+                  max={1440}
+                  value={draft.idleSweepEveryMinutes}
+                  onChange={(event) => update("idleSweepEveryMinutes", Number(event.target.value))}
+                />
+              </Field>
+              <Field
+                label="Cooldown after an empty sweep (minutes)"
+                description="Wait this long after a sweep that proposed nothing (5–1440)."
+              >
+                <Input
+                  type="number"
+                  min={5}
+                  max={1440}
+                  value={draft.idleSweepIdleMinutes}
+                  onChange={(event) => update("idleSweepIdleMinutes", Number(event.target.value))}
+                />
+              </Field>
+              <Field
+                label="Max proposals per sweep"
+                description="Stated cap in the sweep request; no sweep runs while this many proposals await a decision (1–20)."
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={draft.idleSweepMaxProposals}
+                  onChange={(event) => update("idleSweepMaxProposals", Number(event.target.value))}
+                />
+              </Field>
+            </div>
+          </SettingsSection>
+
+          <SettingsSection
             icon="Target"
             title="Reviews"
             description="Controls the runner-owned review workflow and its bounded reasoning escalation."
