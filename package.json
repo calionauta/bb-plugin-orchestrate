@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-orchestrate",
-  "version": "0.23.8",
+  "version": "0.23.9",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.mjs",
