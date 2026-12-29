@@ -2242,7 +2242,7 @@ export function OrchestrateConfig() {
                                   >
                                     <Input
                                       aria-label="Env name"
-                                      placeholder="MODULATOR_ROLE"
+                                      placeholder="ENV_NAME"
                                       value={pair.name}
                                       onChange={(event) => {
                                         if (directive.action.kind !== "env") return;

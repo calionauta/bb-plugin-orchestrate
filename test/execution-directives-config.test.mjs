@@ -11,7 +11,15 @@ async function boot() {
 
 async function saveDirectiveAction(harness, action) {
   const current = (await harness.behavior.callRpc("config_get", null)).values;
-  const directive = current.executionDirectives[0];
+  const directive = current.executionDirectives[0] ?? {
+    id: "env-check",
+    label: "Env check",
+    enabled: true,
+    when: "build tasks",
+    action: { kind: "prompt", text: "start" },
+    scopes: { plainThread: false, orchestrateExecution: true },
+    threshold: null,
+  };
   return harness.behavior.callRpc("config_save", {
     values: {
       ...current,

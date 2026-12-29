@@ -11,8 +11,6 @@ import {
 import type { GitBranchPolicy, GitCommitPolicy, GitPushPolicy } from "./git-policy.ts";
 import { normalizeReviewLenses, normalizeTaskRoutes, type ReviewLensDef, type TaskRoute } from "./team.ts";
 import {
-  DEFAULT_EXECUTION_DIRECTIVES,
-  cloneExecutionDirectives,
   normalizeExecutionDirectives,
   type ExecutionDirective,
 } from "./directives.ts";
@@ -318,7 +316,7 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   idleSweepIdleMinutes: 30,
   idleSweepMaxProposals: 5,
   hideWorkerThreads: true,
-  executionDirectives: cloneExecutionDirectives(DEFAULT_EXECUTION_DIRECTIVES),
+  executionDirectives: [],
 };
 
 export const CONFIG_KEYS = Object.keys(CONFIG_DEFAULTS) as ConfigKey[];
@@ -429,7 +427,7 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
     ...CONFIG_DEFAULTS,
     taskRoutes: normalizeTaskRoutes(null),
     reviewLenses: normalizeReviewLenses(null),
-    executionDirectives: cloneExecutionDirectives(DEFAULT_EXECUTION_DIRECTIVES),
+    executionDirectives: [] as ExecutionDirective[],
   };
   if (!raw || typeof raw !== "object") return out;
   out.taskRoutes = normalizeTaskRoutes((raw as Record<string, unknown>).taskRoutes);

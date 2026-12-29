@@ -36,22 +36,6 @@ export const EXECUTION_DIRECTIVE_ID = /^[a-z0-9][a-z0-9-]{0,47}$/;
 export const EXECUTION_DIRECTIVE_PROVIDER = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const EXECUTION_DIRECTIVE_ENV = /^[A-Z_][A-Z0-9_]*$/;
 
-export const DEFAULT_EXECUTION_DIRECTIVE: ExecutionDirective = {
-  id: "modulator-build",
-  label: "Modulator build",
-  enabled: true,
-  when: "Tasks that implement, fix, refactor or otherwise change repository files (not pure questions, explanations or planning without edits).",
-  action: {
-    kind: "env",
-    providerId: "pi",
-    env: [{ name: "MODULATOR_ROLE", value: "build" }],
-  },
-  scopes: { plainThread: true, orchestrateExecution: true },
-  threshold: null,
-};
-
-export const DEFAULT_EXECUTION_DIRECTIVES: ExecutionDirective[] = [DEFAULT_EXECUTION_DIRECTIVE];
-
 /** Stages that plan, review, verify or coordinate never receive execution directives. */
 export const NON_EXECUTION_STAGES: ReadonlySet<string> = new Set([
   "shape",

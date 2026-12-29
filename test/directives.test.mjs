@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CONFIG_DEFAULTS, configWithDefaults } from "../lib/config.ts";
 import {
-  DEFAULT_EXECUTION_DIRECTIVE,
   applyExecutionDirectivesToPrompt,
   directiveDecisionCriteria,
   directiveDecisionQuestionName,
@@ -27,18 +26,23 @@ function prependDirective(overrides = {}) {
   };
 }
 
-test("default config ships the Modulator build env directive", () => {
-  const config = configWithDefaults(null);
-  const directive = config.executionDirectives.find((item) => item.id === "modulator-build");
-  assert.ok(directive);
-  assert.equal(directive.enabled, true);
-  assert.equal(directive.label, "Modulator build");
-  assert.equal(directive.action.kind, "env");
-  assert.equal(directive.action.providerId, "pi");
-  assert.deepEqual(directive.action.env, [{ name: "MODULATOR_ROLE", value: "build" }]);
-  assert.equal(directive.scopes.plainThread, true);
-  assert.equal(directive.scopes.orchestrateExecution, true);
-  assert.deepEqual(CONFIG_DEFAULTS.executionDirectives[0], DEFAULT_EXECUTION_DIRECTIVE);
+function envDirective(overrides = {}) {
+  return {
+    id: "build-env",
+    label: "Build env",
+    enabled: true,
+    when: "Any task that edits code",
+    action: { kind: "env", providerId: "pi", env: [{ name: "MODE", value: "build" }] },
+    scopes: { plainThread: true, orchestrateExecution: true },
+    threshold: null,
+    ...overrides,
+  };
+}
+
+test("default config ships no execution directives", () => {
+  assert.deepEqual(CONFIG_DEFAULTS.executionDirectives, []);
+  assert.deepEqual(configWithDefaults(null).executionDirectives, []);
+  assert.deepEqual(configWithDefaults({}).executionDirectives, []);
 });
 
 test("configWithDefaults preserves explicit empty and normalizes legacy and new directives", () => {
@@ -180,7 +184,7 @@ test("prompt directives are injected deterministically into worker prompts only"
     prompt,
   );
   assert.equal(
-    applyExecutionDirectivesToPrompt(prompt, [{ ...DEFAULT_EXECUTION_DIRECTIVE }], "worker"),
+    applyExecutionDirectivesToPrompt(prompt, [envDirective()], "worker"),
     prompt,
     "env directives do not alter prompt text",
   );
@@ -203,8 +207,9 @@ test("plain thread prompt block requires a matched directive and the plain scope
 });
 
 test("env directives apply all variables to execution workers and matched plain threads, per provider", () => {
+  const env = envDirective();
   const directives = [
-    DEFAULT_EXECUTION_DIRECTIVE,
+    env,
     {
       id: "multi",
       label: "Multi",
@@ -214,7 +219,7 @@ test("env directives apply all variables to execution workers and matched plain 
         kind: "env",
         providerId: "pi",
         env: [
-          { name: "MODE", value: "strict" },
+          { name: "STRICT", value: "1" },
           { name: "TRACE", value: "1" },
         ],
       },
@@ -224,27 +229,27 @@ test("env directives apply all variables to execution workers and matched plain 
   ];
   assert.deepEqual(executionDirectiveProviderIds(directives), ["pi"]);
   assert.deepEqual(
-    executionDirectiveEnv([DEFAULT_EXECUTION_DIRECTIVE], { providerId: "pi", stage: "worker" }).map(
+    executionDirectiveEnv([env], { providerId: "pi", stage: "worker" }).map(
       (entry) => [entry.name, entry.value],
     ),
-    [["MODULATOR_ROLE", "build"]],
+    [["MODE", "build"]],
   );
   assert.deepEqual(
     executionDirectiveEnv(directives, { providerId: "pi", stage: "worker" }).map((entry) => entry.name),
-    ["MODULATOR_ROLE", "MODE", "TRACE"],
+    ["MODE", "STRICT", "TRACE"],
   );
   assert.deepEqual(executionDirectiveEnv(directives, { providerId: "pi", stage: "plan" }), []);
   assert.deepEqual(executionDirectiveEnv(directives, { providerId: "pi", stage: "review" }), []);
   assert.deepEqual(executionDirectiveEnv(directives, { providerId: "claude-code", stage: "worker" }), []);
   assert.deepEqual(
-    executionDirectiveEnv([DEFAULT_EXECUTION_DIRECTIVE], {
+    executionDirectiveEnv([env], {
       providerId: "pi",
-      plainMatchedIds: new Set(["modulator-build"]),
+      plainMatchedIds: new Set(["build-env"]),
     }).map((entry) => entry.name),
-    ["MODULATOR_ROLE"],
+    ["MODE"],
   );
   assert.deepEqual(
-    executionDirectiveEnv([DEFAULT_EXECUTION_DIRECTIVE], {
+    executionDirectiveEnv([env], {
       providerId: "pi",
       plainMatchedIds: new Set(["other"]),
       stage: "coordinator",

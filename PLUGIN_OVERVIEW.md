@@ -31,6 +31,6 @@ Both normalize to one linted RunPlan; origin defaults live in Settings, overrida
 
 ## Settings and integrations
 - Settings: Definition of Done, prompts with reset, roles, planning defaults, decision model, watchdog, coordination, Git, archive.
-- Execution directives: prompt preludes or env vars per bb provider (default Modulator build: `MODULATOR_ROLE=build` on `pi`); CLI args/setup gated until bb launch hooks.
+- Execution directives: user-authored prompt preludes or env vars per bb provider (empty on fresh install); CLI args/setup gated until bb launch hooks.
 - Optional decision model: composer gates, lane/autonomy inference, Goal fit/plan hints, kinds invocation/preflight/plan-review/goal/goal-plan/planning-mode/run-config; advisory, never blocking.
 - CLI/tools: `bb orchestrate ...`, `orchestrate_*`; Kanvas, pele.run Mermaid, BB Workflows, host file routes.
