@@ -309,8 +309,9 @@ Planning runner: planning sessions belong to the plugin and persist in SQLite (`
 
 ```sh
 npm install
-./node_modules/.bin/tsc --noEmit
+npm run typecheck
 npm test
+npm run check   # typecheck + test
 bb plugin build
 bb plugin reload orchestrate
 ```
