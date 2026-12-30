@@ -136,6 +136,7 @@ export type PlanningSession = {
   projectId: string;
   projectRoot: string;
   origin: PlanningOrigin;
+  hostThreadId?: string | null;
   targetId: string | null;
   mode: PlanningMode;
   lane: RunLane;
@@ -210,6 +211,11 @@ export type PlanningExecutor = {
   }>;
   status(runId: string, session: PlanningSession): Promise<PlanningWorkflowStatus>;
   stop?(runId: string, session: PlanningSession): Promise<void>;
+  /** Pin or replace the workflow host thread for a board-origin session. */
+  selectHostThread?(request: {
+    session: PlanningSession;
+    excludeThreadId?: string | null;
+  }): Promise<string | null>;
 };
 
 export type PlanningStore = {
@@ -624,6 +630,7 @@ export function createPlanningSession(input: PlanningStartInput, now = Date.now(
     projectId: input.projectId.trim(),
     projectRoot: input.projectRoot,
     origin: input.origin,
+    hostThreadId: null,
     targetId: input.targetId ?? null,
     mode: input.mode,
     lane,
@@ -745,6 +752,20 @@ function receiptForGeneration(
     .find((item) => item.kind === kind && item.generation === session.generation);
 }
 
+export function isHostThreadRecoveryError(message: string): boolean {
+  return /workflow_cancelled|cancel(?:l)?ed|origin.*(?:thread|invalid|missing|not found|archived|deleted)|thread.*(?:invalid|missing|not found|archived|deleted|gone)|no live thread|no thread to run/i.test(
+    message,
+  );
+}
+
+function isTransientWorkflowFailure(status: string, detail: string, elapsedMs: number): boolean {
+  const normalized = status.toLowerCase();
+  if ((normalized === "cancelled" || normalized === "canceled") && elapsedMs <= 5000) return true;
+  return /workflow_cancelled|^cancel(?:l)?ed$|origin\b.*\b(?:invalid|missing|not found|archived|deleted)\b|thread\b.*\b(?:invalid|missing|not found|archived|deleted|gone)\b/i.test(
+    detail,
+  );
+}
+
 export function isTokenStale(session: PlanningSession, token: StageOutputToken): boolean {
   if (session.status !== "running") return true;
   const inFlight = session.inFlight;
@@ -811,6 +832,7 @@ export class PlanningRunner {
   private readonly onSettled: ((session: PlanningSession) => void) | undefined;
   private readonly onRevision: ((session: PlanningSession) => void) | undefined;
   private readonly activeLoops = new Set<string>();
+  private readonly hostRecoveries = new Set<string>();
   private disposed = false;
 
   constructor(options: PlanningRunnerOptions) {
@@ -947,6 +969,55 @@ export class PlanningRunner {
     }
   }
 
+  private async tryRecoverHost(
+    session: PlanningSession,
+    failedRunId: string | null,
+    code: string,
+    message: string,
+  ): Promise<boolean> {
+    if (
+      this.executor.selectHostThread === undefined ||
+      (session.origin.kind === "thread" && session.origin.threadId !== null && session.origin.threadId !== "")
+    ) {
+      return false;
+    }
+    const key = `${session.id}:${session.generation}:${session.stage}`;
+    if (this.hostRecoveries.has(key)) return false;
+    const failedHost = session.hostThreadId ?? null;
+    let hostId: string | null = null;
+    try {
+      hostId = await this.executor.selectHostThread({ session, excludeThreadId: failedHost });
+    } catch (error) {
+      this.log(`planning ${session.id}: could not choose a replacement host thread: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+    if (hostId === null || hostId === "" || hostId === failedHost) return false;
+    this.hostRecoveries.add(key);
+    const inFlight = session.inFlight;
+    if (inFlight !== null) {
+      addStageRecord(session, {
+        stage: inFlight.stage,
+        attempt: inFlight.attempt,
+        status: code === "workflow_cancelled" ? "cancelled" : "failed",
+        workflowRunId: inFlight.workflowRunId ?? failedRunId,
+        output: null,
+        receipt: null,
+        error: `${code}: ${message}`,
+        startedAt: inFlight.startedAt,
+        finishedAt: this.now(),
+        generation: inFlight.generation,
+        version: inFlight.version,
+      });
+    }
+    session.inFlight = null;
+    session.hostThreadId = hostId;
+    session.version += 1;
+    this.save(session);
+    this.log(`planning ${session.id}: retrying ${session.stage} on replacement host thread ${hostId} after ${code}`);
+    void this.advance(session.id);
+    return true;
+  }
+
   private async startWorkflowStage(sessionId: string): Promise<void> {
     if (this.disposed) return;
     const loaded = this.store.get(sessionId);
@@ -963,9 +1034,17 @@ export class PlanningRunner {
       startedAt: this.now(),
     };
     this.save(loaded);
-    const descriptor = buildStageDescriptor(loaded, stage);
     let runId: string;
     try {
+      if (this.executor.selectHostThread !== undefined) {
+        const hostId = await this.executor.selectHostThread({ session: loaded, excludeThreadId: null });
+        if (hostId === null || hostId === "") {
+          throw new Error(`Project ${loaded.projectId} has no live thread to run the planning workflow in`);
+        }
+        loaded.hostThreadId = hostId;
+        this.save(loaded);
+      }
+      const descriptor = buildStageDescriptor(loaded, stage);
       const started = await this.executor.start({ session: loaded, descriptor, attempt });
       runId = started.runId;
     } catch (error) {
@@ -974,6 +1053,12 @@ export class PlanningRunner {
       if (current === null) return;
       if (current.inFlight?.stage !== stage || current.inFlight.attempt !== attempt) return;
       const message = error instanceof Error ? error.message : String(error);
+      if (
+        isHostThreadRecoveryError(message) &&
+        (await this.tryRecoverHost(current, null, "workflow_start_failed", message))
+      ) {
+        return;
+      }
       this.fail(current, "workflow_start_failed", message);
       return;
     }
@@ -1080,7 +1165,15 @@ export class PlanningRunner {
         const latest = this.store.get(sessionId);
         if (latest !== null && !isTokenStale(latest, token)) {
           const detail = outcome.error ?? (status === "cancelled" || status === "canceled" ? "workflow was cancelled" : "workflow failed");
-          this.fail(latest, status === "failed" ? "workflow_failed" : "workflow_cancelled", detail);
+          const code = status === "failed" ? "workflow_failed" : "workflow_cancelled";
+          const startedAt = latest.inFlight?.startedAt ?? this.now();
+          if (
+            isTransientWorkflowFailure(status, detail, Math.max(0, this.now() - startedAt)) &&
+            (await this.tryRecoverHost(latest, token.workflowRunId, code, detail))
+          ) {
+            return;
+          }
+          this.fail(latest, code, detail);
         }
         return;
       }

@@ -719,6 +719,7 @@ const planningSessionSchema = z.object({
   projectId: z.string(),
   projectRoot: z.string(),
   origin: z.object({ kind: z.enum(["board", "thread"]), threadId: z.string().nullable() }),
+  hostThreadId: z.string().nullable().optional(),
   targetId: z.string().nullable(),
   mode: planningModeSchema,
   lane: runLaneSchema,
@@ -5670,6 +5671,35 @@ export default async function plugin(bb: BbPluginApi) {
       );
   }
 
+  function recordGoalFailureFeed(goal: GoalRecord): void {
+    const sentence = normalizeFeedSentence(`Planning failed: ${goal.error ?? "unknown error"}`);
+    if (sentence === "") return;
+    const at = Date.now();
+    const entry: FeedEntryView = {
+      id: feedEntryId(goal.id, "__planning_error__"),
+      projectId: goal.projectId,
+      at,
+      cardId: "goal",
+      cardTitle: goal.objective.slice(0, 120),
+      runId: goal.id,
+      runLabel: runLabel(goal),
+      runTitle: goal.objective,
+      sentence,
+      type: "fix",
+      threadId: goal.plannerThreadId ?? originThreadOf(goal),
+      hasScreenshot: false,
+    };
+    stateDb()
+      .prepare(
+        "INSERT INTO feed_entries (id, project_id, at, payload, screenshot_type, screenshot_data) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, at = excluded.at, payload = excluded.payload, screenshot_type = excluded.screenshot_type, screenshot_data = excluded.screenshot_data",
+      )
+      .run(entry.id, goal.projectId, at, JSON.stringify(entry), null, null);
+  }
+
+  function clearGoalFailureFeed(goalId: string): void {
+    stateDb().prepare("DELETE FROM feed_entries WHERE id = ?").run(feedEntryId(goalId, "__planning_error__"));
+  }
+
   function normalizeFeedDraft(input: {
     sentence: string;
     screenshot?: string;
@@ -5956,25 +5986,84 @@ export default async function plugin(bb: BbPluginApi) {
     return source.path;
   }
 
+  function planningHostThreadIsUsable(thread: unknown, excludeId: string | null): string | null {
+    if (thread === null || typeof thread !== "object") return null;
+    const row = thread as Record<string, unknown>;
+    const id = typeof row.id === "string" ? row.id : "";
+    if (id === "" || id === excludeId) return null;
+    if (row.archivedAt !== null && row.archivedAt !== undefined) return null;
+    if (row.deletedAt !== null && row.deletedAt !== undefined) return null;
+    if (row.originPluginId === "workflows") return null;
+    return id;
+  }
+
+  async function planningThreadHasAgentMetadata(threadId: string): Promise<boolean> {
+    try {
+      const metadata = await bb.sdk.threads.getPluginMetadata({ threadId });
+      if (metadata === null || typeof metadata !== "object") return false;
+      const record = metadata as Record<string, unknown>;
+      return typeof record.orchestrateStage === "string" || typeof record.orchestrateRole === "string";
+    } catch {
+      return false;
+    }
+  }
+
+  async function selectPlanningHostThread(
+    session: PlanningSession,
+    excludeThreadId: string | null,
+  ): Promise<string | null> {
+    if (session.origin.kind === "thread" && session.origin.threadId !== null && session.origin.threadId !== "") {
+      return session.origin.threadId;
+    }
+    const exclude = excludeThreadId ?? null;
+    const pinned = session.hostThreadId ?? null;
+    if (pinned !== null && pinned !== "" && pinned !== exclude) {
+      try {
+        const thread = await bb.sdk.threads.get({ threadId: pinned });
+        if (
+          planningHostThreadIsUsable(thread, exclude) !== null &&
+          !(await planningThreadHasAgentMetadata(pinned))
+        ) {
+          return pinned;
+        }
+      } catch {
+        // Pinned host is gone; pick another live project thread below.
+      }
+    }
+    const listed = await bb.sdk.threads.list({
+      projectId: session.projectId,
+      limit: 50,
+      includeHidden: true,
+      archived: false,
+    });
+    const candidates = Array.isArray(listed) ? listed : [];
+    const usable: Array<{ id: string; hidden: boolean }> = [];
+    for (const thread of candidates) {
+      const id = planningHostThreadIsUsable(thread, exclude);
+      if (id === null) continue;
+      if (await planningThreadHasAgentMetadata(id)) continue;
+      const visibility = (thread as { visibility?: unknown }).visibility;
+      usable.push({ id, hidden: visibility === "hidden" });
+    }
+    return (usable.find((item) => !item.hidden) ?? usable[0])?.id ?? null;
+  }
+
   // `bb workflows run` resolves its project/thread context from the CLI env, and the plugin host has none.
   async function planningWorkflowEnv(session: PlanningSession): Promise<Record<string, string>> {
-    let threadId = session.origin.kind === "thread" ? session.origin.threadId : null;
+    const threadId =
+      session.origin.kind === "thread" && session.origin.threadId !== null && session.origin.threadId !== ""
+        ? session.origin.threadId
+        : (session.hostThreadId ?? null);
     if (threadId === null || threadId === "") {
-      // shortcut: board-origin planning borrows the project's newest thread as workflow host; give it a dedicated thread once workflows can run without a thread context.
-      const listed = await bb.sdk.threads.list({
-        projectId: session.projectId,
-        limit: 1,
-        includeHidden: true,
-      });
-      threadId = listed[0]?.id ?? null;
-    }
-    if (threadId === null || threadId === "") {
-      throw new Error(`Project ${session.projectId} has no thread to run the planning workflow in`);
+      throw new Error(`Planning session ${session.id} has no pinned thread to run the workflow in`);
     }
     return { BB_THREAD_ID: threadId, BB_PROJECT_ID: session.projectId };
   }
 
   const planningExecutor: PlanningExecutor = {
+    async selectHostThread({ session, excludeThreadId }) {
+      return selectPlanningHostThread(session, excludeThreadId ?? null);
+    },
     async start({ session, descriptor }) {
       const tuple = await resolveStageHarness(descriptor.stageCandidates, session.origin.threadId);
       const reference = await readSkillReferenceFile(descriptor.script);
@@ -6508,6 +6597,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     void sendText(threadId, compactText).catch((error: unknown) => {
       bb.log.warn(`goal origin notify failed: ${errorText(error)}`);
     });
+  }
+
+  function announceGoalFailure(goal: GoalRecord): void {
+    recordGoalFailureFeed(goal);
+    notifyGoalOrigin(goal, goalSummary(goal));
+    enqueueCoordinatorGoalEvent(goal);
   }
 
   function reviewHandoffTimerKey(runId: string, cardKey: string): string {
@@ -9741,10 +9836,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     });
     if (outcome === null) return;
     if (outcome.planned) {
+      clearGoalFailureFeed(outcome.goal.id);
       await afterGoalPlanSaved(outcome.goal);
       return;
     }
-    notifyGoalOrigin(outcome.goal, goalSummary(outcome.goal));
+    announceGoalFailure(outcome.goal);
     scheduleFollowUpDiscovery(outcome.goal);
     await startNextQueuedGoal(outcome.goal.projectId);
   }
@@ -9831,7 +9927,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return current;
       });
       if (failed !== null) {
-        notifyGoalOrigin(failed, goalSummary(failed));
+        announceGoalFailure(failed);
         scheduleFollowUpDiscovery(failed);
         await startNextQueuedGoal(projectId);
       }
@@ -9908,7 +10004,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return current;
       });
       if (failed !== null) {
-        notifyGoalOrigin(failed, goalSummary(failed));
+        announceGoalFailure(failed);
         scheduleFollowUpDiscovery(failed);
         await startNextQueuedGoal(projectId);
       }
@@ -13188,7 +13284,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return current;
       });
       if (failed !== null) {
-        notifyGoalOrigin(failed, goalSummary(failed));
+        announceGoalFailure(failed);
         scheduleFollowUpDiscovery(failed);
         await startNextQueuedGoal(failed.projectId);
       }
@@ -19300,14 +19396,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               "Planner thread stopped before submitting a plan packet (plugin restarted and the planner is no longer active).";
             goal.updatedAt = Date.now();
             goalsChanged = true;
-            notifyGoalOrigin(goal, goalSummary(goal));
+            announceGoalFailure(goal);
           }
         } catch {
           goal.status = "failed";
           goal.error = "Planner thread no longer exists.";
           goal.updatedAt = Date.now();
           goalsChanged = true;
-          notifyGoalOrigin(goal, goalSummary(goal));
+          announceGoalFailure(goal);
         }
       } else if (
         goal.status === "planning" &&

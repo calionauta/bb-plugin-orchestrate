@@ -180,7 +180,7 @@ function accept(run) {
   run.result = run.result ?? {};
 }
 
-async function setup() {
+async function setup({ threads: threadOverrides = {} } = {}) {
   setPlanningPollIntervalForTests(10);
   const { bb, harness } = createFakePluginHost({
     pluginId: "orchestrate",
@@ -194,13 +194,39 @@ async function setup() {
           sources: [{ hostId: "h1", path: "/repo", isDefault: true }],
         }),
       },
+      files: {
+        read: async ({ path }) => {
+          const content = JSON.stringify({ kanvas: 1, title: "Repo", groups: [], tasks: [] }, null, 2) + "\n";
+          return { content, contentEncoding: "utf8", sha256: "0", path, sizeBytes: content.length };
+        },
+        write: async ({ content, contentEncoding }) => {
+          const text = contentEncoding === "base64" ? Buffer.from(content, "base64").toString("utf8") : content;
+          return { outcome: "written", sha256: "0", sizeBytes: text.length };
+        },
+        remove: async ({ path }) => ({ outcome: "removed", path }),
+        list: async () => ({ files: [], truncated: false }),
+      },
       providers: {
         list: async () => [{ id: "pi" }],
         models: async () => ({
           models: [{ model: "harness-coding", isDefault: true, defaultReasoningEffort: "medium" }],
         }),
       },
-      threads: { list: async ({ projectId }) => (projectId === "p1" ? [{ id: "th_board" }] : []) },
+      threads: {
+        list: async ({ projectId }) => (projectId === "p1" ? [{ id: "th_board" }] : []),
+        get: async ({ threadId }) => ({
+          id: threadId,
+          title: threadId,
+          status: "idle",
+          visibility: "visible",
+          archivedAt: null,
+          deletedAt: null,
+          originPluginId: null,
+          updatedAt: 1,
+        }),
+        getPluginMetadata: async () => ({}),
+        ...threadOverrides,
+      },
       system: { config: async () => ({ primaryHostId: "h1" }) },
     },
   });
@@ -1614,4 +1640,202 @@ test("one-shot and structured planning normalize the same spec output into the s
     assert.deepEqual(item.complete.lint.issues, baseline.complete.lint.issues, `${item.label} produces the same lint issues`);
     assert.equal(item.complete.plan.tasks[0].kind, "ui", `${item.label} keeps the routed task kind`);
   }
+});
+
+test("board planning pins one live non-workflow host thread across stages", async (t) => {
+  let listed = [
+    { id: "th_archived", visibility: "visible", archivedAt: 1, deletedAt: null, originPluginId: null, updatedAt: 900 },
+    { id: "th_workflow", visibility: "visible", archivedAt: null, deletedAt: null, originPluginId: "workflows", updatedAt: 800 },
+    { id: "th_agent", visibility: "hidden", archivedAt: null, deletedAt: null, originPluginId: null, updatedAt: 700 },
+    { id: "th_real", visibility: "visible", archivedAt: null, deletedAt: null, originPluginId: null, updatedAt: 600 },
+    { id: "th_hidden_real", visibility: "hidden", archivedAt: null, deletedAt: null, originPluginId: null, updatedAt: 500 },
+  ];
+  const env = await setup({
+    threads: {
+      list: async () => listed,
+      get: async ({ threadId }) => {
+        const thread = listed.find((item) => item.id === threadId);
+        if (thread === undefined) throw new Error(`unknown thread ${threadId}`);
+        return thread;
+      },
+      getPluginMetadata: async ({ threadId }) => (threadId === "th_agent" ? { orchestrateStage: "shape" } : {}),
+    },
+  });
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const started = await env.harness.behavior.callRpc("planning_start", {
+    projectId: "p1",
+    originKind: "board",
+    mode: "structured",
+    request: "Add a status badge",
+  });
+  const sessionId = started.session.id;
+  assert.equal(started.session.hostThreadId, "th_real");
+  assert.equal(workflows.calls.filter((call) => call.args[1] === "run")[0].env.BB_THREAD_ID, "th_real");
+  listed = [
+    { id: "th_newer", visibility: "visible", archivedAt: null, deletedAt: null, originPluginId: null, updatedAt: 1000 },
+    ...listed,
+  ];
+  workflows.runs.get("wfr_1").result = shapeResult;
+  accept(workflows.runs.get("wfr_1"));
+  const atPlan = await waitSession(
+    env.harness,
+    sessionId,
+    (session) => session.stage === "plan" && session.inFlight?.workflowRunId === "wfr_2",
+    "plan workflow started",
+  );
+  assert.equal(atPlan.hostThreadId, "th_real");
+  const runs = workflows.calls.filter((call) => call.args[1] === "run");
+  assert.equal(runs.length, 2);
+  assert.deepEqual(runs.map((call) => call.env.BB_THREAD_ID), ["th_real", "th_real"]);
+});
+
+test("board planning replaces an archived host and retries a transient cancellation once", async (t) => {
+  const listed = [
+    { id: "th_old", visibility: "visible", archivedAt: null, deletedAt: null, originPluginId: null, updatedAt: 2 },
+    { id: "th_new", visibility: "visible", archivedAt: null, deletedAt: null, originPluginId: null, updatedAt: 1 },
+  ];
+  const env = await setup({
+    threads: {
+      list: async () => listed,
+      get: async ({ threadId }) => {
+        const thread = listed.find((item) => item.id === threadId);
+        if (thread === undefined) throw new Error(`unknown thread ${threadId}`);
+        return thread;
+      },
+      getPluginMetadata: async () => ({}),
+    },
+  });
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const started = await env.harness.behavior.callRpc("planning_start", {
+    projectId: "p1",
+    originKind: "board",
+    mode: "structured",
+    request: "Add a status badge",
+  });
+  const sessionId = started.session.id;
+  assert.equal(started.session.hostThreadId, "th_old");
+  listed[0].archivedAt = 99;
+  const first = workflows.runs.get("wfr_1");
+  first.status = "cancelled";
+  first.error = "Cancelled";
+  const recovered = await waitSession(
+    env.harness,
+    sessionId,
+    (session) => session.stage === "shape" && session.inFlight?.workflowRunId === "wfr_2",
+    "shape retried on replacement host",
+  );
+  assert.equal(recovered.hostThreadId, "th_new");
+  assert.equal(recovered.stageRecords.some((record) => record.stage === "shape" && record.status === "cancelled" && record.attempt === 1), true);
+  const runs = workflows.calls.filter((call) => call.args[1] === "run");
+  assert.equal(runs.length, 2);
+  assert.equal(runs[1].env.BB_THREAD_ID, "th_new");
+  workflows.runs.get("wfr_2").result = shapeResult;
+  accept(workflows.runs.get("wfr_2"));
+  const atPlan = await waitSession(
+    env.harness,
+    sessionId,
+    (session) => session.stage === "plan" && session.inFlight?.workflowRunId === "wfr_3",
+    "plan workflow started",
+  );
+  assert.equal(atPlan.hostThreadId, "th_new");
+  assert.equal(workflows.calls.filter((call) => call.args[1] === "run")[2].env.BB_THREAD_ID, "th_new");
+});
+
+test("host recovery retries a cancelled workflow only once per stage", async (t) => {
+  const listed = [
+    { id: "th_a", visibility: "visible", archivedAt: null, deletedAt: null, originPluginId: null, updatedAt: 2 },
+    { id: "th_b", visibility: "visible", archivedAt: null, deletedAt: null, originPluginId: null, updatedAt: 1 },
+  ];
+  const env = await setup({
+    threads: {
+      list: async () => listed,
+      get: async ({ threadId }) => listed.find((item) => item.id === threadId),
+      getPluginMetadata: async () => ({}),
+    },
+  });
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const started = await env.harness.behavior.callRpc("planning_start", {
+    projectId: "p1",
+    originKind: "board",
+    mode: "one-shot",
+    request: "Add a status badge",
+  });
+  workflows.runs.get("wfr_1").status = "cancelled";
+  workflows.runs.get("wfr_1").error = "Cancelled";
+  await waitSession(
+    env.harness,
+    started.session.id,
+    (session) => session.inFlight?.workflowRunId === "wfr_2",
+    "first retry started",
+  );
+  workflows.runs.get("wfr_2").status = "cancelled";
+  workflows.runs.get("wfr_2").error = "Cancelled";
+  const failed = await waitSession(
+    env.harness,
+    started.session.id,
+    (session) => session.status === "failed",
+    "planning failed after one retry",
+  );
+  assert.match(failed.error, /workflow_cancelled: Cancelled/);
+  assert.equal(failed.hostThreadId, "th_b");
+  assert.equal(workflows.calls.filter((call) => call.args[1] === "run").length, 2);
+});
+
+test("a board Goal planning failure enters the Goal feed and does not retry non-transient errors", async (t) => {
+  const listed = [
+    { id: "th_only", visibility: "visible", archivedAt: null, deletedAt: null, originPluginId: null, updatedAt: 1 },
+  ];
+  const env = await setup({
+    threads: {
+      list: async () => listed,
+      get: async ({ threadId }) => listed.find((item) => item.id === threadId),
+      getPluginMetadata: async () => ({}),
+    },
+  });
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  await env.harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Implement the status badge",
+    planningMode: "structured",
+    startMode: "parallel",
+  });
+  const deadline = Date.now() + 5000;
+  while (!workflows.runs.has("wfr_1")) {
+    if (Date.now() > deadline) throw new Error("timed out waiting for goal planning workflow");
+    await delay(10);
+  }
+  workflows.runs.get("wfr_1").status = "failed";
+  workflows.runs.get("wfr_1").error = "TypeError: boom";
+  let goal = null;
+  while (Date.now() < deadline) {
+    goal = (await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+    if (goal?.status === "failed") break;
+    await delay(10);
+  }
+  assert.equal(goal?.status, "failed");
+  assert.match(goal.error, /Structured planning failed: workflow_failed: TypeError: boom/);
+  assert.equal(workflows.calls.filter((call) => call.args[1] === "run").length, 1);
+  const feed = await (await env.harness.fetchHttp("GET", "/feed?projectId=p1")).json();
+  const entries = feed.entries;
+  assert.ok(entries.some((entry) => /Planning failed:.*Structured planning failed/.test(entry.sentence)));
 });
