@@ -351,7 +351,7 @@ import {
   type PlanningInteractionAction,
 } from "./lib/planning-interactions.ts";
 import { shellCommandProblem } from "./lib/shell-command.ts";
-import { buildContractDigest } from "./lib/plan-digest.ts";
+import { buildContractDigest, listRepoFiles } from "./lib/plan-digest.ts";
 import {
   addDigestEntry,
   digestEntryForGoal,
@@ -6158,6 +6158,7 @@ export default async function plugin(bb: BbPluginApi) {
   const planningRunner = new PlanningRunner({
     store: planningStore,
     executor: planningExecutor,
+    repoFiles: listRepoFiles,
     pollIntervalMs: planningPollIntervalMs,
     log: (message) => bb.log.warn(`planning: ${message}`),
     onSettled: (session) => {
@@ -10541,7 +10542,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (kindIssue !== null) {
       throw new PluginCliError(kindIssue, { code: "plan_kind_unrouted" });
     }
-    let issues = lintRunPlan(plan, { autonomy: current.autonomy });
+    const knownFiles = await listRepoFiles(current.location.rootPath).catch(() => undefined);
+    let issues = lintRunPlan(plan, { autonomy: current.autonomy, knownFiles });
     let downgradeReason: string | null = null;
     let downgradeOverride: string | null = null;
     if (current.autonomy === "auto") {
@@ -10557,7 +10559,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             : `${existingOverride}; plan-lint:auto_without_command`
         ).slice(0, 200);
         downgradeReason = `Autonomy lowered to supervised: criteria ${judgedIds.join(", ")} are judged; auto requires a shell command for every criterion.`;
-        issues = lintRunPlan(plan, { autonomy: "supervised" });
+        issues = lintRunPlan(plan, { autonomy: "supervised", knownFiles });
       }
     }
     if (issues.length > 0) {
@@ -10689,7 +10691,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           { code: "stale_plan_version" },
         );
       }
-      const issues = lintRunPlan(plan, { autonomy: current.autonomy });
+      const knownFiles = await listRepoFiles(current.location.rootPath).catch(() => undefined);
+      const issues = lintRunPlan(plan, { autonomy: current.autonomy, knownFiles });
       if (issues.length > 0) {
         const autoIssue = issues.find((issue) => issue.code === "auto_without_command");
         throw new PluginCliError(

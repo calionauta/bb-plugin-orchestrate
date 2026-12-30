@@ -131,6 +131,74 @@ test("contract digest marks truncation even when nothing fits the budget", () =>
   assert.equal(renderContractDigest([], 10), "");
 });
 
+test("contract digest includes config keys, schemas, RPC contracts, HTTP routes and tools", () => {
+  const serverSource = [
+    "const configViewSchema = z.object({",
+    "  watchdogEnabled: z.boolean(),",
+    "  nested: z.object({ inner: z.string() }),",
+    "});",
+    "",
+    "export const rpcContract = defineRpcContract({",
+    "  roles_save: {",
+    "    input: z.object({ model: z.string() }),",
+    "  },",
+    "});",
+    "",
+    'bb.http.route("GET", "/feed", async () => {});',
+    'bb.http.route("POST", "/file", async () => {});',
+    "bb.agents.registerTool({",
+    '  name: "orchestrate_roles",',
+    "  parameters: z.object({}),",
+    "});",
+  ].join("\n");
+  const configSource = [
+    "export const CONFIG_DEFAULTS: OrchestrateConfig = {",
+    "  watchdogEnabled: true,",
+    "  maxResumeAttempts: 2,",
+    "  nested: {",
+    "    inner: 1,",
+    "  },",
+    "};",
+  ].join("\n");
+  const digest = renderContractDigest([
+    { path: "server.ts", content: serverSource },
+    { path: "lib/config.ts", content: configSource },
+  ]);
+  assert.match(digest, /configViewSchema keys:.*watchdogEnabled/);
+  assert.match(digest, /rpcContract keys:.*roles_save/);
+  assert.match(digest, /route GET \/feed/);
+  assert.match(digest, /route POST \/file/);
+  assert.match(digest, /tool orchestrate_roles/);
+  assert.match(digest, /CONFIG_DEFAULTS keys:.*watchdogEnabled.*maxResumeAttempts/);
+});
+
+test("contract digest reserves server.ts at the file cap and marks omitted or unreadable files", async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const root = await mkdtemp(join(tmpdir(), "digest-cap-"));
+  try {
+    await mkdir(join(root, "lib"));
+    await writeFile(join(root, "server.ts"), "export const CONFIG = { feedRoute: true };\n");
+    for (let index = 0; index < 79; index += 1) {
+      await writeFile(join(root, "lib", `f${String(index).padStart(2, "0")}.ts`), `export const V${index} = ${index};\n`);
+    }
+    const below = await buildContractDigest(root, { budgetBytes: 100000 });
+    assert.match(below, /## server\.ts/);
+    assert.doesNotMatch(below, /truncated/);
+    await writeFile(join(root, "lib", "f79.ts"), "export const V79 = 79;\n");
+    const atCap = await buildContractDigest(root, { budgetBytes: 100000 });
+    assert.match(atCap, /## server\.ts/);
+    assert.match(atCap, /truncated/);
+    await writeFile(join(root, "lib", "f80.ts"), "export const V80 = 80;\n");
+    const above = await buildContractDigest(root, { budgetBytes: 100000 });
+    assert.match(above, /## server\.ts/);
+    assert.match(above, /truncated/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("contract digest enforces the byte budget with a deterministic truncation marker", () => {
   const files = Array.from({ length: 40 }, (_, file) => ({
     path: `lib/file-${String(file).padStart(2, "0")}.ts`,
@@ -141,5 +209,5 @@ test("contract digest enforces the byte budget with a deterministic truncation m
   assert.match(digest, /contract digest truncated/);
   assert.equal(digest, renderContractDigest([...files].reverse(), 500));
   assert.equal(renderContractDigest([]), "");
-  assert.equal(CONTRACT_DIGEST_BUDGET_BYTES, 8000);
+  assert.equal(CONTRACT_DIGEST_BUDGET_BYTES, 16000);
 });

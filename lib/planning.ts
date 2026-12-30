@@ -829,6 +829,8 @@ export type PlanningRunnerOptions = {
   onSettled?: (session: PlanningSession) => void;
   /** Called after a session revision opens a new generation, before the next stage starts. */
   onRevision?: (session: PlanningSession) => void;
+  /** Relative path -> line count for deterministic file/citation lint; omitted disables those checks. */
+  repoFiles?: (root: string) => Promise<Map<string, number>>;
 };
 
 /**
@@ -839,10 +841,11 @@ export type PlanningRunnerOptions = {
 export function lintPlanWithDowngrade(
   plan: RunPlan,
   autonomy: "supervised" | "auto",
+  knownFiles?: ReadonlyMap<string, number>,
 ): { issues: PlanIssue[]; autonomy: "supervised" | "auto"; downgraded: boolean } {
-  const issues = lintRunPlan(plan, { autonomy });
+  const issues = lintRunPlan(plan, { autonomy, knownFiles });
   if (autonomy === "auto" && issues.length > 0 && issues.every((issue) => issue.code === "auto_without_command")) {
-    return { issues: lintRunPlan(plan, { autonomy: "supervised" }), autonomy: "supervised", downgraded: true };
+    return { issues: lintRunPlan(plan, { autonomy: "supervised", knownFiles }), autonomy: "supervised", downgraded: true };
   }
   return { issues, autonomy, downgraded: false };
 }
@@ -855,6 +858,7 @@ export class PlanningRunner {
   private readonly log: (message: string) => void;
   private readonly onSettled: ((session: PlanningSession) => void) | undefined;
   private readonly onRevision: ((session: PlanningSession) => void) | undefined;
+  private readonly repoFiles: ((root: string) => Promise<Map<string, number>>) | undefined;
   private readonly activeLoops = new Set<string>();
   private readonly hostRecoveries = new Set<string>();
   private disposed = false;
@@ -867,6 +871,7 @@ export class PlanningRunner {
     this.log = options.log ?? (() => undefined);
     this.onSettled = options.onSettled;
     this.onRevision = options.onRevision;
+    this.repoFiles = options.repoFiles;
   }
 
   /** Stop background polling without changing persisted session state (plugin dispose/reload). */
@@ -940,7 +945,7 @@ export class PlanningRunner {
         return;
       }
       if (session.stage === "lint") {
-        this.runLint(session);
+        await this.runLint(session);
         return;
       }
       if (session.stage === "interface") {
@@ -1586,7 +1591,7 @@ export class PlanningRunner {
     session.waitingFor = null;
   }
 
-  private runLint(session: PlanningSession): void {
+  private async runLint(session: PlanningSession): Promise<void> {
     const now = this.now();
     const attempt = nextAttempt(session, "lint");
     let runPlan: RunPlan;
@@ -1608,7 +1613,10 @@ export class PlanningRunner {
       this.fail(session, "plan_invalid", message);
       return;
     }
-    const linted = lintPlanWithDowngrade(runPlan, session.autonomy);
+    const knownFiles = this.repoFiles === undefined
+      ? undefined
+      : await this.repoFiles(session.projectRoot).catch(() => undefined);
+    const linted = lintPlanWithDowngrade(runPlan, session.autonomy, knownFiles);
     const issues = linted.issues;
     if (linted.downgraded) session.autonomy = linted.autonomy;
     session.runPlan = runPlan;

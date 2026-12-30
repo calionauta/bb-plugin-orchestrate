@@ -560,3 +560,86 @@ test("plan lint flags ui=false tasks editing UI files and criteria sharing a tes
   });
   assert.deepEqual(lintRunPlan(sharedOtherCommands, { autonomy: "supervised" }), []);
 });
+
+test("case-name flags without the word case and double-quoted names still catch duplicate cases", () => {
+  const make = (verify) => normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/b.ts"], criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Endpoint works", verify },
+      { id: "C2", criterion: "Endpoint variant works", verify },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const singleQuoted = make("node --test test/api.test.mjs --test-name-pattern 'GET /api/export rejects empty body'");
+  assert.ok(
+    lintRunPlan(singleQuoted, { autonomy: "supervised" }).some((issue) => issue.code === "criterion_shared_case"),
+    "--test-name-pattern value must be treated as a case name",
+  );
+  const doubleQuoted = make('node --test test/api.test.mjs --test-name-pattern "shared double quoted name"');
+  assert.ok(
+    lintRunPlan(doubleQuoted, { autonomy: "supervised" }).some((issue) => issue.code === "criterion_shared_case"),
+    "double-quoted flag case names must be detected",
+  );
+});
+
+test("lint checks listed files, cited lines and text-surface ui flags when a file index is provided", () => {
+  const knownFiles = new Map([
+    ["lib/a.ts", 3],
+    ["server.ts", 10],
+  ]);
+  const plan = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], ui: false, criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/missing.ts"], ui: false, criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Cites a real line and a bad line", verify: "node --test a.test.mjs 'alpha' lib/a.ts:2 lib/a.ts:99" },
+      { id: "C2", criterion: "Cites a missing file", verify: "node --test b.test.mjs 'beta' lib/missing.ts:1" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const issues = lintRunPlan(plan, { autonomy: "supervised", knownFiles });
+  assert.ok(issues.some((issue) => issue.code === "task_file_missing" && issue.message.includes("lib/missing.ts")), JSON.stringify(issues));
+  assert.ok(issues.some((issue) => issue.code === "criterion_citation_missing" && issue.message.includes("lib/missing.ts:1")), JSON.stringify(issues));
+  assert.ok(issues.some((issue) => issue.code === "criterion_citation_line" && issue.message.includes("lib/a.ts:99")), JSON.stringify(issues));
+  assert.ok(!issues.some((issue) => issue.message.includes("lib/a.ts:2")), "a valid citation must pass");
+});
+
+test("lint flags ui=false on normalized UI directories and user-visible text surfaces", () => {
+  const make = ({ files, title, description }) => normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title, description, files, ui: false, criteriaIds: ["C1"], deps: [] },
+    ],
+    criteria: [{ id: "C1", criterion: "Works", verify: "node --test one.test.mjs 'alpha'" }],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const uiDir = make({ files: ["components/"], title: "Panel", description: "Add panel" });
+  assert.ok(
+    lintRunPlan(uiDir, { autonomy: "supervised" }).some((issue) => issue.code === "task_ui_flag"),
+    "normalized directory path must still match as UI",
+  );
+  const textSurface = make({
+    files: ["server.ts"],
+    title: "Drift notice",
+    description: "Sends a thread message when the goal drifts",
+  });
+  assert.ok(
+    lintRunPlan(textSurface, { autonomy: "supervised" }).some((issue) => issue.code === "task_ui_flag"),
+    "thread message output is a user-visible surface",
+  );
+});
