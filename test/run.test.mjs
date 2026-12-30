@@ -522,4 +522,23 @@ test("plan lint flags ui=false tasks editing UI files and criteria sharing a tes
     finalChecks: [],
   });
   assert.deepEqual(lintRunPlan(sharedCommand, { autonomy: "supervised" }), []);
+  const sharedNaturalCase = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/b.ts"], criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Endpoint works", verify: "node --test test/api.test.mjs — case 'GET /api/export rejects empty body'" },
+      { id: "C2", criterion: "Endpoint variant works", verify: "node --test test/api.test.mjs — case 'GET /api/export rejects empty body'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  assert.ok(
+    lintRunPlan(sharedNaturalCase, { autonomy: "supervised" }).some((issue) => issue.code === "criterion_shared_case"),
+    "slash-containing case names must still be treated as case names",
+  );
 });

@@ -62,6 +62,33 @@ test("contract digest keeps large files and server.ts inside the budget", async 
   }
 });
 
+test("union declarations stay atomic and exported types are not crowded out", () => {
+  const goalLines = [
+    ...Array.from({ length: 20 }, (_, index) => `export function fn${index}() {}`),
+    "export type GoalStatus =",
+    ...Array.from({ length: 10 }, (_, index) => `  | "status-${index}"`),
+    "  ;",
+    "export const AFTER = 1;",
+  ];
+  const digest = renderContractDigest([{ path: "lib/goal.ts", content: goalLines.join("\n") }]);
+  assert.match(digest, /21: export type GoalStatus =/);
+  for (let index = 0; index < 10; index += 1) {
+    assert.ok(digest.includes(`| "status-${index}"`), `union member status-${index} missing`);
+  }
+  assert.match(digest, /33: export const AFTER = 1;/);
+  assert.ok(!digest.includes("truncated"), "everything fits the default budget so no marker is needed");
+  // Under a tight budget the type declaration is preferred over earlier functions, stays whole,
+  // and the omitted declarations are reported by the truncation marker.
+  const tight = renderContractDigest([{ path: "lib/goal.ts", content: goalLines.join("\n") }], 400);
+  assert.ok(tight.includes("export type GoalStatus ="));
+  for (let index = 0; index < 10; index += 1) {
+    assert.ok(tight.includes(`| "status-${index}"`), `tight budget dropped union member status-${index}`);
+  }
+  assert.ok(tight.includes("truncated"));
+  assert.ok(!tight.includes("fn19"));
+  assert.ok(tight.length <= 400);
+});
+
 test("contract digest enforces the byte budget with a deterministic truncation marker", () => {
   const files = Array.from({ length: 40 }, (_, file) => ({
     path: `lib/file-${String(file).padStart(2, "0")}.ts`,

@@ -5,54 +5,54 @@ import { join } from "node:path";
 
 export const CONTRACT_DIGEST_BUDGET_BYTES = 8000;
 const MAX_DIGEST_FILES = 80;
-const MAX_HITS_PER_FILE = 8;
 const MAX_LINE_CHARS = 200;
+const MAX_UNION_LINES = 20;
 
 export type DigestFile = { path: string; content: string };
 
-// Exported declarations and CLI command registrations are the integration points plans invent wrongly.
-const DECLARATION = /^\s*export\s+(?:declare\s+)?(?:default\s+)?(?:async\s+)?(?:function|const|let|class|type|interface|enum)\s+[A-Za-z0-9_$]+/;
+// Exported declarations and CLI registrations are the integration points plans invent wrongly.
+const TYPE_DECLARATION = /^\s*export\s+(?:declare\s+)?(?:default\s+)?(?:type|interface|enum)\s+[A-Za-z0-9_$]+/;
+const VALUE_DECLARATION = /^\s*export\s+(?:declare\s+)?(?:default\s+)?(?:async\s+)?(?:function|const|let|class)\s+[A-Za-z0-9_$]+/;
 const CLI_REGISTRATION = /\b(?:defineCli|cliCommand)\s*\(/;
 
-type Candidate = { line: number; text: string; cli: boolean; taken: boolean };
+type Kind = "cli" | "union" | "type" | "decl";
+type Candidate = { line: number; lines: string[]; kind: Kind; taken: boolean };
 type Group = { path: string; items: Candidate[] };
 
 function candidatesForFile(file: DigestFile): Candidate[] {
-  const lines = file.content.split(/\r?\n/);
+  const source = file.content.split(/\r?\n/);
   const out: Candidate[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    const cli = CLI_REGISTRATION.test(line);
-    if (!cli && !DECLARATION.test(line)) continue;
-    out.push({
-      line: index + 1,
-      text: `${index + 1}: ${line.trim().slice(0, MAX_LINE_CHARS)}`,
-      cli,
-      taken: false,
-    });
-    // `export type X =` with a multi-line string-union body: include the union members' lines.
-    if (/^\s*export\s+type\s+[A-Za-z0-9_$]+\s*=\s*$/.test(line)) {
+  for (let index = 0; index < source.length; index += 1) {
+    const line = source[index];
+    if (CLI_REGISTRATION.test(line)) {
+      out.push({ line: index + 1, lines: [`${index + 1}: ${line.trim().slice(0, MAX_LINE_CHARS)}`], kind: "cli", taken: false });
+      continue;
+    }
+    const isType = TYPE_DECLARATION.test(line);
+    if (!isType && !VALUE_DECLARATION.test(line)) continue;
+    const startLine = index + 1;
+    // A declaration and its multi-line union body are one atomic candidate: a half-emitted enum is worse than none.
+    const lines = [`${startLine}: ${line.trim().slice(0, MAX_LINE_CHARS)}`];
+    if (isType && /^\s*export\s+type\s+[A-Za-z0-9_$]+\s*=\s*$/.test(line)) {
       let next = index + 1;
-      while (next < lines.length && next <= index + 12 && /^\s*\|/.test(lines[next])) {
-        out.push({
-          line: next + 1,
-          text: `${next + 1}: ${lines[next].trim().slice(0, MAX_LINE_CHARS)}`,
-          cli: false,
-          taken: false,
-        });
+      while (next < source.length && next <= index + MAX_UNION_LINES && /^\s*\|/.test(source[next])) {
+        lines.push(`${next + 1}: ${source[next].trim().slice(0, MAX_LINE_CHARS)}`);
         next += 1;
       }
       index = next - 1;
     }
+    // Union declarations are the status/enum vocabulary plans invent; they outrank plain types and values.
+    const kind: Kind = !isType ? "decl" : lines.length > 1 || line.includes("|") ? "union" : "type";
+    out.push({ line: startLine, kind, lines, taken: false });
   }
   return out;
 }
 
 /**
- * Pure renderer. CLI registrations are taken first across every file, then exported declarations
- * round-robin per file (max 8 per file), so `server.ts` and every `lib/*.ts` get representation
- * regardless of file size or alphabetical position. Output is grouped by sorted path, line-ordered
- * and hard-capped by byte budget; when anything is left out a truncation marker is appended.
+ * Pure renderer. Order of precedence: CLI registrations first across every file, then exported
+ * declarations round-robin per file preferring type/interface/enum before functions/consts (unions
+ * stay atomic). Output is grouped by sorted path, line-ordered and hard-capped by byte budget;
+ * whenever anything is left out a truncation marker is appended.
  */
 export function renderContractDigest(
   files: DigestFile[],
@@ -64,11 +64,10 @@ export function renderContractDigest(
   const limit = Math.max(0, budgetBytes - marker.length - 1);
   const openPaths = new Set<string>();
   let cost = 0;
-  let truncated = false;
 
   const take = (group: Group, item: Candidate): boolean => {
     const header = openPaths.has(group.path) ? 0 : group.path.length + 4; // "## " + path + "\n"
-    const addition = item.text.length + 1 + header;
+    const addition = item.lines.reduce((sum, line) => sum + line.length + 1, 0) + header;
     if (cost + addition > limit) return false;
     item.taken = true;
     openPaths.add(group.path);
@@ -76,36 +75,35 @@ export function renderContractDigest(
     return true;
   };
 
-  for (const group of groups) {
-    for (const item of group.items) {
-      if (!item.cli || item.taken) continue;
-      if (!take(group, item)) {
-        truncated = true;
-        break;
-      }
-    }
-    if (truncated) break;
-  }
-
-  outer: for (let round = 0; round < MAX_HITS_PER_FILE; round += 1) {
-    let added = false;
+  const takeKind = (kind: Kind): void => {
     for (const group of groups) {
-      const usedDeclarations = group.items.filter((item) => item.taken && !item.cli).length;
-      if (usedDeclarations >= MAX_HITS_PER_FILE) continue;
-      const next = group.items.find((item) => !item.cli && !item.taken);
-      if (next === undefined) continue;
-      added = true;
-      if (!take(group, next)) {
-        truncated = true;
-        break outer;
+      for (const item of group.items) {
+        if (item.kind !== kind || item.taken) continue;
+        take(group, item);
       }
     }
-    if (!added) break;
+  };
+  takeKind("cli");
+  takeKind("union");
+
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const group of groups) {
+      const next = group.items.find((item) => item.kind === "type" && !item.taken)
+        ?? group.items.find((item) => item.kind === "decl" && !item.taken);
+      if (next === undefined) continue;
+      if (!take(group, next)) continue;
+      progressed = true;
+    }
   }
 
+  const truncated = groups.some((group) => group.items.some((item) => !item.taken));
   const rendered = groups
     .filter((group) => group.items.some((item) => item.taken))
-    .map((group) => `## ${group.path}\n${group.items.filter((item) => item.taken).map((item) => item.text).join("\n")}`)
+    .map((group) =>
+      `## ${group.path}\n${group.items.filter((item) => item.taken).flatMap((item) => item.lines).join("\n")}`,
+    )
     .join("\n")
     .trim();
   if (rendered === "") return "";

@@ -290,6 +290,17 @@ export function normalizeRunPlan(
 }
 
 /** Deterministic lint shared by the server RPC/tool and tests. */
+// A quoted token is a path only when it has no spaces and looks like a repo-relative path or file name.
+const QUOTED_REPO_PATH = /^(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_./-]*$|^[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|json|md|sh|py)$/;
+// A quoted token is a command only when it starts with a known tool plus real command syntax,
+// so ordinary case names like "go to next page keeps selection" stay case names.
+const QUOTED_COMMAND = /^(?:(?:npm|pnpm|yarn)\s+(?:run|test|exec|ci|install|version)\b|node\s+(?:--|test\b|-)|npx\s+\S+|git\s+(?:status|diff|log|show|rev-parse|checkout|commit|merge-base|branch|worktree|push|fetch)\b|(?:bash|sh)\s+\S+|rg\s+\S+|bb\s+[a-z-]+\b|go\s+(?:test|build|run|vet|fmt|version)\b|cargo\s+(?:test|build|run|check|fmt|clippy)\b|python3?\s+\S+\.py\b)/;
+
+function isQuotedCommandOrPath(name: string): boolean {
+  const trimmed = name.trim();
+  return QUOTED_REPO_PATH.test(trimmed) || QUOTED_COMMAND.test(trimmed);
+}
+
 export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): PlanIssue[] {
   const issues: PlanIssue[] = [];
   const add = (code: string, message: string): void => {
@@ -362,13 +373,11 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
     }
   }
   const quotedCases = new Map<string, string[]>();
-  // Quoted commands/paths are not test case names; two criteria citing the same command is fine.
-  const commandOrPath = /^(?:npm|npx|node|pnpm|yarn|git|bash|sh|rg|bb|python3?|go|cargo)\b|[/\\]|\.(?:ts|tsx|js|mjs|cjs|json|md|sh|py)\b/;
   for (const criterion of plan.criteria) {
     const seen = new Set<string>();
     for (const match of criterion.verify.matchAll(/'([^']{4,})'/g)) {
       const name = match[1];
-      if (commandOrPath.test(name) || seen.has(name)) continue;
+      if (isQuotedCommandOrPath(name) || seen.has(name)) continue;
       seen.add(name);
       quotedCases.set(name, [...(quotedCases.get(name) ?? []), criterion.id]);
     }
