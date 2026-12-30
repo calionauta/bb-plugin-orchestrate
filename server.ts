@@ -8285,10 +8285,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   const SYNC_JOURNAL_MAX = 200;
   const SYNC_GIT_PROBE_COMMAND = `GIT_OPTIONAL_LOCKS=0 git status --porcelain=v2 -z --untracked-files=normal && printf '\\000${SYNC_GIT_PROBE_DELIMITER}\\000' && git rev-parse HEAD`;
 
-  function syncProbePaths(entries: readonly SyncPathEntry[]): string[] {
-    return Array.from(
+  function syncBaselineFromProbe(head: string, entries: readonly SyncPathEntry[], at: number) {
+    const paths = Array.from(
       new Set(entries.map((entry) => entry.path.slice(0, SYNC_MAX_PATH_LEN)).filter((path) => path !== "")),
-    ).slice(0, SYNC_BASELINE_PATHS_MAX);
+    );
+    return {
+      head,
+      dirtyPaths: paths.slice(0, SYNC_BASELINE_PATHS_MAX),
+      overflowFilter: paths.length > SYNC_BASELINE_PATHS_MAX ? pathBloomFilter(paths) : null,
+      at,
+    };
   }
 
   function syncObservedPaths(
@@ -8558,98 +8564,171 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       entries: record.baseline.dirtyPaths.map((path) => ({ path, status: "" })),
       fingerprint: "",
       at: record.baseline.at,
+      overflowFilter: record.baseline.overflowFilter,
+    };
+  }
+
+  const goalSyncLocks = new Map<string, Promise<void>>();
+
+  function withGoalSyncLock<T>(goalId: string, task: () => Promise<T>): Promise<T> {
+    const previous = goalSyncLocks.get(goalId) ?? Promise.resolve();
+    const run = previous.then(task);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    goalSyncLocks.set(goalId, settled);
+    void settled.then(() => {
+      if (goalSyncLocks.get(goalId) === settled) goalSyncLocks.delete(goalId);
+    });
+    return run;
+  }
+
+  async function runGoalSyncLocked(
+    goalId: string,
+    mode: "check" | "baseline" | "completion",
+  ): Promise<GoalSyncCheckResult | null> {
+    const goal = goalById(goalId);
+    const existing = readGoalSyncRecord(goalId);
+    if (goal === undefined && existing === null) return null;
+    if (goal !== undefined && goal.status === "complete") {
+      deleteGoalSyncRecord(goalId);
+      return null;
+    }
+    const now = Date.now();
+    const meta =
+      goal !== undefined
+        ? syncMetaFor(goal)
+        : {
+            goalId: existing!.goalId,
+            projectId: existing!.projectId,
+            cwd: existing!.cwd,
+            hostId: existing!.hostId,
+            goalStatus: existing!.goalStatus,
+          };
+    const scope = existing === null ? createScope(goalId, now) : syncScopeFromRecord(existing);
+    const probe = await probeGoalGit({ hostId: meta.hostId, rootPath: meta.cwd });
+    if (goal !== undefined && goal.status === "complete") {
+      deleteGoalSyncRecord(goalId);
+      return null;
+    }
+    let journal = existing?.journal ?? [];
+    let baselineRecord = existing?.baseline ?? null;
+    let baselineForClassify = existing === null ? null : syncBaselineFromRecord(existing);
+    if (probe.ok) {
+      if (mode === "completion") {
+        const baselinePaths = new Set(existing?.baseline?.dirtyPaths ?? []);
+        const pluginOwned = new Set<string>(SYNC_PLUGIN_OWNED_PATHS);
+        const observed = syncObservedPaths(probe.entries, baselinePaths, pluginOwned);
+        journal = Array.from(new Set([...journal, ...observed])).slice(-SYNC_JOURNAL_MAX);
+      }
+      if (mode !== "check") {
+        baselineRecord = syncBaselineFromProbe(probe.head, probe.entries, now);
+        baselineForClassify = {
+          goalId,
+          head: baselineRecord.head,
+          entries: baselineRecord.dirtyPaths.map((path) => ({ path, status: "" })),
+          fingerprint: "",
+          at: baselineRecord.at,
+          overflowFilter: baselineRecord.overflowFilter,
+        };
+      }
+    }
+    const pendingNonGreenCards =
+      goal === undefined ? 0 : goal.cards.filter((card) => card.status !== "green").length;
+    const observation: SyncObservation = probe.ok
+      ? {
+          goalId,
+          status: meta.goalStatus,
+          head: probe.head,
+          entries: probe.entries,
+          baseline: baselineForClassify,
+          journal,
+          pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
+          probe: { ok: true },
+          pendingNonGreenCards,
+        }
+      : {
+          goalId,
+          status: meta.goalStatus,
+          baseline: baselineForClassify,
+          journal,
+          pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
+          probe: { ok: false, timedOut: probe.timedOut, error: probe.error },
+          pendingNonGreenCards,
+        };
+    const applied = applyObservation(scope, observation, now);
+    const prior = existing === null ? null : { ...existing, journal };
+    const observedRecord = syncRecordFrom(applied.scope, meta, prior);
+    const nextRecord: GoalSyncRecord = { ...observedRecord, baseline: baselineRecord, journal };
+    const stateChanged = existing === null || JSON.stringify(nextRecord) !== JSON.stringify(existing);
+    if (stateChanged) writeGoalSyncRecord(nextRecord);
+    let threadId: string | null = null;
+    let feedId: string | null = null;
+    let coordinatorQueued = false;
+    if (applied.alert !== null) {
+      const alert = applied.alert;
+      const label = goal === undefined ? "Goal" : runLabel(goal);
+      threadId = await syncAlertThreadId(goal, meta.projectId);
+      if (threadId !== null) {
+        try {
+          await sendText(threadId, syncAlertMessage(goalId, label, alert));
+        } catch (error) {
+          bb.log.warn(`goal sync alert message failed for ${goalId}: ${errorText(error)}`);
+        }
+      }
+      const activeCard =
+        goal?.cards.find((card) => card.status === "running") ??
+        goal?.cards.find((card) => card.status !== "green");
+      if (configCache.coordinatorWakeEnabled) {
+        enqueueCoordinatorEvent({
+          projectId: meta.projectId,
+          goalId,
+          goalLabel: label,
+          cardId: activeCard?.id ?? "",
+          cardKey: activeCard?.key ?? "",
+          cardTitle: activeCard?.title ?? (goal?.objective ?? "Goal sync").slice(0, 120),
+          kind: "drift_detected",
+          text: `${alert.reason}: ${alert.summary}`.slice(0, 500),
+        });
+        coordinatorQueued = true;
+      }
+      feedId = insertGoalSyncFeed({
+        goal,
+        goalId,
+        projectId: meta.projectId,
+        fingerprint: alert.fingerprint,
+        at: alert.at,
+        summary: alert.summary,
+        totalCount: alert.totalCount,
+        threadId,
+      });
+    }
+    return {
+      goalId,
+      projectId: meta.projectId,
+      state: applied.scope.state,
+      alerted: applied.alert !== null,
+      alert: applied.alert,
+      fingerprint: applied.scope.fingerprint,
+      stateChanged,
+      threadId,
+      feedId,
+      coordinatorQueued,
+      record: nextRecord,
     };
   }
 
   async function captureGoalSyncBaseline(goalId: string, _reason = "capture"): Promise<void> {
-    const goal = goalById(goalId);
-    if (goal === undefined) return;
-    if (goal.status === "complete") {
-      deleteGoalSyncRecord(goalId);
-      return;
-    }
-    const now = Date.now();
-    const existing = readGoalSyncRecord(goalId);
-    const meta = syncMetaFor(goal);
-    let scope = existing === null ? createScope(goalId, now) : syncScopeFromRecord(existing);
-    let record = existing === null ? syncRecordFrom(scope, meta, null) : existing;
-    const probe = await probeGoalGit(goal.location);
-    if (probe.ok) {
-      record = {
-        ...record,
-        ...meta,
-        baseline: {
-          head: probe.head,
-          dirtyPaths: syncProbePaths(probe.entries),
-          at: now,
-        },
-      };
-    } else {
-      const observed = applyObservation(
-        scope,
-        {
-          goalId,
-          status: goal.status,
-          probe: { ok: false, timedOut: probe.timedOut, error: probe.error },
-          baseline: existing === null ? null : syncBaselineFromRecord(existing),
-          journal: existing?.journal ?? [],
-          pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
-        },
-        now,
-      );
-      scope = observed.scope;
-      record = { ...record, ...meta };
-    }
-    record = syncRecordFrom(scope, meta, record);
-    writeGoalSyncRecord(record);
+    await withGoalSyncLock(goalId, async () => {
+      await runGoalSyncLocked(goalId, "baseline");
+    });
   }
 
   async function recordGoalSyncCompletion(goalId: string, _reason = "completion"): Promise<void> {
-    const goal = goalById(goalId);
-    if (goal === undefined) return;
-    if (goal.status === "complete") {
-      deleteGoalSyncRecord(goalId);
-      return;
-    }
-    const now = Date.now();
-    const existing = readGoalSyncRecord(goalId);
-    const meta = syncMetaFor(goal);
-    let scope = existing === null ? createScope(goalId, now) : syncScopeFromRecord(existing);
-    let record = existing === null ? syncRecordFrom(scope, meta, null) : existing;
-    const probe = await probeGoalGit(goal.location);
-    if (probe.ok) {
-      const baselinePaths = new Set(existing?.baseline?.dirtyPaths ?? []);
-      const pluginOwned = new Set<string>(SYNC_PLUGIN_OWNED_PATHS);
-      const observed = syncObservedPaths(probe.entries, baselinePaths, pluginOwned);
-      const journal = Array.from(new Set([...(existing?.journal ?? []), ...observed])).slice(-SYNC_JOURNAL_MAX);
-      record = {
-        ...record,
-        ...meta,
-        journal,
-        baseline: {
-          head: probe.head,
-          dirtyPaths: syncProbePaths(probe.entries),
-          at: now,
-        },
-      };
-    } else {
-      const observed = applyObservation(
-        scope,
-        {
-          goalId,
-          status: goal.status,
-          probe: { ok: false, timedOut: probe.timedOut, error: probe.error },
-          baseline: existing === null ? null : syncBaselineFromRecord(existing),
-          journal: existing?.journal ?? [],
-          pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
-        },
-        now,
-      );
-      scope = observed.scope;
-      record = { ...record, ...meta };
-    }
-    record = syncRecordFrom(scope, meta, record);
-    writeGoalSyncRecord(record);
+    await withGoalSyncLock(goalId, async () => {
+      await runGoalSyncLocked(goalId, "completion");
+    });
   }
 
   function resolveGoalSyncScope(goalId: string, event: string): void {
@@ -8693,23 +8772,25 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     projectId: string,
   ): Promise<string | null> {
     const candidates: string[] = [];
+    const addCandidate = (threadId: string | null | undefined): void => {
+      if (threadId === null || threadId === undefined || threadId === "" || threadId.startsWith("starting:")) return;
+      if (!candidates.includes(threadId)) candidates.push(threadId);
+    };
     if (goal !== undefined) {
       const origin = goal.origin.kind === "thread" ? goal.origin.threadId : goal.originThreadId;
-      if (origin !== null && origin !== undefined && origin !== "") candidates.push(origin);
+      addCandidate(origin);
+      addCandidate(goal.plannerThreadId);
       const runningCard = goal.cards.find(
         (card) => card.status === "running" && (card.threadId || card.workerThreadId),
       );
-      const activeWorker =
-        goal.currentWorkerThreadId !== null && !goal.currentWorkerThreadId.startsWith("starting:")
-          ? goal.currentWorkerThreadId
-          : null;
-      const cardThread = runningCard?.threadId ?? runningCard?.workerThreadId ?? null;
-      if (activeWorker !== null) candidates.push(activeWorker);
-      if (cardThread !== null && cardThread !== activeWorker) candidates.push(cardThread);
+      addCandidate(goal.currentWorkerThreadId);
+      addCandidate(runningCard?.threadId ?? runningCard?.workerThreadId ?? null);
+      for (const card of [...goal.cards].reverse()) {
+        addCandidate(card.workerThreadId ?? card.threadId ?? null);
+      }
     }
-    const coordinator = coordinatorThreads[projectId]?.threadId;
-    if (coordinator !== undefined && coordinator !== "") candidates.push(coordinator);
-    for (const threadId of [...new Set(candidates)]) {
+    addCandidate(coordinatorThreads[projectId]?.threadId);
+    for (const threadId of candidates) {
       if (await syncThreadUsable(threadId)) return threadId;
     }
     return null;
@@ -8781,112 +8862,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     record: GoalSyncRecord | null;
   };
 
-  async function checkGoalSyncScope(goalId: string): Promise<GoalSyncCheckResult | null> {
-    const goal = goalById(goalId);
-    const existing = readGoalSyncRecord(goalId);
-    if (goal === undefined && existing === null) return null;
-    if (goal !== undefined && goal.status === "complete") {
-      deleteGoalSyncRecord(goalId);
-      return null;
-    }
-    const now = Date.now();
-    const meta =
-      goal !== undefined
-        ? syncMetaFor(goal)
-        : {
-            goalId: existing!.goalId,
-            projectId: existing!.projectId,
-            cwd: existing!.cwd,
-            hostId: existing!.hostId,
-            goalStatus: existing!.goalStatus,
-          };
-    const scope = existing === null ? createScope(goalId, now) : syncScopeFromRecord(existing);
-    const location = {
-      hostId: meta.hostId,
-      rootPath: meta.cwd,
-    };
-    const probe = await probeGoalGit(location);
-    const pendingNonGreenCards =
-      goal === undefined ? 0 : goal.cards.filter((card) => card.status !== "green").length;
-    const observation: SyncObservation = probe.ok
-      ? {
-          goalId,
-          status: meta.goalStatus,
-          head: probe.head,
-          entries: probe.entries,
-          baseline: existing === null ? null : syncBaselineFromRecord(existing),
-          journal: existing?.journal ?? [],
-          pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
-          probe: { ok: true },
-          pendingNonGreenCards,
-        }
-      : {
-          goalId,
-          status: meta.goalStatus,
-          baseline: existing === null ? null : syncBaselineFromRecord(existing),
-          journal: existing?.journal ?? [],
-          pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
-          probe: { ok: false, timedOut: probe.timedOut, error: probe.error },
-          pendingNonGreenCards,
-        };
-    const applied = applyObservation(scope, observation, now);
-    const nextRecord = syncRecordFrom(applied.scope, meta, existing);
-    const stateChanged = existing === null || JSON.stringify(applied.scope) !== JSON.stringify(scope);
-    if (stateChanged) writeGoalSyncRecord(nextRecord);
-    let threadId: string | null = null;
-    let feedId: string | null = null;
-    let coordinatorQueued = false;
-    if (applied.alert !== null) {
-      const alert = applied.alert;
-      const label = goal === undefined ? "Goal" : runLabel(goal);
-      threadId = await syncAlertThreadId(goal, meta.projectId);
-      if (threadId !== null) {
-        try {
-          await sendText(threadId, syncAlertMessage(goalId, label, alert));
-        } catch (error) {
-          bb.log.warn(`goal sync alert message failed for ${goalId}: ${errorText(error)}`);
-        }
-      }
-      const activeCard =
-        goal?.cards.find((card) => card.status === "running") ??
-        goal?.cards.find((card) => card.status !== "green");
-      if (configCache.coordinatorWakeEnabled) {
-        enqueueCoordinatorEvent({
-          projectId: meta.projectId,
-          goalId,
-          goalLabel: label,
-          cardId: activeCard?.id ?? "",
-          cardKey: activeCard?.key ?? "",
-          cardTitle: activeCard?.title ?? (goal?.objective ?? "Goal sync").slice(0, 120),
-          kind: "drift_detected",
-          text: `${alert.reason}: ${alert.summary}`.slice(0, 500),
-        });
-        coordinatorQueued = true;
-      }
-      feedId = insertGoalSyncFeed({
-        goal,
-        goalId,
-        projectId: meta.projectId,
-        fingerprint: alert.fingerprint,
-        at: alert.at,
-        summary: alert.summary,
-        totalCount: alert.totalCount,
-        threadId,
-      });
-    }
-    return {
-      goalId,
-      projectId: meta.projectId,
-      state: applied.scope.state,
-      alerted: applied.alert !== null,
-      alert: applied.alert,
-      fingerprint: applied.scope.fingerprint,
-      stateChanged,
-      threadId,
-      feedId,
-      coordinatorQueued,
-      record: nextRecord,
-    };
+  function checkGoalSyncScope(goalId: string): Promise<GoalSyncCheckResult | null> {
+    return withGoalSyncLock(goalId, () => runGoalSyncLocked(goalId, "check"));
   }
 
   async function checkGoalSyncProject(projectId: string): Promise<GoalSyncCheckResult[]> {
@@ -8946,6 +8923,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (mode !== "ack" && mode !== "clear" && mode !== "stop") {
       throw new PluginCliError(`Unknown sync override mode "${String(mode)}".`, { code: "sync_override_invalid" });
     }
+    return withGoalSyncLock(goalId, async () => {
     const goal = goalById(goalId);
     const existing = readGoalSyncRecord(goalId);
     if (goal === undefined && existing === null) {
@@ -9030,6 +9008,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       record: applied.record,
       sync: goalSyncSummaryFor(goalId),
     };
+    });
   }
 
   setSyncGuardRuntimeForTests({
