@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_REVIEW_ACCEPTANCE_PROMPT } from "../lib/config.ts";
 import {
   affectedLenses,
   buildReviewDigest,
@@ -87,6 +92,32 @@ test("review digest carries bounded diff, changed files and authoritative runner
   });
   assert.ok(tiny.length <= 200);
   assert.match(tiny, /truncated/);
+});
+
+test("worktree snapshot includes untracked files in diff stat", () => {
+  const dir = mkdtempSync(join(tmpdir(), "orch-snapshot-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+    writeFileSync(join(dir, "tracked.txt"), "one\n");
+    execFileSync("git", ["add", "tracked.txt"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    writeFileSync(join(dir, "tracked.txt"), "one\ntwo\n");
+    writeFileSync(join(dir, "new-file.ts"), "const x = 1;\n");
+    const output = execFileSync("bash", ["-c", worktreeSnapshotCommand()], { cwd: dir, encoding: "utf8" });
+    const parsed = parseWorktreeSnapshot(output);
+    assert.deepEqual(parsed.files, ["new-file.ts", "tracked.txt"]);
+    assert.match(parsed.diffStat, /tracked\.txt/);
+    assert.match(parsed.diffStat, /new-file\.ts/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("digest acceptance prompt treats runner commands as the configured check set", () => {
+  assert.match(DEFAULT_REVIEW_ACCEPTANCE_PROMPT, /complete configured check set/);
+  assert.match(DEFAULT_REVIEW_ACCEPTANCE_PROMPT, /do NOT mark the shared DoD false/);
 });
 
 test("localized affected lenses follow changed files and task UI flag", () => {

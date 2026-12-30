@@ -80,7 +80,7 @@ export function worktreeSnapshotCommand(): string {
     `printf '%s\\n' '${marker("FILES")}'`,
     `(git diff --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null) | sort -u | head -${SNAPSHOT_FILES_LIMIT} | cut -c1-200`,
     `printf '%s\\n' '${marker("DIFFSTAT")}'`,
-    `git diff --stat HEAD 2>/dev/null | tail -30 | cut -c1-240 || true`,
+    `{ git diff --stat HEAD 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null | while IFS= read -r f; do [ -n "$f" ] || continue; if [ -f "$f" ]; then printf ' %s | %s +\\n' "$f" "$(wc -l < "$f" 2>/dev/null | tr -d ' ')"; else printf ' %s | new\\n' "$f"; fi; done; } | tail -30 | cut -c1-240 || true`,
     `printf '%s\\n' '${marker("DIFF")}'`,
     `git diff --no-color HEAD 2>/dev/null | head -c 22000 || true`,
     `printf '\\n%s\\n' '${marker("UNTRACKED")}'`,
