@@ -312,7 +312,7 @@ if (judgedCriteria.length > 0 || dod !== "") {
       : "";
   const digestAcceptanceRule =
     digestProofMode
-      ? "\n\nDo NOT run commands or inspect files: use ONLY the evidence digest above. Judge only the criteria listed for your judgment and the shared Definition of Done; when the digest cannot prove a criterion or DoD item, mark it met=false and name what is missing."
+      ? "\n\nDo NOT run commands or inspect files: use ONLY the evidence digest above. Judge only the criteria listed for your judgment and the shared Definition of Done. Treat the runner commands in the digest as the complete configured check set for this tree: do NOT mark the shared DoD false merely because a check not listed there (for example lint, typecheck or build with no configured task command) has no separate result; mark a DoD item met=false only when the digest shows a failed command, missing requested behavior/tests, or contradictory changed files. When the digest cannot prove a judged criterion or requested behavior, mark it met=false and name what is missing."
       : "";
   acceptanceOut = await agent(
     acceptancePrompt + "\n\n" +
