@@ -2342,7 +2342,7 @@ function GoalPlanDialog({
         </DialogHeader>
         <DoneDefinitionCard
           dod={g?.definitionOfDone ?? ""}
-          className="min-h-0 max-h-[40dvh] shrink overflow-y-auto"
+          className="max-h-[40dvh] shrink-0 overflow-y-auto"
         />
         {editingInputs ? (
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto rounded-md border border-border p-3">
