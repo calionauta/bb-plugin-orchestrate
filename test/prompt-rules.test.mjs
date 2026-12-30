@@ -122,17 +122,20 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
       "84f02470451d07c69ff29cdd9de48eaa9e75b8d673dcf68750dddc8c86608f6a",
       "cf20e96bb4cc96027bb284d27e6af5e9cf6366d1c1c2fd7083641713a7314d13",
       "bdbc76972ec98f71bfaf703d55cc8fc453a205158c7378585342b6473726f47c",
+      "4a90bea4afce4974c36405593e3220cbb5b738ad9bd0e0c59b741a63fd492dae",
     ],
     planCritiquePrompt: [
       "4d0fba7d7e504587c0e31e2c4cc6582194c99bfba3400bec12f7673b2c394cbe",
       "9903f1103609259e859032e8e45cb3ea356a5feab03ec6c7c9392d27cfa86508",
       "542abd6f068690443c4860a7fc270e7ecdb4a244a2d091a439ceacc4b3c58627",
+      "4233234e288a907544c6e74a06c4d23df8d21fe0b1bed6f43eae693e50bd99f0",
     ],
     litePlanPrompt: [
       "229267c39b367232c007964f5721cddeaa8400c570c1c49eaffd6a507ca71cba",
       "6d1957cda25a0f4bce0634b072fc1bf9ea61233ea24c791b825c88f5e83351b1",
       "d490537a427f7e35274c0700c6c437cb125b30fce5fdd1d67a64bab84e7b71a4",
       "a71d14b2794aea97d466f993ba3e20b256456f0cd516a3970d6a9e5f861c4470",
+      "5b536e6b2450703025a8e793351217e3549abe40644546e56e270d3223eb5497",
     ],
     planReviewPrompt: [
       "66ed02d97e29967b9ec16c2477f603d79afc7972ef24fcb511a8c1733bbd85b4",
@@ -141,7 +144,10 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
     interfaceProposalPrompt: ["27e299fe81e332b3c4f9ab01f26ea711c5721852d9c382c50a43d71568d5d177"],
     interfaceHybridPrompt: ["9fcc9478826c30d839dd4486b2ccb50e944d4cecb738116383622989dae6cfaa"],
     interfaceContrastPrompt: ["7f364aa4b54ada99146efbb5b66774adb43a420e6432dde44c39920adf591962"],
-    goalPlannerPrompt: ["440f98f0a56697122a9d78e0e09f7d8bc88b15c4c468b038ef681463a5440dc7"],
+    goalPlannerPrompt: [
+      "2d295c4dd07ccf1d19e8ac172300b67d0b7af512924011ddd4ad4963c1094d90",
+      "440f98f0a56697122a9d78e0e09f7d8bc88b15c4c468b038ef681463a5440dc7",
+    ],
     goalWorkerPrompt: ["80d85c91be8003ba1f6ab4056b55631014b7afe58db6e9c5bdd11d585f847d82"],
     kanvasCardPrompt: ["828263ce34650447970e91c87065d8ca0f99ccc5f91e31c1f7b0197bf1228dde"],
   };
@@ -188,6 +194,26 @@ test("one-shot workflow appends configured task kinds to the planner prompt", as
   );
   assert.match(captured, /Add a status badge/);
   assert.match(captured, /Configured task kinds:\n- ui \(Changes visible UI components or flows\) -> stage worker/);
+});
+
+test("planner and critique prompts require path:line evidence and treat user-visible text as interface surfaces", async () => {
+  assert.match(DEFAULT_PLAN_PROMPT, /Evidence rule: for every existing API/);
+  assert.match(DEFAULT_PLAN_PROMPT, /path\/file\.ts:123/);
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /path:line citation/);
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /User-visible text surfaces/);
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /thread messages, feed entries, CLI or tool output/);
+  assert.match(DEFAULT_LITE_PLAN_PROMPT, /Evidence rule: for every existing API/);
+  assert.match(DEFAULT_GOAL_PLANNER_PROMPT, /Evidence rule: for every existing API/);
+  const refs = new URL("../skills/orchestrate/references/", import.meta.url);
+  const source = await readFile(new URL("plan-workflow.js", refs), "utf8");
+  assert.match(source, /Evidence rule: for every existing API/);
+  assert.match(source, /args\.contractDigest/);
+  assert.match(source, /User-visible text surfaces/);
+  for (const script of ["lite-plan-workflow.js", "one-shot-plan-workflow.js"]) {
+    const workflowSource = await readFile(new URL(script, refs), "utf8");
+    assert.match(workflowSource, /Evidence rule: for every existing API/, `${script} must carry the evidence rule`);
+    assert.match(workflowSource, /args\.contractDigest/, `${script} must render args.contractDigest`);
+  }
 });
 
 test("creation prompts ask for the UI flag and point structured shaping at the design vocabulary", () => {

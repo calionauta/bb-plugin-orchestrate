@@ -57,6 +57,7 @@ const attachmentBlock = attachments.length
     "\n\n"
   : "";
 
+const contractDigest = typeof args.contractDigest === "string" ? args.contractDigest.trim() : "";
 const taskKinds = typeof args.prompts?.taskKinds === "string" ? args.prompts.taskKinds.trim() : "";
 
 const result = await agent(
@@ -75,7 +76,7 @@ Return:
 Task bundling rule: bundle implementation and its tests in the same delivery task; never create a separate task whose main purpose is adding tests for another task; split only for disjoint file domains, genuine parallel phases, work too large for one worker budget, or an ordered update for a shared test file.
 Semantics rule: never invent an unstated exclusion or override; if the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.
 Set scopeChallenge to an empty string unless a criterion cannot be met inside the request; non-blocking notes belong in notes, not scopeChallenge.
-Before returning, self-audit your plan: every card that changes a visible or interactive surface sets ui=true, every criterion is observable and covered by a task, no task's files list any protected path (the union is plan-wide), deps are acyclic and minimal, tasks are concrete enough for a worker without guessing, and scope stays within the request. If a criterion cannot be met inside the request, say what is missing in scopeChallenge.`) +
+Before returning, self-audit your plan: every card that changes a visible or interactive surface sets ui=true, every criterion is observable and covered by a task, no task's files list any protected path (the union is plan-wide), deps are acyclic and minimal, tasks are concrete enough for a worker without guessing, and scope stays within the request. If a criterion cannot be met inside the request, say what is missing in scopeChallenge. Evidence rule: for every existing API, helper, config key, schema field, status/enum value or route the plan relies on, cite the repository path and line (path/file.ts:123) that you read in the checkout; a provided repository contract digest is a starting point, not proof — never name a signature or value you did not read, and drop the dependency instead of guessing.`) +
   (taskKinds === "" ? "" : "\n\n" + taskKinds) +
   "\n\n" +
   "Request:\n" + args.request + "\n\n" +
@@ -92,6 +93,9 @@ Before returning, self-audit your plan: every card that changes a visible or int
   dodBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Challenge this pass must resolve:\n" + args.challenge.trim() + "\n\n"
+    : "") +
+  (contractDigest
+    ? "Repository contract digest (deterministic, path:line; cite lines you rely on):\n" + contractDigest + "\n\n"
     : "") +
   "Inspect the repository read-only at the current checkout.",
   {

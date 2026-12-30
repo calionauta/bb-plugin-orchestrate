@@ -351,6 +351,7 @@ import {
   type PlanningInteractionAction,
 } from "./lib/planning-interactions.ts";
 import { shellCommandProblem } from "./lib/shell-command.ts";
+import { buildContractDigest, listRepoFiles } from "./lib/plan-digest.ts";
 import {
   addDigestEntry,
   digestEntryForGoal,
@@ -755,6 +756,7 @@ const planningSessionSchema = z.object({
   planInput: z.string(),
   attachments: z.array(z.object({ name: z.string(), content: z.string() })),
   definitionOfDone: z.string(),
+  contractDigest: z.string().optional(),
   prompts: z.record(z.string(), z.string()),
   challenge: z.string(),
   answers: z.array(z.unknown()),
@@ -6306,6 +6308,7 @@ export default async function plugin(bb: BbPluginApi) {
   const planningRunner = new PlanningRunner({
     store: planningStore,
     executor: planningExecutor,
+    repoFiles: listRepoFiles,
     pollIntervalMs: planningPollIntervalMs,
     log: (message) => bb.log.warn(`planning: ${message}`),
     onSettled: (session) => {
@@ -6337,6 +6340,7 @@ export default async function plugin(bb: BbPluginApi) {
   }): Promise<PlanningSession> {
     const cfg = await getConfig();
     const projectRoot = input.projectRoot ?? (await planningProjectRoot(input.projectId));
+    const contractDigest = await buildContractDigest(projectRoot).catch(() => "");
     return planningRunner.start({
       projectId: input.projectId,
       projectRoot,
@@ -6357,6 +6361,7 @@ export default async function plugin(bb: BbPluginApi) {
       planInput: input.planInput ?? "",
       attachments: input.attachments ?? [],
       definitionOfDone: input.definitionOfDone ?? cfg.definitionOfDone,
+      contractDigest,
       prompts: planningPromptsForProject(cfg, input.projectId),
     });
   }
@@ -7733,6 +7738,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             )
             .join("\n")}`;
     const digest = projectDigestBlock(goal.projectId);
+    const contractDigest = existsSync(goal.location.rootPath)
+      ? await buildContractDigest(goal.location.rootPath).catch(() => "")
+      : "";
     const autoFollow = goal.autoFollow ?? null;
     const autoFollowCap = autoFollow?.policy?.maxCards ?? autoFollow?.maxCards ?? 0;
     const autoFollowKinds = autoFollow?.policy?.kinds ?? [];
@@ -7769,6 +7777,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ) +
         (startingMaterial === "" ? "" : `\n\n${startingMaterial}`) +
         kindNote +
+        (contractDigest === ""
+          ? ""
+          : `\n\nRepository contract digest (deterministic, path:line; cite lines you rely on):\n${contractDigest}`) +
         (digest === "" ? "" : `\n\n${digest}`) +
         autoFollowNote,
       goal.definitionOfDone,
@@ -11478,7 +11489,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (kindIssue !== null) {
       throw new PluginCliError(kindIssue, { code: "plan_kind_unrouted" });
     }
-    let issues = lintRunPlan(plan, { autonomy: current.autonomy });
+    const knownFiles = await listRepoFiles(current.location.rootPath).catch(() => undefined);
+    let issues = lintRunPlan(plan, { autonomy: current.autonomy, knownFiles });
     let downgradeReason: string | null = null;
     let downgradeOverride: string | null = null;
     if (current.autonomy === "auto") {
@@ -11494,7 +11506,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             : `${existingOverride}; plan-lint:auto_without_command`
         ).slice(0, 200);
         downgradeReason = `Autonomy lowered to supervised: criteria ${judgedIds.join(", ")} are judged; auto requires a shell command for every criterion.`;
-        issues = lintRunPlan(plan, { autonomy: "supervised" });
+        issues = lintRunPlan(plan, { autonomy: "supervised", knownFiles });
       }
     }
     if (issues.length > 0) {
@@ -11626,7 +11638,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           { code: "stale_plan_version" },
         );
       }
-      const issues = lintRunPlan(plan, { autonomy: current.autonomy });
+      const knownFiles = await listRepoFiles(current.location.rootPath).catch(() => undefined);
+      const issues = lintRunPlan(plan, { autonomy: current.autonomy, knownFiles });
       if (issues.length > 0) {
         const autoIssue = issues.find((issue) => issue.code === "auto_without_command");
         throw new PluginCliError(
