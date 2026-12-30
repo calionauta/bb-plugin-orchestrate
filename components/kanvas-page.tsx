@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   useBbContext,
   useBbNavigate,
@@ -10,7 +10,9 @@ import { toast } from "sonner";
 import type { rpcContract } from "../server";
 import { MAX_DIGEST_CHARS, MAX_DIGEST_ENTRIES, digestIncludedEntries, type DigestEntry } from "@/lib/digest";
 import { ALL_PROJECTS, headerProjectId, kanvasLanding } from "@/lib/kanvas-landing";
+import { sortProjectsByName } from "@/lib/project-search";
 import { Badge } from "@/components/ui/badge";
+import { Combobox } from "@/components/ui/combobox";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -536,6 +538,17 @@ function RefreshBoardButton({ kanvas }: { kanvas: KanvasState }) {
 export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
   const { projects, projectsLoaded, projectId, actionProjectId, view, setView, chooseProject } = kanvas;
   const all = projectId === ALL_PROJECTS;
+  const projectOptions = useMemo(
+    () => [
+      { id: ALL_PROJECTS, name: "All projects", icon: "LayoutList", pinned: true },
+      ...sortProjectsByName(projects).map((project) => ({
+        id: project.id,
+        name: project.name,
+        icon: "Folder",
+      })),
+    ],
+    [projects],
+  );
   // Board and Feed only exist per project: switching to one picks the header project.
   const openView = (next: KanvasView) => {
     if (all && (next === "board" || next === "feed")) chooseProject(actionProjectId, null, next);
@@ -571,35 +584,23 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
           {viewButton("running", "Running", "Activity")}
         </div>
       ) : null}
-      <Select value={projectId} onValueChange={(next) => chooseProject(next)}>
-        <SelectTrigger aria-label="Project scope" className="h-8 w-[190px] gap-1.5 rounded-lg text-xs">
-          <Icon
-            name={all ? "LayoutList" : "Folder"}
-            aria-hidden
-            className="size-3.5 shrink-0 text-muted-foreground"
-          />
-          <SelectValue
-            placeholder={
-              projectsLoaded
-                ? projects.length === 0
-                  ? "No projects"
-                  : "Select project"
-                : "Loading projects…"
-            }
-          />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={ALL_PROJECTS} className="text-xs">
-            All projects
-          </SelectItem>
-          <SelectSeparator />
-          {projects.map((project) => (
-            <SelectItem key={project.id} value={project.id} className="text-xs">
-              {project.name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      <Combobox
+        value={projectId}
+        onValueChange={(next) => chooseProject(next)}
+        options={projectOptions}
+        triggerLabel="Project scope"
+        triggerClassName="w-[190px]"
+        searchLabel="Search projects"
+        searchPlaceholder="Search projects…"
+        listLabel="Projects"
+        placeholder={
+          projectsLoaded
+            ? projects.length === 0
+              ? "No projects"
+              : "Select project"
+            : "Loading projects…"
+        }
+      />
     </div>
   );
 }
