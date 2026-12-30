@@ -143,6 +143,9 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
       "ab6d08b9ddc4a474838008a9a5f1f0f04d8b9ff7008fde0f0381cfce1a6b7994",
       "0a02ec41f1298f2689474b5599d4e2e58c62e1b942c9f20a13b55e96a7759a38",
     ],
+    reviewAcceptancePrompt: [
+      "65544527dccb8ed6ba8b3d0891dea4a330d8496710ff373b5868062e484c5a40",
+    ],
     interfaceProposalPrompt: ["27e299fe81e332b3c4f9ab01f26ea711c5721852d9c382c50a43d71568d5d177"],
     interfaceHybridPrompt: ["9fcc9478826c30d839dd4486b2ccb50e944d4cecb738116383622989dae6cfaa"],
     interfaceContrastPrompt: ["7f364aa4b54ada99146efbb5b66774adb43a420e6432dde44c39920adf591962"],
