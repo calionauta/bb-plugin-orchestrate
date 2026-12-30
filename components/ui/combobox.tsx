@@ -2,7 +2,7 @@ import * as React from "react";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 
 import { cn } from "@/lib/utils";
-import { filterProjectsByName } from "@/lib/project-search";
+import { filterProjectsByName, highlightNameParts } from "@/lib/project-search";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { isImeComposing } from "@/lib/ime-keyboard";
 import { Icon } from "@/components/ui/icon";
@@ -20,6 +20,12 @@ import { useIsCompactViewport } from "./hooks/use-compact-viewport.js";
 import { CONTROL_HOVER_TRANSITION } from "./motion.js";
 
 const QUERY_DEBOUNCE_MS = 120;
+
+// Splits repo-style names on separators, keeping the separator with the preceding segment.
+function nameSegments(name: string): string[] {
+  const segments = name.match(/[^-_.]+[-_.]*/g);
+  return segments !== null && segments.length > 0 ? segments : [name];
+}
 
 export type ComboboxOption = {
   id: string;
@@ -252,12 +258,17 @@ export function Combobox({
       : filtered.length === 0
         ? "No matches"
         : `${filtered.length} of ${searchableCount} shown`;
+  const triggerName = selected?.name ?? placeholder;
+  const triggerSegments = selected === undefined ? [] : nameSegments(selected.name);
+  const triggerTail = triggerSegments.at(-1) ?? "";
+  const triggerPrefix = triggerSegments.slice(0, -1).join("");
 
   const trigger = (
     <button
       ref={triggerRef}
       type="button"
-      aria-label={`${triggerLabel}: ${selected?.name ?? placeholder}`}
+      title={selected?.name}
+      aria-label={`${triggerLabel}: ${triggerName}`}
       aria-haspopup="listbox"
       aria-expanded={open}
       className={cn(
@@ -272,7 +283,7 @@ export function Combobox({
           }
         : {})}
     >
-      <span className="flex min-w-0 items-center gap-1.5">
+      <span className="flex min-w-0 flex-1 items-center gap-1.5">
         {selected?.icon ? (
           <Icon
             name={selected.icon}
@@ -280,9 +291,20 @@ export function Combobox({
             className="size-3.5 shrink-0 text-muted-foreground"
           />
         ) : null}
-        <span className={cn("truncate", selected === undefined && "text-muted-foreground")}>
-          {selected?.name ?? placeholder}
-        </span>
+        {selected === undefined ? (
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">{triggerName}</span>
+        ) : (
+          <span className="flex min-w-0 flex-1 items-baseline overflow-hidden">
+            {triggerPrefix !== "" ? (
+              <span className="min-w-0 shrink truncate text-muted-foreground">
+                {triggerPrefix}
+              </span>
+            ) : null}
+            <span className="min-w-0 max-w-[65%] shrink-0 truncate font-semibold text-foreground">
+              {triggerTail}
+            </span>
+          </span>
+        )}
       </span>
       <Icon name="ChevronDown" aria-hidden className="size-3.5 shrink-0 opacity-60" />
     </button>
@@ -332,7 +354,7 @@ export function Combobox({
         id={listboxId}
         role="listbox"
         aria-label={listLabel}
-        className="mt-1 max-h-64 overflow-y-auto max-md:min-h-0 max-md:max-h-none max-md:flex-1"
+        className="mt-1 max-h-80 overflow-y-auto max-md:min-h-0 max-md:max-h-none max-md:flex-1"
       >
         {filtered.map((option, index) => {
           const isActive = index === resolvedIndex;
@@ -345,7 +367,7 @@ export function Combobox({
               aria-selected={isSelected}
               data-active={isActive ? "true" : undefined}
               className={cn(
-                "flex cursor-pointer select-none items-center gap-1.5 rounded-md px-2 py-1.5 text-xs outline-none max-md:pointer-coarse:py-2.5 max-md:pointer-coarse:text-sm",
+                "flex cursor-pointer select-none items-start gap-1.5 rounded-md px-2 py-1.5 text-xs outline-none max-md:pointer-coarse:py-2.5 max-md:pointer-coarse:text-sm",
                 isActive ? "bg-state-hover text-foreground" : "text-muted-foreground",
               )}
               onMouseDown={(event) => event.preventDefault()}
@@ -362,15 +384,43 @@ export function Combobox({
                 <Icon
                   name={option.icon}
                   aria-hidden
-                  className={cn("shrink-0 opacity-70", COARSE_POINTER_COMPACT_ICON_SIZE_CLASS)}
+                  className={cn(
+                    "mt-0.5 shrink-0 opacity-70",
+                    COARSE_POINTER_COMPACT_ICON_SIZE_CLASS,
+                  )}
                 />
               ) : null}
-              <span className="min-w-0 flex-1 truncate">{option.name}</span>
+              <span className="min-w-0 flex-1 whitespace-normal break-words leading-snug">
+                {nameSegments(option.name).map((segment, segmentIndex, segments) => (
+                  <span
+                    key={segmentIndex}
+                    className={cn(
+                      "inline-block",
+                      segmentIndex === segments.length - 1
+                        ? "font-semibold text-foreground"
+                        : "text-muted-foreground",
+                    )}
+                  >
+                    {highlightNameParts(segment, query).map((part, partIndex) =>
+                      part.match ? (
+                        <span
+                          key={partIndex}
+                          className="rounded-sm bg-primary/10 px-0.5 font-semibold text-primary"
+                        >
+                          {part.text}
+                        </span>
+                      ) : (
+                        <React.Fragment key={partIndex}>{part.text}</React.Fragment>
+                      ),
+                    )}
+                  </span>
+                ))}
+              </span>
               {isSelected ? (
                 <Icon
                   name="Check"
                   aria-hidden
-                  className={cn("shrink-0", COARSE_POINTER_CHECK_SLOT_CLASS)}
+                  className={cn("mt-0.5 shrink-0", COARSE_POINTER_CHECK_SLOT_CLASS)}
                 />
               ) : null}
             </div>
@@ -413,7 +463,7 @@ export function Combobox({
           align="end"
           sideOffset={4}
           collisionPadding={8}
-          className="z-50 w-[var(--radix-popover-trigger-width)] min-w-[220px] max-w-[calc(100vw-16px)] rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md outline-none"
+          className="z-50 w-[340px] max-w-[calc(100vw-16px)] rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-md outline-none"
           onOpenAutoFocus={(event) => {
             event.preventDefault();
             inputRef.current?.focus();

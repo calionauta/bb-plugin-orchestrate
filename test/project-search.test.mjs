@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { filterProjectsByName, sortProjectsByName } from "../lib/project-search.ts";
+import { filterProjectsByName, highlightNameParts, sortProjectsByName } from "../lib/project-search.ts";
 
 test("sortProjectsByName orders projects by name ignoring case and accents", () => {
   const projects = [
@@ -39,6 +39,16 @@ test("filterProjectsByName matches all tokens ignoring case and diacritics", () 
   assert.deepEqual(filterProjectsByName(projects, "missing"), []);
 });
 
+test("highlightNameParts marks case- and accent-insensitive matches", () => {
+  assert.deepEqual(highlightNameParts("Água", "agua"), [{ text: "Água", match: true }]);
+  assert.deepEqual(highlightNameParts("bb-plugin-orchestrate", "ORCH"), [
+    { text: "bb-plugin-", match: false },
+    { text: "orch", match: true },
+    { text: "estrate", match: false },
+  ]);
+  assert.deepEqual(highlightNameParts("timer.blood", ""), [{ text: "timer.blood", match: false }]);
+});
+
 test("project selector wires the searchable combobox with sorted options", () => {
   const page = readFileSync(fileURLToPath(new URL("../components/kanvas-page.tsx", import.meta.url)), "utf8");
   assert.match(page, /sortProjectsByName\(projects\)/);
@@ -65,6 +75,8 @@ test("project selector wires the searchable combobox with sorted options", () =>
     "aria-expanded",
     "aria-controls",
     "ResponsiveDrawerShell",
+    "highlightNameParts",
+    "w-[340px]",
   ]) {
     assert.ok(combobox.includes(needle), `combobox.tsx is missing ${needle}`);
   }
