@@ -586,6 +586,7 @@ function planReviewBlockingFeedback(blocking: unknown[]): string {
   });
   return [
     "Plan review blocked the previous plan. Revise the plan, tasks and declared files to resolve EVERY blocking finding below without widening scope. Preserve approved human answers and the selected interface direction; do not introduce new questions. If a promised surface cannot be implemented by the assigned files, either remove that surface from the plan/task text or assign the real owning files to the task.",
+    "For every Required fix below, verify the fix itself against the code before applying it. If a suggested fix would introduce a new contradiction with a constraint (for example writing, persisting or round-tripping a read-path overlay that must stay read-only), choose a safe alternative, state why, and make the contract table and negative-constraint proof explicit. Reviewer advisory notes are intentionally not part of this repair and never block.",
     ...lines,
   ].join("\n");
 }
@@ -1441,9 +1442,10 @@ export class PlanningRunner {
         }
         case "plan-review": {
           const output = asRecord(rawResult);
-          const verdict = asString(output.verdict).trim() === "approved" ? "approved" : "blocked";
           const blocking = Array.isArray(output.blocking) ? output.blocking : [];
           const notes = asStringArray(output.notes);
+          const declaredApproved = asString(output.verdict).trim() === "approved";
+          const verdict = declaredApproved && blocking.length === 0 ? "approved" : "blocked";
           const review = {
             verdict,
             blocking,
@@ -1467,6 +1469,15 @@ export class PlanningRunner {
             session.stage = "done";
             session.waitingFor = null;
             this.save(session);
+            return;
+          }
+          if (blocking.length === 0) {
+            this.save(session);
+            this.fail(
+              session,
+              "plan_review_invalid",
+              "plan reviewer returned blocked without blocking findings; non-blocking notes are advisory and never block",
+            );
             return;
           }
           const summary = blocking

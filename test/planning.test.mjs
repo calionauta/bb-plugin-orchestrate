@@ -1871,7 +1871,7 @@ test("plan review blocked findings feed back into a bounded automatic plan repai
   await waitSession(env.harness, sessionId, (s) => s.stage === "plan-review" && s.inFlight?.workflowRunId === "wfr_3", "plan review started");
   workflows.runs.get("wfr_3").result = {
     verdict: "blocked",
-    notes: [],
+    notes: ["Advisory: add more tests"],
     blocking: [{
       id: "B1",
       summary: "Nav badge has no server source",
@@ -1890,6 +1890,8 @@ test("plan review blocked findings feed back into a bounded automatic plan repai
   assert.equal(repaired.planReview, null);
   assert.match(repaired.challenge, /Nav badge has no server source/);
   assert.match(repaired.challenge, /Remove nav badge from scope/);
+  assert.match(repaired.challenge, /verify the fix itself against the code/);
+  assert.doesNotMatch(repaired.challenge, /Advisory: add more tests/);
   assert.equal(repaired.receipts.filter((r) => r.kind === "plan-review-repair").length, 1);
   assert.match(workflows.runs.get("wfr_4").args.challenge, /assign server\.ts to the task/);
 
@@ -1958,4 +1960,77 @@ test("plan review repair loop is bounded and fails clearly after repeated blocke
   assert.match(failed.error, /plan_review_blocked: Plan still promises an unowned surface \(after 2 automatic plan repair attempts\)/);
   assert.equal(failed.receipts.filter((r) => r.kind === "plan-review-repair").length, 2);
   assert.equal(workflows.calls.filter((c) => c.args[1] === "run").length, 7);
+});
+
+test("plan review blocked without blocking findings fails fast and keeps notes advisory", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const migratePlan = { ...critiqueResult, scope: "Migrate billing tables", questions: [], interface: noInterface, tasks };
+  const started = await env.harness.behavior.callRpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "th_origin",
+    request: "Migrate billing tables",
+    doneWhen: "npm test",
+  });
+  const sessionId = started.session.id;
+  workflows.runs.get("wfr_1").result = { ...shapeResult, scope: "Migrate billing tables" };
+  accept(workflows.runs.get("wfr_1"));
+  await waitSession(env.harness, sessionId, (s) => s.stage === "plan" && s.inFlight?.workflowRunId === "wfr_2", "plan started");
+  workflows.runs.get("wfr_2").result = migratePlan;
+  accept(workflows.runs.get("wfr_2"));
+  await waitSession(env.harness, sessionId, (s) => s.stage === "plan-review" && s.inFlight?.workflowRunId === "wfr_3", "plan review started");
+  workflows.runs.get("wfr_3").result = { verdict: "blocked", notes: ["Advisory only"], blocking: [] };
+  accept(workflows.runs.get("wfr_3"));
+  const failed = await waitSession(env.harness, sessionId, (s) => s.status === "failed", "failed without repair");
+  assert.match(failed.error, /plan_review_invalid/);
+  assert.match(failed.error, /notes are advisory/);
+  assert.equal(failed.receipts.filter((r) => r.kind === "plan-review-repair").length, 0);
+  assert.equal(workflows.calls.filter((c) => c.args[1] === "run").length, 3);
+  assert.deepEqual(failed.planReview.notes, ["Advisory only"]);
+});
+
+test("plan review treats non-empty blocking as blocking even when the verdict says approved", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const migratePlan = { ...critiqueResult, scope: "Migrate billing tables", questions: [], interface: noInterface, tasks };
+  const started = await env.harness.behavior.callRpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "th_origin",
+    request: "Migrate billing tables",
+    doneWhen: "npm test",
+  });
+  const sessionId = started.session.id;
+  workflows.runs.get("wfr_1").result = { ...shapeResult, scope: "Migrate billing tables" };
+  accept(workflows.runs.get("wfr_1"));
+  await waitSession(env.harness, sessionId, (s) => s.stage === "plan" && s.inFlight?.workflowRunId === "wfr_2", "plan started");
+  workflows.runs.get("wfr_2").result = migratePlan;
+  accept(workflows.runs.get("wfr_2"));
+  await waitSession(env.harness, sessionId, (s) => s.stage === "plan-review" && s.inFlight?.workflowRunId === "wfr_3", "plan review started");
+  workflows.runs.get("wfr_3").result = {
+    verdict: "approved",
+    notes: [],
+    blocking: [{ id: "B1", summary: "Missing contract table", evidence: "plan", suggestedFix: "Add the table" }],
+  };
+  accept(workflows.runs.get("wfr_3"));
+  const repaired = await waitSession(env.harness, sessionId, (s) => s.stage === "plan" && s.inFlight?.workflowRunId === "wfr_4", "repair started");
+  assert.match(repaired.challenge, /Missing contract table/);
+  workflows.runs.get("wfr_4").result = migratePlan;
+  accept(workflows.runs.get("wfr_4"));
+  await waitSession(env.harness, sessionId, (s) => s.stage === "plan-review" && s.inFlight?.workflowRunId === "wfr_5", "second review started");
+  workflows.runs.get("wfr_5").result = { verdict: "approved", notes: [], blocking: [] };
+  accept(workflows.runs.get("wfr_5"));
+  const complete = await waitSession(env.harness, sessionId, (s) => s.status === "complete", "completed after repair");
+  assert.equal(complete.planReview.verdict, "approved");
 });
