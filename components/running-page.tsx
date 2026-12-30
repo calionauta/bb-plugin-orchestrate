@@ -47,9 +47,8 @@ function RunningRow({
   );
 }
 
-/** Sidebar page view: every thread currently working, newest activity first. */
-export function RunningPage({ projectId }: { projectId: string }) {
-  const navigate = useBbNavigate();
+/** Threads in flight for one project (or All projects), shared by the Running view and its tab counter. */
+export function useRunningThreads(projectId: string) {
   const [rows, setRows] = useState<ActiveThreadRow[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -104,6 +103,16 @@ export function RunningPage({ projectId }: { projectId: string }) {
     if (previousConnection.current === "reconnecting" && connection === "connected") sync();
     previousConnection.current = connection;
   }, [connection, sync]);
+
+  return { rows, loaded, loadError, now, refresh };
+}
+
+export type RunningThreads = ReturnType<typeof useRunningThreads>;
+
+/** Sidebar page view: every thread currently working, newest activity first. */
+export function RunningPage({ threads }: { threads: RunningThreads }) {
+  const navigate = useBbNavigate();
+  const { rows, loaded, loadError, now, refresh } = threads;
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 md:px-4">

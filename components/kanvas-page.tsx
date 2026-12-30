@@ -38,7 +38,7 @@ import { Input } from "@/components/ui/input";
 import { GoalLayer, GoalsHistoryDialog, useGoalSurface, type GoalState } from "@/components/goal-ui";
 import { requestOrchestrateSettingsTab } from "@/components/orchestrate-config";
 import { FeedPage } from "@/components/feed-page";
-import { RunningPage } from "@/components/running-page";
+import { RunningPage, type RunningThreads } from "@/components/running-page";
 import {
   CoordinatorDialogs,
   type CoordinatorStateView,
@@ -535,7 +535,7 @@ function RefreshBoardButton({ kanvas }: { kanvas: KanvasState }) {
   );
 }
 
-export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
+export function KanvasScope({ kanvas, runningCount }: { kanvas: KanvasState; runningCount: number }) {
   const { projects, projectsLoaded, projectId, actionProjectId, view, setView, chooseProject } = kanvas;
   const all = projectId === ALL_PROJECTS;
   const projectOptions = useMemo(
@@ -554,7 +554,7 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
     if (all && (next === "board" || next === "feed")) chooseProject(actionProjectId, null, next);
     else setView(next);
   };
-  const viewButton = (next: KanvasView, label: string, icon: string) => (
+  const viewButton = (next: KanvasView, label: string, icon: string, count?: number) => (
     <button
       key={next}
       type="button"
@@ -568,6 +568,11 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
     >
       <Icon name={icon} aria-hidden className="size-3.5" />
       {label}
+      {count !== undefined && count > 0 ? (
+        <span className="rounded-full bg-muted px-1.5 text-[11px] font-medium tabular-nums text-muted-foreground">
+          {count}
+        </span>
+      ) : null}
     </button>
   );
   return (
@@ -581,7 +586,7 @@ export function KanvasScope({ kanvas }: { kanvas: KanvasState }) {
           {viewButton("overview", "Overview", "LayoutList")}
           {all ? null : viewButton("board", "Board", "Columns")}
           {all ? null : viewButton("feed", "Feed", "Clock")}
-          {viewButton("running", "Running", "Activity")}
+          {viewButton("running", "Running", "Activity", runningCount)}
         </div>
       ) : null}
       <Combobox
@@ -3114,7 +3119,15 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
   );
 }
 
-export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState }) {
+export function KanvasBoard({
+  kanvas,
+  goal,
+  running,
+}: {
+  kanvas: KanvasState;
+  goal: GoalState;
+  running: RunningThreads;
+}) {
   const {
     projects,
     projectsLoaded,
@@ -3140,7 +3153,7 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
     if (view === "running") {
       return (
         <GoalLayer goal={goal} view={view}>
-          <RunningPage projectId={ALL_PROJECTS} />
+          <RunningPage threads={running} />
         </GoalLayer>
       );
     }
@@ -3188,7 +3201,7 @@ export function KanvasBoard({ kanvas, goal }: { kanvas: KanvasState; goal: GoalS
   if (view === "running") {
     return (
       <GoalLayer goal={goal} view={view}>
-        <RunningPage projectId={projectId} />
+        <RunningPage threads={running} />
       </GoalLayer>
     );
   }
