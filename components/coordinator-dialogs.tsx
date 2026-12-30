@@ -625,15 +625,6 @@ export function CoordinatorDialogs({
             >
               <Icon name="MessageSquare" aria-hidden className="size-3.5" />
               Coordinator
-              {checkins.length > 0 ? (
-                <span
-                  aria-label={`${checkins.length} scheduled check-ins`}
-                  className="inline-flex items-center gap-0.5 rounded-full border border-border bg-muted/40 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-muted-foreground tabular-nums"
-                >
-                  <Icon name="Clock" aria-hidden className="size-2.5" />
-                  {checkins.length}
-                </span>
-              ) : null}
             </button>
             <button
               type="button"
