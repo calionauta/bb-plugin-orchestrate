@@ -473,3 +473,37 @@ test("plan lint rejects task files that leave the project root or are absolute",
   const issues = lintRunPlan(plan, { autonomy: "auto" });
   assert.equal(issues.filter((issue) => issue.code === "task_file_path").length, 2);
 });
+test("plan lint flags ui=false tasks editing UI files and criteria sharing a test case name", () => {
+  const plan = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "Panel", description: "Add panel", files: ["components/panel.tsx"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "Helper", description: "Add helper", files: ["lib/helper.ts"], criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Panel renders", verify: "node --test test/panel.test.mjs — case 'panel renders'" },
+      { id: "C2", criterion: "Helper works", verify: "node --test test/helper.test.mjs — case 'panel renders'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const issues = lintRunPlan(plan, { autonomy: "supervised" });
+  assert.ok(issues.some((issue) => issue.code === "task_ui_flag"), JSON.stringify(issues));
+  assert.ok(issues.some((issue) => issue.code === "criterion_shared_case"), JSON.stringify(issues));
+  const clean = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "Panel", description: "Add panel", files: ["components/panel.tsx"], ui: true, criteriaIds: ["C1"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Panel renders", verify: "node --test test/panel.test.mjs — case 'panel renders'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  assert.deepEqual(lintRunPlan(clean, { autonomy: "supervised" }), []);
+});

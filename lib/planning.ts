@@ -153,6 +153,7 @@ export type PlanningSession = {
   planInput: string;
   attachments: Array<{ name: string; content: string }>;
   definitionOfDone: string;
+  contractDigest: string;
   prompts: PlanningPromptSnapshot;
   challenge: string;
   answers: unknown[];
@@ -190,6 +191,7 @@ export type PlanningStartInput = {
   planInput?: string;
   attachments?: Array<{ name: string; content: string }>;
   definitionOfDone?: string;
+  contractDigest?: string;
   prompts?: PlanningPromptSnapshot;
 };
 
@@ -425,6 +427,7 @@ export function buildStageDescriptor(
         planInput: session.planInput,
         attachments: session.attachments,
         definitionOfDone: session.definitionOfDone,
+        contractDigest: session.contractDigest,
         scope: shape.scope,
         criteria: shape.criteria,
         questions: shape.questions,
@@ -447,6 +450,7 @@ export function buildStageDescriptor(
         definitionOfDone: session.definitionOfDone,
         answers: session.answers,
         challenge: session.challenge,
+        contractDigest: session.contractDigest,
         prompts: pickStagePrompts(prompts, ["litePlan"]),
       };
       break;
@@ -459,6 +463,7 @@ export function buildStageDescriptor(
         attachments: session.attachments,
         definitionOfDone: session.definitionOfDone,
         challenge: session.challenge,
+        contractDigest: session.contractDigest,
         prompts: pickStagePrompts(prompts, ["oneShot", "taskKinds"]),
       };
       break;
@@ -515,7 +520,7 @@ export const MAX_WORKFLOW_ARGS_BYTES = 120_000;
 
 // Optional payloads dropped in order when the serialized args exceed the argv limit.
 // Every stage workflow falls back to its embedded defaults when `prompts` is absent.
-const STAGE_ARGS_DROP_ORDER = ["prompts", "previous", "attachments", "planInput", "notes"] as const;
+const STAGE_ARGS_DROP_ORDER = ["prompts", "previous", "attachments", "planInput", "notes", "contractDigest"] as const;
 
 export function fitStageArgs(
   stage: PlanningStageName,
@@ -664,6 +669,7 @@ export function createPlanningSession(input: PlanningStartInput, now = Date.now(
     planInput: input.planInput ?? "",
     attachments: (input.attachments ?? []).map((item) => ({ name: item.name, content: item.content })),
     definitionOfDone: (input.definitionOfDone ?? "").trim(),
+    contractDigest: (input.contractDigest ?? "").trim(),
     prompts: input.prompts ?? {},
     challenge: "",
     answers: [],

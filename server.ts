@@ -351,6 +351,7 @@ import {
   type PlanningInteractionAction,
 } from "./lib/planning-interactions.ts";
 import { shellCommandProblem } from "./lib/shell-command.ts";
+import { buildContractDigest } from "./lib/plan-digest.ts";
 import {
   addDigestEntry,
   digestEntryForGoal,
@@ -735,6 +736,7 @@ const planningSessionSchema = z.object({
   planInput: z.string(),
   attachments: z.array(z.object({ name: z.string(), content: z.string() })),
   definitionOfDone: z.string(),
+  contractDigest: z.string().optional(),
   prompts: z.record(z.string(), z.string()),
   challenge: z.string(),
   answers: z.array(z.unknown()),
@@ -6187,6 +6189,7 @@ export default async function plugin(bb: BbPluginApi) {
   }): Promise<PlanningSession> {
     const cfg = await getConfig();
     const projectRoot = input.projectRoot ?? (await planningProjectRoot(input.projectId));
+    const contractDigest = await buildContractDigest(projectRoot).catch(() => "");
     return planningRunner.start({
       projectId: input.projectId,
       projectRoot,
@@ -6207,6 +6210,7 @@ export default async function plugin(bb: BbPluginApi) {
       planInput: input.planInput ?? "",
       attachments: input.attachments ?? [],
       definitionOfDone: input.definitionOfDone ?? cfg.definitionOfDone,
+      contractDigest,
       prompts: planningPromptsForProject(cfg, input.projectId),
     });
   }

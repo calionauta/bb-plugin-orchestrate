@@ -355,6 +355,27 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
       }
     }
   }
+  const uiFile = /^(?:components\/|assets\/)|\.[jt]sx$/;
+  for (const task of plan.tasks) {
+    if (task.ui !== true && task.files.some((rawFile) => uiFile.test(normalizeRepoPath(rawFile)))) {
+      add("task_ui_flag", `task ${task.id} edits UI files but is marked ui=false`);
+    }
+  }
+  const quotedCases = new Map<string, string[]>();
+  for (const criterion of plan.criteria) {
+    const seen = new Set<string>();
+    for (const match of criterion.verify.matchAll(/'([^']{4,})'/g)) {
+      const name = match[1];
+      if (seen.has(name)) continue;
+      seen.add(name);
+      quotedCases.set(name, [...(quotedCases.get(name) ?? []), criterion.id]);
+    }
+  }
+  for (const [name, ids] of quotedCases) {
+    if (ids.length > 1) {
+      add("criterion_shared_case", `criteria ${ids.join(", ")} name the same test case '${name}'; each criterion needs a distinct named assertion`);
+    }
+  }
   const covered = new Set(plan.tasks.flatMap((task) => task.criteriaIds));
   for (const criterion of plan.criteria) {
     if (!covered.has(criterion.id)) add("uncovered_criterion", `criterion "${criterion.id}" is not covered by any task`);

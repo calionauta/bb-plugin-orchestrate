@@ -122,11 +122,13 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
       "84f02470451d07c69ff29cdd9de48eaa9e75b8d673dcf68750dddc8c86608f6a",
       "cf20e96bb4cc96027bb284d27e6af5e9cf6366d1c1c2fd7083641713a7314d13",
       "bdbc76972ec98f71bfaf703d55cc8fc453a205158c7378585342b6473726f47c",
+      "4a90bea4afce4974c36405593e3220cbb5b738ad9bd0e0c59b741a63fd492dae",
     ],
     planCritiquePrompt: [
       "4d0fba7d7e504587c0e31e2c4cc6582194c99bfba3400bec12f7673b2c394cbe",
       "9903f1103609259e859032e8e45cb3ea356a5feab03ec6c7c9392d27cfa86508",
       "542abd6f068690443c4860a7fc270e7ecdb4a244a2d091a439ceacc4b3c58627",
+      "4233234e288a907544c6e74a06c4d23df8d21fe0b1bed6f43eae693e50bd99f0",
     ],
     litePlanPrompt: [
       "229267c39b367232c007964f5721cddeaa8400c570c1c49eaffd6a507ca71cba",
@@ -188,6 +190,19 @@ test("one-shot workflow appends configured task kinds to the planner prompt", as
   );
   assert.match(captured, /Add a status badge/);
   assert.match(captured, /Configured task kinds:\n- ui \(Changes visible UI components or flows\) -> stage worker/);
+});
+
+test("planner and critique prompts require path:line evidence and treat user-visible text as interface surfaces", async () => {
+  assert.match(DEFAULT_PLAN_PROMPT, /Evidence rule: for every existing API/);
+  assert.match(DEFAULT_PLAN_PROMPT, /path\/file\.ts:123/);
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /path:line citation/);
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /User-visible text surfaces/);
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /thread messages, feed entries, CLI or tool output/);
+  const refs = new URL("../skills/orchestrate/references/", import.meta.url);
+  const source = await readFile(new URL("plan-workflow.js", refs), "utf8");
+  assert.match(source, /Evidence rule: for every existing API/);
+  assert.match(source, /args\.contractDigest/);
+  assert.match(source, /User-visible text surfaces/);
 });
 
 test("creation prompts ask for the UI flag and point structured shaping at the design vocabulary", () => {

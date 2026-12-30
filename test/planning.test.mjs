@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin, { setPlanningPollIntervalForTests } from "../server.ts";
 import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
-import { createPlanningSession, fitStageArgs, lintPlanWithDowngrade, MAX_WORKFLOW_ARGS_BYTES, planReviewTriggers } from "../lib/planning.ts";
+import { buildStageDescriptor, createPlanningSession, fitStageArgs, lintPlanWithDowngrade, MAX_WORKFLOW_ARGS_BYTES, planReviewTriggers } from "../lib/planning.ts";
 import { normalizeRunPlan } from "../lib/run.ts";
 
 const criteria = [
@@ -244,6 +244,40 @@ async function waitSession(harness, sessionId, predicate, label) {
     return session && predicate(session) ? session : null;
   }, label);
 }
+
+test("contract digest reaches planner args, prompts and is droppable under the argv budget", async () => {
+  const digest = "## lib/a.ts\n1: export const A = 1;";
+  const session = createPlanningSession(
+    {
+      projectId: "p1",
+      projectRoot: "/repo",
+      origin: { kind: "thread", threadId: "th_origin" },
+      mode: "structured",
+      request: "Do work",
+      contractDigest: digest,
+    },
+    1000,
+  );
+  session.shape = {
+    scope: "Do work",
+    questions: [],
+    assumptions: [],
+    criteria,
+    interface: noInterface,
+    risks: [],
+    scopeChallenge: "",
+  };
+  for (const stage of ["plan", "lite-plan", "one-shot"]) {
+    const descriptor = buildStageDescriptor(session, stage);
+    assert.equal(descriptor.args.contractDigest, digest, `${stage} args carry the contract digest`);
+  }
+  const prompts = await renderWorkflowPrompts("plan-workflow.js", buildStageDescriptor(session, "plan").args);
+  assert.equal(prompts.length, 2, "plan workflow runs the planner and the critic");
+  for (const prompt of prompts) assert.match(prompt, /## lib\/a\.ts\n1: export const A = 1;/);
+  const fitted = fitStageArgs("plan", { request: "r", contractDigest: "x".repeat(MAX_WORKFLOW_ARGS_BYTES + 10) });
+  assert.deepEqual(fitted.dropped, ["contractDigest"]);
+  assert.equal(fitted.args.contractDigest, undefined);
+});
 
 test("structured planning runs shape, plan+critic, questions, interface pick, lint and conditional plan review with persisted state", async (t) => {
   const env = await setup();
