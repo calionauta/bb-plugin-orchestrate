@@ -38,6 +38,30 @@ test("contract digest is deterministic with path:line citations and ignores nois
   }
 });
 
+test("contract digest keeps large files and server.ts inside the budget", async () => {
+  const root = await mkdtemp(join(tmpdir(), "plan-digest-big-"));
+  try {
+    await mkdir(join(root, "lib"));
+    await writeFile(join(root, "lib", "aaa.ts"), "export const A = 1;\n");
+    await writeFile(join(root, "lib", "zzz.ts"), "export const Z = 2;\n");
+    const filler = "// filler line\n".repeat(30_000); // > 400KB, above any per-file cap
+    await writeFile(
+      join(root, "server.ts"),
+      `${filler}export function huge() {}\ncliCommand("sync-guard", {}\n);\n`,
+    );
+    const digest = await buildContractDigest(root);
+    assert.ok(digest.length <= CONTRACT_DIGEST_BUDGET_BYTES, `digest too big: ${digest.length}`);
+    assert.match(digest, /## server\.ts/);
+    assert.match(digest, /cliCommand\("sync-guard"/);
+    assert.match(digest, /## lib\/aaa\.ts\n1: export const A/);
+    assert.match(digest, /## lib\/zzz\.ts\n1: export const Z/);
+    assert.ok(digest.indexOf("## lib/aaa.ts") < digest.indexOf("## lib/zzz.ts"));
+    assert.ok(digest.indexOf("## lib/zzz.ts") < digest.indexOf("## server.ts"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("contract digest enforces the byte budget with a deterministic truncation marker", () => {
   const files = Array.from({ length: 40 }, (_, file) => ({
     path: `lib/file-${String(file).padStart(2, "0")}.ts`,

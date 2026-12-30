@@ -362,11 +362,13 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
     }
   }
   const quotedCases = new Map<string, string[]>();
+  // Quoted commands/paths are not test case names; two criteria citing the same command is fine.
+  const commandOrPath = /^(?:npm|npx|node|pnpm|yarn|git|bash|sh|rg|bb|python3?|go|cargo)\b|[/\\]|\.(?:ts|tsx|js|mjs|cjs|json|md|sh|py)\b/;
   for (const criterion of plan.criteria) {
     const seen = new Set<string>();
     for (const match of criterion.verify.matchAll(/'([^']{4,})'/g)) {
       const name = match[1];
-      if (seen.has(name)) continue;
+      if (commandOrPath.test(name) || seen.has(name)) continue;
       seen.add(name);
       quotedCases.set(name, [...(quotedCases.get(name) ?? []), criterion.id]);
     }

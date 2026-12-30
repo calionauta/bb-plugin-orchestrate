@@ -506,4 +506,20 @@ test("plan lint flags ui=false tasks editing UI files and criteria sharing a tes
     finalChecks: [],
   });
   assert.deepEqual(lintRunPlan(clean, { autonomy: "supervised" }), []);
+  const sharedCommand = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/b.ts"], criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "A works", verify: "'npm run check' exits 0 — case 'alpha case'" },
+      { id: "C2", criterion: "B works", verify: "'npm run check' exits 0 — case 'beta case'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  assert.deepEqual(lintRunPlan(sharedCommand, { autonomy: "supervised" }), []);
 });
