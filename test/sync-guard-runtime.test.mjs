@@ -538,3 +538,72 @@ test("long repo paths match baseline and journal", async () => {
     env.cleanup();
   }
 });
+
+test("internal goal and card transitions trigger a check without manual checkScope", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env);
+    await approveGoal(env);
+    const record = env.runtime.getRecord(goalId);
+    assert.equal(record.state, "synced");
+    assert.ok(record.lastFingerprint !== null, "start transition observed and persisted fingerprint");
+    assert.ok(record.baseline !== null, "start transition captured baseline");
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("planning goal without origin alerts its planner thread", async () => {
+  const env = await createEnv();
+  try {
+    const created = await env.harness.behavior.callRpc("goal_create", {
+      projectId: "p1",
+      objective: "Planning goal alerts before approval",
+    });
+    const goalId = created.goal.id;
+    const goal = (await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+    assert.equal(goal.status, "planning");
+    assert.ok(goal.plannerThreadId);
+    writeFileSync(join(env.repo, "src/manual-planning.ts"), "export const manual = 1;\n");
+    const check = await env.runtime.checkScope(goalId);
+    assert.ok(check.alert, "planning goal drift alerts");
+    assert.equal(env.sendCalls.length, 1);
+    assert.equal(env.sendCalls[0].threadId, goal.plannerThreadId);
+    assert.match(env.sendCalls[0].input[0].text, /src\/manual-planning\.ts/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("201 baseline dirty paths do not false-alert", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+      { key: "b", title: "Card B", desc: "Do B", deps: ["a"], doneWhen: "check-b" },
+    ]);
+    for (let index = 0; index < 201; index += 1) {
+      writeFileSync(join(env.repo, `bulk-${String(index).padStart(3, "0")}.txt`), "bulk\n");
+    }
+    await env.runtime.captureBaseline(goalId, "boundary-201");
+    const record = env.runtime.getRecord(goalId);
+    assert.equal(record.baseline.dirtyPaths.length, 200);
+    assert.ok(record.baseline.overflowFilter !== null);
+    assert.equal((await env.runtime.checkScope(goalId)).alert, null);
+
+    const goal = await approveGoal(env);
+    writeFileSync(join(env.repo, "src/worker-201.ts"), "export const w = 1;\n");
+    env.harness.behavior.emitThreadEvent("experimental_thread.settled", {
+      outcome: "completed",
+      thread: makeThreadResponse({ id: goal.currentWorkerThreadId }),
+    });
+    await waitFor(async () => {
+      const current = (await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+      return current.cards[0].status === "green";
+    }, "card green with 201 baseline paths");
+    assert.equal((await env.runtime.checkScope(goalId)).alert, null);
+    assert.equal(env.sendCalls.length, 0);
+  } finally {
+    env.cleanup();
+  }
+});

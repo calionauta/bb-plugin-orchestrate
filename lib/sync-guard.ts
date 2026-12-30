@@ -23,13 +23,46 @@ export type SyncPathEntry = {
 
 export type SyncClassificationKind = "clean" | "expected" | "drift" | "degraded";
 
+export type SyncBloomFilter = {
+  bits: string;
+  k: number;
+};
+
 export type Baseline = {
   goalId: string;
   head: string;
   entries: SyncPathEntry[];
   fingerprint: string;
   at: number;
+  overflowFilter?: SyncBloomFilter | null;
 };
+
+const SYNC_BLOOM_BITS = 4096;
+const SYNC_BLOOM_HASHES = 4;
+
+export function pathBloomFilter(paths: readonly string[]): SyncBloomFilter {
+  const bytes = new Uint8Array(SYNC_BLOOM_BITS / 8);
+  for (const path of paths) {
+    const digest = createHash("sha256").update(path).digest();
+    for (let i = 0; i < SYNC_BLOOM_HASHES; i += 1) {
+      const index = digest.readUInt32BE(i * 4) % SYNC_BLOOM_BITS;
+      bytes[index >> 3] |= 1 << (index & 7);
+    }
+  }
+  return { bits: Buffer.from(bytes).toString("base64"), k: SYNC_BLOOM_HASHES };
+}
+
+function bloomContainsPath(filter: SyncBloomFilter, path: string): boolean {
+  const bytes = Buffer.from(filter.bits, "base64");
+  const totalBits = bytes.length * 8;
+  if (totalBits === 0 || filter.k <= 0) return false;
+  const digest = createHash("sha256").update(path).digest();
+  for (let i = 0; i < filter.k; i += 1) {
+    const index = (i * 4 + 4 <= digest.length ? digest.readUInt32BE(i * 4) : 0) % totalBits;
+    if ((bytes[index >> 3] & (1 << (index & 7))) === 0) return false;
+  }
+  return true;
+}
 
 export type DriftInfo = {
   goalId: string;
@@ -294,11 +327,16 @@ export function classify(input: SyncClassificationInput): SyncClassification {
   }
 
   const baselinePaths = new Set((input.baseline?.entries ?? []).map((e) => e.path));
+  const baselineFilter = input.baseline?.overflowFilter ?? null;
   const journalPaths = pathSetFrom(input.journal);
   const pluginOwned = new Set(input.pluginOwnedPaths ?? SYNC_PLUGIN_OWNED_PATHS);
 
   const unexpected = entries.filter(
-    (entry) => !baselinePaths.has(entry.path) && !journalPaths.has(entry.path) && !pluginOwned.has(entry.path),
+    (entry) =>
+      !baselinePaths.has(entry.path) &&
+      !(baselineFilter !== null && bloomContainsPath(baselineFilter, entry.path)) &&
+      !journalPaths.has(entry.path) &&
+      !pluginOwned.has(entry.path),
   );
 
   if (unexpected.length === 0) {
