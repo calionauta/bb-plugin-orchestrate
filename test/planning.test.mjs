@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin, { setPlanningPollIntervalForTests } from "../server.ts";
 import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
-import { buildStageDescriptor, createPlanningSession, fitStageArgs, lintPlanWithDowngrade, MAX_WORKFLOW_ARGS_BYTES, planReviewTriggers } from "../lib/planning.ts";
+import { buildStageDescriptor, createPlanningSession, fitStageArgs, lintPlanWithDowngrade, MAX_WORKFLOW_ARGS_BYTES, PlanningRunner, planReviewTriggers } from "../lib/planning.ts";
 import { normalizeRunPlan } from "../lib/run.ts";
 
 const criteria = [
@@ -32,6 +32,70 @@ test("lintPlanWithDowngrade lowers auto to supervised for judged criteria instea
     { planGeneration: 1 },
   );
   assert.equal(lintPlanWithDowngrade(okay, "auto").downgraded, false);
+});
+
+test("runLint drops stale snapshots after an async repo scan instead of overwriting cancel or revision", async () => {
+  const makeSession = () => {
+    const session = createPlanningSession(
+      {
+        projectId: "p1",
+        projectRoot: "/repo",
+        origin: { kind: "thread", threadId: "th_1" },
+        mode: "one-shot",
+        lane: "lite",
+        autonomy: "supervised",
+        request: "Do X",
+      },
+      1000,
+    );
+    session.stage = "lint";
+    session.plan = {
+      tasks: [{ id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], deps: [], criteriaIds: ["c1"], ui: false }],
+      criteria: [{ id: "c1", criterion: "Works", verify: "node --test a.test.mjs 'alpha'", command: "node --test a.test.mjs 'alpha'" }],
+      questions: [],
+      interface: null,
+    };
+    return session;
+  };
+  for (const mutate of [
+    (session) => {
+      session.status = "cancelled";
+      session.version += 1;
+    },
+    (session) => {
+      session.generation += 1;
+      session.version += 1;
+    },
+  ]) {
+    const initial = makeSession();
+    const rows = new Map([[initial.id, JSON.stringify(initial)]]);
+    const store = {
+      get: (id) => (rows.has(id) ? JSON.parse(rows.get(id)) : null),
+      save: (session) => rows.set(session.id, JSON.stringify(session)),
+      list: () => [...rows.values()].map((raw) => JSON.parse(raw)),
+    };
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const runner = new PlanningRunner({
+      store,
+      executor: {},
+      repoFiles: async () => {
+        await gate;
+        return new Map([["lib/a.ts", 5]]);
+      },
+    });
+    const snapshot = store.get(initial.id);
+    const pending = runner["runLint"](snapshot);
+    const concurrent = store.get(initial.id);
+    mutate(concurrent);
+    store.save(concurrent);
+    const expected = JSON.stringify(concurrent);
+    release();
+    await pending;
+    assert.equal(JSON.stringify(store.get(initial.id)), expected, "concurrent mutation must survive the repo scan");
+  }
 });
 
 test("fitStageArgs keeps bb workflows run args under the Linux argv limit", () => {

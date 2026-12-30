@@ -1592,6 +1592,21 @@ export class PlanningRunner {
   }
 
   private async runLint(session: PlanningSession): Promise<void> {
+    const knownFiles = this.repoFiles === undefined
+      ? undefined
+      : await this.repoFiles(session.projectRoot).catch(() => undefined);
+    if (this.disposed) return;
+    const current = this.store.get(session.id);
+    if (
+      current === null ||
+      current.status !== "running" ||
+      current.stage !== "lint" ||
+      current.generation !== session.generation ||
+      current.version !== session.version
+    ) {
+      return;
+    }
+    session = current;
     const now = this.now();
     const attempt = nextAttempt(session, "lint");
     let runPlan: RunPlan;
@@ -1613,9 +1628,6 @@ export class PlanningRunner {
       this.fail(session, "plan_invalid", message);
       return;
     }
-    const knownFiles = this.repoFiles === undefined
-      ? undefined
-      : await this.repoFiles(session.projectRoot).catch(() => undefined);
     const linted = lintPlanWithDowngrade(runPlan, session.autonomy, knownFiles);
     const issues = linted.issues;
     if (linted.downgraded) session.autonomy = linted.autonomy;

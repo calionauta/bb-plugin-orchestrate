@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   CONTRACT_DIGEST_BUDGET_BYTES,
   buildContractDigest,
+  listRepoFiles,
   renderContractDigest,
 } from "../lib/plan-digest.ts";
 
@@ -194,6 +195,23 @@ test("contract digest reserves server.ts at the file cap and marks omitted or un
     const above = await buildContractDigest(root, { budgetBytes: 100000 });
     assert.match(above, /## server\.ts/);
     assert.match(above, /truncated/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("repo file index counts lines without a phantom trailing line and fails when incomplete", async () => {
+  const root = await mkdtemp(join(tmpdir(), "orchestrate-index-"));
+  try {
+    await mkdir(join(root, "lib"), { recursive: true });
+    await writeFile(join(root, "lib", "empty.ts"), "");
+    await writeFile(join(root, "lib", "one.ts"), "a\n");
+    await writeFile(join(root, "lib", "two.ts"), "a\nb");
+    const files = await listRepoFiles(root);
+    assert.equal(files.get("lib/empty.ts"), 0);
+    assert.equal(files.get("lib/one.ts"), 1);
+    assert.equal(files.get("lib/two.ts"), 2);
+    await assert.rejects(listRepoFiles(join(root, "absent")), /ENOENT/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

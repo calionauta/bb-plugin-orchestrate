@@ -7585,6 +7585,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             )
             .join("\n")}`;
     const digest = projectDigestBlock(goal.projectId);
+    const contractDigest = existsSync(goal.location.rootPath)
+      ? await buildContractDigest(goal.location.rootPath).catch(() => "")
+      : "";
     const autoFollow = goal.autoFollow ?? null;
     const autoFollowCap = autoFollow?.policy?.maxCards ?? autoFollow?.maxCards ?? 0;
     const autoFollowKinds = autoFollow?.policy?.kinds ?? [];
@@ -7621,6 +7624,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ) +
         (startingMaterial === "" ? "" : `\n\n${startingMaterial}`) +
         kindNote +
+        (contractDigest === ""
+          ? ""
+          : `\n\nRepository contract digest (deterministic, path:line; cite lines you rely on):\n${contractDigest}`) +
         (digest === "" ? "" : `\n\n${digest}`) +
         autoFollowNote,
       goal.definitionOfDone,

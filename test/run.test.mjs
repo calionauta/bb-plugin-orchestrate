@@ -589,31 +589,35 @@ test("case-name flags without the word case and double-quoted names still catch 
   );
 });
 
-test("lint checks listed files, cited lines and text-surface ui flags when a file index is provided", () => {
+test("lint allows new task files, validates cited lines and protected paths when a file index is provided", () => {
   const knownFiles = new Map([
     ["lib/a.ts", 3],
     ["server.ts", 10],
+    ["tests", 0],
   ]);
   const plan = normalizeRunPlan({
     planGeneration: 1,
     tasks: [
       { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], ui: false, criteriaIds: ["C1"], deps: [] },
-      { id: "T2", title: "B", description: "Do B", files: ["lib/missing.ts"], ui: false, criteriaIds: ["C2"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/new.ts"], ui: false, criteriaIds: ["C2"], deps: [] },
     ],
     criteria: [
       { id: "C1", criterion: "Cites a real line and a bad line", verify: "node --test a.test.mjs 'alpha' lib/a.ts:2 lib/a.ts:99" },
       { id: "C2", criterion: "Cites a missing file", verify: "node --test b.test.mjs 'beta' lib/missing.ts:1" },
     ],
-    protectedPaths: [],
+    protectedPaths: ["tests", "lib/gone.ts"],
     notes: "",
     verifyDone: [],
     finalChecks: [],
   });
   const issues = lintRunPlan(plan, { autonomy: "supervised", knownFiles });
-  assert.ok(issues.some((issue) => issue.code === "task_file_missing" && issue.message.includes("lib/missing.ts")), JSON.stringify(issues));
+  assert.ok(!issues.some((issue) => issue.code === "task_file_missing"), "task files may be newly created");
+  assert.ok(!issues.some((issue) => issue.message.includes("lib/new.ts")), "a new task file is allowed");
   assert.ok(issues.some((issue) => issue.code === "criterion_citation_missing" && issue.message.includes("lib/missing.ts:1")), JSON.stringify(issues));
   assert.ok(issues.some((issue) => issue.code === "criterion_citation_line" && issue.message.includes("lib/a.ts:99")), JSON.stringify(issues));
   assert.ok(!issues.some((issue) => issue.message.includes("lib/a.ts:2")), "a valid citation must pass");
+  assert.ok(issues.some((issue) => issue.code === "protected_path_missing" && issue.message.includes("lib/gone.ts")), JSON.stringify(issues));
+  assert.ok(!issues.some((issue) => issue.message.includes('"tests"')), "an existing protected directory passes");
 });
 
 test("lint flags ui=false on normalized UI directories and user-visible text surfaces", () => {

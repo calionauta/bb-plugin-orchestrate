@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
@@ -441,6 +441,7 @@ async function setup({
   board = { kanvas: 1, title: "Repo", groups: [], tasks: [] },
   files: initialFiles = {},
   settings: extraSettings = {},
+  rootPath = "/repo",
 } = {}) {
   const spawnCalls = [];
   const sendCalls = [];
@@ -460,7 +461,7 @@ async function setup({
     boardWriteConflicts: 0,
     removeFailures: new Set(),
   };
-  if (board !== null) files.set("/repo/kanvas.json", JSON.stringify(board, null, 2) + "\n");
+  if (board !== null) files.set(`${rootPath}/kanvas.json`, JSON.stringify(board, null, 2) + "\n");
   let nextThread = 0;
   const terminals = new Map();
 
@@ -484,7 +485,7 @@ async function setup({
         get: async ({ projectId }) => ({
           id: projectId,
           name: `Repo ${projectId}`,
-          sources: [{ hostId: "h1", path: "/repo", isDefault: true }],
+          sources: [{ hostId: "h1", path: rootPath, isDefault: true }],
         }),
       },
       files: {
@@ -672,8 +673,8 @@ async function setup({
       thread: makeThreadResponse({ id: threadId }),
       ...extra,
     });
-  const boardTasks = () => JSON.parse(files.get("/repo/kanvas.json")).tasks;
-  const boardGroups = () => JSON.parse(files.get("/repo/kanvas.json")).groups;
+  const boardTasks = () => JSON.parse(files.get(`${rootPath}/kanvas.json`)).tasks;
+  const boardGroups = () => JSON.parse(files.get(`${rootPath}/kanvas.json`)).groups;
   return {
     harness,
     api: bb,
@@ -2642,6 +2643,29 @@ test("thread topology RPC, CLI and tool set the badge and notify the orchestrato
   assert.equal(tool.lane, "direct");
   assert.equal((await harness.behavior.callRpc("thread_topology_get", { threadId: "thr_tool" })).lane, "direct");
   await harness.lifecycle.dispose();
+});
+
+test("goal planner thread prompt carries the contract digest and the evidence rule", async () => {
+  const root = mkdtempSync(join(tmpdir(), "orchestrate-goal-digest-"));
+  try {
+    mkdirSync(join(root, "lib"));
+    writeFileSync(join(root, "server.ts"), 'bb.http.route("GET", "/feed", async () => {});\n');
+    writeFileSync(join(root, "lib", "a.ts"), "export const A = 1;\n");
+    const env = await setup({ rootPath: root });
+    await env.harness.behavior.callRpc("goal_create", {
+      projectId: "p1",
+      objective: "Digest goal",
+    });
+    const prompt = env.spawnCalls[0].prompt;
+    assert.match(prompt, /Evidence rule: for every existing API/);
+    assert.match(prompt, /Repository contract digest \(deterministic, path:line/);
+    assert.match(prompt, /## server\.ts/);
+    assert.match(prompt, /route GET \/feed/);
+    assert.match(prompt, /## lib\/a\.ts\n1: export const A = 1;/);
+    await env.harness.lifecycle.dispose();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("prompt templates validate placeholders, runtime prompt settings override and reset to plugin defaults", async () => {

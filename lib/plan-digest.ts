@@ -299,32 +299,29 @@ export async function buildContractDigest(
 
 /** Relative path -> line count for text files in the checkout, used by deterministic lint. */
 export async function listRepoFiles(root: string): Promise<Map<string, number>> {
-  // An unreadable checkout root must not look like an empty repo; callers skip checks on failure.
+  // Callers skip checks unless the index is complete: unreadable/capped scans throw.
   await readdir(root);
   const files = new Map<string, number>();
+  const incomplete = (): never => {
+    throw new Error("repository file index is incomplete");
+  };
   const walk = async (dir: string, prefix: string): Promise<void> => {
-    if (files.size >= MAX_INDEXED_FILES) return;
-    let entries;
-    try {
-      entries = await readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
+    const entries = await readdir(dir, { withFileTypes: true }).catch(incomplete);
     entries.sort((left, right) => left.name.localeCompare(right.name));
     for (const entry of entries) {
-      if (files.size >= MAX_INDEXED_FILES) return;
+      if (files.size >= MAX_INDEXED_FILES) incomplete();
       const relative = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue;
         await walk(join(dir, entry.name), relative);
       } else if (entry.isFile()) {
-        try {
-          const content = await readFile(join(dir, entry.name), "utf8");
-          if (content.includes("\u0000")) continue;
-          files.set(relative, content.split(/\r?\n/).length);
-        } catch {
-          // Unreadable file stays out of the index.
-        }
+        const content = await readFile(join(dir, entry.name), "utf8").catch(incomplete);
+        if (content.includes("\u0000")) continue;
+        const lineCount =
+          content.length === 0
+            ? 0
+            : content.split(/\r?\n/).length - (content.endsWith("\n") ? 1 : 0);
+        files.set(relative, lineCount);
       }
     }
   };

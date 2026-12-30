@@ -417,9 +417,6 @@ export function lintRunPlan(
               : ` (protected by task ${owners.join(", ")})`;
         add("task_protected_overlap", `task ${task.id} lists protected path "${file}" in files${owner}; workers must not edit protected paths (protectedPaths is plan-wide: the union of every task's protectedPaths)`);
       }
-      if (args.knownFiles && !file.includes("*") && !args.knownFiles.has(file)) {
-        add("task_file_missing", `task ${task.id} lists file "${file}" which does not exist in the checkout`);
-      }
     }
   }
   const uiFile = /^(?:components|assets)(?:\/|$)|\.[jt]sx$/;
@@ -437,6 +434,15 @@ export function lintRunPlan(
   }
   if (args.knownFiles) {
     const known = args.knownFiles;
+    for (const protectedPath of plan.protectedPaths) {
+      if (protectedPath.includes("*")) continue;
+      const exists =
+        known.has(protectedPath) ||
+        [...known.keys()].some((file) => file.startsWith(`${protectedPath}/`));
+      if (!exists) {
+        add("protected_path_missing", `protected path "${protectedPath}" does not exist in the checkout`);
+      }
+    }
     const seenCitations = new Set<string>();
     const citation = /([A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:ts|tsx|js|mjs|cjs|json|md|sh|py)):(\d+)/g;
     for (const criterion of plan.criteria) {
