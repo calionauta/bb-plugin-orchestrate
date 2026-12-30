@@ -1839,3 +1839,123 @@ test("a board Goal planning failure enters the Goal feed and does not retry non-
   const entries = feed.entries;
   assert.ok(entries.some((entry) => /Planning failed:.*Structured planning failed/.test(entry.sentence)));
 });
+
+test("plan review blocked findings feed back into a bounded automatic plan repair", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const migratePlan = {
+    ...critiqueResult,
+    scope: "Migrate billing tables",
+    questions: [],
+    interface: noInterface,
+    tasks,
+  };
+  const started = await env.harness.behavior.callRpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "th_origin",
+    request: "Migrate billing tables",
+    doneWhen: "npm test",
+  });
+  const sessionId = started.session.id;
+  workflows.runs.get("wfr_1").result = { ...shapeResult, scope: "Migrate billing tables" };
+  accept(workflows.runs.get("wfr_1"));
+  await waitSession(env.harness, sessionId, (s) => s.stage === "plan" && s.inFlight?.workflowRunId === "wfr_2", "plan started");
+  workflows.runs.get("wfr_2").result = migratePlan;
+  accept(workflows.runs.get("wfr_2"));
+  await waitSession(env.harness, sessionId, (s) => s.stage === "plan-review" && s.inFlight?.workflowRunId === "wfr_3", "plan review started");
+  workflows.runs.get("wfr_3").result = {
+    verdict: "blocked",
+    notes: [],
+    blocking: [{
+      id: "B1",
+      summary: "Nav badge has no server source",
+      evidence: "components/nav.tsx:1",
+      suggestedFix: "Remove nav badge from scope or assign server.ts to the task",
+    }],
+  };
+  accept(workflows.runs.get("wfr_3"));
+  const repaired = await waitSession(
+    env.harness,
+    sessionId,
+    (s) => s.stage === "plan" && s.inFlight?.workflowRunId === "wfr_4",
+    "plan repair started",
+  );
+  assert.equal(repaired.status, "running");
+  assert.equal(repaired.planReview, null);
+  assert.match(repaired.challenge, /Nav badge has no server source/);
+  assert.match(repaired.challenge, /Remove nav badge from scope/);
+  assert.equal(repaired.receipts.filter((r) => r.kind === "plan-review-repair").length, 1);
+  assert.match(workflows.runs.get("wfr_4").args.challenge, /assign server\.ts to the task/);
+
+  workflows.runs.get("wfr_4").result = migratePlan;
+  accept(workflows.runs.get("wfr_4"));
+  await waitSession(env.harness, sessionId, (s) => s.stage === "plan-review" && s.inFlight?.workflowRunId === "wfr_5", "second review started");
+  workflows.runs.get("wfr_5").result = { verdict: "approved", notes: [], blocking: [] };
+  accept(workflows.runs.get("wfr_5"));
+  const complete = await waitSession(env.harness, sessionId, (s) => s.status === "complete", "completed after repair");
+  assert.equal(complete.planReview.verdict, "approved");
+  assert.equal(complete.receipts.filter((r) => r.kind === "plan-review-repair").length, 1);
+  assert.equal(complete.stageRecords.filter((r) => r.stage === "plan-review").length, 2);
+});
+
+test("plan review repair loop is bounded and fails clearly after repeated blockers", async (t) => {
+  const env = await setup();
+  const workflows = installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const migratePlan = {
+    ...critiqueResult,
+    scope: "Migrate billing tables",
+    questions: [],
+    interface: noInterface,
+    tasks,
+  };
+  const blockedReview = {
+    verdict: "blocked",
+    notes: [],
+    blocking: [{
+      id: "B1",
+      summary: "Plan still promises an unowned surface",
+      evidence: "plan task map",
+      suggestedFix: "Remove the surface or assign its real owning files",
+    }],
+  };
+  const started = await env.harness.behavior.callRpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "th_origin",
+    request: "Migrate billing tables",
+    doneWhen: "npm test",
+  });
+  const sessionId = started.session.id;
+  workflows.runs.get("wfr_1").result = { ...shapeResult, scope: "Migrate billing tables" };
+  accept(workflows.runs.get("wfr_1"));
+  for (const [planRun, reviewRun, nextPlanRun] of [
+    ["wfr_2", "wfr_3", "wfr_4"],
+    ["wfr_4", "wfr_5", "wfr_6"],
+    ["wfr_6", "wfr_7", null],
+  ]) {
+    await waitSession(env.harness, sessionId, (s) => s.stage === "plan" && s.inFlight?.workflowRunId === planRun, `${planRun} started`);
+    workflows.runs.get(planRun).result = migratePlan;
+    accept(workflows.runs.get(planRun));
+    await waitSession(env.harness, sessionId, (s) => s.stage === "plan-review" && s.inFlight?.workflowRunId === reviewRun, `${reviewRun} started`);
+    workflows.runs.get(reviewRun).result = blockedReview;
+    accept(workflows.runs.get(reviewRun));
+    if (nextPlanRun !== null) {
+      await waitSession(env.harness, sessionId, (s) => s.stage === "plan" && s.inFlight?.workflowRunId === nextPlanRun, `${nextPlanRun} started`);
+    }
+  }
+  const failed = await waitSession(env.harness, sessionId, (s) => s.status === "failed", "failed after repair cap");
+  assert.match(failed.error, /plan_review_blocked: Plan still promises an unowned surface \(after 2 automatic plan repair attempts\)/);
+  assert.equal(failed.receipts.filter((r) => r.kind === "plan-review-repair").length, 2);
+  assert.equal(workflows.calls.filter((c) => c.args[1] === "run").length, 7);
+});

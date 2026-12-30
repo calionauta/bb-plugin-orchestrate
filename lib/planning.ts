@@ -110,6 +110,7 @@ export type PlanningReceiptKind =
   | "interface-challenge"
   | "lint"
   | "plan-review"
+  | "plan-review-repair"
   | "plan-revision"
   | "cancel";
 
@@ -570,6 +571,23 @@ export function planningPacket(session: PlanningSession): Record<string, unknown
     planGeneration: session.generation,
     ...(session.planVersion === null ? {} : { planVersion: session.planVersion }),
   };
+}
+
+const MAX_PLAN_REVIEW_REPAIRS = 2;
+
+function planReviewBlockingFeedback(blocking: unknown[]): string {
+  const lines = blocking.map((item, index) => {
+    const record = asRecord(item);
+    const id = asString(record.id).trim() || `blocker-${index + 1}`;
+    const summary = asString(record.summary).trim() || "Plan review blocker";
+    const evidence = asString(record.evidence).trim();
+    const fix = asString(record.suggestedFix).trim();
+    return `- [${id}] ${summary}${evidence ? `\n  Evidence: ${evidence}` : ""}${fix ? `\n  Required fix: ${fix}` : ""}`;
+  });
+  return [
+    "Plan review blocked the previous plan. Revise the plan, tasks and declared files to resolve EVERY blocking finding below without widening scope. Preserve approved human answers and the selected interface direction; do not introduce new questions. If a promised surface cannot be implemented by the assigned files, either remove that surface from the plan/task text or assign the real owning files to the task.",
+    ...lines,
+  ].join("\n");
 }
 
 export function planReviewTriggers(session: PlanningSession): string[] {
@@ -1455,8 +1473,34 @@ export class PlanningRunner {
             .map((item) => asString(asRecord(item).summary))
             .filter((item) => item !== "")
             .join("; ");
+          const repairAttempts = session.receipts.filter(
+            (receipt) => receipt.kind === "plan-review-repair" && receipt.generation === session.generation,
+          ).length;
+          if (repairAttempts < MAX_PLAN_REVIEW_REPAIRS) {
+            addReceipt(
+              session,
+              "plan-review-repair",
+              { blockers: blocking, summary, attempt: repairAttempts + 1 },
+              now,
+            );
+            session.planReview = null;
+            session.lint = null;
+            session.runPlan = null;
+            session.planVersion = null;
+            session.plan = null;
+            session.challenge = planReviewBlockingFeedback(blocking);
+            session.stage = "plan";
+            session.status = "running";
+            session.waitingFor = null;
+            this.save(session);
+            break;
+          }
           this.save(session);
-          this.fail(session, "plan_review_blocked", summary || "plan reviewer blocked the plan");
+          this.fail(
+            session,
+            "plan_review_blocked",
+            `${summary || "plan reviewer blocked the plan"} (after ${repairAttempts} automatic plan repair attempts)`,
+          );
           return;
         }
         default:
@@ -1498,7 +1542,8 @@ export class PlanningRunner {
         return;
       }
       const brief = plan.interface;
-      if (brief?.required === true) {
+      const interfaceDecided = session.interfaceSelection !== null || session.interfaceReuse !== null;
+      if (brief?.required === true && !interfaceDecided) {
         session.stage = "interface";
         session.status = "running";
         session.waitingFor = null;

@@ -88,7 +88,7 @@ flowchart TB
     Iface -->|no| Gate
     Iface -->|yes| Pick["Interface options / human pick"] --> Gate
     Gate["Plan review gate<br/>lint always; fresh reviewer when risky"] -->|approved| Submit["orchestrate_run_plan<br/>normalize + lint -> RunPlan<br/>proposed drafts"]
-    Gate -->|blocked| Fix["Fix or re-plan once"] --> Gate
+    Gate -->|blocked| Fix["Auto-repair plan (≤2 rounds)"] --> Gate
   end
 
   subgraph goal ["Board Goal mode"]

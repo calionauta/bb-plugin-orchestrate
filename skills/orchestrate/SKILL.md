@@ -64,7 +64,7 @@ Never trade an unmet criterion for a shorter turn or an earlier summary. If a cr
 
 - **Orchestrator (this thread):** picks the topology, shapes, plans, owns the human decision loop, resolves stage tuples, spawns workers, verifies their evidence, writes the final report. Never edits project files.
 - **Planning agents (workflows started by the planning runner):** one shape draft, then one independent critic that reviews the shaping **and** the plan (or one lite shape+plan or one-shot self-audited pass), plus the interface proposals/contrast; they read the repo read-only and never edit files.
-- **Plan reviewer (one fresh workflow agent at the `plan-review` stage):** reads the plan-review packet by path and returns `approved` or `blocked` with evidence; only runs when the plan triggers judgment (see step 6).
+- **Plan reviewer (one fresh workflow agent at the `plan-review` stage):** reads the plan-review packet by path and returns `approved` or `blocked` with evidence; only runs when the plan triggers judgment (see step 6). Blocking findings are fed back to the plan stage for up to two automatic repair rounds before planning fails.
 - **Worker (spawned `pi` thread at the `worker` stage):** implements one task (or the whole lite scope), runs the checks, runs the review workflow at the `review` stage tuple, fixes verified findings and unmet criteria.
 - **Reviewer (fresh agents spawned by the review workflow at the `review` stage tuple):** did not write the change; heterogeneous lenses review it, one batched verifier per lens refutes findings, one batched acceptance agent checks every criterion for observed evidence.
 
