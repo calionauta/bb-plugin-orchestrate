@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   COORDINATOR_CHECKIN_DEFAULT_MESSAGE,
+  COORDINATOR_CHECKIN_MAX_MESSAGE,
   COORDINATOR_PROPOSAL_MAX_PENDING,
   addProposal,
   automationCreateArgs,
@@ -126,7 +127,14 @@ test("check-in helpers validate input, quote the script and build automation CLI
   assert.equal(normalizeCheckinMessage(undefined), COORDINATOR_CHECKIN_DEFAULT_MESSAGE);
   assert.equal(normalizeCheckinMessage("  Daily   check  "), "Daily   check");
   assert.equal(normalizeCheckinMessage("Line one\r\nLine two"), "Line one\nLine two");
-  assert.throws(() => normalizeCheckinMessage("x".repeat(501)), /too long/);
+  assert.equal(
+    normalizeCheckinMessage("x".repeat(COORDINATOR_CHECKIN_MAX_MESSAGE)).length,
+    COORDINATOR_CHECKIN_MAX_MESSAGE,
+  );
+  assert.throws(
+    () => normalizeCheckinMessage("x".repeat(COORDINATOR_CHECKIN_MAX_MESSAGE + 1)),
+    /too long/,
+  );
 
   assert.equal(shellQuote("it's ok"), "'it'\\''s ok'");
   const noPolicy = { autoCreateGoals: false, autoApprovePlan: false, autonomy: "auto" };

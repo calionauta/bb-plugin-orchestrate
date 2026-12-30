@@ -15,6 +15,7 @@ import {
 } from "../lib/digest.ts";
 import { INTAKE_MAX_TEXT, intakeSpec } from "../lib/intake.ts";
 import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
+import { COORDINATOR_CHECKIN_MAX_MESSAGE } from "../lib/checkin-schedule.ts";
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 
@@ -1563,4 +1564,52 @@ test("digestIncludedEntries reports exactly the suffix renderDigest keeps", () =
   assert.ok(text.includes(included[0].runId));
   assert.ok(!text.includes(many[0].runId));
   assert.deepEqual(digestIncludedEntries([]), []);
+});
+
+test("coordinator check-in RPC accepts prompts up to the shared limit and rejects one over", async () => {
+  const { harness } = await setup();
+  setBbCliRunnerForTests(async () => ({
+    stdout: JSON.stringify({ id: "auto_limit", name: "Check-in" }),
+    stderr: "",
+  }));
+  const base = {
+    projectId: "p1",
+    cron: "0 9 * * *",
+    timezone: "UTC",
+    autoCreateGoals: false,
+    autoApprovePlan: false,
+    autonomy: "auto",
+  };
+  try {
+    await harness.behavior.callRpc("stages_save", {
+      bindings: [{ stage: "coordinator", role: "coord" }],
+    });
+    const created = await harness.behavior.callRpc("coordinator_checkin_create", {
+      ...base,
+      message: "x".repeat(COORDINATOR_CHECKIN_MAX_MESSAGE),
+    });
+    assert.equal(created.checkin.message.length, COORDINATOR_CHECKIN_MAX_MESSAGE);
+    const updated = await harness.behavior.callRpc("coordinator_checkin_update", {
+      ...base,
+      automationId: created.checkin.automationId,
+      message: "y".repeat(COORDINATOR_CHECKIN_MAX_MESSAGE),
+    });
+    assert.equal(updated.checkin.message.length, COORDINATOR_CHECKIN_MAX_MESSAGE);
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_create", {
+        ...base,
+        message: "x".repeat(COORDINATOR_CHECKIN_MAX_MESSAGE + 1),
+      }),
+    );
+    await assert.rejects(
+      harness.behavior.callRpc("coordinator_checkin_update", {
+        ...base,
+        automationId: created.checkin.automationId,
+        message: "y".repeat(COORDINATOR_CHECKIN_MAX_MESSAGE + 1),
+      }),
+    );
+  } finally {
+    setBbCliRunnerForTests(null);
+  }
+  await harness.lifecycle.dispose();
 });

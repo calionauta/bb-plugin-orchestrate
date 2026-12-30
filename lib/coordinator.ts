@@ -4,6 +4,9 @@ import type { AutoFollowPolicySnapshot } from "./autofollow.ts";
 import { GOAL_PLAN_INPUT_MAX } from "./goal-inputs.ts";
 import { intakeSpec } from "./intake.ts";
 import { normalizeTaskKind } from "./team.ts";
+import { COORDINATOR_CHECKIN_MAX_MESSAGE } from "./checkin-schedule.ts";
+
+export { COORDINATOR_CHECKIN_MAX_MESSAGE };
 
 export type CoordinatorProposalKind = "goal" | "card";
 export type CoordinatorProposalStatus = "pending" | "approved" | "dismissed";
@@ -72,7 +75,6 @@ export const COORDINATOR_CHECKIN_DEFAULT_CRON = "0 9 * * *";
 export const COORDINATOR_CHECKIN_DEFAULT_NAME = "Coordinator check-in";
 export const COORDINATOR_CHECKIN_DEFAULT_MESSAGE = "Review the project status and propose the next steps.";
 export const COORDINATOR_CHECKIN_MAX_NAME = 120;
-export const COORDINATOR_CHECKIN_MAX_MESSAGE = 500;
 export const COORDINATOR_CHECKIN_MAX_COUNT = 10;
 
 export const COORDINATOR_AUTONOMIES = ["auto", "supervised"] as const;

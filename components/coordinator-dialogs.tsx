@@ -25,6 +25,15 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
+import {
+  CHECKIN_WEEKDAY_SHORT,
+  COORDINATOR_CHECKIN_MAX_MESSAGE,
+  checkinCronFromSchedule,
+  checkinScheduleFromCron,
+  describeCheckinCron,
+  type CheckinSchedule,
+  type CheckinScheduleMode,
+} from "@/lib/checkin-schedule";
 
 export type CoordinatorRunAutonomy = "auto" | "supervised";
 
@@ -112,13 +121,6 @@ const CHECKIN_DAILY_CRON = "0 9 * * *";
 const CHECKIN_DEFAULT_NAME = "Coordinator check-in";
 const CHECKIN_DEFAULT_MESSAGE = "Review the project status and propose the next steps.";
 const CHECKIN_MAX_COUNT = 10;
-const CHECKIN_MAX_MESSAGE = 500;
-
-const CHECKIN_CRON_PRESETS = [
-  { label: "Daily 09:00", cron: "0 9 * * *" },
-  { label: "Weekdays 09:00", cron: "0 9 * * 1-5" },
-  { label: "Mondays 09:00", cron: "0 9 * * 1" },
-] as const;
 
 const errorMessage = (cause: unknown): string =>
   cause instanceof Error ? cause.message : String(cause);
@@ -148,17 +150,28 @@ function browserTimezone(): string {
   }
 }
 
-function describeCron(cron: string): string {
-  const fields = cron.trim().split(/\s+/);
-  if (fields.length !== 5) return cron;
-  const [minute, hour, day, month, weekday] = fields;
-  if (minute === "0" && /^\d+$/.test(hour) && day === "*" && month === "*") {
-    const time = `${hour.padStart(2, "0")}:00`;
-    if (weekday === "*") return `daily at ${time}`;
-    if (weekday === "1-5") return `weekdays at ${time}`;
-    if (weekday === "1") return `Mondays at ${time}`;
+const describeCron = describeCheckinCron;
+
+let cachedTimezones: string[] | null = null;
+function supportedTimezones(): string[] {
+  if (cachedTimezones !== null) return cachedTimezones;
+  try {
+    const intl = Intl as unknown as { supportedValuesOf?: (key: string) => string[] };
+    cachedTimezones = intl.supportedValuesOf?.("timeZone") ?? [];
+  } catch {
+    cachedTimezones = [];
   }
-  return cron;
+  return cachedTimezones;
+}
+
+function timezoneChoices(current: string): string[] {
+  const zones = supportedTimezones();
+  if (zones.length === 0) return [];
+  const value = current.trim();
+  const list = [...zones];
+  if (value !== "" && !list.includes(value)) list.push(value);
+  if (!list.includes("UTC")) list.push("UTC");
+  return list;
 }
 
 function cronIssue(cron: string): string | null {
@@ -262,6 +275,7 @@ export function CoordinatorDialogs({
   const [coordBusy, setCoordBusy] = useState(false);
   const [checkinBusy, setCheckinBusy] = useState(false);
   const [checkinDraft, setCheckinDraft] = useState<CheckinDraft | null>(null);
+  const [checkinScheduleMode, setCheckinScheduleMode] = useState<CheckinScheduleMode | null>(null);
   const [checkinRemoveId, setCheckinRemoveId] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [reviewId, setReviewId] = useState<string | null>(null);
@@ -280,6 +294,7 @@ export function CoordinatorDialogs({
     setPrompt("");
     setCheckinMessage("");
     setCheckinDraft(null);
+    setCheckinScheduleMode(null);
     setCheckinRemoveId(null);
     setAdvancedOpen(false);
     setReviewId(null);
@@ -420,6 +435,7 @@ export function CoordinatorDialogs({
 
   const cancelCheckinEdit = () => {
     setCheckinDraft(null);
+    setCheckinScheduleMode(null);
     setCheckinMessage("");
     setCheckinRemoveId(null);
     setAdvancedOpen(false);
@@ -443,6 +459,7 @@ export function CoordinatorDialogs({
       autonomy: "auto",
     });
     setCheckinMessage(CHECKIN_DEFAULT_MESSAGE);
+    setCheckinScheduleMode(null);
     setAdvancedOpen(false);
     requestAnimationFrame(() => checkinPromptRef.current?.focus());
   };
@@ -451,6 +468,7 @@ export function CoordinatorDialogs({
     setTab("checkins");
     setCheckinRemoveId(null);
     setReviewId(null);
+    setCheckinScheduleMode(null);
     setCheckinDraft({
       automationId: checkin.automationId,
       name: checkin.name,
@@ -471,7 +489,17 @@ export function CoordinatorDialogs({
   const checkinCronProblem = checkinDraft === null ? null : cronIssue(checkinDraft.cron);
   const checkinTimezoneOk = checkinDraft === null || timezoneIsValid(checkinDraft.timezone);
   const checkinPromptTooLong =
-    checkinDraft !== null && checkinMessage.trim().length > CHECKIN_MAX_MESSAGE;
+    checkinDraft !== null && checkinMessage.trim().length > COORDINATOR_CHECKIN_MAX_MESSAGE;
+  const parsedCheckinSchedule =
+    checkinDraft === null ? null : checkinScheduleFromCron(checkinDraft.cron);
+  const checkinSchedule = parsedCheckinSchedule === null
+    ? null
+    : { ...parsedCheckinSchedule, mode: checkinScheduleMode ?? parsedCheckinSchedule.mode };
+  const setCheckinSchedule = (next: CheckinSchedule) => {
+    if (checkinDraft === null) return;
+    setCheckinScheduleMode(next.mode);
+    setCheckinDraft({ ...checkinDraft, cron: checkinCronFromSchedule(next, checkinDraft.cron) });
+  };
   const checkinCanSave =
     checkinDraft !== null &&
     !checkinBusy &&
@@ -513,6 +541,7 @@ export function CoordinatorDialogs({
       }
       setCheckinMessage("");
       setCheckinDraft(null);
+      setCheckinScheduleMode(null);
       setAdvancedOpen(false);
       await reloadCoordinator();
     } catch (cause) {
@@ -802,9 +831,198 @@ export function CoordinatorDialogs({
                         onChange={(event) => setCheckinMessage(event.target.value)}
                         placeholder="What should this check-in ask the coordinator?"
                         disabled={checkinBusy}
-                        maxLength={4000}
+                        maxLength={COORDINATOR_CHECKIN_MAX_MESSAGE}
                         className="min-h-[104px] resize-y text-sm"
                       />
+                      <p className="text-right text-[11px] text-muted-foreground">
+                        {checkinMessage.trim().length}/{COORDINATOR_CHECKIN_MAX_MESSAGE} characters
+                      </p>
+                      {checkinDraft !== null && checkinSchedule !== null ? (
+                        <div className="grid gap-2 rounded-lg border border-border bg-muted/20 p-3">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <Select
+                              value={checkinSchedule.mode}
+                              onValueChange={(value) =>
+                                setCheckinSchedule({
+                                  ...checkinSchedule,
+                                  mode: value as CheckinScheduleMode,
+                                })
+                              }
+                              disabled={checkinBusy}
+                            >
+                              <SelectTrigger
+                                aria-label="Check-in repeat"
+                                className="h-8 w-[170px] text-xs"
+                              >
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="daily" className="text-xs">
+                                  Every day
+                                </SelectItem>
+                                <SelectItem value="weekdays" className="text-xs">
+                                  Weekdays
+                                </SelectItem>
+                                <SelectItem value="weekly" className="text-xs">
+                                  Specific weekdays
+                                </SelectItem>
+                                <SelectItem value="monthly" className="text-xs">
+                                  Monthly
+                                </SelectItem>
+                                <SelectItem value="custom" className="text-xs">
+                                  Custom cron
+                                </SelectItem>
+                              </SelectContent>
+                            </Select>
+                            {checkinSchedule.mode === "custom" ? (
+                              <Input
+                                value={checkinDraft.cron}
+                                onChange={(event) =>
+                                  setCheckinDraft({ ...checkinDraft, cron: event.target.value })
+                                }
+                                disabled={checkinBusy}
+                                aria-label="Check-in cron expression"
+                                aria-invalid={checkinCronProblem !== null}
+                                placeholder="0 9 * * *"
+                                className="h-8 min-w-[180px] flex-1 font-mono text-xs"
+                              />
+                            ) : (
+                              <>
+                                <span className="text-muted-foreground">at</span>
+                                <Input
+                                  type="time"
+                                  value={checkinSchedule.time}
+                                  onChange={(event) => {
+                                    const time = event.target.value.slice(0, 5);
+                                    if (/^\d{2}:\d{2}$/.test(time)) {
+                                      setCheckinSchedule({ ...checkinSchedule, time });
+                                    }
+                                  }}
+                                  disabled={checkinBusy}
+                                  aria-label="Check-in time"
+                                  className="h-8 w-[104px] text-xs"
+                                />
+                                {checkinSchedule.mode === "monthly" ? (
+                                  <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                                    on day
+                                    <Select
+                                      value={String(checkinSchedule.monthDay)}
+                                      onValueChange={(value) =>
+                                        setCheckinSchedule({
+                                          ...checkinSchedule,
+                                          monthDay: Number(value),
+                                        })
+                                      }
+                                      disabled={checkinBusy}
+                                    >
+                                      <SelectTrigger
+                                        aria-label="Day of month"
+                                        className="h-8 w-[64px] text-xs"
+                                      >
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        {Array.from({ length: 31 }, (_, index) => index + 1).map(
+                                          (day) => (
+                                            <SelectItem
+                                              key={day}
+                                              value={String(day)}
+                                              className="text-xs"
+                                            >
+                                              {day}
+                                            </SelectItem>
+                                          ),
+                                        )}
+                                      </SelectContent>
+                                    </Select>
+                                  </span>
+                                ) : null}
+                                {checkinSchedule.mode === "weekly" ? (
+                                  <div
+                                    role="group"
+                                    aria-label="Days of week"
+                                    className="flex flex-wrap gap-1"
+                                  >
+                                    {CHECKIN_WEEKDAY_SHORT.map((label, day) => {
+                                      const active = checkinSchedule.weekdays.includes(day);
+                                      return (
+                                        <button
+                                          key={label}
+                                          type="button"
+                                          aria-pressed={active}
+                                          disabled={checkinBusy}
+                                          onClick={() => {
+                                            const next = active
+                                              ? checkinSchedule.weekdays.filter((d) => d !== day)
+                                              : [...checkinSchedule.weekdays, day].sort(
+                                                  (a, b) => a - b,
+                                                );
+                                            if (next.length > 0) {
+                                              setCheckinSchedule({
+                                                ...checkinSchedule,
+                                                weekdays: next,
+                                              });
+                                            }
+                                          }}
+                                          className={cn(
+                                            "rounded-full border px-2 py-0.5 text-[11px] transition-colors disabled:opacity-50",
+                                            active
+                                              ? "border-foreground/40 bg-foreground text-background"
+                                              : "border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
+                                          )}
+                                        >
+                                          {label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : null}
+                              </>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="text-muted-foreground">Timezone</span>
+                            {timezoneChoices(checkinDraft.timezone).length > 0 ? (
+                              <Select
+                                value={checkinDraft.timezone}
+                                onValueChange={(value) =>
+                                  setCheckinDraft({ ...checkinDraft, timezone: value })
+                                }
+                                disabled={checkinBusy}
+                              >
+                                <SelectTrigger
+                                  aria-label="Check-in timezone"
+                                  className="h-8 min-w-[180px] flex-1 text-xs"
+                                >
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent className="max-h-64">
+                                  {timezoneChoices(checkinDraft.timezone).map((zone) => (
+                                    <SelectItem key={zone} value={zone} className="text-xs">
+                                      {zone}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            ) : (
+                              <Input
+                                value={checkinDraft.timezone}
+                                onChange={(event) =>
+                                  setCheckinDraft({ ...checkinDraft, timezone: event.target.value })
+                                }
+                                disabled={checkinBusy}
+                                aria-label="Check-in timezone"
+                                aria-invalid={!checkinTimezoneOk}
+                                placeholder="Europe/Lisbon"
+                                className="h-8 text-xs"
+                              />
+                            )}
+                            <code className="ml-auto font-mono text-[11px] text-muted-foreground">
+                              {checkinDraft.cron}
+                            </code>
+                          </div>
+                        </div>
+                      ) : null}
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                         <span>
                           Runs {describeCron(checkinDraft.cron)} ({checkinDraft.timezone}) ·{" "}
@@ -840,8 +1058,8 @@ export function CoordinatorDialogs({
                       ) : null}
                       {checkinPromptTooLong ? (
                         <p role="alert" className="text-[11px] text-destructive">
-                          Check-in prompts are limited to {CHECKIN_MAX_MESSAGE} characters (
-                          {prompt.trim().length} used).
+                          Check-in prompts are limited to {COORDINATOR_CHECKIN_MAX_MESSAGE}{" "}
+                          characters ({checkinMessage.trim().length} used).
                         </p>
                       ) : null}
 
@@ -860,60 +1078,6 @@ export function CoordinatorDialogs({
                               className="h-8 text-xs"
                             />
                           </label>
-                          <div className="grid gap-2 sm:grid-cols-2">
-                            <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
-                              Schedule (cron)
-                              <Input
-                                value={checkinDraft.cron}
-                                onChange={(event) =>
-                                  setCheckinDraft({ ...checkinDraft, cron: event.target.value })
-                                }
-                                disabled={checkinBusy}
-                                aria-label="Check-in cron expression"
-                                aria-invalid={checkinCronProblem !== null}
-                                placeholder="0 9 * * *"
-                                className="h-8 font-mono text-xs"
-                              />
-                            </label>
-                            <label className="grid gap-1 text-[11px] font-medium text-muted-foreground">
-                              Timezone
-                              <Input
-                                value={checkinDraft.timezone}
-                                onChange={(event) =>
-                                  setCheckinDraft({ ...checkinDraft, timezone: event.target.value })
-                                }
-                                disabled={checkinBusy}
-                                aria-label="Check-in timezone"
-                                aria-invalid={!checkinTimezoneOk}
-                                placeholder="Europe/Lisbon"
-                                className="h-8 text-xs"
-                              />
-                            </label>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {CHECKIN_CRON_PRESETS.map((preset) => (
-                              <button
-                                key={preset.cron}
-                                type="button"
-                                disabled={checkinBusy}
-                                onClick={() =>
-                                  setCheckinDraft({ ...checkinDraft, cron: preset.cron })
-                                }
-                                className="rounded-full border border-border bg-background px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                              >
-                                {preset.label}
-                              </button>
-                            ))}
-                          </div>
-                          <p className="text-[11px] leading-4 text-muted-foreground">
-                            Cron fields: minute hour day month weekday. Preview:{" "}
-                            <span className="font-medium text-foreground">
-                              {describeCron(checkinDraft.cron)}
-                            </span>
-                            . Common: <code className="font-mono">0 9 * * *</code> daily 09:00,{" "}
-                            <code className="font-mono">0 9 * * 1-5</code> weekdays 09:00.
-                          </p>
-
                           <div className="grid gap-2 border-t border-border pt-3">
                             <div>
                               <p className="text-xs font-medium text-foreground">Automation</p>
