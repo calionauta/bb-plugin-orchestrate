@@ -3,7 +3,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-export const CONTRACT_DIGEST_BUDGET_BYTES = 16000;
+export const CONTRACT_DIGEST_BUDGET_BYTES = 8000;
 const MAX_DIGEST_FILES = 80;
 const MAX_LINE_CHARS = 200;
 const MAX_UNION_LINES = 40;
@@ -22,12 +22,13 @@ const ROUTE_REGISTRATION = /\bbb\.http\.route\(\s*"([A-Za-z]+)"\s*,\s*"([^"]+)"/
 const TOOL_REGISTRATION = /\bbb\.agents\.registerTool\(\s*\{/;
 const TOOL_NAME = /\bname:\s*"([^"]+)"/;
 const OBJECT_KEY = /^([A-Za-z_$][A-Za-z0-9_$]*)\s*\??\s*:/;
-const IMPORTANT_UNION = /(?:Status|Stage|State|Kind|Mode|Action|Role|Lane|Autonomy|Origin|Category|Reason|Outcome|Policy|Gate)\b/;
+const IMPORTANT_UNION = /(?:Status|StageName)\b/;
+const SECONDARY_UNION = /(?:Stage|State|Mode|Kind|Gate)\b/;
 const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", "coverage", ".git-worktrees", ".turbo"]);
 const MAX_INDEXED_FILES = 6000;
 
 type Kind = "cli" | "config" | "union" | "type" | "decl";
-type Candidate = { line: number; lines: string[]; kind: Kind; taken: boolean; incomplete: boolean; important?: boolean };
+type Candidate = { line: number; lines: string[]; kind: Kind; taken: boolean; incomplete: boolean; priority?: number };
 type Group = { path: string; items: Candidate[] };
 
 function braceDelta(line: string): number {
@@ -45,9 +46,15 @@ function candidatesForFile(file: DigestFile): Candidate[] {
   for (let index = 0; index < source.length; index += 1) {
     const line = source[index];
     if (CLI_REGISTRATION.test(line)) {
+      const named = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_$-]+))\s*:\s*cliCommand/.exec(line);
+      const cliName = named ? (named[1] ?? named[2] ?? named[3]) : null;
       out.push({
         line: index + 1,
-        lines: [`${index + 1}: ${line.trim().slice(0, MAX_LINE_CHARS)}`],
+        lines: [
+          cliName
+            ? `${index + 1}: cli ${cliName}`
+            : `${index + 1}: ${line.trim().slice(0, MAX_LINE_CHARS)}`,
+        ],
         kind: "cli",
         taken: false,
         incomplete: false,
@@ -103,22 +110,13 @@ function candidatesForFile(file: DigestFile): Candidate[] {
         }
       }
       if (keys.length > 0) {
-        const chunks: string[] = [];
-        let current = `${index + 1}: ${configBlock[1]} keys:`;
-        let count = 0;
-        for (const key of keys) {
-          const addition = `${count === 0 ? "" : ","}${key}`;
-          if ((current + addition).length > MAX_LINE_CHARS && count > 0) {
-            chunks.push(current);
-            current = `${index + 1}: ${configBlock[1]} keys:`;
-            current += key;
-          } else {
-            current += addition;
-          }
-          count += 1;
-        }
-        chunks.push(current);
-        out.push({ line: index + 1, lines: chunks, kind: "config", taken: false, incomplete: false });
+        out.push({
+          line: index + 1,
+          lines: [`${index + 1}: ${configBlock[1]} keys: ${keys.join(",")}`],
+          kind: "config",
+          taken: false,
+          incomplete: false,
+        });
       }
       if (closed) index = next;
       continue;
@@ -167,7 +165,14 @@ function candidatesForFile(file: DigestFile): Candidate[] {
       lines,
       taken: false,
       incomplete,
-      important: kind === "union" && IMPORTANT_UNION.test(line),
+      priority:
+        kind !== "union"
+          ? 0
+          : IMPORTANT_UNION.test(line)
+            ? 2
+            : SECONDARY_UNION.test(line)
+              ? 1
+              : 0,
     });
   }
   return out;
@@ -213,13 +218,13 @@ export function renderContractDigest(
   takeKind("config");
   // Status/enum-like unions first (round-robin across files), then the rest, so key states are not
   // lost behind large unions in earlier files.
-  for (const important of [true, false]) {
+  for (const priority of [2, 1, 0]) {
     let progressedUnions = true;
     while (progressedUnions) {
       progressedUnions = false;
       for (const group of groups) {
         const next = group.items.find(
-          (item) => item.kind === "union" && !item.taken && Boolean(item.important) === important,
+          (item) => item.kind === "union" && !item.taken && (item.priority ?? 0) === priority,
         );
         if (next === undefined) continue;
         if (!take(group, next)) continue;

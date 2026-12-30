@@ -209,5 +209,5 @@ test("contract digest enforces the byte budget with a deterministic truncation m
   assert.match(digest, /contract digest truncated/);
   assert.equal(digest, renderContractDigest([...files].reverse(), 500));
   assert.equal(renderContractDigest([]), "");
-  assert.equal(CONTRACT_DIGEST_BUDGET_BYTES, 16000);
+  assert.equal(CONTRACT_DIGEST_BUDGET_BYTES, 8000);
 });
