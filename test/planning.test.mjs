@@ -274,6 +274,12 @@ test("contract digest reaches planner args, prompts and is droppable under the a
   const prompts = await renderWorkflowPrompts("plan-workflow.js", buildStageDescriptor(session, "plan").args);
   assert.equal(prompts.length, 2, "plan workflow runs the planner and the critic");
   for (const prompt of prompts) assert.match(prompt, /## lib\/a\.ts\n1: export const A = 1;/);
+  for (const [script, stage] of [["lite-plan-workflow.js", "lite-plan"], ["one-shot-plan-workflow.js", "one-shot"]]) {
+    const stagePrompts = await renderWorkflowPrompts(script, buildStageDescriptor(session, stage).args);
+    assert.equal(stagePrompts.length, 1, `${script} builds one prompt`);
+    assert.match(stagePrompts[0], /Repository contract digest/);
+    assert.match(stagePrompts[0], /## lib\/a\.ts\n1: export const A = 1;/);
+  }
   const fitted = fitStageArgs("plan", { request: "r", contractDigest: "x".repeat(MAX_WORKFLOW_ARGS_BYTES + 10) });
   assert.deepEqual(fitted.dropped, ["contractDigest"]);
   assert.equal(fitted.args.contractDigest, undefined);

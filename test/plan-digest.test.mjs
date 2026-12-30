@@ -89,6 +89,48 @@ test("union declarations stay atomic and exported types are not crowded out", ()
   assert.ok(tight.length <= 400);
 });
 
+test("multi-line and object-literal unions stay whole; over-cap bodies never fragment", () => {
+  const objectUnion = [
+    "export type Action =",
+    "  | { kind: \"a\"; payload: string }",
+    "  | {",
+    "      kind: \"b\";",
+    "      size: number;",
+    "    };",
+    "export const AFTER_OBJECT = 1;",
+  ].join("\n");
+  const objectDigest = renderContractDigest([{ path: "lib/actions.ts", content: objectUnion }]);
+  assert.match(objectDigest, /2: \| \{ kind: "a"; payload: string \}/);
+  assert.match(objectDigest, /kind: "b";/);
+  assert.match(objectDigest, /size: number;/);
+  assert.match(objectDigest, /7: export const AFTER_OBJECT = 1;/);
+
+  const members21 = [
+    "export type Big =",
+    ...Array.from({ length: 21 }, (_, index) => (index === 20 ? `  | "m${index}";` : `  | "m${index}"`)),
+  ].join("\n");
+  const bigDigest = renderContractDigest([{ path: "lib/big.ts", content: members21 }]);
+  for (let index = 0; index < 21; index += 1) {
+    assert.ok(bigDigest.includes(`| "m${index}"`), `21-member union lost m${index}`);
+  }
+
+  const huge = [
+    "export type Huge =",
+    ...Array.from({ length: 50 }, (_, index) => (index === 49 ? `  | "h${index}";` : `  | "h${index}"`)),
+  ].join("\n");
+  const hugeDigest = renderContractDigest([{ path: "lib/huge.ts", content: huge }]);
+  assert.match(hugeDigest, /1: export type Huge =/);
+  assert.ok(!hugeDigest.includes('| "h0"'), "over-cap union must not emit a partial fragment");
+  assert.match(hugeDigest, /truncated/);
+});
+
+test("contract digest marks truncation even when nothing fits the budget", () => {
+  const files = [{ path: "lib/a.ts", content: "export const A = 1;\n" }];
+  const digest = renderContractDigest(files, 10);
+  assert.ok(digest.length > 0 && digest.length <= 10);
+  assert.equal(renderContractDigest([], 10), "");
+});
+
 test("contract digest enforces the byte budget with a deterministic truncation marker", () => {
   const files = Array.from({ length: 40 }, (_, file) => ({
     path: `lib/file-${String(file).padStart(2, "0")}.ts`,

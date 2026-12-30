@@ -292,13 +292,30 @@ export function normalizeRunPlan(
 /** Deterministic lint shared by the server RPC/tool and tests. */
 // A quoted token is a path only when it has no spaces and looks like a repo-relative path or file name.
 const QUOTED_REPO_PATH = /^(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_./-]*$|^[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|json|md|sh|py)$/;
-// A quoted token is a command only when it starts with a known tool plus real command syntax,
-// so ordinary case names like "go to next page keeps selection" stay case names.
-const QUOTED_COMMAND = /^(?:(?:npm|pnpm|yarn)\s+(?:run|test|exec|ci|install|version)\b|node\s+(?:--|test\b|-)|npx\s+\S+|git\s+(?:status|diff|log|show|rev-parse|checkout|commit|merge-base|branch|worktree|push|fetch)\b|(?:bash|sh)\s+\S+|rg\s+\S+|bb\s+[a-z-]+\b|go\s+(?:test|build|run|vet|fmt|version)\b|cargo\s+(?:test|build|run|check|fmt|clippy)\b|python3?\s+\S+\.py\b)/;
+// Fallback command shape for verify strings without an explicit case marker: env assignments or a
+// tool token followed by flags/subcommands/paths, so ordinary case names stay case names.
+const QUOTED_COMMAND = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:\S+\s+)*(?:--?[A-Za-z0-9]|\S+\.(?:ts|tsx|js|mjs|cjs|json|md|sh|py)\b|\S+\/\S+)/;
+// Test case names are the quoted tokens listed right after an explicit case/row marker.
+const CASE_MARKER = /\b(?:named\s+)?(?:test\s+)?(?:cases?|rows?)\b\s*[:=]?\s*((?:(?:'[^']+'|"[^"]+")\s*(?:(?:,|and)\s*)?)+)/gi;
 
 function isQuotedCommandOrPath(name: string): boolean {
   const trimmed = name.trim();
   return QUOTED_REPO_PATH.test(trimmed) || QUOTED_COMMAND.test(trimmed);
+}
+
+function quotedNames(verify: string): string[] {
+  const marked: string[] = [];
+  for (const block of verify.matchAll(CASE_MARKER)) {
+    for (const quoted of block[1].matchAll(/'([^']+)'|"([^"]+)"/g)) {
+      marked.push(quoted[1] ?? quoted[2]);
+    }
+  }
+  if (marked.length > 0) return marked;
+  const fallback: string[] = [];
+  for (const quoted of verify.matchAll(/'([^']{4,})'/g)) {
+    if (!isQuotedCommandOrPath(quoted[1])) fallback.push(quoted[1]);
+  }
+  return fallback;
 }
 
 export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): PlanIssue[] {
@@ -374,11 +391,7 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
   }
   const quotedCases = new Map<string, string[]>();
   for (const criterion of plan.criteria) {
-    const seen = new Set<string>();
-    for (const match of criterion.verify.matchAll(/'([^']{4,})'/g)) {
-      const name = match[1];
-      if (isQuotedCommandOrPath(name) || seen.has(name)) continue;
-      seen.add(name);
+    for (const name of new Set(quotedNames(criterion.verify))) {
       quotedCases.set(name, [...(quotedCases.get(name) ?? []), criterion.id]);
     }
   }

@@ -135,6 +135,7 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
       "6d1957cda25a0f4bce0634b072fc1bf9ea61233ea24c791b825c88f5e83351b1",
       "d490537a427f7e35274c0700c6c437cb125b30fce5fdd1d67a64bab84e7b71a4",
       "a71d14b2794aea97d466f993ba3e20b256456f0cd516a3970d6a9e5f861c4470",
+      "5b536e6b2450703025a8e793351217e3549abe40644546e56e270d3223eb5497",
     ],
     planReviewPrompt: [
       "66ed02d97e29967b9ec16c2477f603d79afc7972ef24fcb511a8c1733bbd85b4",
@@ -198,11 +199,17 @@ test("planner and critique prompts require path:line evidence and treat user-vis
   assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /path:line citation/);
   assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /User-visible text surfaces/);
   assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /thread messages, feed entries, CLI or tool output/);
+  assert.match(DEFAULT_LITE_PLAN_PROMPT, /Evidence rule: for every existing API/);
   const refs = new URL("../skills/orchestrate/references/", import.meta.url);
   const source = await readFile(new URL("plan-workflow.js", refs), "utf8");
   assert.match(source, /Evidence rule: for every existing API/);
   assert.match(source, /args\.contractDigest/);
   assert.match(source, /User-visible text surfaces/);
+  for (const script of ["lite-plan-workflow.js", "one-shot-plan-workflow.js"]) {
+    const workflowSource = await readFile(new URL(script, refs), "utf8");
+    assert.match(workflowSource, /Evidence rule: for every existing API/, `${script} must carry the evidence rule`);
+    assert.match(workflowSource, /args\.contractDigest/, `${script} must render args.contractDigest`);
+  }
 });
 
 test("creation prompts ask for the UI flag and point structured shaping at the design vocabulary", () => {

@@ -65,7 +65,7 @@ Task bundling rule: bundle implementation and its tests in the same delivery tas
 
 Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example \`node --test test/area.test.js\` or \`npm test\`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
 
-Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`;
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria. Evidence rule: for every existing API, helper, config key, schema field, status/enum value or route the plan relies on, cite the repository path and line (path/file.ts:123) that you read in the checkout; a provided repository contract digest is a starting point, not proof — never name a signature or value you did not read, and drop the dependency instead of guessing.`;
 
 export const DEFAULT_PLAN_REVIEW_PROMPT = `Review this plan BEFORE implementation. Do not edit files or spawn workers; read the repository read-only to check feasibility.
 Read the plan-review packet in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion, definitionOfDone).
@@ -352,6 +352,7 @@ export const LEGACY_DEFAULT_PROMPT_HASHES: Partial<Record<ConfigKey, readonly st
     "6d1957cda25a0f4bce0634b072fc1bf9ea61233ea24c791b825c88f5e83351b1",
     "d490537a427f7e35274c0700c6c437cb125b30fce5fdd1d67a64bab84e7b71a4",
     "a71d14b2794aea97d466f993ba3e20b256456f0cd516a3970d6a9e5f861c4470",
+    "5b536e6b2450703025a8e793351217e3549abe40644546e56e270d3223eb5497",
   ],
   planReviewPrompt: [
     "66ed02d97e29967b9ec16c2477f603d79afc7972ef24fcb511a8c1733bbd85b4",

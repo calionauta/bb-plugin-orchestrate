@@ -6,7 +6,8 @@ import { join } from "node:path";
 export const CONTRACT_DIGEST_BUDGET_BYTES = 8000;
 const MAX_DIGEST_FILES = 80;
 const MAX_LINE_CHARS = 200;
-const MAX_UNION_LINES = 20;
+const MAX_UNION_LINES = 40;
+const OPEN_UNION = /^\s*export\s+type\s+[A-Za-z0-9_$]+\s*=\s*(?:\|)?\s*$/;
 
 export type DigestFile = { path: string; content: string };
 
@@ -16,8 +17,17 @@ const VALUE_DECLARATION = /^\s*export\s+(?:declare\s+)?(?:default\s+)?(?:async\s
 const CLI_REGISTRATION = /\b(?:defineCli|cliCommand)\s*\(/;
 
 type Kind = "cli" | "union" | "type" | "decl";
-type Candidate = { line: number; lines: string[]; kind: Kind; taken: boolean };
+type Candidate = { line: number; lines: string[]; kind: Kind; taken: boolean; incomplete: boolean };
 type Group = { path: string; items: Candidate[] };
+
+function braceDelta(line: string): number {
+  let depth = 0;
+  for (const char of line) {
+    if (char === "{" || char === "(" || char === "[") depth += 1;
+    else if (char === "}" || char === ")" || char === "]") depth -= 1;
+  }
+  return depth;
+}
 
 function candidatesForFile(file: DigestFile): Candidate[] {
   const source = file.content.split(/\r?\n/);
@@ -25,25 +35,54 @@ function candidatesForFile(file: DigestFile): Candidate[] {
   for (let index = 0; index < source.length; index += 1) {
     const line = source[index];
     if (CLI_REGISTRATION.test(line)) {
-      out.push({ line: index + 1, lines: [`${index + 1}: ${line.trim().slice(0, MAX_LINE_CHARS)}`], kind: "cli", taken: false });
+      out.push({
+        line: index + 1,
+        lines: [`${index + 1}: ${line.trim().slice(0, MAX_LINE_CHARS)}`],
+        kind: "cli",
+        taken: false,
+        incomplete: false,
+      });
       continue;
     }
     const isType = TYPE_DECLARATION.test(line);
     if (!isType && !VALUE_DECLARATION.test(line)) continue;
     const startLine = index + 1;
-    // A declaration and its multi-line union body are one atomic candidate: a half-emitted enum is worse than none.
+    // A declaration and its whole multi-line body are one atomic candidate: a fragment is worse than none.
     const lines = [`${startLine}: ${line.trim().slice(0, MAX_LINE_CHARS)}`];
-    if (isType && /^\s*export\s+type\s+[A-Za-z0-9_$]+\s*=\s*$/.test(line)) {
+    let incomplete = false;
+    if (isType && OPEN_UNION.test(line)) {
+      const body: string[] = [];
       let next = index + 1;
-      while (next < source.length && next <= index + MAX_UNION_LINES && /^\s*\|/.test(source[next])) {
-        lines.push(`${next + 1}: ${source[next].trim().slice(0, MAX_LINE_CHARS)}`);
+      let depth = 0;
+      let closed = false;
+      while (next < source.length && body.length < MAX_UNION_LINES) {
+        const bodyLine = source[next];
+        // At brace depth 0 only union members (`| ...`) continue the body; anything else means the
+        // previous line ended the declaration even without a trailing semicolon.
+        if (body.length > 0 && depth <= 0 && !/^\s*\|/.test(bodyLine)) {
+          closed = true;
+          break;
+        }
+        body.push(`${next + 1}: ${bodyLine.trim().slice(0, MAX_LINE_CHARS)}`);
+        depth += braceDelta(bodyLine);
         next += 1;
+        if (depth <= 0 && bodyLine.trimEnd().endsWith(";")) {
+          closed = true;
+          break;
+        }
       }
-      index = next - 1;
+      if (!closed && next >= source.length && depth <= 0 && body.length > 0) closed = true;
+      if (closed) {
+        lines.push(...body);
+        index = next - 1;
+      } else {
+        // Body longer than the cap or unterminated: emit only the declaration line, never a fragment.
+        incomplete = true;
+      }
     }
     // Union declarations are the status/enum vocabulary plans invent; they outrank plain types and values.
     const kind: Kind = !isType ? "decl" : lines.length > 1 || line.includes("|") ? "union" : "type";
-    out.push({ line: startLine, kind, lines, taken: false });
+    out.push({ line: startLine, kind, lines, taken: false, incomplete });
   }
   return out;
 }
@@ -98,7 +137,9 @@ export function renderContractDigest(
     }
   }
 
-  const truncated = groups.some((group) => group.items.some((item) => !item.taken));
+  const truncated = groups.some(
+    (group) => group.items.some((item) => !item.taken || item.incomplete),
+  );
   const rendered = groups
     .filter((group) => group.items.some((item) => item.taken))
     .map((group) =>
@@ -106,7 +147,10 @@ export function renderContractDigest(
     )
     .join("\n")
     .trim();
-  if (rendered === "") return "";
+  if (rendered === "") {
+    if (!groups.some((group) => group.items.length > 0)) return "";
+    return marker.slice(0, Math.max(0, Math.min(marker.length, budgetBytes)));
+  }
   return truncated ? `${rendered}\n${marker}` : rendered;
 }
 

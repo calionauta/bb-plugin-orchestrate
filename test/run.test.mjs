@@ -541,4 +541,22 @@ test("plan lint flags ui=false tasks editing UI files and criteria sharing a tes
     lintRunPlan(sharedNaturalCase, { autonomy: "supervised" }).some((issue) => issue.code === "criterion_shared_case"),
     "slash-containing case names must still be treated as case names",
   );
+  const sharedOtherCommands = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/b.ts"], criteriaIds: ["C2"], deps: [] },
+      { id: "T3", title: "C", description: "Do C", files: ["lib/c.ts"], criteriaIds: ["C3"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Typechecks", verify: "'tsc --noEmit' exits 0 — case 'alpha case'" },
+      { id: "C2", criterion: "Typechecks again", verify: "'tsc --noEmit' exits 0 — case 'beta case'" },
+      { id: "C3", criterion: "Env command", verify: "'FOO=1 npm test' exits 0 — case 'gamma case'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  assert.deepEqual(lintRunPlan(sharedOtherCommands, { autonomy: "supervised" }), []);
 });
