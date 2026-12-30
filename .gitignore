@@ -1,4 +1,3 @@
-dist/
 node_modules
 
 # Local Kanvas workspace artifacts (installed per checkout; not part of the plugin)
