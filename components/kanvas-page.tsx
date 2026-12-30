@@ -1274,6 +1274,7 @@ export function KanvasActionBar({
     }
   };
   const coordProposals = coordState?.proposals ?? [];
+  const coordCheckins = coordState?.checkins.length ?? 0;
   const digestIncluded = digestIncludedEntries(digestItems);
   const digestKey = (item: DigestEntry) => `${item.runId}\u0000${item.at}`;
   const digestIncludedKeys = new Set(digestIncluded.map(digestKey));
@@ -1313,6 +1314,15 @@ export function KanvasActionBar({
                 : coordState !== null && coordProposals.length > 0
                   ? `Coordinator · ${coordProposals.length}`
                   : "Coordinator"}
+              {coordStatus !== "unbound" && coordCheckins > 0 ? (
+                <span
+                  aria-label={`${coordCheckins} scheduled check-ins`}
+                  className="inline-flex items-center gap-0.5 rounded-full border border-border bg-muted/40 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-muted-foreground tabular-nums"
+                >
+                  <Icon name="Clock" aria-hidden className="size-2.5" />
+                  {coordCheckins}
+                </span>
+              ) : null}
             </Button>
             {activeGoal !== null ? (
               <Button
