@@ -6635,6 +6635,11 @@ test("a worker thread that resumes while another card runs reopens its card once
   const whileBusy = (await rpc("goal_get", { projectId: "p1" })).goal;
   assert.equal(whileBusy.cards.find((card) => card.key === "KA-01").status, "green");
   assert.equal(whileBusy.currentWorkerThreadId, "th_2");
+  const slotStats = JSON.parse(
+    (await harness.behavior.runCli(["coordination-stats", "--project", "p1", "--json"], { projectId: "p1" })).stdout,
+  );
+  assert.ok(slotStats.counters.slotBlocked >= 1, "resumed worker deferred by the busy slot is counted");
+  assert.equal(slotStats.slot.active[0].threadId, "th_2");
 
   // When the second card settles, the deferred card is reopened on its own thread.
   await settle("th_2", "completed", { lastAssistantText: "Card two done" });
@@ -8390,6 +8395,11 @@ test("a card whose declared files overlap a running card in the same checkout is
   const task = env.boardTasks().find((item) => item.id === blocked.cards.find((card) => card.key === "a").id);
   assert.equal(task.state, "todo");
   assert.match(task.notes.at(-1).text, /blocked before spawn: declared files overlap/);
+  const overlapStats = JSON.parse(
+    (await harness.behavior.runCli(["coordination-stats", "--project", "p2", "--json"], { projectId: "p2" })).stdout,
+  );
+  assert.ok(overlapStats.counters.overlapBlocked >= 1, "overlap guard block is counted");
+  assert.ok(overlapStats.counters.goalCollision >= 1, "second Goal sharing the checkout is counted");
 
   await patchConfig(harness, { overlapGuardEnabled: false });
   await rpc("goal_retry_blocked", { projectId: "p2" });

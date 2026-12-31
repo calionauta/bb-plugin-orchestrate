@@ -183,6 +183,100 @@ export function takeDueCoordinatorWakes(
   return { due, dropped, queue: { pending, sends } };
 }
 
+/** Rebuild a persisted wake queue; malformed entries are dropped instead of trusted. */
+export function normalizeCoordinatorWakeQueue(raw: unknown): CoordinatorWakeQueue {
+  const out = emptyCoordinatorWakeQueue();
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return out;
+  const record = raw as Record<string, unknown>;
+  const pending = record.pending;
+  if (typeof pending === "object" && pending !== null && !Array.isArray(pending)) {
+    for (const [projectId, entry] of Object.entries(pending as Record<string, unknown>)) {
+      if (projectId === "" || typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+      const value = entry as Record<string, unknown>;
+      if (!Array.isArray(value.events)) continue;
+      const events: CoordinatorWakeEvent[] = [];
+      for (const item of value.events) {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+        const event = item as Record<string, unknown>;
+        if (typeof event.at !== "number" || !Number.isFinite(event.at)) continue;
+        const textFields = ["goalId", "goalLabel", "cardId", "cardKey", "cardTitle", "kind", "text"] as const;
+        if (!textFields.every((field) => typeof event[field] === "string")) continue;
+        events.push({
+          at: event.at,
+          projectId,
+          goalId: event.goalId as string,
+          goalLabel: event.goalLabel as string,
+          cardId: event.cardId as string,
+          cardKey: event.cardKey as string,
+          cardTitle: event.cardTitle as string,
+          kind: event.kind as string,
+          text: event.text as string,
+        });
+      }
+      const kept = events.slice(-COORDINATOR_WAKE_MAX_PENDING);
+      if (kept.length === 0) continue;
+      const firstAt =
+        typeof value.firstAt === "number" && Number.isFinite(value.firstAt) ? value.firstAt : kept[0].at;
+      out.pending[projectId] = { firstAt, events: kept };
+    }
+  }
+  const sends = record.sends;
+  if (typeof sends === "object" && sends !== null && !Array.isArray(sends)) {
+    for (const [projectId, list] of Object.entries(sends as Record<string, unknown>)) {
+      if (projectId === "" || !Array.isArray(list)) continue;
+      const times = list.filter((at): at is number => typeof at === "number" && Number.isFinite(at));
+      if (times.length > 0) out.sends[projectId] = times.slice(-200);
+    }
+  }
+  return out;
+}
+
+export type CoordinationMetricField =
+  | "slotBlocked"
+  | "overlapBlocked"
+  | "goalCollision"
+  | "planningAutoStructured"
+  | "planningAutoOneShot";
+
+export type CoordinationMetrics = Record<CoordinationMetricField, number>;
+
+export type CoordinationMetricsStore = Record<string, CoordinationMetrics>;
+
+export function emptyCoordinationMetrics(): CoordinationMetrics {
+  return {
+    slotBlocked: 0,
+    overlapBlocked: 0,
+    goalCollision: 0,
+    planningAutoStructured: 0,
+    planningAutoOneShot: 0,
+  };
+}
+
+export function normalizeCoordinationMetrics(raw: unknown): CoordinationMetricsStore {
+  const out: CoordinationMetricsStore = {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return out;
+  for (const [projectId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (projectId === "" || typeof value !== "object" || value === null || Array.isArray(value)) continue;
+    const record = value as Record<string, unknown>;
+    const metrics = emptyCoordinationMetrics();
+    for (const field of Object.keys(metrics) as CoordinationMetricField[]) {
+      const count = record[field];
+      if (typeof count === "number" && Number.isFinite(count) && count > 0) metrics[field] = Math.floor(count);
+    }
+    out[projectId] = metrics;
+  }
+  return out;
+}
+
+export function bumpCoordinationMetric(
+  store: CoordinationMetricsStore,
+  projectId: string,
+  field: CoordinationMetricField,
+): CoordinationMetricsStore {
+  const current = store[projectId] ?? emptyCoordinationMetrics();
+  return { ...store, [projectId]: { ...current, [field]: current[field] + 1 } };
+}
+
 const oneLine = (value: string, max: number): string => {
   const flat = value.replace(/\s+/g, " ").trim();
   return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;

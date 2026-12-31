@@ -291,6 +291,7 @@ import {
   normalizeCron,
   normalizeProposals,
   normalizeTimezone,
+  openWorkDuplicate,
   parseCliJson,
   proposalView,
   type CoordinatorCheckin,
@@ -304,6 +305,8 @@ import {
   ESCALATION_KINDS,
   ESCALATION_TARGETS,
   ESCALATION_TEXT_MAX,
+  bumpCoordinationMetric,
+  emptyCoordinationMetrics,
   emptyCoordinatorWakeQueue,
   enqueueCoordinatorWake,
   escalationAnswerFromNotes,
@@ -313,9 +316,13 @@ import {
   isCoordinatorEscalationWait,
   isEscalationWait,
   nextCoordinatorWakeAt,
+  normalizeCoordinationMetrics,
+  normalizeCoordinatorWakeQueue,
   normalizeEscalation,
   renderCoordinatorWakePrompt,
   takeDueCoordinatorWakes,
+  type CoordinationMetricField,
+  type CoordinationMetricsStore,
   type CoordinatorWakeBatch,
   type CoordinatorWakeEvent,
   type CoordinatorWakeQueue,
@@ -3175,6 +3182,8 @@ export default async function plugin(bb: BbPluginApi) {
   let projectRulesByProject: Record<string, ProjectRule[]> = {};
   const STALL_STATE_KEY = "stall-state:v1";
   const IDLE_SWEEP_STATE_KEY = "idle-sweep-state:v1";
+  const COORDINATION_METRICS_KEY = "coordination-metrics:v1";
+  const COORDINATOR_WAKE_KEY = "coordinator-wake-queue:v1";
   const PROJECT_DIGEST_CLEARED_KEY = "project-digest-cleared:v1";
   let projectDigest: ProjectDigest = {};
   let projectDigestCleared: DigestCleared = {};
@@ -3197,9 +3206,9 @@ export default async function plugin(bb: BbPluginApi) {
   };
   let coordinatorThreads: Record<string, CoordinatorThreadRecord> = {};
   const coordinatorThreadIds = new Set<string>();
-  // shortcut: pending coordinator wake events live in memory only; a plugin restart drops unsent batches
-  // (the escalation note stays on the card), upgrade to kv storage if dropped wakes start to matter.
+  // Pending wake events are persisted on every queue change and reloaded at startup.
   let coordinatorWakeQueue: CoordinatorWakeQueue = emptyCoordinatorWakeQueue();
+  let coordinationMetrics: CoordinationMetricsStore = {};
   let coordinatorWakeTimer: ReturnType<typeof setTimeout> | undefined;
   let coordinatorProposals: CoordinatorProposalStore = {};
   let stallState: StallState = {};
@@ -4428,6 +4437,7 @@ export default async function plugin(bb: BbPluginApi) {
     originKind: "board" | "thread",
     subject: string,
     context: string,
+    projectId?: string,
   ): Promise<PlanningMode> {
     const cfg = await getConfig();
     const fallback = originKind === "thread" ? cfg.runPlanningMode : cfg.goalPlanningMode;
@@ -4441,8 +4451,14 @@ export default async function plugin(bb: BbPluginApi) {
         decisionStateFor("planning-mode", subject, context),
       );
       recordDecisionHealth(null);
-      if (decision.choice === "structured") return "structured";
-      if (decision.choice === "one-shot" && decision.confident) return "one-shot";
+      if (decision.choice === "structured") {
+        if (projectId !== undefined) await recordCoordinationMetric(projectId, "planningAutoStructured");
+        return "structured";
+      }
+      if (decision.choice === "one-shot" && decision.confident) {
+        if (projectId !== undefined) await recordCoordinationMetric(projectId, "planningAutoOneShot");
+        return "one-shot";
+      }
       return fallback;
     } catch (cause) {
       const failure = decisionFailureOf(cause, "");
@@ -5595,7 +5611,10 @@ export default async function plugin(bb: BbPluginApi) {
       // Another card holds the Goal's single worker slot, or an awaiting-review card needs the
       // human first: remember the resumed card and let kickGoal reopen it when the slot frees.
       if (current.currentWorkerThreadId !== null && current.currentWorkerThreadId !== thread.id) {
-        if (current.status === "running") await deferReopen();
+        if (current.status === "running") {
+          await recordCoordinationMetric(current.projectId, "slotBlocked");
+          await deferReopen();
+        }
         return null;
       }
       const otherActiveCard = current.cards.find(
@@ -5605,6 +5624,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
       if (otherActiveCard !== undefined) {
         if (current.status === "running" || current.status === "awaiting_review") {
+          await recordCoordinationMetric(current.projectId, "slotBlocked");
           await deferReopen();
         }
         return null;
@@ -6554,6 +6574,7 @@ export default async function plugin(bb: BbPluginApi) {
           input.origin.kind,
           input.request,
           planningModeSignals(input.origin.kind, input.lane ?? "full", input.autonomy ?? "supervised", input.planInput, input.attachments),
+          input.projectId,
         )),
       lane: input.lane ?? "full",
       autonomy: input.autonomy ?? "supervised",
@@ -10608,7 +10629,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const prepared = await enqueue(async () => {
       const goal = goalById(goalId);
-      if (goal === undefined || goal.status !== "running" || goal.currentWorkerThreadId !== null) return null;
+      if (goal === undefined || goal.status !== "running") return null;
+      if (goal.currentWorkerThreadId !== null) {
+        await recordCoordinationMetric(goal.projectId, "slotBlocked");
+        return null;
+      }
       const card = goal.cards.find((item) => item.key === cardKey && item.status === "pending");
       if (card === undefined) return null;
       const statusByKey = new Map(goal.cards.map((item) => [item.key, item.status]));
@@ -10643,9 +10668,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           `Restore or fix the protected path, then click Retry blocked in the ${runLabel(goal)} bar.`,
         );
       }
+      const otherRunning = Object.values(goals).some(
+        (other) =>
+          other.id !== goal.id &&
+          other.status === "running" &&
+          other.currentWorkerThreadId !== null &&
+          goalCheckoutKey(other) === goalCheckoutKey(goal),
+      );
+      if (otherRunning) await recordCoordinationMetric(goal.projectId, "goalCollision");
       if ((await getConfig()).overlapGuardEnabled) {
         const overlap = firstClaimOverlap(declaredFilesForTask(goal.plan, card.key), runningCardClaims(goal));
         if (overlap !== null) {
+          await recordCoordinationMetric(goal.projectId, "overlapBlocked");
           const { claim } = overlap;
           return blockBeforeSpawn(
             `declared files overlap ${claim.label} ${claim.goalId} card ${claim.cardKey} on ${overlap.files.join(", ")}`,
@@ -12290,6 +12324,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           .filter((part) => part !== "")
           .join("\n\n"),
         planningModeSignals(args.origin.kind, args.lane, args.autonomy, planInput, attachments),
+        args.projectId,
       ));
     const activeCode = args.origin.kind === "thread" ? "run_active" : "goal_active";
     const label = args.origin.kind === "thread" ? "Run" : "goal";
@@ -14032,6 +14067,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           "board",
           objective,
           planningModeSignals("board", "full", "supervised", "", []),
+          args.projectId,
         ));
       const plan = normalizeRunPlan(
         {
@@ -16735,7 +16771,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_propose",
     description:
-      "Queue a Goal or Kanvas card proposal for the human to approve in the Coordinator dialog. Nothing starts until they approve it, unless a check-in policy passes its policyToken with kind \"goal\" to auto-create that Goal. kind \"goal\" takes objective (plus optional title/doneWhen/limits/planInput); kind \"card\" takes text (plus optional title/taskKind matching a configured route, and deps: existing Kanvas card ids this card must wait for, applied as the card's dependencies on approval). Pending duplicates are reused instead of adding a second proposal.",
+      "Queue a Goal or Kanvas card proposal for the human to approve in the Coordinator dialog. Nothing starts until they approve it, unless a check-in policy passes its policyToken with kind \"goal\" to auto-create that Goal. kind \"goal\" takes objective (plus optional title/doneWhen/limits/planInput); kind \"card\" takes text (plus optional title/taskKind matching a configured route, and deps: existing Kanvas card ids this card must wait for, applied as the card's dependencies on approval). Pending duplicates are reused instead of adding a second proposal; proposals matching an open Kanvas card or unfinished Goal return created:false with duplicateOf.",
     presentation: {
       label: { pending: "Proposing work", completed: "Proposed work for approval" },
     },
@@ -16771,14 +16807,17 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(policyToken === undefined ? {} : { policyToken }),
       });
       const autoCreated = "autoCreated" in result && result.autoCreated === true;
+      const duplicateOf = "duplicateOf" in result ? result.duplicateOf : null;
       return JSON.stringify({
         ...result,
-        awaitingApproval: !autoCreated,
+        awaitingApproval: !autoCreated && duplicateOf === null,
         note: autoCreated
           ? "Goal created automatically by the check-in policy; its plan follows the policy's auto-approve setting."
-          : result.policyApplied === false
-            ? "The policy token is not active; queued for the human in the Coordinator dialog."
-            : "Queued for the human in the Coordinator dialog; nothing runs until they approve it.",
+          : duplicateOf !== null
+            ? `Already open as ${duplicateOf.kind} ${duplicateOf.id} (${duplicateOf.state}): ${duplicateOf.title}. Not queued again.`
+            : result.policyApplied === false
+              ? "The policy token is not active; queued for the human in the Coordinator dialog."
+              : "Queued for the human in the Coordinator dialog; nothing runs until they approve it.",
       });
     },
   });
@@ -17488,6 +17527,57 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return parts.join("\n\n");
     },
   });
+
+  function coordinationStatsView(projectId: string) {
+    const counters = coordinationMetrics[projectId] ?? emptyCoordinationMetrics();
+    const projectGoals = Object.values(goals).filter((goal) => goal.projectId === projectId);
+    const activeSlots = projectGoals
+      .filter((goal) => goal.currentWorkerThreadId !== null)
+      .map((goal) => {
+        const card = goal.cards.find((candidate) => candidate.status === "running");
+        const startedAt = card?.startedAt ?? null;
+        return {
+          goalId: goal.id,
+          goalLabel: runLabel(goal),
+          goalStatus: goal.status,
+          threadId: goal.currentWorkerThreadId,
+          cardId: card?.id ?? null,
+          cardKey: card?.key ?? null,
+          startedAt,
+          elapsedMs: startedAt === null ? null : Math.max(0, Date.now() - startedAt),
+        };
+      });
+    const humanEscalations = projectGoals.flatMap((goal) =>
+      goal.cards
+        .filter(
+          (card) =>
+            card.status === "blocked" &&
+            isEscalationWait(card.lastError) &&
+            !isCoordinatorEscalationWait(card.lastError),
+        )
+        .map((card) => ({
+          goalId: goal.id,
+          goalLabel: runLabel(goal),
+          cardId: card.id,
+          cardKey: card.key,
+          title: card.title,
+          question: card.lastError,
+        })),
+    );
+    return {
+      projectId,
+      counters,
+      slot: {
+        active: activeSlots,
+        queuedGoals: projectGoals.filter((goal) => goal.status === "queued").length,
+      },
+      humanEscalationsParked: { count: humanEscalations.length, cards: humanEscalations },
+      planningAuto: {
+        structured: counters.planningAutoStructured,
+        oneShot: counters.planningAutoOneShot,
+      },
+    };
+  }
 
   // ---- CLI --------------------------------------------------------------
   const jsonOption = {
@@ -18312,6 +18402,35 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                       .filter((line) => line !== "")
                       .join("\n"),
             };
+          },
+        }),
+        "coordination-stats": cliCommand({
+          summary: "Show coordinator slot blocks, overlap blocks, Goal collisions, parked human escalations and planning-auto choices",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const view = coordinationStatsView(projectId);
+            if (input.options.json === true) return { exitCode: 0, stdout: JSON.stringify(view) };
+            const { counters } = view;
+            const lines = [
+              `Coordination stats — ${projectId}`,
+              `Slot blocks: ${counters.slotBlocked} · overlap blocks: ${counters.overlapBlocked} · Goal collisions: ${counters.goalCollision}`,
+              `Active worker slots: ${view.slot.active.length}${view.slot.active
+                .map(
+                  (slot) =>
+                    ` (${slot.goalId} ${slot.cardKey ?? "?"} running ${slot.elapsedMs === null ? "?" : `${Math.round(slot.elapsedMs / 60_000)}m`})`,
+                )
+                .join("")}`,
+              `Queued Goals: ${view.slot.queuedGoals} · parked human escalations: ${view.humanEscalationsParked.count}`,
+              `Planning auto: structured ${view.planningAuto.structured} · one-shot ${view.planningAuto.oneShot}`,
+            ];
+            return { exitCode: 0, stdout: lines.join("\n") };
           },
         }),
         "goal-history": cliCommand({
@@ -19783,6 +19902,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
   }
 
+  async function openBoardTasks(projectId: string) {
+    try {
+      const { board } = await readBoardAt(await boardLocation(projectId));
+      return boardTasks(board);
+    } catch {
+      return [];
+    }
+  }
+
   async function proposeCoordinatorWork(args: {
     projectId: string;
     threadId: string | null;
@@ -19869,13 +19997,27 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         throw new PluginCliError(doneWhenProblem, { code: "proposal_invalid" });
       }
     }
+    let candidateForCheck: CoordinatorProposal;
+    try {
+      candidateForCheck = buildProposal(input);
+    } catch (error) {
+      throw new PluginCliError(errorText(error), { code: "proposal_invalid" });
+    }
+    const duplicate = openWorkDuplicate(candidateForCheck, {
+      goals: Object.values(goals)
+        .filter((goal) => goal.projectId === args.projectId)
+        .map((goal) => ({ id: goal.id, objective: goal.objective, status: goal.status })),
+      tasks: await openBoardTasks(args.projectId),
+    });
+    if (duplicate !== null) {
+      return {
+        created: false,
+        duplicateOf: duplicate,
+        ...(policyRequested ? { policyApplied: policy !== null } : {}),
+      };
+    }
     if (args.kind === "goal" && policy?.autoCreateGoals === true) {
-      let candidate: CoordinatorProposal;
-      try {
-        candidate = buildProposal(input);
-      } catch (error) {
-        throw new PluginCliError(errorText(error), { code: "proposal_invalid" });
-      }
+      const candidate = candidateForCheck;
       const list = coordinatorProposals[args.projectId] ?? [];
       const existing = list.find(
         (item) =>
@@ -20564,6 +20706,35 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return { ...result, reused: false, replacedStale };
   }
 
+  let coordinatorWakeWriteQueue: Promise<void> = Promise.resolve();
+  function persistCoordinatorWakeQueue(): Promise<void> {
+    const snapshot = coordinatorWakeQueue;
+    const run = coordinatorWakeWriteQueue.then(async () => {
+      try {
+        await bb.storage.kv.set(COORDINATOR_WAKE_KEY, snapshot);
+      } catch (error) {
+        bb.log.warn(`coordinator wake queue persist failed: ${errorText(error)}`);
+      }
+    });
+    coordinatorWakeWriteQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  let coordinationMetricsWriteQueue: Promise<void> = Promise.resolve();
+  async function recordCoordinationMetric(projectId: string, field: CoordinationMetricField): Promise<void> {
+    coordinationMetrics = bumpCoordinationMetric(coordinationMetrics, projectId, field);
+    const snapshot = coordinationMetrics;
+    const run = coordinationMetricsWriteQueue.then(async () => {
+      try {
+        await bb.storage.kv.set(COORDINATION_METRICS_KEY, snapshot);
+      } catch (error) {
+        bb.log.warn(`coordination metrics persist failed: ${errorText(error)}`);
+      }
+    });
+    coordinationMetricsWriteQueue = run.then(() => undefined, () => undefined);
+    await run;
+  }
+
   /** Queue one event for the project's next coalesced coordinator wake (while the setting is on). */
   function enqueueCoordinatorEvent(event: Omit<CoordinatorWakeEvent, "at"> & { at?: number }): void {
     if (!configCache.coordinatorWakeEnabled) return;
@@ -20572,6 +20743,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       at: event.at ?? Date.now(),
     });
     scheduleCoordinatorWakeFlush();
+    void persistCoordinatorWakeQueue();
   }
 
   // ---- stall monitor + idle sweep -----------------------------------------
@@ -20909,6 +21081,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         .filter(([, pending]) => pending.events.some((event) => event.kind === IDLE_SWEEP_KIND))
         .map(([projectId]) => projectId);
       coordinatorWakeQueue = { ...coordinatorWakeQueue, pending: {} };
+      await persistCoordinatorWakeQueue();
       await rollbackUndeliveredSweeps(sweptProjects);
       return;
     }
@@ -20933,6 +21106,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (delivered) await confirmSweepDelivered(batch);
       else await rollbackSweepDispatch(batch);
     }
+    // Persist after delivery so a crash mid-flush replays the batch (at-least-once) instead of losing it.
+    await persistCoordinatorWakeQueue();
     scheduleCoordinatorWakeFlush();
   }
 
@@ -21524,11 +21699,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     coordinatorCheckins = normalizeCheckins(await bb.storage.kv.get<unknown>(COORDINATOR_CHECKINS_KEY));
     stallState = normalizeStallState(await bb.storage.kv.get<unknown>(STALL_STATE_KEY));
     idleSweepState = normalizeIdleSweepState(await bb.storage.kv.get<unknown>(IDLE_SWEEP_STATE_KEY));
-    // The wake queue is in memory only: a sweep still in flight at shutdown can never be
-    // confirmed, so drop its entry and let the next tick dispatch it again.
-    idleSweepState = Object.fromEntries(
-      Object.entries(idleSweepState).filter(([, entry]) => entry.delivered === true),
-    );
+    // Wake events are persisted, so an unconfirmed sweep survives restart and is confirmed on redelivery.
+    coordinatorWakeQueue = normalizeCoordinatorWakeQueue(await bb.storage.kv.get<unknown>(COORDINATOR_WAKE_KEY));
+    coordinationMetrics = normalizeCoordinationMetrics(await bb.storage.kv.get<unknown>(COORDINATION_METRICS_KEY));
 
     const rawWatched = await bb.storage.kv.get<unknown>(WATCHED_KEY);
     const parsedWatched = watchedSchema.safeParse(rawWatched);
@@ -21966,6 +22139,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       .catch((error: unknown) => {
         bb.log.warn(`Kanvas board start reconcile failed: ${errorText(error)}`);
       });
+    scheduleCoordinatorWakeFlush();
   } catch (error) {
     bb.log.warn(
       `startup state load failed: ${error instanceof Error ? error.message : String(error)}`,

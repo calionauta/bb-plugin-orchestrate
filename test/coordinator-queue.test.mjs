@@ -17,9 +17,11 @@ import {
   normalizeCheckinName,
   normalizeProposals,
   normalizeTimezone,
+  openWorkDuplicate,
   proposalView,
   shellQuote,
 } from "../lib/coordinator.ts";
+import { intakeSpec } from "../lib/intake.ts";
 
 test("proposals normalize, dedupe while pending, keep decided history and cap pending", () => {
   const now = 1_800_000_000_000;
@@ -262,4 +264,38 @@ test("card proposals carry Kanvas deps: normalized, deduped, in the fingerprint 
   assert.deepEqual(restored.p1[0].deps, ["DDC-08", "DDC-07"]);
   const badDeps = normalizeProposals({ p1: [{ ...withDeps.proposal, deps: ["oops"] }] });
   assert.equal(badDeps.p1[0].deps, undefined, "malformed stored deps are dropped, the proposal is kept");
+});
+
+test("openWorkDuplicate matches open cards by marker/title and unfinished Goals by objective", () => {
+  const cardProposal = { kind: "card", title: "Fix crash", text: "Fix crash on empty board" };
+  const spec = intakeSpec({ text: cardProposal.text, title: cardProposal.title });
+  const tasks = [
+    { id: "KA-01", title: "Other title", desc: `${spec.marker}\nbody`, state: "todo" },
+    { id: "KA-02", title: "Fix crash", desc: "no marker", state: "doing" },
+    { id: "KA-03", title: "Fix crash", desc: spec.marker, state: "done" },
+  ];
+  assert.deepEqual(openWorkDuplicate(cardProposal, { tasks }), {
+    kind: "card",
+    id: "KA-01",
+    title: "Other title",
+    state: "todo",
+  });
+  assert.equal(openWorkDuplicate(cardProposal, { tasks: [tasks[2]] }), null, "done cards release the text");
+  assert.equal(
+    openWorkDuplicate({ kind: "card", title: "Different", text: "Other text" }, { tasks: [tasks[1]] }),
+    null,
+  );
+  const goalProposal = { kind: "goal", title: "Ship approvals", objective: "Ship approvals smoothly" };
+  const goals = [
+    { id: "g1", objective: "Ship approvals smoothly", status: "running" },
+    { id: "g2", objective: "Unrelated", status: "running" },
+  ];
+  assert.deepEqual(openWorkDuplicate(goalProposal, { goals }), {
+    kind: "goal",
+    id: "g1",
+    title: "Ship approvals smoothly",
+    state: "running",
+  });
+  assert.equal(openWorkDuplicate(goalProposal, { goals: [{ ...goals[0], status: "complete" }] }), null);
+  assert.equal(openWorkDuplicate(goalProposal, { goals: [goals[1]] }), null);
 });

@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   COORDINATOR_WAKE_MAX_PENDING,
+  bumpCoordinationMetric,
+  emptyCoordinationMetrics,
   emptyCoordinatorWakeQueue,
   enqueueCoordinatorWake,
   escalationAnswerFromNotes,
@@ -10,6 +12,8 @@ import {
   firstClaimOverlap,
   isEscalationWait,
   nextCoordinatorWakeAt,
+  normalizeCoordinationMetrics,
+  normalizeCoordinatorWakeQueue,
   normalizeEscalation,
   renderCoordinatorWakePrompt,
   takeDueCoordinatorWakes,
@@ -206,4 +210,44 @@ test("renderCoordinatorWakePrompt lists each event with its card and keeps the a
   assert.doesNotMatch(prompt, /card  \(/);
   assert.match(prompt, /stay with the human/);
   assert.match(prompt, /kanvas\.py note/);
+});
+
+test("normalizeCoordinatorWakeQueue keeps valid persisted events and drops malformed state", () => {
+  const queue = normalizeCoordinatorWakeQueue({
+    pending: {
+      a: { firstAt: 1000, events: [event({ at: 1000 }), { at: "bad" }, null] },
+      empty: { firstAt: 1, events: [{ at: 1 }] },
+      capped: {
+        firstAt: "nope",
+        events: Array.from({ length: COORDINATOR_WAKE_MAX_PENDING + 4 }, (_, index) =>
+          event({ projectId: "capped", at: 1000 + index }),
+        ),
+      },
+    },
+    sends: { a: [100, "x", Infinity, 200], bad: "nope" },
+  });
+  assert.deepEqual(Object.keys(queue.pending).sort(), ["a", "capped"]);
+  assert.equal(queue.pending.a.events.length, 1);
+  assert.equal(queue.pending.a.events[0].projectId, "a");
+  assert.equal(queue.pending.capped.events.length, COORDINATOR_WAKE_MAX_PENDING);
+  assert.equal(queue.pending.capped.firstAt, 1004, "missing firstAt falls back to the first kept event");
+  assert.deepEqual(queue.sends.a, [100, 200]);
+  assert.equal(queue.sends.bad, undefined);
+  assert.deepEqual(normalizeCoordinatorWakeQueue("nope"), emptyCoordinatorWakeQueue());
+});
+
+test("coordination metrics counters normalize and bump per project", () => {
+  const bumped = bumpCoordinationMetric(bumpCoordinationMetric({}, "p1", "slotBlocked"), "p1", "overlapBlocked");
+  assert.equal(bumped.p1.slotBlocked, 1);
+  assert.equal(bumped.p1.overlapBlocked, 1);
+  assert.equal(bumped.p1.goalCollision, 0);
+  assert.equal(emptyCoordinationMetrics().slotBlocked, 0);
+  const restored = normalizeCoordinationMetrics({
+    p1: { slotBlocked: 2.9, overlapBlocked: -1, goalCollision: "x", planningAutoOneShot: Infinity, planningAutoStructured: 3 },
+    bad: null,
+  });
+  assert.equal(restored.p1.slotBlocked, 2);
+  assert.equal(restored.p1.planningAutoStructured, 3);
+  assert.equal(restored.p1.overlapBlocked, 0);
+  assert.equal(restored.bad, undefined);
 });

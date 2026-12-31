@@ -18,6 +18,16 @@ import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
 import { COORDINATOR_CHECKIN_MAX_MESSAGE } from "../lib/checkin-schedule.ts";
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitFor(check, label, timeout = 3000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = await check();
+    if (value !== null && value !== undefined && value !== false) return value;
+    await sleep(10);
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
 
 test("digestEntryForGoal records only terminal outcomes with a compact note", () => {
   const base = {
@@ -1612,4 +1622,130 @@ test("coordinator check-in RPC accepts prompts up to the shared limit and reject
     setBbCliRunnerForTests(null);
   }
   await harness.lifecycle.dispose();
+});
+
+test("pending coordinator wake events survive a plugin reload and deliver once", async () => {
+  const { harness, bb, sendCalls } = await setup();
+  const current = (await harness.behavior.callRpc("config_get", null)).values;
+  await harness.behavior.callRpc("config_save", {
+    values: { ...current, coordinatorWakeEnabled: true, coordinatorWakeCoalesceMinutes: 0 },
+  });
+  const now = Date.now();
+  await bb.storage.kv.set("coordinator-threads:v1", {
+    p1: {
+      threadId: "th_coord_existing",
+      updatedAt: now,
+      role: "coord",
+      providerId: "pi",
+      model: "harness-coding",
+      reasoningLevel: "medium",
+      parentThreadId: null,
+      lastMessage: "",
+    },
+  });
+  const event = {
+    at: now - 120_000,
+    projectId: "p1",
+    goalId: "goal-1",
+    goalLabel: "Goal 1",
+    cardId: "KA-01",
+    cardKey: "KA-01",
+    cardTitle: "Card one",
+    kind: "escalation-stalled",
+    text: "Stalled waiting on the human.",
+  };
+  await bb.storage.kv.set("coordinator-wake-queue:v1", {
+    pending: { p1: { firstAt: now - 120_000, events: [event] } },
+    sends: {},
+  });
+
+  const { harness: reloaded, bb: reloadedBb } = await harness.lifecycle.reload(plugin);
+  const send = await waitFor(
+    () => sendCalls.find((call) => /Events since the last check-in/.test(call.input[0].text)) ?? null,
+    "wake after reload",
+  );
+  assert.equal(send.threadId, "th_coord_existing");
+  assert.match(send.input[0].text, /Stalled waiting on the human/);
+  assert.equal(sendCalls.length, 1);
+  const stored = await reloadedBb.storage.kv.get("coordinator-wake-queue:v1");
+  assert.equal(stored.pending.p1, undefined, "delivered batch is removed from the persisted queue");
+
+  // A second restart must not replay the delivered batch.
+  const { harness: restarted } = await reloaded.lifecycle.reload(plugin);
+  await sleep(50);
+  assert.equal(sendCalls.length, 1);
+  await restarted.lifecycle.dispose();
+});
+
+test("orchestrate_propose refuses open board cards and unfinished Goals", async () => {
+  const { harness, bb, files, board } = await setup();
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const coord = await rpc("coordinator", { projectId: "p1", message: "Watch." });
+  const ctx = { threadId: coord.threadId, projectId: "p1", signal: new AbortController().signal };
+  const propose = async (args) =>
+    JSON.parse(await harness.behavior.callAgentTool("orchestrate_propose", { projectId: "p1", ...args }, ctx));
+
+  const text = "Fix crash on empty board";
+  const spec = intakeSpec({ text });
+  const withTask = board();
+  withTask.tasks.push({ id: "KA-01", title: spec.title, desc: `${spec.marker}\n${text}`, state: "todo", deps: [] });
+  files.set("/repo/kanvas.json", JSON.stringify(withTask));
+  const duplicateCard = await propose({ kind: "card", text });
+  assert.equal(duplicateCard.created, false);
+  assert.deepEqual(duplicateCard.duplicateOf, { kind: "card", id: "KA-01", title: spec.title, state: "todo" });
+  assert.match(duplicateCard.note, /Already open as card KA-01/);
+
+  const doneBoard = board();
+  doneBoard.tasks[0].state = "done";
+  files.set("/repo/kanvas.json", JSON.stringify(doneBoard));
+  const newCard = await propose({ kind: "card", text });
+  assert.equal(newCard.created, true);
+
+  const createdGoal = await rpc("goal_create", { projectId: "p1", objective: "Ship approvals" });
+  const duplicateGoal = await propose({ kind: "goal", objective: "Ship approvals", doneWhen: "check" });
+  assert.equal(duplicateGoal.created, false);
+  assert.equal(duplicateGoal.duplicateOf.kind, "goal");
+  assert.equal(duplicateGoal.duplicateOf.id, createdGoal.goal.id);
+
+  const runs = await bb.storage.kv.get("runs");
+  await bb.storage.kv.set("runs", {
+    ...runs,
+    [createdGoal.goal.id]: { ...runs[createdGoal.goal.id], status: "complete" },
+  });
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  const goalAgain = JSON.parse(
+    await reloaded.behavior.callAgentTool(
+      "orchestrate_propose",
+      { projectId: "p1", kind: "goal", objective: "Ship approvals", doneWhen: "check" },
+      ctx,
+    ),
+  );
+  assert.equal(goalAgain.created, true);
+  await reloaded.lifecycle.dispose();
+});
+
+test("coordination-stats reports persisted counters and planning-auto choices", async () => {
+  const { harness, bb } = await setup();
+  await bb.storage.kv.set("coordination-metrics:v1", {
+    p1: { slotBlocked: 2, overlapBlocked: 1, goalCollision: 3, planningAutoStructured: 4, planningAutoOneShot: 5 },
+  });
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  const raw = await reloaded.behavior.runCli(["coordination-stats", "--project", "p1", "--json"], {
+    projectId: "p1",
+  });
+  const stats = JSON.parse(raw.stdout);
+  assert.equal(stats.projectId, "p1");
+  assert.deepEqual(stats.counters, {
+    slotBlocked: 2,
+    overlapBlocked: 1,
+    goalCollision: 3,
+    planningAutoStructured: 4,
+    planningAutoOneShot: 5,
+  });
+  assert.equal(stats.planningAuto.structured, 4);
+  assert.equal(stats.planningAuto.oneShot, 5);
+  assert.equal(stats.slot.active.length, 0);
+  const human = await reloaded.behavior.runCli(["coordination-stats", "--project", "p1"], { projectId: "p1" });
+  assert.match(human.stdout, /Slot blocks: 2 .* overlap blocks: 1 .* Goal collisions: 3/);
+  await reloaded.lifecycle.dispose();
 });

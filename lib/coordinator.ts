@@ -329,6 +329,46 @@ export function addProposal(
   };
 }
 
+export type OpenWorkMatch = {
+  kind: CoordinatorProposalKind;
+  id: string;
+  title: string;
+  state: string;
+};
+
+const matchText = (value: string): string => value.replace(/\s+/g, " ").trim().toLowerCase();
+
+/** Existing open Kanvas card or unfinished Goal that already covers this proposal (marker or normalized title/objective). */
+export function openWorkDuplicate(
+  proposal: Pick<CoordinatorProposal, "kind" | "title" | "objective" | "text">,
+  open: {
+    goals?: readonly { id: string; objective: string; status: string }[];
+    tasks?: readonly { id: string; title: string; desc?: string; state: string }[];
+  },
+): OpenWorkMatch | null {
+  if (proposal.kind === "card") {
+    const spec = intakeSpec({ text: proposal.text ?? "", ...(proposal.title === "" ? {} : { title: proposal.title }) });
+    const wantedTitle = matchText(spec.title);
+    for (const task of open.tasks ?? []) {
+      if (task.state === "done" || task.state === "cancelled") continue;
+      if ((task.desc ?? "").includes(spec.marker) || matchText(task.title) === wantedTitle) {
+        return { kind: "card", id: task.id, title: task.title, state: task.state };
+      }
+    }
+    return null;
+  }
+  const wantedObjective = matchText(proposal.objective ?? "");
+  const wantedTitle = matchText(proposal.title);
+  for (const goal of open.goals ?? []) {
+    if (goal.status === "complete" || goal.status === "failed" || goal.status === "cancelled") continue;
+    const objective = matchText(goal.objective);
+    if ((wantedObjective !== "" && objective === wantedObjective) || (wantedTitle !== "" && objective === wantedTitle)) {
+      return { kind: "goal", id: goal.id, title: goal.objective, state: goal.status };
+    }
+  }
+  return null;
+}
+
 export function proposalView(proposal: CoordinatorProposal) {
   return {
     id: proposal.id,
