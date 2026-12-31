@@ -145,3 +145,30 @@ test("coordinator CLI still has no way to approve or start work from the coordin
     await harness.lifecycle.dispose();
   }
 });
+
+test("coordinator_proposal_decide RPC dismiss (the Coordinator dialog path) still succeeds", async () => {
+  const { harness } = await boot();
+  try {
+    const proposed = JSON.parse(
+      await harness.behavior.callAgentTool(
+        "orchestrate_propose",
+        { kind: "card", text: "Old scope", projectId: "p1" },
+        { threadId: "th_human", projectId: "p1", signal: new AbortController().signal },
+      ),
+    );
+    const decided = await harness.behavior.callRpc("coordinator_proposal_decide", {
+      projectId: "p1",
+      id: proposed.proposal.id,
+      action: "dismiss",
+    });
+    assert.equal(decided.proposal.status, "dismissed");
+    assert.equal(decided.proposal.resultId, null);
+    const all = JSON.parse(
+      (await harness.behavior.runCli(["proposals", "--project", "p1", "--all", "--json"], { projectId: "p1" })).stdout,
+    );
+    assert.equal(all.length, 1);
+    assert.equal(all[0].status, "dismissed");
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
