@@ -74,7 +74,7 @@ Rules:
 - Do not edit tests or checks to make them pass; fix the implementation to match the card spec.
 - Do not update kanvas.json or any goal bookkeeping; the runner records board state, evidence and notes.
 - Protected paths (never edit these): {{protectedPaths}}
-- Never create a worktree under \`~/tmp\` and never delete the folder any thread's environment points at: before removing or pruning any worktree or branch (\`git worktree remove\`, \`git branch -D\`, \`git worktree prune\`, \`rm -rf\`), run \`bb environment list --json\` and never touch a path referenced by ANY environment (ready or active), not only your own; isolate through bb's worktree environment, and move the thread back to the project checkout before any cleanup.
+- Never create a worktree under \`~/tmp\` and never delete the folder any thread's environment points at: before removing or pruning any worktree or branch (\`git worktree remove\`, \`git branch -D\`, \`git worktree prune\`, \`rm -rf\`), run \`bb environment list --json\` and protect the \`path\`, \`additionalPaths\` and \`branchName\` of EVERY environment in any project or status, not only ready/active or your own; isolate through bb's worktree environment, and move the thread back to the project checkout before any cleanup.
 - When finished, end with a concise summary of what changed and the result of the check.`;
 
 export const DEFAULT_GOAL_RETRY_PROMPT = `Verification failed for card {{cardId}} — {{cardTitle}} (attempt {{attempt}}/{{maxAttempts}}).
@@ -90,7 +90,7 @@ Read its description and every note: {{kanvas}} show {{cardId}}
 If {{script}} does not exist, use python3 {{fallbackScript}} with the same arguments.
 The card description is the spec: make its stated acceptance check pass, rerun the checks of existing finished work so it cannot break, and never edit tests to make them pass.
 If the card contradicts existing work or cannot be done honestly, do not fake it: record the conflict and options with {{kanvas}} note {{cardId}} "...", ask the human {{kanvas}} ask {{cardId}} "...", and pause it with {{kanvas}} pause {{cardId}}.
-- Never create a worktree under \`~/tmp\` and never delete the folder any thread's environment points at: before removing or pruning any worktree or branch (\`git worktree remove\`, \`git branch -D\`, \`git worktree prune\`, \`rm -rf\`), run \`bb environment list --json\` and never touch a path referenced by ANY environment (ready or active), not only your own; isolate through bb's worktree environment, and move the thread back to the project checkout before any cleanup.
+- Never create a worktree under \`~/tmp\` and never delete the folder any thread's environment points at: before removing or pruning any worktree or branch (\`git worktree remove\`, \`git branch -D\`, \`git worktree prune\`, \`rm -rf\`), run \`bb environment list --json\` and protect the \`path\`, \`additionalPaths\` and \`branchName\` of EVERY environment in any project or status, not only ready/active or your own; isolate through bb's worktree environment, and move the thread back to the project checkout before any cleanup.
 When done: {{kanvas}} finish {{cardId}} -m "<what changed, how you verified it, what the human should check>"`;
 
 export const DEFAULT_COORDINATOR_PROMPT = `You are the project coordinator for this BB project: the human's single point of contact for Orchestrate work. Read the project state, propose work for their approval, follow up until done and report concise status.

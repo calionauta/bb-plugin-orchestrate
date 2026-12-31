@@ -7,7 +7,7 @@ test("orchestrate skill and worker prompts keep worktrees out of ~/tmp and prote
   const matches = skill.match(/Never create a worktree under `~\/tmp`|Worktree isolation never lives under `~\/tmp`/g) ?? [];
   assert.equal(matches.length, 2, "rule must appear in workflow obligations and worker brief obligations");
   assert.equal((skill.match(/bb environment list --json/g) ?? []).length, 2);
-  assert.equal((skill.match(/referenced by ANY environment \(ready or active\), not only your own/g) ?? []).length, 2);
+  assert.equal((skill.match(/protect the `path`, `additionalPaths` and `branchName` of EVERY environment in any project or status, not only ready\/active or your own/g) ?? []).length, 2);
 });
 
 test("kanvas card and goal worker default prompts forbid ~/tmp worktrees and deleting ANY thread's environment folder", async () => {
@@ -15,7 +15,7 @@ test("kanvas card and goal worker default prompts forbid ~/tmp worktrees and del
   for (const prompt of [prompts.DEFAULT_GOAL_WORKER_PROMPT, prompts.DEFAULT_KANVAS_CARD_PROMPT]) {
     assert.match(prompt, /Never create a worktree under `~\/tmp` and never delete the folder any thread's environment points at/);
     assert.match(prompt, /bb environment list --json/);
-    assert.match(prompt, /referenced by ANY environment \(ready or active\), not only your own/);
+    assert.match(prompt, /protect the `path`, `additionalPaths` and `branchName` of EVERY environment in any project or status, not only ready\/active or your own/);
   }
 });
 
