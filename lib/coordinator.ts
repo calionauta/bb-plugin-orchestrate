@@ -369,6 +369,82 @@ export function openWorkDuplicate(
   return null;
 }
 
+/** Dismiss a pending proposal; decided proposals stay untouched. */
+export function dismissProposal(
+  store: CoordinatorProposalStore,
+  args: { projectId: string; id: string; now?: number },
+): { store: CoordinatorProposalStore; proposal: CoordinatorProposal } {
+  const list = store[args.projectId] ?? [];
+  const proposal = list.find((item) => item.id === args.id);
+  if (proposal === undefined) {
+    throw new Error(`Coordinator proposal "${args.id}" was not found for this project.`);
+  }
+  if (proposal.status !== "pending") {
+    throw new Error(`This proposal was already ${proposal.status}.`);
+  }
+  const next: CoordinatorProposal = { ...proposal, status: "dismissed", decidedAt: args.now ?? Date.now() };
+  return {
+    store: { ...store, [args.projectId]: list.map((item) => (item.id === args.id ? next : item)) },
+    proposal: next,
+  };
+}
+
+/** Rewrite the editable fields of one pending proposal in place, keeping its id, creator, age and fingerprint rules. */
+export function updateProposal(
+  store: CoordinatorProposalStore,
+  args: {
+    projectId: string;
+    id: string;
+    title?: string;
+    objective?: string;
+    doneWhen?: string;
+    limits?: string;
+    text?: string;
+  },
+): { store: CoordinatorProposalStore; proposal: CoordinatorProposal } {
+  const list = store[args.projectId] ?? [];
+  const proposal = list.find((item) => item.id === args.id);
+  if (proposal === undefined) {
+    throw new Error(`Coordinator proposal "${args.id}" was not found for this project.`);
+  }
+  if (proposal.status !== "pending") {
+    throw new Error(`This proposal was already ${proposal.status}.`);
+  }
+  const rebuilt = buildProposal({
+    projectId: proposal.projectId,
+    threadId: proposal.threadId,
+    kind: proposal.kind,
+    title: args.title ?? proposal.title,
+    ...(args.objective === undefined ? (proposal.objective === undefined ? {} : { objective: proposal.objective }) : { objective: args.objective }),
+    ...(args.doneWhen === undefined ? (proposal.doneWhen === undefined ? {} : { doneWhen: proposal.doneWhen }) : { doneWhen: args.doneWhen }),
+    ...(args.limits === undefined ? (proposal.limits === undefined ? {} : { limits: proposal.limits }) : { limits: args.limits }),
+    ...(proposal.planInput === undefined ? {} : { planInput: proposal.planInput }),
+    ...(args.text === undefined ? (proposal.text === undefined ? {} : { text: proposal.text }) : { text: args.text }),
+    ...(proposal.taskKind === undefined ? {} : { taskKind: proposal.taskKind }),
+    ...(proposal.deps === undefined ? {} : { deps: proposal.deps }),
+    ...(proposal.followUp === undefined ? {} : { followUp: proposal.followUp }),
+    now: proposal.createdAt,
+  });
+  if (
+    list.some(
+      (item) => item.status === "pending" && item.id !== proposal.id && item.fingerprint === rebuilt.fingerprint,
+    )
+  ) {
+    throw new Error("Another pending proposal already matches this content; dismiss that one instead.");
+  }
+  const next: CoordinatorProposal = {
+    ...rebuilt,
+    id: proposal.id,
+    createdAt: proposal.createdAt,
+    status: "pending",
+    resultId: null,
+  };
+  return {
+    store: { ...store, [args.projectId]: list.map((item) => (item.id === args.id ? next : item)) },
+    proposal: next,
+  };
+}
+
 export function proposalView(proposal: CoordinatorProposal) {
   return {
     id: proposal.id,

@@ -22,6 +22,7 @@ import {
   defineCli,
   defineRpcContract,
   type BbPluginApi,
+  type PluginRpcHandlers,
   type PluginThreadSettledEvent,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -293,7 +294,9 @@ import {
   normalizeTimezone,
   openWorkDuplicate,
   parseCliJson,
+  dismissProposal,
   proposalView,
+  updateProposal,
   type CoordinatorCheckin,
   type CoordinatorCheckinStore,
   type CoordinatorProposal,
@@ -15954,7 +15957,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return run;
   }
 
-  bb.rpc.register(rpcContract, {
+  const rpcHandlers: PluginRpcHandlers<typeof rpcContract> = {
     config_get: async () => ({
       values: configView(),
       defaults: { ...CONFIG_DEFAULTS },
@@ -16585,7 +16588,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       metrics: await autoFollowMetrics(),
     }),
     auto_follow_set: async (input) => ({ policy: await saveAutoFollowPolicy({ ...input }) }),
-  });
+  };
+  bb.rpc.register(rpcContract, rpcHandlers);
 
   // ---- execution directives: plain-thread hook + session instruction contribution ----
   bb.experimental_hooks.on("message.dispatch", async (ctx) => {
@@ -17601,6 +17605,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     return attachments;
   };
+  const proposalRow = (item: CoordinatorProposal) => ({
+    ...proposalView(item),
+    status: item.status,
+    decidedAt: item.decidedAt ?? null,
+  });
+
   bb.cli.register(
     defineCli({
       name: "orchestrate",
@@ -18435,6 +18445,412 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               `Planning auto: structured ${view.planningAuto.structured} · one-shot ${view.planningAuto.oneShot}`,
             ];
             return { exitCode: 0, stdout: lines.join("\n") };
+          },
+        }),
+        proposals: cliCommand({
+          summary: "List coordinator proposals waiting for the human (--all includes decided ones)",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            all: { type: "boolean", description: "Include approved and dismissed proposals" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const list = coordinatorProposals[projectId] ?? [];
+            const shown = (input.options.all === true ? list : list.filter((item) => item.status === "pending")).map(
+              proposalRow,
+            );
+            if (input.options.json === true) return { exitCode: 0, stdout: JSON.stringify(shown) };
+            return {
+              exitCode: 0,
+              stdout:
+                shown.length === 0
+                  ? "No coordinator proposals."
+                  : shown.map((row) => `${row.id} [${row.kind}/${row.status}] ${row.title}`).join("\n"),
+            };
+          },
+        }),
+        "proposal-update": cliCommand({
+          summary: "Rewrite a pending coordinator proposal in place (never approves it)",
+          positionals: [{ name: "id", description: "Proposal id", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            title: { type: "string", description: "New title" },
+            text: { type: "string", description: "New proposal text" },
+            textFile: { type: "string", description: "Read the new proposal text from a file" },
+            objective: { type: "string", description: "New Goal objective" },
+            doneWhen: { type: "string", description: "New Goal doneWhen" },
+            limits: { type: "string", description: "New Goal limits" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const id = String(input.positionals.id ?? "").trim();
+            if (id === "") throw new PluginCliError("Pass a proposal id", { code: "proposal_id_required" });
+            const text =
+              typeof input.options.textFile === "string"
+                ? await readFile(input.options.textFile, "utf8")
+                : typeof input.options.text === "string"
+                  ? input.options.text
+                  : undefined;
+            const patch = {
+              ...(typeof input.options.title === "string" ? { title: input.options.title } : {}),
+              ...(text === undefined ? {} : { text }),
+              ...(typeof input.options.objective === "string" ? { objective: input.options.objective } : {}),
+              ...(typeof input.options.doneWhen === "string" ? { doneWhen: input.options.doneWhen } : {}),
+              ...(typeof input.options.limits === "string" ? { limits: input.options.limits } : {}),
+            };
+            if (Object.keys(patch).length === 0) {
+              throw new PluginCliError("Pass at least one field to change (--title, --text, --textFile, --objective, --doneWhen, --limits)", {
+                code: "proposal_patch_required",
+              });
+            }
+            const updated = await withCoordinatorProposalWrite(async () => {
+              const next = updateProposal(coordinatorProposals, { projectId, id, ...patch });
+              coordinatorProposals = next.store;
+              await bb.storage.kv.set(COORDINATOR_PROPOSALS_KEY, coordinatorProposals);
+              return next.proposal;
+            });
+            bb.realtime.publish(CHANGED, { at: Date.now() });
+            return {
+              exitCode: 0,
+              stdout: input.options.json === true
+                ? JSON.stringify({ proposal: proposalRow(updated) })
+                : `Updated proposal ${updated.id}: ${updated.title}`,
+            };
+          },
+        }),
+        "proposal-dismiss": cliCommand({
+          summary: "Dismiss a pending coordinator proposal (queue edit only; approving stays with the human)",
+          positionals: [{ name: "id", description: "Proposal id", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const id = String(input.positionals.id ?? "").trim();
+            if (id === "") throw new PluginCliError("Pass a proposal id", { code: "proposal_id_required" });
+            const dismissed = await withCoordinatorProposalWrite(async () => {
+              const next = dismissProposal(coordinatorProposals, { projectId, id });
+              coordinatorProposals = next.store;
+              await bb.storage.kv.set(COORDINATOR_PROPOSALS_KEY, coordinatorProposals);
+              return next.proposal;
+            });
+            bb.realtime.publish(CHANGED, { at: Date.now() });
+            return {
+              exitCode: 0,
+              stdout: input.options.json === true
+                ? JSON.stringify({ proposal: proposalRow(dismissed) })
+                : `Dismissed proposal ${dismissed.id}: ${dismissed.title}`,
+            };
+          },
+        }),
+        "proposal-approve": cliCommand({
+          summary:
+            "Approve a pending coordinator proposal (card proposal → Kanvas card; goal proposal → Goal with planner). Human decision: blocked in the coordinator thread",
+          positionals: [{ name: "id", description: "Proposal id", required: true }],
+          options: {
+            autonomy: { type: "string", description: "Goal autonomy: auto (default) or supervised" },
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate proposal-approve");
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const id = String(input.positionals.id ?? "").trim();
+            if (id === "") throw new PluginCliError("Pass a proposal id", { code: "proposal_id_required" });
+            const autonomy = input.options.autonomy;
+            if (autonomy !== undefined && autonomy !== "auto" && autonomy !== "supervised") {
+              throw new PluginCliError("--autonomy must be auto or supervised.", { code: "invalid_option" });
+            }
+            const decided = await rpcHandlers.coordinator_proposal_decide({
+              projectId,
+              id,
+              action: "approve",
+              ...(autonomy === undefined ? {} : { autonomy }),
+            });
+            return {
+              exitCode: 0,
+              stdout:
+                input.options.json === true
+                  ? JSON.stringify(decided)
+                  : decided.proposal.kind === "goal"
+                    ? `Approved Goal proposal ${decided.proposal.id} → Goal ${decided.goalId ?? "(none)"}`
+                    : `Approved card proposal ${decided.proposal.id} → card ${decided.card ? `${decided.card.id} (proposed, approve it with card-approve)` : "(none)"}`,
+            };
+          },
+        }),
+        "proposal-request-changes": cliCommand({
+          summary:
+            "Dismiss a pending proposal and hand the feedback to the coordinator thread so it revises. Human decision: blocked in the coordinator thread",
+          positionals: [{ name: "id", description: "Proposal id", required: true }],
+          options: {
+            comment: { type: "string", description: "Feedback for the coordinator thread" },
+            commentFile: { type: "string", description: "Read the feedback text from a file" },
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate proposal-request-changes");
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const id = String(input.positionals.id ?? "").trim();
+            if (id === "") throw new PluginCliError("Pass a proposal id", { code: "proposal_id_required" });
+            const comment =
+              input.options.commentFile !== undefined
+                ? (await readFile(String(input.options.commentFile), "utf8")).trim()
+                : (input.options.comment ?? "").trim();
+            if (comment === "") {
+              throw new PluginCliError("Pass --comment or --commentFile with the feedback.", {
+                code: "feedback_required",
+              });
+            }
+            const decided = await rpcHandlers.coordinator_proposal_decide({
+              projectId,
+              id,
+              action: "request_changes",
+              comment,
+            });
+            return {
+              exitCode: 0,
+              stdout:
+                input.options.json === true
+                  ? JSON.stringify(decided)
+                  : `Requested changes on ${decided.proposal.id}; coordinator thread ${decided.threadId ?? "(none)"} notified.`,
+            };
+          },
+        }),
+        "coordinator-state": cliCommand({
+          summary: "Show the project coordinator thread, pending proposals, check-ins and setup gaps",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const state = await rpcHandlers.coordinator_state({ projectId });
+            if (input.options.json === true) return { exitCode: 0, stdout: JSON.stringify(state) };
+            const lines = [
+              `coordinator: ${state.thread ? `${state.thread.threadId} (${state.thread.role}, ${state.thread.providerId}/${state.thread.model}, usable=${state.thread.usable})` : "not started"}`,
+              `pending proposals: ${state.proposals.length}`,
+              ...state.proposals.map((item) => `  ${item.id} [${item.kind}] ${item.title}`),
+              `check-ins: ${state.checkins.length}`,
+              ...state.checkins.map((item) => `  ${item.automationId} ${item.name} ${item.cron} ${item.timezone}`),
+            ];
+            return { exitCode: 0, stdout: lines.join("\n") };
+          },
+        }),
+        "checkin-create": cliCommand({
+          summary: "Schedule a recurring coordinator check-in (BB automation). Human decision: blocked in the coordinator thread",
+          options: {
+            name: { type: "string", description: "Check-in name" },
+            cron: { type: "string", required: true, description: "5-field cron expression" },
+            timezone: { type: "string", required: true, description: "IANA timezone" },
+            message: { type: "string", description: "Message sent to the coordinator on every check-in run" },
+            autoCreateGoals: { type: "boolean", description: "Allow check-in runs to create Goals unprompted" },
+            autoApprovePlan: { type: "boolean", description: "Allow check-in runs to approve the Goal plan" },
+            autonomy: { type: "string", description: "Run autonomy: auto (default) or supervised" },
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate checkin-create");
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const autonomy = input.options.autonomy ?? "auto";
+            if (autonomy !== "auto" && autonomy !== "supervised") {
+              throw new PluginCliError("--autonomy must be auto or supervised.", { code: "invalid_option" });
+            }
+            const created = await rpcHandlers.coordinator_checkin_create({
+              projectId,
+              ...(input.options.name === undefined ? {} : { name: input.options.name }),
+              cron: input.options.cron,
+              timezone: input.options.timezone,
+              ...(input.options.message === undefined ? {} : { message: input.options.message }),
+              autoCreateGoals: input.options.autoCreateGoals === true,
+              autoApprovePlan: input.options.autoApprovePlan === true,
+              autonomy,
+            });
+            return {
+              exitCode: 0,
+              stdout:
+                input.options.json === true
+                  ? JSON.stringify(created)
+                  : `Created check-in ${created.checkin.automationId} (${created.checkin.cron} ${created.checkin.timezone})`,
+            };
+          },
+        }),
+        "checkin-update": cliCommand({
+          summary: "Change an existing coordinator check-in (cron, timezone, message, policy). Human decision: blocked in the coordinator thread",
+          positionals: [{ name: "automationId", description: "Check-in automation id", required: true }],
+          options: {
+            name: { type: "string", description: "Check-in name" },
+            cron: { type: "string", required: true, description: "5-field cron expression" },
+            timezone: { type: "string", required: true, description: "IANA timezone" },
+            message: { type: "string", description: "Message sent to the coordinator on every check-in run" },
+            autoCreateGoals: { type: "boolean", description: "Allow check-in runs to create Goals unprompted" },
+            autoApprovePlan: { type: "boolean", description: "Allow check-in runs to approve the Goal plan" },
+            autonomy: { type: "string", description: "Run autonomy: auto (default) or supervised" },
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate checkin-update");
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const autonomy = input.options.autonomy ?? "auto";
+            if (autonomy !== "auto" && autonomy !== "supervised") {
+              throw new PluginCliError("--autonomy must be auto or supervised.", { code: "invalid_option" });
+            }
+            const updated = await rpcHandlers.coordinator_checkin_update({
+              projectId,
+              automationId: String(input.positionals.automationId ?? "").trim(),
+              ...(input.options.name === undefined ? {} : { name: input.options.name }),
+              cron: input.options.cron,
+              timezone: input.options.timezone,
+              ...(input.options.message === undefined ? {} : { message: input.options.message }),
+              autoCreateGoals: input.options.autoCreateGoals === true,
+              autoApprovePlan: input.options.autoApprovePlan === true,
+              autonomy,
+            });
+            return {
+              exitCode: 0,
+              stdout:
+                input.options.json === true
+                  ? JSON.stringify(updated)
+                  : `Updated check-in ${updated.checkin.automationId} (${updated.checkin.cron} ${updated.checkin.timezone})`,
+            };
+          },
+        }),
+        "checkin-delete": cliCommand({
+          summary: "Delete a coordinator check-in. Human decision: blocked in the coordinator thread",
+          positionals: [{ name: "automationId", description: "Check-in automation id", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate checkin-delete");
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const deleted = await rpcHandlers.coordinator_checkin_delete({
+              projectId,
+              automationId: String(input.positionals.automationId ?? "").trim(),
+            });
+            return {
+              exitCode: 0,
+              stdout: input.options.json === true ? JSON.stringify(deleted) : `Deleted check-in: ${deleted.deleted}`,
+            };
+          },
+        }),
+        cards: cliCommand({
+          summary: "Show the Kanvas board overview (cards by state, blocked dependencies and what needs you)",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const overview = await rpcHandlers.kanvas_overview({ projectId });
+            if (input.options.json === true) return { exitCode: 0, stdout: JSON.stringify(overview) };
+            const project = overview.projects.find((item) => item.id === projectId) ?? overview.projects[0];
+            if (project === undefined) return { exitCode: 0, stdout: "No Kanvas project found." };
+            const lines = [
+              `${project.name} (${project.initialized ? project.boardPath : "board not initialized"})`,
+              ...project.tasks.map(
+                (task) =>
+                  `  ${task.id} [${task.state}] ${task.title}${task.ready ? " (ready)" : ""}${task.blocked ? " (blocked)" : ""}`,
+              ),
+            ];
+            return { exitCode: 0, stdout: lines.join("\n") };
+          },
+        }),
+        "card-approve": cliCommand({
+          summary: "Approve proposed Kanvas cards (proposed → todo). Human decision: blocked in the coordinator thread",
+          options: {
+            card: { type: "string", repeatable: true, required: true, description: "Kanvas card id (repeatable)" },
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate card-approve");
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const raw = input.options.card;
+            const taskIds = (Array.isArray(raw) ? raw : [raw]).map((item) => String(item).trim()).filter((item) => item !== "");
+            if (taskIds.length === 0) throw new PluginCliError("Pass at least one --card id.", { code: "card_required" });
+            const result = await rpcHandlers.kanvas_approve_tasks({ projectId, taskIds });
+            return {
+              exitCode: 0,
+              stdout: input.options.json === true ? JSON.stringify(result) : `Approved ${result.approved} Kanvas card(s).`,
+            };
+          },
+        }),
+        "card-complete": cliCommand({
+          summary: "Mark review Kanvas cards done (judged criteria still need the acceptance citation). Human decision: blocked in the coordinator thread",
+          options: {
+            card: { type: "string", repeatable: true, required: true, description: "Kanvas card id (repeatable)" },
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate card-complete");
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const raw = input.options.card;
+            const taskIds = (Array.isArray(raw) ? raw : [raw]).map((item) => String(item).trim()).filter((item) => item !== "");
+            if (taskIds.length === 0) throw new PluginCliError("Pass at least one --card id.", { code: "card_required" });
+            const result = await rpcHandlers.kanvas_complete_tasks({ projectId, taskIds });
+            return {
+              exitCode: 0,
+              stdout: input.options.json === true ? JSON.stringify(result) : `Completed ${result.completed} Kanvas card(s).`,
+            };
+          },
+        }),
+        "card-archive": cliCommand({
+          summary: "Archive Kanvas cards off the board. Human decision: blocked in the coordinator thread",
+          options: {
+            card: { type: "string", repeatable: true, required: true, description: "Kanvas card id (repeatable)" },
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorHumanControl(context.threadId, "bb orchestrate card-archive");
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const raw = input.options.card;
+            const taskIds = (Array.isArray(raw) ? raw : [raw]).map((item) => String(item).trim()).filter((item) => item !== "");
+            if (taskIds.length === 0) throw new PluginCliError("Pass at least one --card id.", { code: "card_required" });
+            const result = await rpcHandlers.kanvas_archive_cards({ projectId, taskIds });
+            return {
+              exitCode: 0,
+              stdout: input.options.json === true ? JSON.stringify(result) : `Archived ${result.archived} Kanvas card(s).`,
+            };
+          },
+        }),
+        "card-run": cliCommand({
+          summary: "Spawn a worker for one todo Kanvas card. Starts work: blocked in the coordinator thread",
+          positionals: [{ name: "id", description: "Kanvas card id", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            rejectCoordinatorDirectStart(context.threadId, "bb orchestrate card-run");
+            const projectId = requireProjectId(input.options.project ?? context.projectId);
+            const id = String(input.positionals.id ?? "").trim();
+            if (id === "") throw new PluginCliError("Pass a Kanvas card id", { code: "card_required" });
+            const started = await rpcHandlers.kanvas_run_card({ projectId, taskId: id });
+            return {
+              exitCode: 0,
+              stdout:
+                input.options.json === true
+                  ? JSON.stringify(started)
+                  : `Started ${id}: thread ${started.threadId} (${started.title})`,
+            };
           },
         }),
         "goal-history": cliCommand({
