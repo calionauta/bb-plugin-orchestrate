@@ -26,6 +26,13 @@ export type ReviewBacklogItem = {
   summary: string;
   evidence?: string;
 };
+export type ReviewTelemetry = {
+  reviewerAgents: number;
+  verifierAgents: number;
+  acceptanceAgents: number;
+  verificationCandidates: number;
+  skippedBacklogVerifications: number;
+};
 export type RunCardReview = {
   policy: "lenses";
   at: number;
@@ -36,6 +43,7 @@ export type RunCardReview = {
   treeHash?: string | null;
   round?: number;
   acceptanceFailed?: boolean;
+  telemetry?: ReviewTelemetry;
   backlog?: ReviewBacklogItem[];
   via?: "handoff" | "direct";
   scopeFiles?: string[];

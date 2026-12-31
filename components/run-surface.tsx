@@ -874,7 +874,7 @@ function FindingsSection({
         <div className="min-w-0">
           <h3 className="text-base font-semibold text-foreground">Review backlog</h3>
           <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
-            Non-blocking findings from review lenses. Select a card ID to inspect that card.
+            Non-blocking findings from review focus lenses. Select a card ID to inspect that card.
           </p>
         </div>
         <div

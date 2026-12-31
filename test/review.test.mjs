@@ -17,12 +17,17 @@ import {
   resolveReasoningPlan,
   retryReviewBudget,
   reviewFocusFiles,
+  reviewRiskLevel,
+  reviewRoundCapForRisk,
+  workerBudgetForRisk,
+  generalistReasoningLevel,
   reviewScopeFiles,
   scopeWorktreeSnapshot,
   snapshotScopeHashes,
   workerFeedbackError,
   worktreeSnapshotCommand,
 } from "../lib/review.ts";
+import { configWithDefaults } from "../lib/config.ts";
 
 const snapshotOutput = [
   "@@ORCH_SNAPSHOT_BEGIN@@",
@@ -231,7 +236,7 @@ test("reasoning levels start at stage/role/delta defaults and escalate one rung 
     lastReview: null,
   });
   assert.deepEqual(base.levels, {
-    correctness: "high",
+    correctness: "medium",
     standards: "medium",
     ui: "medium",
     verify: "low",
@@ -256,6 +261,7 @@ test("reasoning levels start at stage/role/delta defaults and escalate one rung 
   const escalated = resolveReasoningPlan({
     round: 2,
     lensKeys: ["correctness", "ui"],
+    confirm: true,
     adaptive: true,
     maxSteps: 2,
     lastReview: {
@@ -307,6 +313,7 @@ test("role reasoning is the user-configured baseline and is capped by maxSteps",
     round: 2,
     lensKeys: ["correctness"],
     roleReasoning: "high",
+    confirm: true,
     adaptive: true,
     maxSteps: 1,
     lastReview: { verdict: "fixed", lenses: [{ lens: "correctness", findings: 1 }] },
@@ -317,6 +324,7 @@ test("role reasoning is the user-configured baseline and is capped by maxSteps",
     round: 2,
     lensKeys: ["correctness"],
     roleReasoning: "high",
+    confirm: true,
     adaptive: true,
     maxSteps: 0,
     lastReview: { verdict: "fixed", lenses: [{ lens: "correctness", findings: 1 }] },
@@ -550,7 +558,7 @@ test("fresh retry ignores old history and cap retry gets one localized confirmat
   );
 });
 
-test("confirmation rounds lower escalated reasoning one rung without dropping below the delta base", () => {
+test("confirmation rounds keep the repeated-failure escalation without lowering it", () => {
   const lastReview = {
     verdict: "fixed",
     lenses: [{ lens: "ui", findings: 1, blocking: 1 }],
@@ -574,7 +582,7 @@ test("confirmation rounds lower escalated reasoning one rung without dropping be
     confirm: true,
   });
   assert.equal(withoutConfirm.levels.ui, "high");
-  assert.equal(withConfirm.levels.ui, "medium");
+  assert.equal(withConfirm.levels.ui, "high");
 });
 
 test("runner infrastructure errors are kept off worker feedback while code failures remain", () => {
@@ -671,4 +679,83 @@ test("review reuse is refused when snapshot listings could be truncated", () => 
     }),
     false,
   );
+});
+
+test("review risk routes docs and test-only work low, sensitive or broad work high", () => {
+  assert.equal(reviewRiskLevel({ kind: "docs", files: ["README.md"], task: "document setup" }), "low");
+  assert.equal(reviewRiskLevel({ kind: "chore", files: ["src/server.ts"] }), "normal");
+  assert.equal(reviewRiskLevel({ files: ["a.json"] }), "low");
+  assert.equal(reviewRiskLevel({ files: ["a.md", "b.md", "c.md", "d.md", "e.md"] }), "low");
+  assert.equal(reviewRiskLevel({ kind: "ui", files: ["src/ui.tsx"], ui: true, task: "role selector" }), "normal");
+  assert.equal(reviewRiskLevel({ files: ["test/a.test.mjs"], task: "add regression test" }), "low");
+  assert.equal(reviewRiskLevel({ files: ["src/a.ts"], task: "add helper" }), "normal");
+  assert.equal(reviewRiskLevel({ files: ["src/a.ts"], task: "update role selector" }), "normal");
+  assert.equal(reviewRiskLevel({ files: ["src/a.ts"], task: "change auth token flow" }), "high");
+  assert.equal(reviewRiskLevel({ files: ["db/migrations/001.sql"] }), "high");
+  assert.equal(reviewRiskLevel({ files: ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"] }), "high");
+  assert.equal(reviewRiskLevel({ files: ["src/ui.tsx"], ui: true }), "normal");
+  assert.equal(reviewRiskLevel({ files: ["src/ui.tsx"], ui: true, task: "change auth token flow" }), "high");
+});
+
+test("review risk caps rounds and tiers worker budgets", () => {
+  assert.equal(reviewRoundCapForRisk(1, "normal"), 1);
+  assert.equal(reviewRoundCapForRisk(1, "high"), 2);
+  assert.equal(reviewRoundCapForRisk(3, "high"), 3);
+  assert.deepEqual(workerBudgetForRisk("low", { turns: 60, minutes: 45 }), { turns: 12, minutes: 8 });
+  assert.deepEqual(workerBudgetForRisk("normal", { turns: 60, minutes: 45 }), { turns: 30, minutes: 20 });
+  assert.deepEqual(workerBudgetForRisk("high", { turns: 60, minutes: 45 }), { turns: 60, minutes: 45 });
+  assert.deepEqual(workerBudgetForRisk("normal", { turns: 10, minutes: 6 }), { turns: 10, minutes: 6 });
+});
+
+
+test("failed acceptance verdicts get one repair round and confirmation still works", () => {
+  const required = requiredLenses(false, []);
+  const failed = planReviewRound({
+    roundCap: 1,
+    taskUi: false,
+    files: ["src/a.ts"],
+    priorRounds: 1,
+    lastReview: { verdict: "failed", lenses: [], acceptanceFailed: true },
+  });
+  assert.equal(failed.ok, true);
+  if (failed.ok) {
+    assert.equal(failed.round, 2);
+    assert.equal(failed.confirm, false);
+    assert.deepEqual(failed.lenses, required);
+  }
+  const exhausted = planReviewRound({
+    roundCap: 1,
+    taskUi: false,
+    files: ["src/a.ts"],
+    priorRounds: 2,
+    lastReview: { verdict: "failed", lenses: [], acceptanceFailed: true },
+  });
+  assert.equal(exhausted.ok, false);
+});
+
+test("the generalist takes the highest active focus reasoning level", () => {
+  const level = generalistReasoningLevel({ correctness: "medium", ui: "high", standards: "low" }, ["correctness", "standards", "ui"], "low");
+  assert.equal(level, "high");
+  assert.equal(generalistReasoningLevel({}, ["correctness"], "medium"), "medium");
+});
+
+
+test("default review config is the lean generalist contract", () => {
+  const cfg = configWithDefaults({});
+  assert.equal(cfg.reviewRoundCap, 1);
+  assert.equal(cfg.maxReasoningSteps, 1);
+  assert.equal(cfg.adaptiveReasoning, true);
+  assert.match(cfg.reviewUiPrompt, /compact checklist/i);
+  assert.doesNotMatch(cfg.reviewUiPrompt, /read .*in full/i);
+});
+
+test("acceptance reasoning escalates on a repeated failed round without waiting for confirmation", () => {
+  const plan = resolveReasoningPlan({
+    round: 2,
+    lensKeys: ["ui"],
+    adaptive: true,
+    maxSteps: 1,
+    lastReview: { verdict: "failed", lenses: [], acceptanceFailed: true },
+  });
+  assert.equal(plan.levels.acceptance, "medium");
 });

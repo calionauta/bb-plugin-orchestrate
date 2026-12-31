@@ -3,8 +3,6 @@
 import { createHash, randomBytes } from "node:crypto";
 
 export type ReviewLens = string;
-export type ReviewMode = "digest" | "full";
-
 export type WorktreeSnapshot = {
   available: boolean;
   head: string;
@@ -229,6 +227,54 @@ function tailLines(text: string, limit: number): string {
   return text.length <= limit ? text : `…${text.slice(text.length - limit)}`;
 }
 
+export type ReviewRisk = "low" | "normal" | "high";
+
+const HIGH_RISK_REVIEW_RE = /\b(migrat(?:e|ion)|database|\bsql\b|\bauth\b|auth(?:enticat|oriz)|security|payments?|billing|secrets?|credentials?|breaking change|public contract|api contract|data loss|permissions?|access control|concurr(?:ent|ency)?|race condition|delete (?:data|file|record)|drop (?:table|column))\b/i;
+const LOW_RISK_REVIEW_FILE_RE = /\.(md|mdx|txt|rst|adoc|png|jpg|jpeg|gif|webp|ico|lock|json|ya?ml|toml|ini)$/i;
+const LOW_RISK_REVIEW_PATH_RE = /(^|\/)(docs?|documentation|dist|build|coverage|generated|vendor)\//i;
+const TEST_REVIEW_FILE_RE = /(^|\/)(__tests__|test|tests|spec)\/|\.(test|spec)\.[^/]+$/i;
+const SENSITIVE_REVIEW_FILE_RE = /(^|\/)(auth|security|payments?|billing|migrations?|schemas?)\/|\.(sql|env|pem|key)$/i;
+
+/** Classify review effort from declared files, task kind and scope text. */
+export function reviewRiskLevel(args: {
+  kind?: string;
+  files?: readonly string[];
+  ui?: boolean;
+  task?: string;
+}): ReviewRisk {
+  const files = (args.files ?? []).map((file) => file.trim()).filter((file) => file !== "");
+  const text = `${args.kind ?? ""} ${args.task ?? ""}`;
+  if (HIGH_RISK_REVIEW_RE.test(text)) return "high";
+  if (files.some((file) => SENSITIVE_REVIEW_FILE_RE.test(file))) return "high";
+  if (files.length > 0) {
+    const allLow = files.every((file) => LOW_RISK_REVIEW_FILE_RE.test(file) || LOW_RISK_REVIEW_PATH_RE.test(file));
+    const allTests = files.every((file) => TEST_REVIEW_FILE_RE.test(file));
+    if (allLow || allTests) return "low";
+  }
+  if (files.length > 4) return "high";
+  if (files.length === 0 && /^\s*(docs?|documentation|chore|format|style)\b/i.test(args.kind ?? "")) return "low";
+  return "normal";
+}
+
+/** Base cap applies to normal tasks; high-risk work gets at least two localized rounds. */
+export function reviewRoundCapForRisk(baseCap: number, risk: ReviewRisk): number {
+  const base = Math.max(1, Math.min(4, Math.floor(baseCap)));
+  return risk === "high" ? Math.max(2, base) : base;
+}
+
+/** Keep very small low-risk cards from paying the full worker budget by default. */
+export function workerBudgetForRisk(
+  risk: ReviewRisk,
+  configured: { turns: number; minutes: number },
+): { turns: number; minutes: number } {
+  const turnsCap = risk === "low" ? 12 : risk === "normal" ? 30 : configured.turns;
+  const minutesCap = risk === "low" ? 8 : risk === "normal" ? 20 : configured.minutes;
+  return {
+    turns: Math.min(configured.turns, turnsCap),
+    minutes: Math.min(configured.minutes, minutesCap),
+  };
+}
+
 export function requiredLenses(taskUi: boolean, extraLenses: readonly string[] = []): ReviewLens[] {
   const lenses: ReviewLens[] = ["correctness", "standards"];
   if (taskUi) lenses.push("ui");
@@ -301,6 +347,9 @@ export function planReviewRound(args: {
     .filter((lens): lens is ReviewLens => required.includes(lens as ReviewLens));
 
   if (round > cap) {
+    if (round === cap + 1 && args.lastReview?.verdict === "failed") {
+      return { ok: true, round, lenses: required, confirm: false };
+    }
     if (
       round !== cap + 1 ||
       args.lastReview?.verdict !== "fixed" ||
@@ -334,6 +383,26 @@ export function escalateReasoning(base: string, steps: number): string {
   return REASONING_LADDER[Math.min(REASONING_LADDER.length - 1, index + steps)];
 }
 
+/** The single generalist runs at the highest active focus level, never a dead per-lens level. */
+export function generalistReasoningLevel(
+  levels: Record<string, string>,
+  lenses: readonly string[],
+  fallback: string,
+): string {
+  let best = fallback.trim();
+  let bestIndex = (REASONING_LADDER as readonly string[]).indexOf(best.toLowerCase());
+  for (const lens of lenses) {
+    const value = (levels[lens] ?? "").trim();
+    if (value === "") continue;
+    const index = (REASONING_LADDER as readonly string[]).indexOf(value.toLowerCase());
+    if (index > bestIndex) {
+      best = value;
+      bestIndex = index;
+    }
+  }
+  return best || fallback;
+}
+
 export type ReasoningPlan = {
   levels: Record<string, string>;
   escalations: Array<{ stage: string; lens?: string; from: string; to: string; trigger: string }>;
@@ -358,7 +427,7 @@ export function resolveReasoningPlan(args: {
   const escalations: ReasoningPlan["escalations"] = [];
   const lensDefaults: Record<string, string> =
     args.round === 1
-      ? { correctness: "high", standards: "medium", ui: "medium" }
+      ? { correctness: "medium", standards: "medium", ui: "medium" }
       : { correctness: "medium", standards: "low", ui: "low" };
   const stageDefault =
     (args.reviewOverride ?? "").trim() !== ""
@@ -375,20 +444,21 @@ export function resolveReasoningPlan(args: {
     const finding = args.lastReview?.lenses.find((lens) => lens.lens === key);
     const hasFinding = (finding?.findings ?? 0) > 0;
     const failedCommand = key === "correctness" && args.lastReview?.verdict === "failed";
-    if (args.adaptive && args.lastReview !== null && (hasFinding || failedCommand)) {
-      const priorSteps = prior.filter(
-        (entry) => entry.stage !== "acceptance" && entry.lens === key,
-      ).length;
+    const priorSteps = prior.filter(
+      (entry) => entry.stage !== "acceptance" && entry.lens === key,
+    ).length;
+    // Escalate only on a repeated failure: confirmation round or failed runner command after round 1.
+    // A first-round finding is handled at the base level; do not pay an extra rung on every finding.
+    if (
+      args.adaptive &&
+      args.lastReview !== null &&
+      ((args.confirm === true && (hasFinding || failedCommand)) ||
+        (failedCommand && args.round > 1) ||
+        (hasFinding && args.round > 1))
+    ) {
       steps = Math.min(maxSteps, priorSteps + 1);
     }
-    let level = steps > 0 ? escalateReasoning(base, steps) : base;
-    if (args.confirm === true && steps > 0) {
-      const baseRank = (REASONING_LADDER as readonly string[]).indexOf(base.trim().toLowerCase());
-      const levelRank = (REASONING_LADDER as readonly string[]).indexOf(level.trim().toLowerCase());
-      if (baseRank >= 0 && levelRank > baseRank) {
-        level = REASONING_LADDER[Math.max(baseRank, levelRank - 1)];
-      }
-    }
+    const level = steps > 0 ? escalateReasoning(base, steps) : base;
     levels[key] = level;
     if (level !== base) {
       escalations.push({
@@ -416,7 +486,7 @@ export function resolveReasoningPlan(args: {
         ? (args.acceptanceRoleReasoning ?? "").trim()
         : "low";
   let acceptanceLevel = acceptanceBase;
-  if (args.adaptive && args.lastReview?.acceptanceFailed === true) {
+  if (args.adaptive && args.lastReview?.acceptanceFailed === true && args.round > 1) {
     const priorSteps = prior.filter((entry) => entry.stage === "acceptance").length;
     const steps = Math.min(maxSteps, priorSteps + 1);
     acceptanceLevel = escalateReasoning(acceptanceBase, steps);

@@ -45,7 +45,7 @@ test("default config ships no execution directives", () => {
   assert.deepEqual(configWithDefaults({}).executionDirectives, []);
 });
 
-test("configWithDefaults preserves explicit empty and normalizes legacy and new directives", () => {
+test("configWithDefaults preserves explicit empty and normalizes directives", () => {
   assert.deepEqual(configWithDefaults({ executionDirectives: [] }).executionDirectives, []);
   const config = configWithDefaults({
     executionDirectives: [
@@ -64,7 +64,7 @@ test("configWithDefaults preserves explicit empty and normalizes legacy and new 
         label: "Env",
         enabled: false,
         when: "build",
-        action: { kind: "session-action", providerId: "Pi", envName: "MODULATOR_ROLE", envValue: "build" },
+        action: { kind: "session-action", providerId: "Pi", env: [{ name: "MODULATOR_ROLE", value: "build" }] },
         scopes: { plainThread: true, orchestrateExecution: true },
         threshold: null,
       },

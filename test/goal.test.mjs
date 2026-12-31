@@ -659,11 +659,13 @@ async function setup({
     await harness.behavior.callRpc("config_save", {
       values: {
         ...current,
-        reviewMode: "full",
         freshWorkerContext: false,
+        // Integration tests exercise the pre-routing two-round workflow unless overridden.
+        reviewRoundCap: 2,
         // Most integration tests exercise card execution without the review handoff;
-        // the shipped default (goalReviewPolicy=lenses) is asserted separately.
+        // the review workflow suites opt into runReviewPolicy: "lenses" explicitly.
         goalReviewPolicy: "commands-only",
+        runReviewPolicy: "commands-only",
         ...values,
       },
       ...(decisionApiKey === undefined ? {} : { apiKey: decisionApiKey }),
@@ -685,12 +687,24 @@ async function setup({
         reasoningLevel: "medium",
         instructions: "Work it.",
       },
+      ...(extraSettings?.freshWorkerContext === true
+        ? [
+            {
+              name: "review",
+              providerId: "pi",
+              model: "harness-coding",
+              reasoningLevel: "medium",
+              instructions: "Review it.",
+            },
+          ]
+        : []),
     ],
   });
   await harness.behavior.callRpc("stages_save", {
     bindings: [
       { stage: "plan", role: "plan" },
       { stage: "worker", role: "worker" },
+      ...(extraSettings?.freshWorkerContext === true ? [{ stage: "review", role: "review" }] : []),
     ],
   });
   const settle = (threadId, outcome = "completed", extra = {}) =>
@@ -863,7 +877,7 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   assert.deepEqual(
     commands
       .map((entry) => entry.command)
-      .filter((command) => command !== GIT_STATUS_COMMAND && !command.startsWith("git ")),
+      .filter((command) => command !== GIT_STATUS_COMMAND && !command.startsWith("git ") && !command.includes("@@ORCH_SNAPSHOT_BEGIN:")),
     ["check-a", "check-b", "check-a", "check-final", "check-extra"],
   );
   const done = await waitFor(async () => {
@@ -917,7 +931,7 @@ test("goal protects files, retries twice, blocks, continues independent cards, a
   await settle(workerC, "completed", { lastAssistantText: "C claims done" });
   await waitFor(() => sendCalls.some((call) => call.threadId === workerC), "worker C retry");
   assert.equal(files.get("/repo/tests/guard.txt"), "guard\n");
-  assert.equal(commands.filter((entry) => !entry.command.startsWith("git ")).length, 0);
+  assert.equal(commands.filter((entry) => !entry.command.startsWith("git ") && !entry.command.includes("@@ORCH_SNAPSHOT_BEGIN:")).length, 0);
   assert.match(sendCalls.find((call) => call.threadId === workerC).input[0].text, /restored its approved baseline/);
   assert.equal((await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.cards[0].attempts, 1);
 
@@ -1663,7 +1677,7 @@ async function startFreshReviewRun(env, objective) {
 }
 
 test("plugin reload replays review evidence recorded just before the restart", async () => {
-  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: true } });
+  const env = await setup({ settings: { freshWorkerContext: true, runReviewPolicy: "lenses" } });
   const { harness, spawnCalls } = env;
   const { runId, ctx, treeHash, reviewerThread } = await startFreshReviewRun(env, "Reload after review evidence");
   await recordRunReview(harness, ctx, runId, reviewerThread, "T1", { treeHash, round: 1 });
@@ -1678,7 +1692,7 @@ test("plugin reload replays review evidence recorded just before the restart", a
 });
 
 test("plugin reload during a later review round does not replay the previous round's evidence", async () => {
-  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: true } });
+  const env = await setup({ settings: { freshWorkerContext: true, runReviewPolicy: "lenses" } });
   const { harness, spawnCalls } = env;
   const { runId, ctx, treeHash, reviewerThread } = await startFreshReviewRun(env, "Reload during delta round");
   await recordRunReview(harness, ctx, runId, reviewerThread, "T1", {
@@ -3026,7 +3040,7 @@ test("thread-origin Run lifecycle: gates, lint, runner execution, supervised acc
   assert.equal(created.run.lane, "full");
   assert.equal(created.run.autonomy, "supervised");
   assert.equal(created.run.planGeneration, 1);
-  assert.equal(created.run.reviewPolicy, "lenses");
+  assert.equal(created.run.reviewPolicy, "commands-only");
   assert.equal(created.run.provenance.config.source, "default");
   assert.equal(spawnCalls.length, 0, "thread-origin Run must not spawn a planner");
   const runId = created.run.id;
@@ -3133,13 +3147,7 @@ test("thread-origin Run lifecycle: gates, lint, runner execution, supervised acc
   assert.match(spawnCalls[0].prompt, /Task contract \(runner-owned\)/);
   assert.match(spawnCalls[0].prompt, /\[C1\] Behavior works — verify: run check-a \(command `check-a`\)/);
   assert.match(spawnCalls[0].prompt, /tests\/keep\.py/);
-  assert.match(spawnCalls[0].prompt, /Review lens obligation \(required before you finish\)/);
-  assert.match(spawnCalls[0].prompt, /orchestrate_run_review/);
   await waitForWorker(harness, runId, "th_1");
-  const savedReview = await recordRunReview(harness, ctx, runId, "th_1");
-  assert.equal(savedReview.saved, true);
-  assert.equal(savedReview.run.cards.find((card) => card.key === "T1").review.verdict, "passed");
-
   queueCommand("check-a", { exitCode: 0, output: "ok" });
   await settle("th_1", "completed", { lastAssistantText: "Done" });
   const review = await waitFor(async () => {
@@ -3221,7 +3229,6 @@ test("thread-origin Run lifecycle: gates, lint, runner execution, supervised acc
   });
   await waitFor(() => spawnCalls.length === 2, "second run worker spawned");
   await waitForWorker(harness, second.run.id, "th_2");
-  await recordRunReview(harness, ctx, second.run.id, "th_2");
   hooks.readFailures.set("/repo/kanvas.json", "simulated board read failure");
   queueCommand("check-b", { exitCode: 0, output: "fine" });
   await settle("th_2", "completed", { lastAssistantText: "Done" });
@@ -3243,7 +3250,7 @@ test("thread-origin Run lifecycle: gates, lint, runner execution, supervised acc
     ctx,
   );
   const third = JSON.parse(typeof thirdRaw === "string" ? thirdRaw : JSON.stringify(thirdRaw));
-  assert.equal(third.run.reviewPolicy, "lenses");
+  assert.equal(third.run.reviewPolicy, "commands-only");
   const oldSecondTask = boardTasks().find((task) => task.title === "Lite task");
   assert.ok(
     oldSecondTask.notes.some((note) => /^Superseded:/.test(note.text)),
@@ -3400,7 +3407,6 @@ test("Run lint downgrades auto without commands to supervised with a reason, lan
   assert.equal(approved.run.status, "running");
   await waitFor(() => spawnCalls.length === 1, "judged task worker spawned");
   await waitForWorker(harness, runId, "th_1");
-  await recordRunReview(harness, ctx, runId, "th_1");
   await settle("th_1", "completed", { lastAssistantText: "Done" });
   const review = await waitFor(async () => {
     const res = await harness.behavior.callRpc("run_get", { runId });
@@ -3458,10 +3464,6 @@ test("Run lint downgrades auto without commands to supervised with a reason, lan
   await waitFor(() => spawnCalls.length === 2, "judged task retry spawn");
   assert.match(spawnCalls[1].prompt, /Previous attempt\/review feedback to address:[\s\S]*not yet/);
   await waitForWorker(harness, runId, "th_2");
-  await recordRunReview(harness, ctx, runId, "th_2", "T1", {
-    summary: "Re-review passed after addressing the rejection.",
-    citations: ["src/a.ts:12"],
-  });
   await settle("th_2", "completed", { lastAssistantText: "Done" });
   await waitFor(async () => {
     const res = await harness.behavior.callRpc("run_get", { runId });
@@ -3489,125 +3491,8 @@ test("Run lint downgrades auto without commands to supervised with a reason, lan
   assert.equal(acceptedJudged.run.status, "running");
 });
 
-test("review lenses validate required lenses and judged acceptance records a citation", async () => {
-  const env = await setup();
-  const { harness, spawnCalls, settle, boardTasks } = env;
-  const ctx = { threadId: "thr_review", projectId: "p1", signal: new AbortController().signal };
-  const createdRaw = await harness.behavior.callAgentTool(
-    "orchestrate_run",
-    { objective: "UI review run", lane: "full", autonomy: "supervised" },
-    ctx,
-  );
-  const created = JSON.parse(typeof createdRaw === "string" ? createdRaw : JSON.stringify(createdRaw));
-  const runId = created.run.id;
-  const plan = {
-    planGeneration: 1,
-    lane: "full",
-    tasks: [
-      {
-        id: "T1",
-        title: "UI task",
-        description: "Change the visible control",
-        files: [],
-        constraints: "",
-        criteriaIds: ["C1"],
-        ui: true,
-        deps: [],
-      },
-    ],
-    criteria: [{ id: "C1", criterion: "Control works", verify: "check-ui", command: "check-ui" }],
-    protectedPaths: [],
-    verifyDone: [],
-  };
-  const submittedRaw = await harness.behavior.callAgentTool(
-    "orchestrate_run_plan",
-    { runId, ...plan },
-    ctx,
-  );
-  const submitted = JSON.parse(typeof submittedRaw === "string" ? submittedRaw : JSON.stringify(submittedRaw));
-  await harness.behavior.callRpc("run_approve", {
-    runId,
-    planVersion: submitted.run.planVersion,
-    planGeneration: 1,
-  });
-  await waitFor(() => spawnCalls.length === 1, "UI worker spawned");
-  assert.match(spawnCalls[0].prompt, /Review lens obligation \(required before you finish\)/);
-  assert.match(spawnCalls[0].prompt, /Execution budget \(runner policy\)/);
-  assert.match(spawnCalls[0].prompt, /UI creation brief \(this card changes a user-facing surface\)/);
-  assert.match(spawnCalls[0].prompt, /references\/ui-review\.md/);
-  assert.doesNotMatch(spawnCalls[0].prompt, /First read __SKILL_DIR__/);
-  await waitForWorker(harness, runId, "th_1");
-  const baseReview = {
-    runId,
-    taskKey: "T1",
-    summary: "Fixed the visible defect.",
-    citations: ["src/ui.tsx:12"],
-  };
-  await assert.rejects(
-    () =>
-      harness.behavior.callAgentTool(
-        "orchestrate_run_review",
-        {
-          ...baseReview,
-          verdict: "passed",
-          lenses: [
-            { lens: "correctness", findings: 0, unverified: [] },
-            { lens: "standards", findings: 0, unverified: [] },
-          ],
-        },
-        { ...ctx, threadId: "th_1" },
-      ),
-    /missing required lens\(es\): ui/,
-  );
-  await assert.rejects(
-    () =>
-      harness.behavior.callAgentTool(
-        "orchestrate_run_review",
-        {
-          ...baseReview,
-          verdict: "passed",
-          lenses: [
-            { lens: "correctness", findings: 1, unverified: [] },
-            { lens: "standards", findings: 0, unverified: [] },
-            { lens: "ui", findings: 0, unverified: [] },
-          ],
-        },
-        { ...ctx, threadId: "th_1" },
-      ),
-    /zero findings/,
-  );
-  const savedReview = await recordRunReview(harness, ctx, runId, "th_1", "T1", {
-    ui: true,
-    verdict: "fixed",
-    summary: "Fixed the visible defect.",
-    citations: ["src/ui.tsx:12"],
-    lenses: [
-      { lens: "correctness", findings: 1, unverified: [] },
-      { lens: "standards", findings: 0, unverified: [] },
-      { lens: "ui", findings: 1, unverified: [] },
-    ],
-  });
-  assert.equal(savedReview.saved, true);
-  assert.equal(savedReview.run.cards[0].review.verdict, "fixed");
-  assert.match(boardTasks()[0].notes.at(-1).text, /Review lenses round 1 \(fixed\)/);
-
-  await settle("th_1", "completed", { lastAssistantText: "Done" });
-  await waitFor(async () => {
-    const res = await harness.behavior.callRpc("run_get", { runId });
-    return res.run.status === "awaiting_review";
-  }, "UI task awaits review");
-  const accepted = await harness.behavior.callRpc("run_accept", {
-    runId,
-    comment: "src/ui.tsx:12 checked in rendered DOM",
-  });
-  const acceptedCard = accepted.run.cards[0];
-  assert.equal(acceptedCard.status, "green");
-  assert.equal(acceptedCard.review.verdict, "fixed");
-  assert.ok(accepted.run.cards[0].review.citations.includes("src/ui.tsx:12"));
-});
-
 test("runner blocks a card that never records review evidence", async () => {
-  const env = await setup({ settings: { reviewMode: "digest" } });
+  const env = await setup({ settings: { runReviewPolicy: "lenses" } });
   const { harness, spawnCalls, sendCalls, settle } = env;
   const ctx = { threadId: "thr_missing_review", projectId: "p1", signal: new AbortController().signal };
   const createdRaw = await harness.behavior.callAgentTool(
@@ -3680,7 +3565,7 @@ test("runner blocks a card that never records review evidence", async () => {
 
 
 test("stage reasoning override and adaptive toggle control Run review workflow args", async () => {
-  const env = await setup();
+  const env = await setup({ settings: { runReviewPolicy: "lenses" } });
   const { harness, commands, queueCommand, sendCalls, settle, spawnCalls, files } = env;
   const currentRoles = (await harness.behavior.callRpc("roles_list", null)).roles;
   await harness.behavior.callRpc("roles_save", {
@@ -3736,13 +3621,13 @@ test("stage reasoning override and adaptive toggle control Run review workflow a
     values: {
       ...currentConfig,
       adaptiveReasoning: false,
-      reviewMode: "digest",
       reviewRoundCap: 2,
       taskRoutes: [
         {
           kind: "ui",
           stage: "worker",
-          lenses: ["ui"],
+          lenses: [],
+          uiLens: "always",
           escalateStage: "",
           reviewStage: "review-special",
           verifyStage: "verify-special",
@@ -3751,11 +3636,10 @@ test("stage reasoning override and adaptive toggle control Run review workflow a
       ],
     },
   });
-  assert.deepEqual(savedConfig.values.taskRoutes[0].lenses, [], "legacy ui lens migrates out of lenses");
+  assert.deepEqual(savedConfig.values.taskRoutes[0].lenses, []);
   assert.equal(savedConfig.values.taskRoutes[0].uiLens, "always");
   assert.equal(savedConfig.values.adaptiveReasoning, false);
   assert.equal(savedConfig.values.reviewRoundCap, 2);
-  assert.equal(savedConfig.values.reviewMode, "digest");
 
   const snap = "@@ORCH_SNAPSHOT_BEGIN@@\n@@HEAD@@\nabc\n@@FILES@@\nsrc/a.ts\n@@DIFFSTAT@@\n 1 file changed\n@@DIFF@@\n+const a = 1;\n@@UNTRACKED@@\n\n@@ORCH_SNAPSHOT_END@@\n";
   queueCommand(worktreeSnapshotCommand(), ...[[snap], [snap]].map(([output]) => ({ exitCode: 0, output })));
@@ -3822,9 +3706,7 @@ test("stage reasoning override and adaptive toggle control Run review workflow a
   assert.match(stageHandoff, /s\|__MODEL__\|review-special-model\|g/);
   assert.match(stageHandoff, /s\|__VERIFY_MODEL__\|verify-special-model\|g/);
   assert.match(stageHandoff, /s\|__ACCEPTANCE_MODEL__\|acceptance-special-model\|g/);
-  assert.match(stageHandoff, /s\|__REASONING_CORRECTNESS__\|high\|g/);
-  assert.match(stageHandoff, /s\|__REASONING_STANDARDS__\|high\|g/);
-  assert.match(stageHandoff, /s\|__REASONING_UI__\|high\|g/);
+  assert.match(stageHandoff, /s\|__REASONING__\|high\|g/);
   assert.match(stageHandoff, /s\|__VERIFY_REASONING__\|high\|g/);
   assert.match(stageHandoff, /s\|__ACCEPTANCE_REASONING__\|high\|g/);
   const stageRaw = await harness.behavior.callAgentTool("orchestrate_stage", { stage: "review" }, ctx);
@@ -3837,7 +3719,7 @@ test("stage reasoning override and adaptive toggle control Run review workflow a
 });
 
 test("runner-owned digest rounds localize review, cap confirmation for blocking findings, reuse verification and escalate reasoning", async () => {
-  const env = await setup({ settings: { reviewMode: "digest" } });
+  const env = await setup({ settings: { runReviewPolicy: "lenses" } });
   const { harness, commands, queueCommand, sendCalls, settle, spawnCalls, files: envFiles } = env;
   const snapshotOutput = (files, diff) =>
     [
@@ -3930,12 +3812,11 @@ test("runner-owned digest rounds localize review, cap confirmation for blocking 
   };
   const round1Args = argsForRound(1);
   assert.equal(round1Args.reasoningLevels, undefined);
+  assert.match(round1Args.risk, /^(low|normal|high)$/);
   const promptHandoff = (round) =>
     sendCalls.find((call) => new RegExp(`Review round ${round}/`).test(call.input[0].text)).input[0].text;
   const round1Prompt = promptHandoff(1);
-  assert.match(round1Prompt, /s\|__REASONING_CORRECTNESS__\|high\|g/);
-  assert.match(round1Prompt, /s\|__REASONING_STANDARDS__\|medium\|g/);
-  assert.match(round1Prompt, /s\|__REASONING_UI__\|medium\|g/);
+  assert.match(round1Prompt, /s\|__REASONING__\|medium\|g/);
   assert.match(round1Prompt, /s\|__VERIFY_REASONING__\|low\|g/);
   assert.match(round1Prompt, /s\|__ACCEPTANCE_REASONING__\|low\|g/);
   assert.deepEqual(round1Args.lenses, ["correctness", "standards", "ui"]);
@@ -3986,7 +3867,7 @@ test("runner-owned digest rounds localize review, cap confirmation for blocking 
   assert.deepEqual(round2Args.lenses, ["ui"]);
   assert.equal(round2Args.evidence.treeHash, hashB);
   assert.match(round2Args.evidence.digest, /styles\.css/);
-  assert.match(promptHandoff(2), /s\|__REASONING_UI__\|medium\|g/, "adaptive policy raises the verified UI lens one rung");
+  assert.match(promptHandoff(2), /s\|__REASONING__\|medium\|g/, "generalist runs at the escalated active focus level");
   const afterRound2 = await harness.behavior.callRpc("run_get", { runId });
   assert.equal(afterRound2.run.cards[0].pendingReview.round, 2);
 
@@ -4005,7 +3886,7 @@ test("runner-owned digest rounds localize review, cap confirmation for blocking 
   const round3Args = argsForRound(3);
   assert.deepEqual(round3Args.lenses, ["ui"]);
   assert.equal(round3Args.evidence.treeHash, hashC);
-  assert.match(promptHandoff(3), /s\|__REASONING_UI__\|medium\|g/, "confirmation caps the escalated UI rung one step down");
+  assert.match(promptHandoff(3), /s\|__REASONING__\|medium\|g/, "confirmation generalist keeps the active focus level");
 
   await assert.rejects(
     () =>
@@ -4042,7 +3923,7 @@ test("runner-owned digest rounds localize review, cap confirmation for blocking 
 
 
 test("cap-blocked retry resumes with one localized confirmation, not a fresh full review, and filters infra prompt", async () => {
-  const env = await setup({ settings: { reviewMode: "digest" } });
+  const env = await setup({ settings: { runReviewPolicy: "lenses" } });
   const { harness, queueCommand, sendCalls, settle, spawnCalls, files: envFiles } = env;
   const snap = (label, fileHash) =>
     [
@@ -4185,13 +4066,13 @@ test("cap-blocked retry resumes with one localized confirmation, not a fresh ful
   const args = JSON.parse(envFiles.get(argsPath));
   assert.deepEqual(args.lenses, ["standards"]);
   assert.equal(args.round, 3);
-  assert.match(localizedSend.input[0].text, /s\|__REASONING_STANDARDS__\|medium\|g/);
+  assert.match(localizedSend.input[0].text, /s\|__REASONING__\|medium\|g/);
   const afterRetry = await harness.behavior.callRpc("run_get", { runId });
   assert.equal(afterRetry.run.cards[0].reviewRounds, 2);
 });
 
 test("a passed review is reused when tree drift only changes unrelated files", async () => {
-  const env = await setup({ settings: { reviewMode: "digest" } });
+  const env = await setup({ settings: { runReviewPolicy: "lenses" } });
   const { harness, queueCommand, sendCalls, settle, spawnCalls } = env;
   const snap = (label, cssHash) =>
     [
@@ -4294,7 +4175,7 @@ test("a passed review is reused when tree drift only changes unrelated files", a
 });
 
 test("runner blocks when the worktree changes after a passed review", async () => {
-  const env = await setup({ settings: { reviewMode: "digest" } });
+  const env = await setup({ settings: { runReviewPolicy: "lenses" } });
   const { harness, queueCommand, sendCalls, settle, spawnCalls } = env;
   const snap = (content, hash) =>
     [
@@ -4558,7 +4439,6 @@ test("T8: an 8-task / 11-criterion verify-only Run plans, reviews, verifies and 
     await waitFor(() => spawnCalls.length === n, `task ${n} worker spawned`);
     const threadId = `th_${n}`;
     await waitForWorker(harness, runId, threadId);
-    await recordRunReview(harness, ctx, runId, threadId, `T${n}`);
     await settle(threadId, "completed", { lastAssistantText: `Done ${n}` });
   }
   const completed = await waitFor(async () => {
@@ -4643,7 +4523,6 @@ test("thread Run provenance keeps per-question choices and run_get exposes card 
   await waitForWorker(harness, runId, "th_1");
   const running = (await harness.behavior.callRpc("run_get", { runId })).run;
   assert.equal(running.cards[0].threadId, "th_1");
-  await recordRunReview(harness, ctx, runId, "th_1");
   await settle("th_1", "completed", { lastAssistantText: "Done" });
   const awaiting = await waitFor(async () => {
     const res = await harness.behavior.callRpc("run_get", { runId });
@@ -4936,59 +4815,6 @@ test("legacy goal packets migrate into RunPlan idempotently, keep draft IDs and 
   await r2.lifecycle.dispose();
 });
 
-test("board Goals with reviewPolicy lenses require review evidence and use the shared brief", async () => {
-  const env = await setup({ files: { "/repo/tests/test_a.py": "ok\n" } });
-  const { harness, spawnCalls, sendCalls, queueCommand, settle } = env;
-  const ctx = { projectId: "p1", signal: new AbortController().signal };
-  const { goalId } = await openGoalWithPacket(env, {
-    objective: "Board lenses",
-    cards: [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" }],
-  });
-  const runs = await env.api.storage.kv.get("runs");
-  runs[goalId].reviewPolicy = "lenses";
-  await env.api.storage.kv.set("runs", runs);
-  const { harness: r } = await harness.lifecycle.reload(plugin);
-  const settleR = (threadId, outcome = "completed", extra = {}) =>
-    r.behavior.emitThreadEvent("experimental_thread.settled", {
-      outcome,
-      thread: makeThreadResponse({ id: threadId }),
-      ...extra,
-    });
-  const pending = (await r.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
-  const approved = await r.behavior.callRpc("goal_approve", {
-    projectId: "p1",
-    planVersion: pending.planVersion,
-    planGeneration: pending.planGeneration,
-  });
-  assert.equal(approved.goal.reviewPolicy, "lenses");
-  await waitFor(() => spawnCalls.length === 2, "board lenses worker spawn");
-  const workerId = "th_2";
-  const prompt = spawnCalls[1].prompt;
-  assert.match(prompt, /Review lens obligation/);
-  assert.match(prompt, /This Goal has reviewPolicy=lenses/);
-  assert.match(prompt, /## Task contract \(runner-owned\)/);
-  assert.match(prompt, /check-a/);
-
-  // First attempt passes commands but has no review evidence: runner retries the same worker.
-  queueCommand("check-a");
-  await settleR(workerId, "completed", { lastAssistantText: "Done without review" });
-  await waitFor(
-    () => sendCalls.some((call) => call.threadId === workerId && /Review evidence missing/.test(call.input[0].text)),
-    "review evidence retry",
-  );
-  queueCommand("check-a");
-  const saved = await recordRunReview(r, ctx, goalId, workerId, "a");
-  assert.equal(saved.saved, true);
-  await settleR(workerId, "completed", { lastAssistantText: "Done with review" });
-  const done = await waitFor(async () => {
-    const res = await r.behavior.callRpc("goal_get", { projectId: "p1" });
-    return res.goal.status === "complete" ? res.goal : null;
-  }, "board lenses goal complete");
-  assert.equal(done.progress.green, 1);
-  assert.equal(done.cards[0].review.verdict, "passed");
-  await r.lifecycle.dispose();
-});
-
 test("goal plan packets require an explicit ui boolean on every card", async () => {
   const env = await setup();
   const created = (
@@ -5045,7 +4871,7 @@ test("Goal creation applies config origin defaults and per-goal review/autonomy 
 
 test("board Goals with reviewPolicy lenses use the runner-owned digest handoff like thread Runs", async () => {
   const env = await setup({
-    settings: { goalReviewPolicy: "lenses", reviewMode: "digest", freshWorkerContext: false },
+    settings: { goalReviewPolicy: "lenses", freshWorkerContext: false },
   });
   const { harness, spawnCalls, sendCalls, queueCommand, settle } = env;
   const rpc = (name, input) => harness.behavior.callRpc(name, input);
@@ -5340,8 +5166,8 @@ test("fresh worker context retries in a new thread with the structured failure b
   await harness.lifecycle.dispose();
 });
 
-test("fresh review round spawns a new worker with structured context and keeps verified medium backlog", async () => {
-  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: true } });
+test("fresh review round spawns a new worker with structured context and keeps medium backlog unverified", async () => {
+  const env = await setup({ settings: { freshWorkerContext: true, runReviewPolicy: "lenses" } });
   const { harness, spawnCalls, sendCalls, commands, queueCommand, settle, boardTasks } = env;
   const snapshot = ["@@ORCH_SNAPSHOT_BEGIN@@", "@@HEAD@@", "head-fresh", "@@FILES@@", "src/a.ts", "@@DIFFSTAT@@", "1 file changed", "@@DIFF@@", "+const a = 1;", "@@UNTRACKED@@", "", "@@ORCH_SNAPSHOT_END@@"].join("\n");
   const treeHash = parseWorktreeSnapshot(snapshot).treeHash;
@@ -5365,6 +5191,8 @@ test("fresh review round spawns a new worker with structured context and keeps v
   await waitFor(() => spawnCalls.length === 1, "initial worker spawn");
   await settle("th_1", "completed", { lastAssistantText: "Implemented" });
   await waitFor(() => spawnCalls.length === 2, "fresh review worker spawn");
+  assert.equal(spawnCalls[1].pluginMetadata.orchestrateRole, "review");
+  assert.equal(spawnCalls[1].pluginMetadata.orchestrateStage, "review");
   assert.match(spawnCalls[1].prompt, /Fresh worker context for review round 1/);
   assert.match(spawnCalls[1].prompt, /## Task contract \(runner-owned\)/);
   assert.match(spawnCalls[1].prompt, /Review round 1\/2 — runner-owned digest/);
@@ -5423,7 +5251,7 @@ test("mergeReviewBacklog keeps prior follow-ups deduped and capped at 30", () =>
 });
 
 test("run-level verification cache reuses a green command result across independent cards on the same tree", async () => {
-  const env = await setup({ settings: { reviewMode: "digest" } });
+  const env = await setup({ settings: {} });
   const { harness, spawnCalls, commands, queueCommand, settle } = env;
   const snapshot = ["@@ORCH_SNAPSHOT_BEGIN@@", "@@HEAD@@", "head-cache", "@@FILES@@", "", "@@DIFFSTAT@@", "", "@@DIFF@@", "", "@@UNTRACKED@@", "", "@@ORCH_SNAPSHOT_END@@"].join("\n");
   queueCommand(worktreeSnapshotCommand(), ...Array.from({ length: 4 }, () => ({ exitCode: 0, output: snapshot })));
@@ -6185,7 +6013,7 @@ test("auto-follow CLI exposes policy fields and metrics JSON", async () => {
 });
 
 test("plugin reload during a fresh review handoff keeps the pending review and its thread", async () => {
-  const env = await setup({ settings: { reviewMode: "digest", freshWorkerContext: true } });
+  const env = await setup({ settings: { freshWorkerContext: true, runReviewPolicy: "lenses" } });
   const { harness, spawnCalls, stopCalls, queueCommand, settle } = env;
   const snapshot = ["@@ORCH_SNAPSHOT_BEGIN@@", "@@HEAD@@", "head-reload-review", "@@FILES@@", "src/a.ts", "@@DIFFSTAT@@", "1 file changed", "@@DIFF@@", "+const a = 1;", "@@UNTRACKED@@", "", "@@ORCH_SNAPSHOT_END@@"].join("\n");
   const treeHash = parseWorktreeSnapshot(snapshot).treeHash;
@@ -6249,7 +6077,7 @@ test("plugin reload during a fresh review handoff keeps the pending review and i
 
 test("auto Goal with review backlog finishes cards done and awaits Goal-level acceptance", async () => {
   const env = await setup();
-  const { harness, spawnCalls, queueCommand, settle, boardTasks } = env;
+  const { harness, spawnCalls, sendCalls, queueCommand, settle, boardTasks } = env;
   const ctx = { projectId: "p1", signal: new AbortController().signal };
   const created = await harness.behavior.callRpc("goal_create", {
     projectId: "p1",
@@ -6267,12 +6095,17 @@ test("auto Goal with review backlog finishes cards done and awaits Goal-level ac
   assert.equal((await approveGoalRpc(harness, "p1")).goal.status, "running");
   await waitFor(() => spawnCalls.length === 2, "lenses worker spawn");
   const workerId = "th_2";
+  queueCommand("check-a");
+  await settle(workerId, "completed", { lastAssistantText: "Done with finding noted" });
+  await waitFor(
+    () => sendCalls.some((call) => call.threadId === workerId && /runner-owned digest/.test(call.input[0].text)),
+    "digest handoff sent to auto Goal worker",
+  );
   const saved = await recordRunReview(harness, ctx, goalId, workerId, "a", {
     backlog: [{ lens: "standards", severity: "medium", file: "src/a.ts", summary: "Naming polish" }],
   });
   assert.equal(saved.saved, true);
-  queueCommand("check-a");
-  await settle(workerId, "completed", { lastAssistantText: "Done with finding noted" });
+  await settle(workerId, "completed", { lastAssistantText: "Reviewed with finding noted" });
 
   const awaiting = await waitFor(async () => {
     const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });

@@ -250,7 +250,6 @@ async function createEnv(options = {}) {
   await harness.behavior.callRpc("config_save", {
     values: {
       ...current,
-      reviewMode: "full",
       freshWorkerContext: false,
       goalReviewPolicy: "commands-only",
       coordinatorWakeEnabled: true,

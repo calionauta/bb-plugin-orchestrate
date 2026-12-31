@@ -231,9 +231,10 @@ const challengeBlock = (c) =>
 
 const RULES =
   "You are generating an interface proposal, not code. Do not edit files.\n" +
-  "Read ~/.agents/workflow-ui.md first (work patterns, 10 design smells, interaction states, " +
-  "archetypes A-E, representations) and __SKILL_DIR__/references/ui-review.md for the UI creation checklist " +
-  "(interaction states, accessibility floor, rendered-evidence expectations). If either is absent, use the same vocabulary from this prompt and say so in evidence.\n" +
+  "Apply this compact UI checklist without reading reference files in full: work patterns and 10 design smells, " +
+  "interaction states, accessibility floor (keyboard/focus, labels, contrast), rendered-evidence expectations, " +
+  "archetypes A-E and representations. Consult ~/.agents/workflow-ui.md or __SKILL_DIR__/references/ui-review.md " +
+  "only when a specific rule is unclear; if absent, use the same vocabulary and say so in evidence.\n" +
   "Archetypes: A Conventional, B Paradigm shift, C Tech vanguard, D Radical simplicity, E Expert/command-first.\n" +
   "Rules:\n" +
   "- Name the work pattern first; the layout follows the work, not a default.\n" +

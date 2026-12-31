@@ -17,7 +17,7 @@ const LANES: Record<TopologyLane, { label: string; steps: string; hint: string }
   },
   lite: {
     label: "Lite",
-    steps: "Plan + lint → one worker → batched review.",
+    steps: "Plan + lint → one worker → generalist review.",
     hint: "Bounded single-module change: one read-only planner, deterministic lint and one reviewed worker.",
   },
   full: {

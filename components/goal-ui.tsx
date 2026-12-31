@@ -1252,7 +1252,7 @@ function GoalBar({
         </DialogHeader>
         {current?.review ? (
           <p className="rounded-md border border-border bg-muted/30 p-2 text-xs text-muted-foreground">
-            Review lenses ({current.review.verdict}): {current.review.summary}
+            Review ({current.review.verdict}): {current.review.summary}
             <br />
             Citations: {current.review.citations.join(" | ")}
           </p>
@@ -1863,9 +1863,9 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
                 <span className="font-medium text-foreground">Review policy</span>
                 <div className="flex flex-wrap gap-1.5">
                   {([
-                    ["", defaults === null ? "Default (settings)" : `Default (${defaults.reviewPolicy === "lenses" ? "fresh lenses" : "commands only"})`],
+                    ["", defaults === null ? "Default (settings)" : `Default (${defaults.reviewPolicy === "lenses" ? "fresh review" : "commands only"})`],
                     ["commands-only", "Commands only"],
-                    ["lenses", "Fresh lenses per card"],
+                    ["lenses", "Fresh review per card"],
                   ] as const).map(([value, label]) => (
                     <button
                       key={value === "" ? "default" : value}
