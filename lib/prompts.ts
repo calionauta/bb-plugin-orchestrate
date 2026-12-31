@@ -53,7 +53,7 @@ Goal id: {{goalId}}
 {{feedback}}
 Decompose the goal into 1..40 small sequential cards and then call the tool orchestrate_goal_packet exactly once with:
 - goalId: "{{goalId}}"
-- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases), deps (earlier card keys), doneWhen (ONE shell command run from the project root that exits 0 when the card is proven), kind (optional; one of the configured task kinds when one matches), ui (REQUIRED boolean; true when the card changes what a user sees or interacts with — screens, components, layouts, affordances, copy or flows — and false only for backend/ops/docs; a UI card desc must name the observable surface and states to verify), files (optional array of repo-relative paths the card expects to change; keep it accurate — it feeds review scope and cross-goal collision checks) }]
+- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases; use project-relative paths, never absolute checkout paths because cards may run in a managed worktree), deps (earlier card keys), doneWhen (ONE shell command run from the workspace root, or project root when no worktree is active, that exits 0 when the card is proven), kind (optional; one of the configured task kinds when one matches), ui (REQUIRED boolean; true when the card changes what a user sees or interacts with — screens, components, layouts, affordances, copy or flows — and false only for backend/ops/docs; a UI card desc must name the observable surface and states to verify), files (optional array of repo-relative paths the card expects to change; keep it accurate — it feeds review scope and cross-goal collision checks) }]
 - protectedPaths: explicit existing tests/fixtures/check scripts (files or directories) relative to the project root, normalized (no trailing slash, no glob), that workers must not edit — the list is plan-wide, so no card's files may list one; each file at most 5 MB, never generated or bundled artifacts (e.g. *.generated.js, build output)
 - verifyDone: optional final check commands for the whole goal
 - notes: assumptions and anything the human should know
@@ -63,6 +63,7 @@ Before calling the tool, audit your own plan: every card that changes a visible 
 export const DEFAULT_GOAL_WORKER_PROMPT = `You are executing card {{cardId}} — {{cardTitle}}.
 Objective: {{objective}}
 Goal workspace root: {{projectRoot}}
+- Execute commands and edit files only inside this Goal workspace root. Treat any absolute canonical project path in the card description or plan as relative to this workspace root; never edit the canonical checkout.
 
 Card description:
 {{cardDesc}}

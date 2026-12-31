@@ -8578,6 +8578,7 @@ test("Goal workers share one isolated workspace per Goal and clean it up on comp
   assert.equal(environmentCalls[0].wait, true);
   assert.deepEqual(spawnCalls[1].environment, { type: "reuse", environmentId: "env_1" });
   assert.match(spawnCalls[1].prompt, /Goal workspace root: \/worktree/);
+  assert.match(spawnCalls[1].prompt, /never edit the canonical checkout/);
   const running = await waitFor(async () => {
     const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
     return res.goal.workspaceState === "ready" && res.goal.workspace ? res.goal : null;
