@@ -2413,9 +2413,15 @@ export function OrchestrateConfig() {
 
         <TabsContent value="prompts" className="mt-4 space-y-4">
           <InfoCallout>
-            Runtime prompts grouped by area. Reset restores one prompt without changing other fields;
-            Save applies edits across all tabs.
+            Stage prompts ship with the plugin; edit only what you need. Reset restores one prompt
+            without changing other fields; Save applies edits across all tabs. Use
+            `bb orchestrate prompts-export` / `prompts-import` to back up or move overrides between hosts.
           </InfoCallout>
+          <details className="rounded-xl border border-border/80 bg-card">
+            <summary className="cursor-pointer px-4 py-3 text-sm font-medium text-foreground">
+              Advanced prompt overrides ({PROMPT_FIELDS.filter((field) => draft[field.key] !== CONFIG_DEFAULTS[field.key]).length} customized)
+            </summary>
+            <div className="space-y-3 px-4 pb-4">
           <Tabs defaultValue={PROMPT_TABS[0]} className="space-y-3">
             <TabsList className="h-auto w-fit max-w-full flex-wrap justify-start gap-1 bg-muted/70 p-1">
               {PROMPT_TABS.map((tab) => (
@@ -2483,6 +2489,8 @@ export function OrchestrateConfig() {
               </TabsContent>
             ))}
           </Tabs>
+            </div>
+          </details>
         </TabsContent>
       </Tabs>
 

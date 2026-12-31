@@ -21,6 +21,12 @@ Both normalize to one linted RunPlan; origin defaults live in Settings and overr
 - Cards tie to their worker thread; a new turn reopens and rechecks it. State lines carry progress, one primary action and a menu without selecting first. Run room shows cards, findings, final check, delivery and details in tabs.
 - Sidebar badge counts Needs you and shows a pulsing green dot while a Run/Goal, planning workflow or Orchestrate thread is active.
 
+## Goal Sync Guard
+- Event-driven drift detection for active Runs/Goals on `thread.idle`, `experimental_thread.settled`, thread failure/archival/deletion and turn-failed events, internal Goal/card transitions and startup reconciliation; checks coalesce per project and defer while the checkout is busy.
+- Sweeps run only when scopes are tracked: every 60 seconds with jitter (up to 15 seconds), zero polling when nothing is tracked. Expected changes recorded in the journal and plugin-owned `kanvas.json` are excluded; probe failure or overflow degrades without alert.
+- Alerts go to the Goal thread, feed and coordinator event, deduplicated by fingerprint with a 24-hour re-alert cooldown; explicit ack suppresses only the matching fingerprint; orphaned scopes are kept 24 hours from `orphanedAt` before pruning.
+- `goalView` and `goal-status --json` expose a compact `sync` summary (state, lastFingerprint, drift with kind/paths/count/summary, latest override, updatedAt). `orchestrate_manual_override({projectId, goalId?, reason, paths?, mode: "ack"|"cancel_goal_and_cards", stop?})` requires a bounded reason and `stop: true` while the Goal is active, then records an audited override, feed entry and coordinator event; `bb orchestrate sync-guard status|override` is the matching CLI with a flat action positional and `--project`, `--goal`, `--reason`, repeatable `--path`, `--mode`, `--stop` and `--json` flags.
+
 ## Roles, routing, coordination
 - Roles (provider/model/reasoning/instructions) bind shape, plan, interface, plan-review, worker, review, verify, coordinator and custom stages; task-kind routes pick worker stage/lenses and escalate failed verification.
 - Follow-ups turn review backlog, blocked cards and errors into a Coordinator proposal for one grouped follow-up Goal by default (no planner before approval unless Auto-follow allows) or proposed cards; effective mode supports per-project overrides. Stale findings are filtered by review file hash. Coordinator proposes Goals/cards from digest and direction, woken by check-ins or coalesced digests.

@@ -902,6 +902,10 @@ test("goal protects files, retries twice, blocks, continues independent cards, a
   assert.equal(afterBlock.goal.cards[0].status, "blocked");
   assert.equal(afterBlock.goal.cards[0].attempts, 2);
   assert.match(afterBlock.goal.cards[0].lastError, /check-c.*exited 1/);
+  const blockedAttempts = afterBlock.goal.cards[0].attemptsLog ?? [];
+  assert.equal(blockedAttempts.length, 2);
+  for (const attempt of blockedAttempts) assert.equal(typeof attempt.failureClass, "string");
+  assert.match(blockedAttempts.at(-1).failureNote ?? "", /check-c/);
   const blockedBoardC = boardTasks().find((task) => task.id === cardC.id);
   assert.equal(blockedBoardC.state, "todo");
   assert.match(blockedBoardC.notes.at(-1).text, /Question:/);
@@ -3385,6 +3389,9 @@ test("Run lint downgrades auto without commands to supervised with a reason, lan
   const rejected = await harness.behavior.callRpc("run_reject", { runId, comment: "not yet" });
   assert.equal(rejected.run.status, "blocked");
   assert.match(rejected.run.error, /rejected at review: not yet/);
+  const rejectedAttempt = rejected.run.cards.flatMap((card) => card.attemptsLog ?? []).find((attempt) => attempt.outcome === "rejected");
+  assert.equal(rejectedAttempt?.failureClass, "review");
+  assert.match(rejectedAttempt?.failureNote ?? "", /not yet/);
   const rejectionLedger = await harness.behavior.callRpc("capability_ledger", null);
   assert.ok(
     rejectionLedger.entries.some((entry) => entry.stage === "worker" && entry.rejections === 1),
@@ -8305,4 +8312,32 @@ test("goal_clear with runId removes a queued Goal while another Goal is active",
   assert.equal(current.run.id, first.goal.id);
   assert.equal(current.queued.length, 0);
   await harness.lifecycle.dispose();
+});
+
+test("failed card attempts keep failureClass and failureNote after plugin reload", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, queueCommand, settle } = env;
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Attempt telemetry" });
+  const goalId = created.goal.id;
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [{ key: "t", title: "Card T", desc: "Do T", deps: [], doneWhen: "check-t" }]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker T spawn");
+  queueCommand("check-t", { exitCode: 1, output: "assertion failed: T" });
+  await settle("th_2", "completed", { lastAssistantText: "T done" });
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return (res.goal.cards[0].attemptsLog ?? []).some((attempt) => attempt.outcome === "failed");
+  }, "first failed attempt recorded");
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  const afterReload = await reloaded.behavior.callRpc("goal_get", { projectId: "p1" });
+  const attempts = afterReload.goal.cards[0].attemptsLog ?? [];
+  assert.ok(attempts.length >= 1);
+  assert.equal(attempts[0].outcome, "failed");
+  assert.equal(typeof attempts[0].failureClass, "string");
+  assert.match(attempts[0].failureNote ?? "", /assertion failed|check-t/);
+  await reloaded.lifecycle.dispose();
 });

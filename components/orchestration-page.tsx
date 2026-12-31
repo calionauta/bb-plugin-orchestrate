@@ -4,6 +4,7 @@ import { KanvasActionBar, KanvasBoard, KanvasScope, useKanvas } from "@/componen
 import { useRunningThreads } from "@/components/running-page";
 import { useGoal } from "@/components/goal-ui";
 import { requestOrchestrateSettingsTab } from "@/components/orchestrate-config";
+import { ProjectRules } from "@/components/project-rules";
 
 /** Sidebar page: the Kanvas board. Flow, roles and stages live in Settings → Plugins → Orchestrate. */
 export function OrchestrationPage() {
@@ -28,6 +29,7 @@ export function OrchestrationPage() {
           <KanvasScope kanvas={kanvas} runningCount={running.rows.length} />
         </div>
         <KanvasActionBar kanvas={kanvas} goal={goal} onOpenFlow={openFlow} />
+        <ProjectRules projectId={kanvas.actionProjectId} />
       </header>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <KanvasBoard kanvas={kanvas} goal={goal} running={running} />
