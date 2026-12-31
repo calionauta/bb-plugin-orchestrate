@@ -1516,6 +1516,7 @@ const configViewSchema = z.object({
   followUpMode: z.enum(["goal", "cards"]),
   followUpModeOverrides: z.record(z.string(), z.enum(["goal", "cards"])),
   overlapGuardEnabled: z.boolean(),
+  goalWorktreeEnabled: z.boolean(),
   escalationEnabled: z.boolean(),
   coordinatorWakeEnabled: z.boolean(),
   coordinatorWakeCoalesceMinutes: z.number().int().min(0).max(60),
@@ -6699,10 +6700,16 @@ export default async function plugin(bb: BbPluginApi) {
     path: goal.location.path,
   });
 
-  const workspaceLocationOfGoal = (goal: GoalRecord): BoardLocation => {
+  const rawWorkspaceLocationOfGoal = (goal: GoalRecord): BoardLocation => {
     const source = goal.workspace ?? goal.location;
     return { hostId: source.hostId ?? undefined, rootPath: source.rootPath, path: goal.location.path };
   };
+
+  // Rollback flag: off keeps the canonical checkout everywhere execution happens.
+  const workspaceLocationOfGoal = (goal: GoalRecord): BoardLocation =>
+    configCache.goalWorktreeEnabled
+      ? rawWorkspaceLocationOfGoal(goal)
+      : boardLocationOfGoal(goal);
 
   const goalIsTerminal = (status: GoalStatus): boolean => GOAL_TERMINAL_STATUSES.includes(status);
   // Settled for execution: no worker/planner is running, but acceptance may still be pending.
@@ -7404,6 +7411,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   async function inspectWorktreeForGoal(goal: GoalRecord): Promise<WorktreeSnapshot> {
+    if (configCache.goalWorktreeEnabled && goal.workspace === null) return parseWorktreeSnapshot("");
     try {
       const location = workspaceLocationOfGoal(goal);
       const result = await runHostCommand(location, worktreeSnapshotCommand(), 45_000, undefined, 131_072);
@@ -7981,45 +7989,63 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     task.notes = notes;
   }
 
-  /** Read-modify-write kanvas.json with optimistic concurrency; woken board clients refresh. */
+  const boardMutationQueues = new Map<string, Promise<void>>();
+
+  /** Read-modify-write kanvas.json serialized per board location, with optimistic concurrency for external writers. */
   async function mutateGoalBoard(
     location: BoardLocation,
     mutate: (board: Record<string, unknown>) => void,
     by: "agent" | "human" = "agent",
   ): Promise<void> {
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const { board, sha256 } = await readBoardAt(location);
-      const mutable = board as unknown as Record<string, unknown>;
-      const beforeStates = new Map<string, string>();
-      for (const task of Array.isArray(mutable.tasks) ? (mutable.tasks as unknown[]) : []) {
-        if (task === null || typeof task !== "object") continue;
-        const record = task as Record<string, unknown>;
-        const id = String(record.id ?? "").toUpperCase();
-        if (id !== "") beforeStates.set(id, String(record.state ?? ""));
+    const queueKey = `${location.hostId ?? ""}\0${location.path}`;
+    const previous = boardMutationQueues.get(queueKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    boardMutationQueues.set(queueKey, tail);
+    await previous.catch(() => undefined);
+    try {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { board, sha256 } = await readBoardAt(location);
+        const mutable = board as unknown as Record<string, unknown>;
+        const beforeStates = new Map<string, string>();
+        for (const task of Array.isArray(mutable.tasks) ? (mutable.tasks as unknown[]) : []) {
+          if (task === null || typeof task !== "object") continue;
+          const record = task as Record<string, unknown>;
+          const id = String(record.id ?? "").toUpperCase();
+          if (id !== "") beforeStates.set(id, String(record.state ?? ""));
+        }
+        mutate(mutable);
+        for (const task of Array.isArray(mutable.tasks) ? (mutable.tasks as unknown[]) : []) {
+          if (task === null || typeof task !== "object") continue;
+          const record = task as Record<string, unknown>;
+          const id = String(record.id ?? "").toUpperCase();
+          const from = beforeStates.get(id);
+          const to = typeof record.state === "string" ? record.state : "";
+          if (from !== undefined && from !== "" && from !== to) recordBoardTaskMove(record, from, to, by);
+        }
+        const saved = await bb.sdk.files.write({
+          ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
+          path: location.path,
+          rootPath: location.rootPath,
+          content: serializeBoard(mutable),
+          expectedSha256: sha256,
+        });
+        if (saved.outcome === "conflict") continue;
+        const feed = feedFor(location);
+        feed.sha256 = saved.sha256;
+        wake(feed);
+        return;
       }
-      mutate(mutable);
-      for (const task of Array.isArray(mutable.tasks) ? (mutable.tasks as unknown[]) : []) {
-        if (task === null || typeof task !== "object") continue;
-        const record = task as Record<string, unknown>;
-        const id = String(record.id ?? "").toUpperCase();
-        const from = beforeStates.get(id);
-        const to = typeof record.state === "string" ? record.state : "";
-        if (from !== undefined && from !== "" && from !== to) recordBoardTaskMove(record, from, to, by);
-      }
-      const saved = await bb.sdk.files.write({
-        ...(location.hostId === undefined ? {} : { hostId: location.hostId }),
-        path: location.path,
-        rootPath: location.rootPath,
-        content: serializeBoard(mutable),
-        expectedSha256: sha256,
+      throw new Error("Could not update kanvas.json: concurrent writes kept conflicting.");
+    } finally {
+      release();
+      void tail.then(() => {
+        if (boardMutationQueues.get(queueKey) === tail) boardMutationQueues.delete(queueKey);
       });
-      if (saved.outcome === "conflict") continue;
-      const feed = feedFor(location);
-      feed.sha256 = saved.sha256;
-      wake(feed);
-      return;
     }
-    throw new Error("Could not update kanvas.json: concurrent writes kept conflicting.");
   }
 
   async function markRunCardsSuperseded(run: GoalRecord, reason: string): Promise<string | null> {
@@ -10223,7 +10249,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   });
 
   const runnerBusy = new Set<string>();
-  const runnerAgain = new Set<string>();
+  const runnerAgain = new Map<string, Set<string>>();
   const activeVerifications = new Map<string, { cancel: () => void; done: Promise<void> }>();
 
   function cancelVerification(goalId: string): void {
@@ -10368,15 +10394,22 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
   }
 
-  function goalCheckoutKey(goal: GoalRecord): string {
+  function workspaceKeyOf(goal: GoalRecord): string {
     return workspaceKey(workspaceLocationOfGoal(goal));
+  }
+
+  function goalCheckoutKey(goal: GoalRecord): string {
+    return workspaceKeyOf(goal);
   }
 
   async function ensureGoalWorkspace(
     goalId: string,
-  ): Promise<{ location: BoardLocation; environmentId: string } | { error: string }> {
+  ): Promise<{ location: BoardLocation; environmentId?: string } | { error: string }> {
     const goal = goalById(goalId);
     if (goal === undefined) return { error: "Goal disappeared before workspace setup." };
+    if (!configCache.goalWorktreeEnabled) {
+      return { location: boardLocationOfGoal(goal) };
+    }
     if (goal.workspace) {
       if (goal.workspaceState === "ready") {
         return { location: workspaceLocationOfGoal(goal), environmentId: goal.workspace.environmentId };
@@ -10482,7 +10515,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const goal = goalById(goalId);
     const workspace = goal?.workspace ?? null;
     if (goal === undefined || workspace === null) return;
-    const location = workspaceLocationOfGoal(goal);
+    const location = rawWorkspaceLocationOfGoal(goal);
     let preserveNote: string | null = null;
     try {
       const status = await runHostCommand(location, GIT_STATUS_COMMAND, 15_000);
@@ -10699,6 +10732,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         if (goal.workspace) goal.workspace.branch = branch;
         git.notes.push(`git: on branch ${branch}`);
       }
+    } else if (git.policy.branch === "off" && goal.workspace && configCache.goalWorktreeEnabled) {
+      const note = `git: branch policy off — worktree stays on ${goal.workspace.branch || "detached"}`;
+      if (!git.notes.includes(note)) git.notes.push(note);
     }
     goal.updatedAt = Date.now();
     await persistGoals();
@@ -10718,9 +10754,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     } catch {
       changed = [];
     }
+    const boardRel = configCache.goalWorktreeEnabled && goal.workspace ? boardPathInRepo(goal) : null;
+    const commitFiles =
+      boardRel === null
+        ? [...changed, ...args.files]
+        : [...changed, ...args.files].filter((path) => normalizeRepoPath(path) !== boardRel);
     const { paths, skipped } = gitCommitPaths({
-      files: [...changed, ...args.files],
-      boardPath: goal.workspace ? null : boardPathInRepo(goal),
+      files: commitFiles,
+      boardPath: boardRel === null ? boardPathInRepo(goal) : null,
       baseline: git.baseline,
     });
     for (const path of skipped) {
@@ -12077,20 +12118,44 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   async function kickGoal(projectId: string): Promise<void> {
-    if (runnerBusy.has(projectId)) return;
-    runnerBusy.add(projectId);
+    const keys = new Set<string>();
+    for (const goal of Object.values(goals)) {
+      if (goalIsFinished(goal.status)) continue;
+      keys.add(workspaceKeyOf(goal));
+    }
+    await Promise.all([...keys].map((key) => kickWorkspace(projectId, key)));
+  }
+
+  async function kickWorkspace(projectId: string, key: string): Promise<void> {
+    if (runnerBusy.has(key)) return;
+    runnerBusy.add(key);
     try {
       while (true) {
-        runnerAgain.delete(projectId);
-        const running = projectActiveGoals(projectId)
-          .filter((goal) => goal.status === "running")
+        runnerAgain.delete(key);
+        const running = Object.values(goals)
+          .filter((goal) => goal.status === "running" && workspaceKeyOf(goal) === key)
           .sort(
             (a, b) =>
               (a.approval?.at ?? a.createdAt) - (b.approval?.at ?? b.createdAt) ||
               a.id.localeCompare(b.id),
           );
         if (running.length === 0) return;
-        if (running.some((item) => item.currentWorkerThreadId !== null)) return;
+        const active = running.find((item) => item.currentWorkerThreadId !== null);
+        if (active !== undefined) {
+          // Phase 2 serializes by workspace: a waiting Goal in the same workspace counts as a collision,
+          // and an overlapping declared file plan counts as overlap-blocked for coordination stats.
+          for (const waiting of running) {
+            if (waiting.id === active.id || waiting.currentWorkerThreadId !== null) continue;
+            const next = goalReadyCard(waiting);
+            if (next === null) continue;
+            recordCoordinationMetric(waiting.projectId, "goalCollision");
+            if ((await getConfig()).overlapGuardEnabled) {
+              const overlap = firstClaimOverlap(declaredFilesForTask(waiting.plan, next.key), runningCardClaims(waiting));
+              if (overlap !== null) recordCoordinationMetric(waiting.projectId, "overlapBlocked");
+            }
+          }
+          return;
+        }
         const goal = running.find((item) => !activeVerifications.has(item.id));
         if (goal === undefined) {
           const verifying = running.find((item) => activeVerifications.has(item.id));
@@ -12142,23 +12207,34 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           await finishGoal(goal.id);
           continue;
         }
-        await startGoalCard(projectId, goal.id, next.key);
-        if (!runnerAgain.has(projectId)) return;
+        await startGoalCard(goal.projectId, goal.id, next.key);
+        if (!runnerAgain.has(key)) return;
       }
     } finally {
-      runnerBusy.delete(projectId);
-      if (runnerAgain.has(projectId)) {
-        runnerAgain.delete(projectId);
-        requestKick(projectId);
+      runnerBusy.delete(key);
+      const pending = runnerAgain.get(key);
+      if (pending !== undefined && pending.size > 0) {
+        runnerAgain.delete(key);
+        for (const pid of pending) requestKick(pid);
       }
     }
   }
 
   function requestKick(projectId: string): void {
-    runnerAgain.add(projectId);
-    void kickGoal(projectId).catch((error: unknown) => {
-      bb.log.error(`goal runner failed: ${errorText(error)}`);
-    });
+    const keys = new Set<string>();
+    for (const goal of Object.values(goals)) {
+      if (goalIsFinished(goal.status)) continue;
+      keys.add(workspaceKeyOf(goal));
+    }
+    for (const key of keys) {
+      const projects = runnerAgain.get(key) ?? new Set<string>();
+      projects.add(projectId);
+      runnerAgain.set(key, projects);
+      if (runnerBusy.has(key)) continue;
+      void kickWorkspace(projectId, key).catch((error: unknown) => {
+        bb.log.error(`goal runner failed: ${errorText(error)}`);
+      });
+    }
   }
 
   function boardGoalPlanningSession(goalId: string, projectId: string): PlanningSession | null {
@@ -12398,15 +12474,17 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   async function startNextQueuedGoal(projectId: string): Promise<void> {
     const next = await enqueue(async () => {
       if (setupInProgress(projectId)) return null;
-      if (
-        Object.values(goals).some(
-          (goal) => goal.projectId === projectId && goal.status === "awaiting_acceptance",
-        )
-      ) {
-        return null;
-      }
       while (true) {
-        const queued = queuedGoals(projectId)[0];
+        const queued = queuedGoals(projectId).find((candidate) => {
+          const key = goalCheckoutKey(candidate);
+          return !Object.values(goals).some(
+            (goal) =>
+              goal.projectId === projectId &&
+              goal.id !== candidate.id &&
+              goal.status === "awaiting_acceptance" &&
+              goalCheckoutKey(goal) === key,
+          );
+        });
         if (queued === undefined) return null;
         if (queued.adoptedChain !== null && queued.adoptedChain !== undefined) {
           const roots = queued.adoptedChain.roots;
@@ -12611,12 +12689,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           `A newer ${label === "Run" ? "Run" : "Goal"} was created for this project before this result was accepted.`,
         );
       }
+      const location = await ensureProjectBoard(args.projectId);
+      const candidateWorkspaceKey = workspaceKey(location);
       const queued =
         args.origin.kind === "board" &&
         blockedParent === undefined &&
         startMode === "queue" &&
-        (setupInProgress(args.projectId) || queuedGoals(args.projectId).length > 0);
-      const location = await ensureProjectBoard(args.projectId);
+        (setupInProgress(args.projectId) ||
+          queuedGoals(args.projectId).some((goal) => goalCheckoutKey(goal) === candidateWorkspaceKey));
       if (!queued) {
         for (const previous of Object.values(goals)) {
           if (previous.projectId !== args.projectId || !goalIsTerminal(previous.status)) continue;
@@ -12716,6 +12796,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         parent.updatedAt = Date.now();
         await persistGoals();
       });
+      await releaseGoalWorkspace(parentId, "superseded");
     }
     await captureGoalSyncBaseline(createdRun.id, "scope-created");
     return createdRun;
@@ -13089,6 +13170,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (declaredFiles.length > 0) {
         for (const other of projectActiveGoals(current.projectId)) {
           if (other.id === current.id) continue;
+          // Unstarted Goals will each get their own managed worktree, so only block them when
+          // shared-checkout execution is active or a concrete workspace already collides.
+          if (configCache.goalWorktreeEnabled && current.workspace === null && other.workspace === null) continue;
+          if (workspaceKeyOf(other) !== workspaceKeyOf(current)) continue;
           const overlap = fileOverlap(declaredFiles, declaredTaskFiles(other.plan));
           if (overlap.length > 0) {
             throw new PluginCliError(
@@ -14381,9 +14466,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       });
       const inputs = runPlanCards(plan);
       const cards: GoalCardState[] = inputs.baseCards.map((card) => ({ ...card, id: card.key }));
+      const candidateWorkspaceKey = workspaceKey(location);
       const queued =
         startMode === "queue" &&
-        (setupInProgress(args.projectId) || queuedGoals(args.projectId).length > 0);
+        (setupInProgress(args.projectId) ||
+          queuedGoals(args.projectId).some((goal) => goalCheckoutKey(goal) === candidateWorkspaceKey));
       const now = Date.now();
       const record: GoalRecord = {
         id: `goal-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -15078,6 +15165,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await captureGoalSyncBaseline(result.run.id, "replan");
     }
     if (result.changed && result.run.status === "cancelled") {
+      await releaseGoalWorkspace(result.run.id, "lane-change");
       await startNextQueuedGoal(result.run.projectId);
     }
     if (sendMessage && result.changed) {

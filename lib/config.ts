@@ -243,6 +243,8 @@ export interface OrchestrateConfig {
   followUpModeOverrides: Record<string, "goal" | "cards">;
   /** Block a card before spawn when its declared files overlap a card running in the same checkout. */
   overlapGuardEnabled: boolean;
+  /** Run each Goal in its own managed worktree; off keeps the legacy shared-checkout execution. */
+  goalWorktreeEnabled: boolean;
   /** Let workers park a card with a typed escalation (orchestrate_escalate) instead of guessing. */
   escalationEnabled: boolean;
   /** Wake the project's coordinator thread with a coalesced digest of escalations and blocked goals. */
@@ -322,6 +324,7 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   followUpMode: "goal",
   followUpModeOverrides: {},
   overlapGuardEnabled: true,
+  goalWorktreeEnabled: false,
   escalationEnabled: true,
   coordinatorWakeEnabled: false,
   coordinatorWakeCoalesceMinutes: 5,

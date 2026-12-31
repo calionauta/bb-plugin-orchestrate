@@ -443,6 +443,7 @@ async function setup({
   settings: extraSettings = {},
   rootPath = "/repo",
   workspacePath = rootPath,
+  workspacePaths = null,
   workspaceCreateError = null,
 } = {}) {
   const spawnCalls = [];
@@ -580,11 +581,12 @@ async function setup({
         experimental_create: async (args) => {
           environmentCalls.push(args);
           if (workspaceCreateError !== null) throw new Error(workspaceCreateError);
+          const envPath = workspacePaths?.[nextEnvironment] ?? workspacePath;
           return {
             id: `env_${++nextEnvironment}`,
             projectId: args.projectId,
             hostId: args.hostId ?? "h1",
-            path: workspacePath,
+            path: envPath,
             branchName: `bb/test-${nextEnvironment}`,
             status: "ready",
             heldBy: "user",
@@ -739,6 +741,7 @@ async function openGoalWithPacket(env, { objective = "Goal", doneWhen, cards, pr
 test("goal happy path: plan, approve, sequential verified cards, regression check, final check", async () => {
   const env = await setup({ files: { "/repo/tests/test_a.py": "baseline a\n" } });
   const { harness, spawnCalls, commands, queueCommand, settle, boardTasks, boardGroups } = env;
+  await patchConfig(harness, { goalWorktreeEnabled: true });
 
   const created = await harness.behavior.callRpc("goal_create", {
     projectId: "p1",
@@ -8424,9 +8427,9 @@ test("a coordinator escalation wakes the coordinator thread with the digest and 
   await harness.lifecycle.dispose();
 });
 
-test("a card whose declared files overlap a running card in the same checkout is blocked before spawn", async () => {
+test("two projects sharing one checkout run one worker at a time and re-kick the waiter", async () => {
   const env = await setup();
-  const { harness, spawnCalls } = env;
+  const { harness, spawnCalls, settle } = env;
   const rpc = (name, input) => harness.behavior.callRpc(name, input);
   const first = await openGoalWithPacket(env, {
     objective: "First goal",
@@ -8435,39 +8438,37 @@ test("a card whose declared files overlap a running card in the same checkout is
   await approveGoalRpc(harness, "p1");
   await waitForWorker(harness, first.goalId, "th_2");
 
-  // Same /repo checkout under another project: its own runner holds a second worker slot.
+  // Same /repo checkout under another project: one worker per workspaceKey.
   const createdSecond = await rpc("goal_create", { projectId: "p2", objective: "Second goal" });
   const second = createdSecond.goal;
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
     packet(second.id, [
-      { key: "a", title: "Card B", desc: "Do B", deps: [], doneWhen: "check-a", files: ["./src/shared.ts"] },
+      { key: "b", title: "Card B", desc: "Do B", deps: [], doneWhen: "check-b", files: ["./src/shared.ts"] },
     ]),
     { threadId: second.plannerThreadId, projectId: "p2", signal: new AbortController().signal },
   );
   await approveGoalRpc(harness, "p2");
-  const blocked = await waitFor(async () => {
-    const res = await rpc("goal_get", { projectId: "p2" });
-    return res.goal.status === "blocked" ? res.goal : null;
-  }, "second goal blocked by overlap");
-  assert.match(blocked.error, /declared files overlap Goal .* card a on src\/shared\.ts/);
-  assert.equal(spawnCalls.length, 3, "planner p1, worker p1, planner p2, no worker p2");
-  const task = env.boardTasks().find((item) => item.id === blocked.cards.find((card) => card.key === "a").id);
-  assert.equal(task.state, "todo");
-  assert.match(task.notes.at(-1).text, /blocked before spawn: declared files overlap/);
-  const overlapStats = JSON.parse(
-    (await harness.behavior.runCli(["coordination-stats", "--project", "p2", "--json"], { projectId: "p2" })).stdout,
-  );
-  assert.ok(overlapStats.counters.overlapBlocked >= 1, "overlap guard block is counted");
-  assert.ok(overlapStats.counters.goalCollision >= 1, "second Goal sharing the checkout is counted");
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(spawnCalls.length, 3, "planner p1, worker p1, planner p2; no second worker yet");
+  await waitFor(async () => {
+    const stats = JSON.parse(
+      (await harness.behavior.runCli(["coordination-stats", "--project", "p2", "--json"], { projectId: "p2" })).stdout,
+    );
+    return stats.counters.overlapBlocked >= 1 && stats.counters.goalCollision >= 1 ? stats : null;
+  }, "serialized workspace wait counted in coordination stats");
   await waitFor(async () => {
     const stored = await env.api.storage.kv.get("coordination-metrics:v1");
     return stored?.p2?.overlapBlocked >= 1 && stored?.p2?.goalCollision >= 1 ? stored : null;
   }, "coordination metrics persisted after the write-behind debounce");
 
-  await patchConfig(harness, { overlapGuardEnabled: false });
-  await rpc("goal_retry_blocked", { projectId: "p2" });
-  await waitFor(() => spawnCalls.length === 4, "worker spawn once the overlap guard is off");
+  await settle("th_2", "completed", { lastAssistantText: "p1 done" });
+  await waitFor(() => spawnCalls.length === 4, "p2 worker spawn once p1 releases the checkout");
+  await settle("th_4", "completed", { lastAssistantText: "p2 done" });
+  await waitFor(async () => {
+    const res = await rpc("goal_get", { projectId: "p2" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "second goal completes after first releases checkout");
   await harness.lifecycle.dispose();
 });
 
@@ -8549,6 +8550,8 @@ test("failed card attempts keep failureClass and failureNote after plugin reload
   assert.equal(typeof attempts[0].failureClass, "string");
   assert.match(attempts[0].failureNote ?? "", /assertion failed|check-t/);
   await reloaded.lifecycle.dispose();
+});
+
 test("Goal workers share one isolated workspace per Goal and clean it up on completion", async () => {
   const env = await setup({
     workspacePath: "/worktree",
@@ -8557,6 +8560,7 @@ test("Goal workers share one isolated workspace per Goal and clean it up on comp
   const { harness, spawnCalls, commands, environmentCalls, environmentDeletes, settle, queueCommand, boardTasks, files } = env;
   queueCommand("check-a", { exitCode: 0, output: "ok" });
   queueCommand("check-b", { exitCode: 0, output: "ok" });
+  await patchConfig(harness, { goalWorktreeEnabled: true });
   const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Isolated Goal" });
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
@@ -8610,6 +8614,7 @@ test("Goal completion preserves a dirty isolated worktree and keeps its environm
     GIT_STATUS_COMMAND,
     ...Array.from({ length: 6 }, () => ({ exitCode: 0, output: "?? src/a.ts\n" })),
   );
+  await patchConfig(harness, { goalWorktreeEnabled: true });
   const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Dirty Goal" });
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
@@ -8635,6 +8640,7 @@ test("Goal completion preserves a dirty isolated worktree and keeps its environm
 test("Goal workspace setup failure blocks the card with the provisioning error", async () => {
   const env = await setup({ workspacePath: "/worktree", workspaceCreateError: "git worktree setup failed" });
   const { harness, spawnCalls } = env;
+  await patchConfig(harness, { goalWorktreeEnabled: true });
   const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Broken workspace" });
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
@@ -8667,6 +8673,7 @@ test("protected guard runs against the isolated workspace snapshot, not the cano
   });
   const { harness, spawnCalls, sendCalls, commands, settle, files, queueCommand } = env;
   queueCommand("check-a", { exitCode: 0, output: "ok" });
+  await patchConfig(harness, { goalWorktreeEnabled: true });
   const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Protected workspace" });
   await harness.behavior.callAgentTool(
     "orchestrate_goal_packet",
@@ -8689,5 +8696,168 @@ test("protected guard runs against the isolated workspace snapshot, not the cano
   assert.equal(files.get("/worktree/tests/keep.py"), "worktree baseline\n");
   assert.equal(files.get("/repo/tests/keep.py"), "board baseline\n");
   assert.equal(commands.filter((entry) => entry.command === "check-a").length, 0);
+  await harness.lifecycle.dispose();
+});
+
+test("Goal worktrees are opt-in: off keeps workers and delivery in the canonical checkout", async () => {
+  assert.equal(configWithDefaults({}).goalWorktreeEnabled, false);
+  const env = await setup({ files: { "/repo/src/a.ts": "a\n" } });
+  const { harness, spawnCalls, environmentCalls, environmentDeletes, settle, queueCommand, commands } = env;
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Legacy Goal" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(created.goal.id, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  assert.equal(environmentCalls.length, 0);
+  assert.equal(spawnCalls[1].environment.type, "host");
+  assert.equal(spawnCalls[1].environment.workspace.path, "/repo");
+  assert.match(spawnCalls[1].prompt, /Goal workspace root: \/repo/);
+  const running = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+  assert.equal(running.goal.workspaceState, "none");
+  assert.equal(running.goal.workspace, undefined);
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  await waitFor(() => commands.some((entry) => entry.command === "check-a"), "check-a command");
+  assert.equal(commands.find((entry) => entry.command === "check-a").cwd, "/repo");
+  await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "Goal completes");
+  assert.deepEqual(environmentDeletes, []);
+  await harness.lifecycle.dispose();
+});
+
+test("workspace git delivery commits from the worktree and omits kanvas.json", async () => {
+  const env = await setup({
+    workspacePath: "/worktree",
+    files: { "/worktree/src/a.ts": "a\n" },
+  });
+  const { harness, spawnCalls, commands, queueCommand, settle } = env;
+  await patchConfig(harness, { goalWorktreeEnabled: true });
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: `def5678\n${GIT_STATUS_MARKER}\n` });
+  queueCommand(GIT_STATUS_COMMAND, { exitCode: 0, output: " M src/a.ts\n M kanvas.json\n" });
+  const created = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Workspace commit",
+    gitCommit: "per-card",
+  });
+  const commitCommand = gitCommitCommand(
+    ["src/a.ts"],
+    gitCommitMessage({ goalId: created.goal.id, cardKey: "a", title: "Card A" }),
+  );
+  queueCommand(commitCommand, { exitCode: 0, output: "abc123\n" });
+  queueCommand("git rev-parse HEAD", { exitCode: 0, output: "def5678\n" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(created.goal.id, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  const done = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "Goal completes");
+  assert.equal(commands.find((entry) => entry.command === GIT_BASELINE_COMMAND).cwd, "/worktree");
+  assert.equal(commands.find((entry) => entry.command === GIT_STATUS_COMMAND).cwd, "/worktree");
+  const commit = commands.find((entry) => entry.command.includes("git commit"));
+  assert.equal(commit.cwd, "/worktree");
+  assert.equal(commit.command, commitCommand);
+  assert.doesNotMatch(commit.command, /kanvas\.json/);
+  assert.ok(done.git.notes.includes("git: branch policy off — worktree stays on bb/test-1"));
+  await harness.lifecycle.dispose();
+});
+
+test("parallel Goals in distinct worktrees run workers concurrently and can share declared files", async () => {
+  const env = await setup({
+    workspacePaths: ["/worktree-1", "/worktree-2"],
+    files: { "/worktree-1/src/shared.ts": "a\n", "/worktree-2/src/shared.ts": "b\n" },
+  });
+  const { harness, spawnCalls, environmentCalls, settle, queueCommand, commands } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  await patchConfig(harness, { goalWorktreeEnabled: true });
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  queueCommand("check-b", { exitCode: 0, output: "ok" });
+  const first = await rpc("goal_create", { projectId: "p1", objective: "Parallel worktree one", startMode: "parallel" });
+  const second = await rpc("goal_create", { projectId: "p1", objective: "Parallel worktree two", startMode: "parallel" });
+  await Promise.all([
+    submitPacket(env, first.goal.plannerThreadId, first.goal.id, [
+      { key: "a", title: "A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/shared.ts"] },
+    ]),
+    submitPacket(env, second.goal.plannerThreadId, second.goal.id, [
+      { key: "b", title: "B", desc: "Do B", deps: [], doneWhen: "check-b", files: ["src/shared.ts"] },
+    ]),
+  ]);
+  await approveRun(harness, first.goal.id);
+  await waitFor(() => spawnCalls.length === 3, "first worker spawn");
+  await approveRun(harness, second.goal.id);
+  await waitFor(() => spawnCalls.length === 4, "second worker spawn");
+  assert.equal(environmentCalls.length, 2);
+  const bothRunning = await waitFor(async () => {
+    const res = await rpc("run_get", { projectId: "p1" });
+    const runs = [first.goal.id, second.goal.id].map((id) => res.runs.find((item) => item.id === id));
+    return runs.every((run) => run && run.status === "running" && run.currentWorkerThreadId !== null)
+      ? runs
+      : null;
+  }, "two concurrent workers");
+  assert.deepEqual(
+    new Set(bothRunning.map((run) => run.workspace.rootPath)),
+    new Set(["/worktree-1", "/worktree-2"]),
+  );
+  await Promise.all([
+    settle("th_3", "completed", { lastAssistantText: "A done" }),
+    settle("th_4", "completed", { lastAssistantText: "B done" }),
+  ]);
+  await waitFor(async () => {
+    const runs = await Promise.all(
+      [first.goal.id, second.goal.id].map(async (id) => (await rpc("run_get", { runId: id })).run),
+    );
+    return runs.every((run) => run?.status === "complete") ? runs : null;
+  }, "both Goals complete");
+  assert.equal(commands.find((entry) => entry.command === "check-a").cwd, "/worktree-1");
+  assert.equal(commands.find((entry) => entry.command === "check-b").cwd, "/worktree-2");
+  assert.equal(env.boardTasks().filter((task) => task.state === "done").length, 2);
+  await harness.lifecycle.dispose();
+});
+
+test("two projects sharing one canonical checkout stay serialized and both are re-kicked", async () => {
+  const env = await setup({ files: { "/repo/src/shared.ts": "x\n" } });
+  const { harness, spawnCalls, settle, queueCommand } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  queueCommand("check-p1", { exitCode: 0, output: "ok" });
+  queueCommand("check-p2", { exitCode: 0, output: "ok" });
+  const first = await rpc("goal_create", { projectId: "p1", objective: "Shared root p1", startMode: "parallel" });
+  await submitPacket(env, first.goal.plannerThreadId, first.goal.id, [
+    { key: "a", title: "A", desc: "Do A", deps: [], doneWhen: "check-p1", files: ["src/shared.ts"] },
+  ]);
+  await approveRun(harness, first.goal.id);
+  await waitFor(() => spawnCalls.length === 2, "p1 worker spawn");
+  const second = await rpc("goal_create", { projectId: "p2", objective: "Shared root p2", startMode: "parallel" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(second.goal.id, [
+      { key: "b", title: "B", desc: "Do B", deps: [], doneWhen: "check-p2", files: ["src/shared.ts"] },
+    ]),
+    { threadId: second.goal.plannerThreadId, projectId: "p2", signal: new AbortController().signal },
+  );
+  await approveRun(harness, second.goal.id);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(spawnCalls.length, 3, "p2 worker waits for the shared checkout");
+  await settle("th_2", "completed", { lastAssistantText: "p1 done" });
+  await waitFor(() => spawnCalls.length === 4, "p2 worker spawn after p1 releases");
+  await settle("th_4", "completed", { lastAssistantText: "p2 done" });
+  await waitFor(async () => {
+    const res = await rpc("run_get", { runId: second.goal.id });
+    return res.run.status === "complete" ? res.run : null;
+  }, "p2 Goal completes");
   await harness.lifecycle.dispose();
 });
