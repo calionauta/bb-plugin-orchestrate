@@ -8315,9 +8315,9 @@ test("orchestrate_escalate parks the running card for the human and respects the
   await harness.lifecycle.dispose();
 });
 
-test("a coordinator escalation wakes the coordinator thread once with the digest and no scheduled check-in", async () => {
+test("a coordinator escalation wakes the coordinator thread with the digest and persists in-flight enqueues", async () => {
   const env = await setup();
-  const { harness, spawnCalls, sendCalls } = env;
+  const { harness, spawnCalls, sendCalls, hooks } = env;
   const rpc = (name, input) => harness.behavior.callRpc(name, input);
   await patchConfig(harness, { coordinatorWakeEnabled: true, coordinatorWakeCoalesceMinutes: 0 });
   await rpc("roles_save", {
@@ -8341,6 +8341,18 @@ test("a coordinator escalation wakes the coordinator thread once with the digest
   const coordinator = await rpc("coordinator", { projectId: "p1", message: "Watch the board." });
   const sendsBefore = sendCalls.length;
   const spawnsBefore = spawnCalls.length;
+  let releaseSend = () => {};
+  const sendGate = new Promise((resolve) => {
+    releaseSend = resolve;
+  });
+  let markSendStarted = () => {};
+  const sendStarted = new Promise((resolve) => {
+    markSendStarted = resolve;
+  });
+  hooks.beforeSend = async () => {
+    markSendStarted();
+    await sendGate;
+  };
 
   const raw = await harness.behavior.callAgentTool(
     "orchestrate_escalate",
@@ -8352,6 +8364,24 @@ test("a coordinator escalation wakes the coordinator thread once with the digest
   assert.equal(result.coordinatorWake, "queued");
   assert.equal(result.goalId, goalId);
 
+  await sendStarted;
+  const inFlight = await env.api.storage.kv.get("coordinator-wake-queue:v1");
+  assert.ok(inFlight.pending.p1, "in-flight batch stays in the persisted queue until delivery finishes");
+  const secondRaw = await harness.behavior.callAgentTool(
+    "orchestrate_escalate",
+    { cardKey: "a", kind: "scope-decision", target: "coordinator", text: "Also this?" },
+    { threadId: null, projectId: "p1", signal: new AbortController().signal },
+  );
+  assert.equal(JSON.parse(secondRaw).coordinatorWake, "queued");
+  const merged = await waitFor(async () => {
+    const stored = await env.api.storage.kv.get("coordinator-wake-queue:v1");
+    const entry = stored.pending?.p1;
+    return entry !== undefined && entry.events.length === 2 ? entry : null;
+  }, "in-flight and newly enqueued events both persist");
+  const mergedText = merged.events.map((event) => event.text).join(" ");
+  assert.match(mergedText, /Split this card\?/);
+  assert.match(mergedText, /Also this\?/);
+  releaseSend();
   const wake = await waitFor(() => {
     const calls = sendCalls.slice(sendsBefore);
     return calls.find((call) => /Events since the last check-in/.test(call.input[0].text)) ?? null;
@@ -8361,6 +8391,10 @@ test("a coordinator escalation wakes the coordinator thread once with the digest
   assert.match(wake.input[0].text, /\[scope-decision\].*"Card A": Split this card\?/);
   assert.match(wake.input[0].text, /stay with the human/);
   assert.equal(spawnCalls.length, spawnsBefore, "a wake must not spawn a new coordinator thread");
+  await waitFor(async () => {
+    const stored = await env.api.storage.kv.get("coordinator-wake-queue:v1");
+    return stored.pending.p1 === undefined ? true : null;
+  }, "persisted wake queue drained");
   await harness.lifecycle.dispose();
 });
 
@@ -8400,6 +8434,10 @@ test("a card whose declared files overlap a running card in the same checkout is
   );
   assert.ok(overlapStats.counters.overlapBlocked >= 1, "overlap guard block is counted");
   assert.ok(overlapStats.counters.goalCollision >= 1, "second Goal sharing the checkout is counted");
+  await waitFor(async () => {
+    const stored = await env.api.storage.kv.get("coordination-metrics:v1");
+    return stored?.p2?.overlapBlocked >= 1 && stored?.p2?.goalCollision >= 1 ? stored : null;
+  }, "coordination metrics persisted after the write-behind debounce");
 
   await patchConfig(harness, { overlapGuardEnabled: false });
   await rpc("goal_retry_blocked", { projectId: "p2" });

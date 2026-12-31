@@ -302,6 +302,7 @@ import {
   type CoordinatorRunPolicy,
 } from "./lib/coordinator.ts";
 import {
+  COORDINATOR_WAKE_MAX_PENDING,
   ESCALATION_KINDS,
   ESCALATION_TARGETS,
   ESCALATION_TEXT_MAX,
@@ -3208,6 +3209,9 @@ export default async function plugin(bb: BbPluginApi) {
   const coordinatorThreadIds = new Set<string>();
   // Pending wake events are persisted on every queue change and reloaded at startup.
   let coordinatorWakeQueue: CoordinatorWakeQueue = emptyCoordinatorWakeQueue();
+  let coordinatorWakeInFlight: CoordinatorWakeQueue["pending"] = {};
+  let coordinatorWakeFlushRunning = false;
+  let coordinatorWakeFlushPending = false;
   let coordinationMetrics: CoordinationMetricsStore = {};
   let coordinatorWakeTimer: ReturnType<typeof setTimeout> | undefined;
   let coordinatorProposals: CoordinatorProposalStore = {};
@@ -4452,11 +4456,11 @@ export default async function plugin(bb: BbPluginApi) {
       );
       recordDecisionHealth(null);
       if (decision.choice === "structured") {
-        if (projectId !== undefined) await recordCoordinationMetric(projectId, "planningAutoStructured");
+        if (projectId !== undefined) recordCoordinationMetric(projectId, "planningAutoStructured");
         return "structured";
       }
       if (decision.choice === "one-shot" && decision.confident) {
-        if (projectId !== undefined) await recordCoordinationMetric(projectId, "planningAutoOneShot");
+        if (projectId !== undefined) recordCoordinationMetric(projectId, "planningAutoOneShot");
         return "one-shot";
       }
       return fallback;
@@ -5612,7 +5616,7 @@ export default async function plugin(bb: BbPluginApi) {
       // human first: remember the resumed card and let kickGoal reopen it when the slot frees.
       if (current.currentWorkerThreadId !== null && current.currentWorkerThreadId !== thread.id) {
         if (current.status === "running") {
-          await recordCoordinationMetric(current.projectId, "slotBlocked");
+          recordCoordinationMetric(current.projectId, "slotBlocked");
           await deferReopen();
         }
         return null;
@@ -5624,7 +5628,7 @@ export default async function plugin(bb: BbPluginApi) {
       );
       if (otherActiveCard !== undefined) {
         if (current.status === "running" || current.status === "awaiting_review") {
-          await recordCoordinationMetric(current.projectId, "slotBlocked");
+          recordCoordinationMetric(current.projectId, "slotBlocked");
           await deferReopen();
         }
         return null;
@@ -10631,7 +10635,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const goal = goalById(goalId);
       if (goal === undefined || goal.status !== "running") return null;
       if (goal.currentWorkerThreadId !== null) {
-        await recordCoordinationMetric(goal.projectId, "slotBlocked");
+        recordCoordinationMetric(goal.projectId, "slotBlocked");
         return null;
       }
       const card = goal.cards.find((item) => item.key === cardKey && item.status === "pending");
@@ -10675,11 +10679,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           other.currentWorkerThreadId !== null &&
           goalCheckoutKey(other) === goalCheckoutKey(goal),
       );
-      if (otherRunning) await recordCoordinationMetric(goal.projectId, "goalCollision");
+      if (otherRunning) recordCoordinationMetric(goal.projectId, "goalCollision");
       if ((await getConfig()).overlapGuardEnabled) {
         const overlap = firstClaimOverlap(declaredFilesForTask(goal.plan, card.key), runningCardClaims(goal));
         if (overlap !== null) {
-          await recordCoordinationMetric(goal.projectId, "overlapBlocked");
+          recordCoordinationMetric(goal.projectId, "overlapBlocked");
           const { claim } = overlap;
           return blockBeforeSpawn(
             `declared files overlap ${claim.label} ${claim.goalId} card ${claim.cardKey} on ${overlap.files.join(", ")}`,
@@ -20004,10 +20008,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       throw new PluginCliError(errorText(error), { code: "proposal_invalid" });
     }
     const duplicate = openWorkDuplicate(candidateForCheck, {
-      goals: Object.values(goals)
-        .filter((goal) => goal.projectId === args.projectId)
-        .map((goal) => ({ id: goal.id, objective: goal.objective, status: goal.status })),
-      tasks: await openBoardTasks(args.projectId),
+      goals:
+        candidateForCheck.kind === "goal"
+          ? Object.values(goals)
+              .filter((goal) => goal.projectId === args.projectId)
+              .map((goal) => ({ id: goal.id, objective: goal.objective, status: goal.status }))
+          : [],
+      tasks: candidateForCheck.kind === "card" ? await openBoardTasks(args.projectId) : [],
     });
     if (duplicate !== null) {
       return {
@@ -20707,8 +20714,25 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   let coordinatorWakeWriteQueue: Promise<void> = Promise.resolve();
+  let coordinatorWakePersistScheduled = false;
+  function coordinatorWakePersistedSnapshot(): CoordinatorWakeQueue {
+    const pending = { ...coordinatorWakeQueue.pending };
+    // Batches being delivered stay in the persisted snapshot until delivery finishes, so an
+    // enqueue during a flush cannot erase them from kv if the plugin crashes mid-flush.
+    for (const [projectId, entry] of Object.entries(coordinatorWakeInFlight)) {
+      const current = pending[projectId];
+      pending[projectId] =
+        current === undefined
+          ? entry
+          : {
+              firstAt: Math.min(entry.firstAt, current.firstAt),
+              events: [...entry.events, ...current.events].slice(-COORDINATOR_WAKE_MAX_PENDING),
+            };
+    }
+    return { ...coordinatorWakeQueue, pending };
+  }
   function persistCoordinatorWakeQueue(): Promise<void> {
-    const snapshot = coordinatorWakeQueue;
+    const snapshot = coordinatorWakePersistedSnapshot();
     const run = coordinatorWakeWriteQueue.then(async () => {
       try {
         await bb.storage.kv.set(COORDINATOR_WAKE_KEY, snapshot);
@@ -20719,10 +20743,24 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     coordinatorWakeWriteQueue = run.then(() => undefined, () => undefined);
     return run;
   }
+  // Coalesce same-tick enqueues into one kv write.
+  function scheduleCoordinatorWakePersist(): void {
+    if (coordinatorWakePersistScheduled) return;
+    coordinatorWakePersistScheduled = true;
+    queueMicrotask(() => {
+      coordinatorWakePersistScheduled = false;
+      void persistCoordinatorWakeQueue();
+    });
+  }
 
+  const COORDINATION_METRICS_PERSIST_DELAY_MS = 50;
   let coordinationMetricsWriteQueue: Promise<void> = Promise.resolve();
-  async function recordCoordinationMetric(projectId: string, field: CoordinationMetricField): Promise<void> {
-    coordinationMetrics = bumpCoordinationMetric(coordinationMetrics, projectId, field);
+  let coordinationMetricsPersistTimer: ReturnType<typeof setTimeout> | undefined;
+  async function persistCoordinationMetrics(): Promise<void> {
+    if (coordinationMetricsPersistTimer !== undefined) {
+      clearTimeout(coordinationMetricsPersistTimer);
+      coordinationMetricsPersistTimer = undefined;
+    }
     const snapshot = coordinationMetrics;
     const run = coordinationMetricsWriteQueue.then(async () => {
       try {
@@ -20734,6 +20772,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     coordinationMetricsWriteQueue = run.then(() => undefined, () => undefined);
     await run;
   }
+  // Metrics are counters, not durable work: write-behind batches bursts into one kv write and
+  // accepts losing at most the last 50 ms of increments on an abrupt crash.
+  function scheduleCoordinationMetricsPersist(): void {
+    if (coordinationMetricsPersistTimer !== undefined) return;
+    coordinationMetricsPersistTimer = setTimeout(() => {
+      coordinationMetricsPersistTimer = undefined;
+      void persistCoordinationMetrics();
+    }, COORDINATION_METRICS_PERSIST_DELAY_MS);
+    (coordinationMetricsPersistTimer as { unref?: () => void }).unref?.();
+  }
+  function recordCoordinationMetric(projectId: string, field: CoordinationMetricField): void {
+    coordinationMetrics = bumpCoordinationMetric(coordinationMetrics, projectId, field);
+    scheduleCoordinationMetricsPersist();
+  }
 
   /** Queue one event for the project's next coalesced coordinator wake (while the setting is on). */
   function enqueueCoordinatorEvent(event: Omit<CoordinatorWakeEvent, "at"> & { at?: number }): void {
@@ -20743,7 +20795,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       at: event.at ?? Date.now(),
     });
     scheduleCoordinatorWakeFlush();
-    void persistCoordinatorWakeQueue();
+    scheduleCoordinatorWakePersist();
   }
 
   // ---- stall monitor + idle sweep -----------------------------------------
@@ -21075,6 +21127,25 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   async function flushCoordinatorWakes(): Promise<void> {
+    if (coordinatorWakeFlushRunning) {
+      coordinatorWakeFlushPending = true;
+      return;
+    }
+    coordinatorWakeFlushRunning = true;
+    try {
+      await flushCoordinatorWakesLocked();
+    } finally {
+      coordinatorWakeFlushRunning = false;
+      if (coordinatorWakeFlushPending) {
+        coordinatorWakeFlushPending = false;
+        scheduleCoordinatorWakeFlush();
+      }
+    }
+  }
+
+  async function flushCoordinatorWakesLocked(): Promise<void> {
+    // Make sure the batches about to be delivered are already durable in kv.
+    await coordinatorWakeWriteQueue;
     const cfg = await getConfig();
     if (!cfg.coordinatorWakeEnabled) {
       const sweptProjects = Object.entries(coordinatorWakeQueue.pending)
@@ -21085,11 +21156,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await rollbackUndeliveredSweeps(sweptProjects);
       return;
     }
+    const pendingBefore = coordinatorWakeQueue.pending;
     const taken = takeDueCoordinatorWakes(coordinatorWakeQueue, Date.now(), {
       coalesceMs: Math.round(cfg.coordinatorWakeCoalesceMinutes) * 60_000,
       maxPerHour: cfg.coordinatorWakeMaxPerHour,
     });
     coordinatorWakeQueue = taken.queue;
+    for (const batch of taken.due) {
+      coordinatorWakeInFlight = {
+        ...coordinatorWakeInFlight,
+        [batch.projectId]: pendingBefore[batch.projectId] ?? {
+          firstAt: batch.events[0]?.at ?? Date.now(),
+          events: batch.events,
+        },
+      };
+    }
     for (const batch of taken.dropped) {
       bb.log.warn(
         `coordinator wake dropped for ${batch.projectId}: hourly cap (${cfg.coordinatorWakeMaxPerHour}) reached`,
@@ -21107,6 +21188,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       else await rollbackSweepDispatch(batch);
     }
     // Persist after delivery so a crash mid-flush replays the batch (at-least-once) instead of losing it.
+    coordinatorWakeInFlight = {};
     await persistCoordinatorWakeQueue();
     scheduleCoordinatorWakeFlush();
   }
@@ -22156,6 +22238,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     feeds.clear();
     if (coordinationTimer !== undefined) clearInterval(coordinationTimer);
     coordinationTimer = undefined;
+    if (coordinatorWakeTimer !== undefined) clearTimeout(coordinatorWakeTimer);
+    coordinatorWakeTimer = undefined;
+    if (coordinationMetricsPersistTimer !== undefined) clearTimeout(coordinationMetricsPersistTimer);
+    coordinationMetricsPersistTimer = undefined;
     planningRunner.dispose();
     for (const timer of autoFollowTimers.values()) clearTimeout(timer);
     autoFollowTimers.clear();
