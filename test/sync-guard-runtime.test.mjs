@@ -2490,6 +2490,7 @@ test("manual override agent tool records an audited ack", async () => {
     const raw = await env.harness.behavior.callAgentTool(
       "orchestrate_manual_override",
       {
+        projectId: "p1",
         goalId,
         mode: "ack",
         reason: "accepted intentional edit",
@@ -2939,5 +2940,565 @@ test("startup probe failure does not alert on resumed worker edits", async () =>
     setSyncGuardSchedulerForTests(null);
     env.cleanup();
     if (reloaded !== null) await reloaded.lifecycle.dispose().catch(() => {});
+  }
+});
+
+test("override validates reason, project, goal and thread context", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env);
+    await approveGoal(env);
+    writeFileSync(join(env.repo, "src/validate-drift.ts"), "export const validated = 1;\n");
+    const drift = await env.runtime.checkScope(goalId);
+    assert.equal(drift.state, "drifted");
+    const before = env.runtime.getRecord(goalId);
+    const ctx = { threadId: "th_board", projectId: "p1", signal: new AbortController().signal };
+
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { projectId: "p1", goalId, reason: "   ", mode: "ack" },
+        ctx,
+      ),
+      /reason|Too small|expected/i,
+    );
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { projectId: "p1", goalId, mode: "ack" },
+        ctx,
+      ),
+      /reason|Invalid|expected|required/i,
+    );
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { projectId: "p404", goalId, reason: "missing project", mode: "ack" },
+        ctx,
+      ),
+      /Project p404 was not found/,
+    );
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { projectId: "p1", goalId: "goal-missing", reason: "missing goal", mode: "ack" },
+        ctx,
+      ),
+      /Goal goal-missing was not found/,
+    );
+    const other = await env.harness.behavior.callRpc("goal_create", {
+      projectId: "p2",
+      objective: "Other project goal",
+    });
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { projectId: "p1", goalId: other.goal.id, reason: "wrong project", mode: "ack" },
+        ctx,
+      ),
+      /belongs to project p2/,
+    );
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { projectId: "p1", goalId, reason: "no thread", mode: "ack" },
+        { ...ctx, threadId: "" },
+      ),
+      /inside a thread/,
+    );
+    const noThread = await env.harness.behavior.callRpc("goal_create", {
+      projectId: "p1",
+      objective: "Goal without thread context",
+    });
+    const unresolved = await env.harness.behavior.runCli(
+      [
+        "sync-guard",
+        "override",
+        "--project",
+        "p1",
+        "--goal",
+        noThread.goal.id,
+        "--reason",
+        "needs a thread",
+        "--mode",
+        "ack",
+        "--json",
+      ],
+      {},
+    );
+    assert.notEqual(unresolved.exitCode, 0);
+    assert.match(unresolved.stderr, /thread/i);
+
+    const after = env.runtime.getRecord(goalId);
+    assert.equal(after.state, "drifted");
+    assert.equal(after.override, null);
+    assert.equal(after.overrides.length, 0);
+    assert.deepEqual(after.drift, before.drift);
+    assert.equal(
+      env.runtime.readFeedEntries("p1").filter((entry) => String(entry.id).includes(":override:")).length,
+      0,
+    );
+    assert.equal(
+      (await env.runtime.getCoordinatorWakeQueue()).pending.p1?.events?.filter(
+        (event) => event.kind === "manual_override",
+      ).length ?? 0,
+      0,
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("cancel_goal_and_cards requires stop true while running", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env);
+    const running = await approveGoal(env);
+    writeFileSync(join(env.repo, "src/needs-stop.ts"), "export const stopped = 1;\n");
+    assert.equal((await env.runtime.checkScope(goalId)).state, "drifted");
+    const before = env.runtime.getRecord(goalId);
+    const feedBefore = env.runtime.readFeedEntries("p1").length;
+    const eventsBefore = (await env.runtime.getCoordinatorWakeQueue()).pending.p1.events.length;
+
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { projectId: "p1", goalId, reason: "cancel without stop", mode: "cancel_goal_and_cards" },
+        { threadId: "th_board", projectId: "p1", signal: new AbortController().signal },
+      ),
+      /stop:true/i,
+    );
+    const cli = await env.harness.behavior.runCli(
+      [
+        "sync-guard",
+        "override",
+        "--project",
+        "p1",
+        "--goal",
+        goalId,
+        "--reason",
+        "cancel without stop",
+        "--mode",
+        "cancel_goal_and_cards",
+        "--json",
+      ],
+      { threadId: "th_board" },
+    );
+    assert.notEqual(cli.exitCode, 0);
+    assert.match(cli.stderr, /stop:true/i);
+
+    const after = (await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+    assert.equal(after.id, goalId);
+    assert.equal(after.status, running.status);
+    const record = env.runtime.getRecord(goalId);
+    assert.equal(record.state, "drifted");
+    assert.deepEqual(record.drift, before.drift);
+    assert.equal(record.override, before.override);
+    assert.equal(record.overrides.length, before.overrides.length);
+    assert.equal(env.runtime.readFeedEntries("p1").length, feedBefore);
+    assert.equal((await env.runtime.getCoordinatorWakeQueue()).pending.p1.events.length, eventsBefore);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("cancel_goal_and_cards requires stop true for an awaiting acceptance goal", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env);
+    await approveGoal(env);
+    writeFileSync(join(env.repo, "src/acceptance-drift.ts"), "export const pending = 1;\n");
+    assert.equal((await env.runtime.checkScope(goalId)).state, "drifted");
+    env.runtime.setGoalStatusForTests(goalId, "awaiting_acceptance");
+    const before = env.runtime.getRecord(goalId);
+    const feedBefore = env.runtime.readFeedEntries("p1").length;
+    const eventsBefore = (await env.runtime.getCoordinatorWakeQueue()).pending.p1.events.length;
+
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { projectId: "p1", goalId, reason: "cancel awaiting acceptance", mode: "cancel_goal_and_cards" },
+        { threadId: "th_board", projectId: "p1", signal: new AbortController().signal },
+      ),
+      /stop:true/i,
+    );
+    const kept = (await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
+    assert.equal(kept.id, goalId);
+    assert.equal(kept.status, "awaiting_acceptance");
+    const record = env.runtime.getRecord(goalId);
+    assert.equal(record.state, "drifted");
+    assert.deepEqual(record.drift, before.drift);
+    assert.equal(record.overrides.length, before.overrides.length);
+    assert.equal(env.runtime.readFeedEntries("p1").length, feedBefore);
+    assert.equal((await env.runtime.getCoordinatorWakeQueue()).pending.p1.events.length, eventsBefore);
+
+    const raw = await env.harness.behavior.callAgentTool(
+      "orchestrate_manual_override",
+      {
+        projectId: "p1",
+        goalId,
+        reason: "cancel awaiting acceptance",
+        mode: "cancel_goal_and_cards",
+        stop: true,
+      },
+      { threadId: "th_board", projectId: "p1", signal: new AbortController().signal },
+    );
+    const result = JSON.parse(raw);
+    assert.equal(result.saved, true);
+    assert.equal(result.state, "resolved");
+    assert.equal(result.stopped, false);
+    assert.equal(result.cleared, true);
+    assert.equal(result.outcome, "cleared");
+    assert.equal((await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal, null);
+    const cleared = env.runtime.getRecord(goalId);
+    assert.equal(cleared.state, "resolved");
+    assert.equal(cleared.override.stopped, false);
+    assert.equal(cleared.override.cleared, true);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("override with stop cleans up, writes audit, feed and coordinator event", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+      { key: "b", title: "Card B", desc: "Do B", deps: ["a"], doneWhen: "check-b" },
+    ]);
+    await approveGoal(env);
+    writeFileSync(join(env.repo, "src/stop-drift.ts"), "export const cancelled = 1;\n");
+    const drift = await env.runtime.checkScope(goalId);
+    assert.equal(drift.state, "drifted");
+    const before = env.runtime.getRecord(goalId);
+    const fingerprintBefore = before.drift.fingerprint;
+    const feedBefore = env.runtime.readFeedEntries("p1").length;
+    const eventsBefore = (await env.runtime.getCoordinatorWakeQueue()).pending.p1.events.length;
+
+    const raw = await env.harness.behavior.callAgentTool(
+      "orchestrate_manual_override",
+      {
+        projectId: "p1",
+        goalId,
+        reason: "cancel drifted goal",
+        paths: ["src/stop-drift.ts"],
+        mode: "cancel_goal_and_cards",
+        stop: true,
+      },
+      { threadId: "th_board", projectId: "p1", signal: new AbortController().signal },
+    );
+    const result = JSON.parse(raw);
+    assert.equal(result.saved, true);
+    assert.equal(result.mode, "cancel_goal_and_cards");
+    assert.equal(result.state, "resolved");
+    assert.equal(result.stopped, true);
+    assert.equal(result.cleared, true);
+    assert.equal(result.outcome, "stopped");
+    assert.equal(result.fingerprint, fingerprintBefore);
+    assert.equal((await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal, null);
+
+    const record = env.runtime.getRecord(goalId);
+    assert.ok(record, "audit record persists after clear");
+    assert.equal(record.state, "resolved");
+    assert.equal(record.override.mode, "cancel_goal_and_cards");
+    assert.equal(record.override.outcome, "stopped");
+    assert.equal(record.override.stopped, true);
+    assert.equal(record.override.cleared, true);
+    assert.equal(record.override.threadId, "th_board");
+    assert.equal(record.override.reason, "cancel drifted goal");
+    assert.deepEqual(record.override.paths, ["src/stop-drift.ts"]);
+    assert.equal(record.override.fingerprint, fingerprintBefore);
+    assert.equal(typeof record.override.at, "number");
+
+    const feed = env.runtime.readFeedEntries("p1");
+    assert.equal(feed.length, feedBefore + 1);
+    const overrideFeed = feed.find((entry) => String(entry.id).includes(":override:"));
+    assert.ok(overrideFeed);
+    assert.equal(overrideFeed.kind, "card");
+    assert.equal(overrideFeed.runId, goalId);
+    assert.match(overrideFeed.sentence, /cancel drifted goal/);
+
+    const events = (await env.runtime.getCoordinatorWakeQueue()).pending.p1.events;
+    assert.equal(events.length, eventsBefore + 1);
+    const overrideEvent = events.find((event) => event.kind === "manual_override");
+    assert.ok(overrideEvent);
+    assert.equal(overrideEvent.goalId, goalId);
+    assert.match(overrideEvent.text, /cancel drifted goal/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("override tool requires projectId even with thread project context", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env);
+    await approveGoal(env);
+    writeFileSync(join(env.repo, "src/require-project.ts"), "export const required = 1;\n");
+    assert.equal((await env.runtime.checkScope(goalId)).state, "drifted");
+    const before = env.runtime.getRecord(goalId);
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { goalId, reason: "missing project", mode: "ack" },
+        { threadId: "th_board", projectId: "p1", signal: new AbortController().signal },
+      ),
+      /projectId|required|invalid/i,
+    );
+    const after = env.runtime.getRecord(goalId);
+    assert.equal(after.state, "drifted");
+    assert.equal(after.override, null);
+    assert.deepEqual(after.drift, before.drift);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("cancel override audit survives startup reconcile after clear", async () => {
+  const env = await createEnv();
+  let reloaded = null;
+  try {
+    const { goalId } = await openGoalWithCards(env);
+    await approveGoal(env);
+    writeFileSync(join(env.repo, "src/cancel-audit.ts"), "export const audit = 1;\n");
+    assert.equal((await env.runtime.checkScope(goalId)).state, "drifted");
+    const raw = await env.harness.behavior.callAgentTool(
+      "orchestrate_manual_override",
+      { projectId: "p1", goalId, reason: "keep cancel audit", mode: "cancel_goal_and_cards", stop: true },
+      { threadId: "th_board", projectId: "p1", signal: new AbortController().signal },
+    );
+    assert.equal(JSON.parse(raw).cleared, true);
+    const reload = await env.harness.lifecycle.reload(plugin);
+    reloaded = reload.harness;
+    const record = getSyncGuardRuntimeForTests().getRecord(goalId);
+    assert.ok(record, "audit record survives startup reconcile");
+    assert.equal(record.override.mode, "cancel_goal_and_cards");
+    assert.equal(record.override.reason, "keep cancel audit");
+    assert.equal(record.override.stopped, true);
+  } finally {
+    env.cleanup();
+    if (reloaded !== null) await reloaded.lifecycle.dispose().catch(() => {});
+  }
+});
+
+test("ack override without goalId ignores kept cancel audit records", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env);
+    await approveGoal(env);
+    writeFileSync(join(env.repo, "src/cancel-audit-resolve.ts"), "export const audit = 1;\n");
+    assert.equal((await env.runtime.checkScope(goalId)).state, "drifted");
+    const raw = await env.harness.behavior.callAgentTool(
+      "orchestrate_manual_override",
+      { projectId: "p1", goalId, reason: "keep cancel audit", mode: "cancel_goal_and_cards", stop: true },
+      { threadId: "th_board", projectId: "p1", signal: new AbortController().signal },
+    );
+    assert.equal(JSON.parse(raw).cleared, true);
+    const recordBefore = env.runtime.getRecord(goalId);
+    const feedBefore = env.runtime.readFeedEntries("p1").length;
+    const eventsBefore = (await env.runtime.getCoordinatorWakeQueue()).pending.p1.events.length;
+    writeFileSync(join(env.repo, "src/later-drift.ts"), "export const later = 1;\n");
+
+    await assert.rejects(
+      env.harness.behavior.callAgentTool(
+        "orchestrate_manual_override",
+        { projectId: "p1", reason: "ack with no goal", mode: "ack" },
+        { threadId: "th_board", projectId: "p1", signal: new AbortController().signal },
+      ),
+      /No Goal or tracked sync scope was found/,
+    );
+
+    const after = env.runtime.getRecord(goalId);
+    assert.equal(after.override.mode, "cancel_goal_and_cards");
+    assert.equal(after.override.reason, recordBefore.override.reason);
+    assert.equal(env.runtime.readFeedEntries("p1").length, feedBefore);
+    assert.equal((await env.runtime.getCoordinatorWakeQueue()).pending.p1.events.length, eventsBefore);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("sync-guard override CLI matches tool validation and audit", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env);
+    await approveGoal(env);
+    writeFileSync(join(env.repo, "src/cli-drift.ts"), "export const cli = 1;\n");
+    assert.equal((await env.runtime.checkScope(goalId)).state, "drifted");
+    const before = env.runtime.getRecord(goalId);
+    const ctx = { threadId: "th_cli", projectId: "p1" };
+
+    const blank = await env.harness.behavior.runCli(
+      ["sync-guard", "override", "--project", "p1", "--goal", goalId, "--reason", "   ", "--mode", "ack", "--json"],
+      ctx,
+    );
+    assert.notEqual(blank.exitCode, 0);
+    assert.match(blank.stderr, /reason/i);
+    const unknown = await env.harness.behavior.runCli(
+      ["sync-guard", "override", "--project", "p404", "--goal", goalId, "--reason", "why", "--mode", "ack", "--json"],
+      ctx,
+    );
+    assert.notEqual(unknown.exitCode, 0);
+    assert.match(unknown.stderr, /not found/i);
+    const noStop = await env.harness.behavior.runCli(
+      [
+        "sync-guard",
+        "override",
+        "--project",
+        "p1",
+        "--goal",
+        goalId,
+        "--reason",
+        "cancel without stop",
+        "--mode",
+        "cancel_goal_and_cards",
+        "--json",
+      ],
+      ctx,
+    );
+    assert.notEqual(noStop.exitCode, 0);
+    assert.match(noStop.stderr, /stop:true/i);
+    assert.equal(env.runtime.getRecord(goalId).state, "drifted");
+    assert.equal(env.runtime.getRecord(goalId).override, null);
+
+    const feedBefore = env.runtime.readFeedEntries("p1").length;
+    const eventsBefore = (await env.runtime.getCoordinatorWakeQueue()).pending.p1.events.length;
+    const cliAck = await env.harness.behavior.runCli(
+      [
+        "sync-guard",
+        "override",
+        "--project",
+        "p1",
+        "--goal",
+        goalId,
+        "--reason",
+        "cli accepted",
+        "--path",
+        "src/cli-drift.ts",
+        "--mode",
+        "ack",
+        "--json",
+      ],
+      ctx,
+    );
+    assert.equal(cliAck.exitCode, 0, cliAck.stderr);
+    const cliResult = JSON.parse(cliAck.stdout);
+    assert.equal(cliResult.saved, true);
+    assert.equal(cliResult.mode, "ack");
+    assert.equal(cliResult.outcome, "acked");
+    assert.equal(cliResult.state, "ack");
+    let record = env.runtime.getRecord(goalId);
+    assert.equal(record.state, "ack");
+    assert.equal(record.override.mode, "ack");
+    assert.equal(record.override.outcome, "acked");
+    assert.equal(record.override.threadId, "th_cli");
+    assert.equal(record.override.reason, "cli accepted");
+    assert.deepEqual(record.override.paths, ["src/cli-drift.ts"]);
+    assert.equal(record.override.fingerprint, before.drift.fingerprint);
+    assert.equal(env.runtime.readFeedEntries("p1").length, feedBefore + 1);
+    const eventsAfterCli = (await env.runtime.getCoordinatorWakeQueue()).pending.p1.events;
+    assert.equal(eventsAfterCli.length, eventsBefore + 1);
+    assert.equal(eventsAfterCli.filter((event) => event.kind === "manual_override").length, 1);
+
+    writeFileSync(join(env.repo, "src/cli-later.ts"), "export const later = 1;\n");
+    const later = await env.runtime.checkScope(goalId);
+    assert.equal(later.state, "drifted");
+    assert.ok(later.alert, "a different later fingerprint alerts again after ack");
+    const laterFingerprint = env.runtime.getRecord(goalId).drift.fingerprint;
+    assert.notEqual(laterFingerprint, before.drift.fingerprint);
+
+    const toolRaw = await env.harness.behavior.callAgentTool(
+      "orchestrate_manual_override",
+      { projectId: "p1", goalId, reason: "tool accepted later", mode: "ack" },
+      { threadId: "th_tool", projectId: "p1", signal: new AbortController().signal },
+    );
+    const toolResult = JSON.parse(toolRaw);
+    assert.equal(toolResult.saved, true);
+    assert.equal(toolResult.mode, "ack");
+    assert.equal(toolResult.outcome, "acked");
+    assert.equal(toolResult.state, "ack");
+    record = env.runtime.getRecord(goalId);
+    assert.equal(record.state, "ack");
+    assert.equal(record.override.threadId, "th_tool");
+    assert.equal(record.override.reason, "tool accepted later");
+    assert.equal(record.override.mode, "ack");
+    assert.equal(record.override.outcome, "acked");
+    assert.equal(record.override.fingerprint, laterFingerprint);
+
+    writeFileSync(join(env.repo, "src/cli-fallback.ts"), "export const fallback = 1;\n");
+    assert.equal((await env.runtime.checkScope(goalId)).state, "drifted");
+    const fallbackFingerprint = env.runtime.getRecord(goalId).drift.fingerprint;
+    const cliFallback = await env.harness.behavior.runCli(
+      ["sync-guard", "override", "--project", "p1", "--reason", "cli fallback ack", "--mode", "ack", "--json"],
+      {},
+    );
+    assert.equal(cliFallback.exitCode, 0, cliFallback.stderr);
+    record = env.runtime.getRecord(goalId);
+    assert.equal(record.state, "ack");
+    assert.equal(record.override.fingerprint, fallbackFingerprint);
+    assert.ok(typeof record.override.threadId === "string" && record.override.threadId.length > 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("sync-guard status --json and goal-status --json expose sync state", async () => {
+  const env = await createEnv();
+  try {
+    const { goalId } = await openGoalWithCards(env);
+    await approveGoal(env);
+    writeFileSync(join(env.repo, "src/status-drift.ts"), "export const status = 1;\n");
+    assert.equal((await env.runtime.checkScope(goalId)).state, "drifted");
+    await env.harness.behavior.callAgentTool(
+      "orchestrate_manual_override",
+      {
+        projectId: "p1",
+        goalId,
+        reason: "status check",
+        paths: ["src/status-drift.ts"],
+        mode: "ack",
+      },
+      { threadId: "th_board", projectId: "p1", signal: new AbortController().signal },
+    );
+
+    const statusRun = await env.harness.behavior.runCli(
+      ["sync-guard", "status", "--project", "p1", "--goal", goalId, "--json"],
+      {},
+    );
+    assert.equal(statusRun.exitCode, 0, statusRun.stderr);
+    const summary = JSON.parse(statusRun.stdout);
+    assert.equal(summary.state, "ack");
+    assert.equal(typeof summary.lastFingerprint, "string");
+    assert.ok(summary.lastFingerprint.length > 0);
+    assert.ok(summary.drift.paths.includes("src/status-drift.ts"));
+    assert.ok(summary.drift.count >= 1);
+    assert.equal(typeof summary.drift.detectedAt, "number");
+    assert.equal(summary.override.mode, "ack");
+    assert.equal(summary.override.reason, "status check");
+    assert.ok(summary.override.paths.length <= 50);
+    assert.equal(typeof summary.updatedAt, "number");
+
+    const goalStatus = await env.harness.behavior.runCli(["goal-status", "--project", "p1", "--json"], {});
+    assert.equal(goalStatus.exitCode, 0, goalStatus.stderr);
+    const goalView = JSON.parse(goalStatus.stdout);
+    assert.deepEqual(goalView.sync, summary);
+
+    const listRun = await env.harness.behavior.runCli(
+      ["sync-guard", "status", "--project", "p1", "--json"],
+      {},
+    );
+    assert.equal(listRun.exitCode, 0, listRun.stderr);
+    const list = JSON.parse(listRun.stdout);
+    assert.ok(Array.isArray(list));
+    const item = list.find((entry) => entry.goalId === goalId);
+    assert.ok(item);
+    assert.equal(item.state, summary.state);
+    assert.equal(item.lastFingerprint, summary.lastFingerprint);
+    assert.equal(item.updatedAt, summary.updatedAt);
+
+    const badAction = await env.harness.behavior.runCli(["sync-guard", "bogus", "--project", "p1"], {});
+    assert.notEqual(badAction.exitCode, 0);
+  } finally {
+    env.cleanup();
   }
 });

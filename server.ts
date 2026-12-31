@@ -1219,7 +1219,7 @@ const goalSyncOverrideRecordSchema = z.object({
   at: z.number(),
   threadId: z.string().max(128),
   fingerprint: z.string().max(128),
-  mode: z.enum(["ack", "clear", "stop"]),
+  mode: z.enum(["ack", "clear", "stop", "cancel_goal_and_cards"]),
   outcome: z.enum(["acked", "cleared", "stopped", "noop"]),
   stopped: z.boolean(),
   cleared: z.boolean(),
@@ -9550,6 +9550,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     summary: string;
     totalCount: number;
     threadId: string | null;
+    entryId?: string;
+    sentence?: string;
   }): string {
     const activeCard =
       args.goal?.cards.find((card) => card.status === "running") ??
@@ -9558,10 +9560,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const cardTitle = (activeCard?.title ?? args.goal?.objective ?? "Goal sync guard").slice(0, 120);
     const label = args.goal === undefined ? "Goal" : runLabel(args.goal);
     const sentence = normalizeFeedSentence(
-      `Unexpected repo change on ${label} ${args.goalId}: ${args.summary}`,
+      args.sentence ?? `Unexpected repo change on ${label} ${args.goalId}: ${args.summary}`,
     ).slice(0, FEED_SENTENCE_MAX);
     const entry: FeedEntryView = {
-      id: `sync:${args.goalId}:${args.fingerprint}`,
+      id: args.entryId ?? `sync:${args.goalId}:${args.fingerprint}`,
       projectId: args.projectId,
       at: args.at,
       cardId,
@@ -9676,6 +9678,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     paths?: Array<string | SyncPathEntry>;
     threadId: string;
     fingerprint?: string | null;
+    probe?: SyncProbeOutcome;
   }): Promise<{
     goalId: string;
     outcome: OverrideRecord["outcome"];
@@ -9734,7 +9737,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             goalStatus: existing!.goalStatus,
           };
     let scope = existing === null ? createScope(goalId, now) : syncScopeFromRecord(existing);
-    const probe = await probeGoalGit({ hostId: meta.hostId, rootPath: meta.cwd });
+    const probe = args.probe ?? (await probeGoalGit({ hostId: meta.hostId, rootPath: meta.cwd }));
     const latestGoal = goalById(goalId);
     if (
       (goal !== undefined && latestGoal === undefined) ||
@@ -9813,6 +9816,290 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     });
   }
 
+  type ManualOverrideMode = "ack" | "cancel_goal_and_cards";
+  let manualOverrideFeedSeq = 0;
+
+  function manualOverrideFallbackThread(goal: GoalRecord | undefined): string | null {
+    if (goal === undefined) return null;
+    const usable = (id: string | null | undefined): string | null => {
+      const value = typeof id === "string" ? id.trim() : "";
+      return value === "" || value.startsWith("starting:") ? null : value;
+    };
+    const origin = goal.origin.kind === "thread" ? goal.origin.threadId : goal.originThreadId;
+    const running = goal.cards.find((card) => card.status === "running");
+    return (
+      usable(origin) ??
+      usable(goal.currentWorkerThreadId) ??
+      usable(running?.threadId ?? null) ??
+      usable(running?.workerThreadId ?? null) ??
+      goal.cards.map((card) => usable(card.threadId ?? card.workerThreadId ?? null)).find((id) => id !== null) ??
+      null
+    );
+  }
+
+  function recordManualOverrideEvent(args: {
+    goal: GoalRecord | undefined;
+    goalId: string;
+    projectId: string;
+    threadId: string;
+    mode: ManualOverrideMode;
+    outcome: OverrideRecord["outcome"];
+    reason: string;
+    fingerprint: string;
+    at: number;
+    summary: string;
+    totalCount: number;
+    sentence: string;
+  }): { feedId: string; coordinatorQueued: boolean } {
+    const activeCard =
+      args.goal?.cards.find((card) => card.status === "running") ??
+      args.goal?.cards.find((card) => card.status !== "green");
+    const label = args.goal === undefined ? "Goal" : runLabel(args.goal);
+    enqueueCoordinatorEvent({
+      projectId: args.projectId,
+      goalId: args.goalId,
+      goalLabel: label,
+      cardId: activeCard?.id ?? "",
+      cardKey: activeCard?.key ?? "",
+      cardTitle: (activeCard?.title ?? args.goal?.objective ?? "Goal sync").slice(0, 120),
+      kind: "manual_override",
+      text: `Manual override ${args.mode} (${args.outcome}): ${args.reason}`.slice(0, 500),
+    });
+    manualOverrideFeedSeq += 1;
+    const feedId = insertGoalSyncFeed({
+      goal: args.goal,
+      goalId: args.goalId,
+      projectId: args.projectId,
+      fingerprint: args.fingerprint,
+      at: args.at,
+      summary: args.summary,
+      totalCount: args.totalCount,
+      threadId: args.threadId,
+      entryId: `sync:${args.goalId}:override:${args.mode}:${args.at}:${manualOverrideFeedSeq}`,
+      sentence: args.sentence,
+    });
+    return { feedId, coordinatorQueued: configCache.coordinatorWakeEnabled };
+  }
+
+  async function runManualOverride(args: {
+    projectId: string;
+    goalId?: string;
+    reason: string;
+    paths?: string[];
+    mode?: string;
+    stop?: boolean;
+    threadId?: string | null;
+    allowThreadFallback?: boolean;
+  }): Promise<{
+    saved: true;
+    goalId: string;
+    outcome: OverrideRecord["outcome"];
+    state: SyncScope["state"];
+    fingerprint: string | null;
+    mode: ManualOverrideMode;
+    record: OverrideRecord;
+    sync: z.infer<typeof goalSyncSummarySchema> | null;
+    stopped: boolean;
+    cleared: boolean;
+    feedId: string;
+    coordinatorQueued: boolean;
+  }> {
+    const projectId = args.projectId.trim();
+    if (projectId === "") {
+      throw new PluginCliError("A project id is required for a sync override.", { code: "project_required" });
+    }
+    const reason = args.reason.trim();
+    if (reason === "") {
+      throw new PluginCliError("A reason is required for a sync override.", { code: "sync_override_invalid" });
+    }
+    if (reason.length > SYNC_MAX_REASON_LEN) {
+      throw new PluginCliError(`A sync override reason must be at most ${SYNC_MAX_REASON_LEN} characters.`, {
+        code: "sync_override_invalid",
+      });
+    }
+    const paths = (args.paths ?? []).map((path) => path.trim());
+    if (paths.length > SYNC_MAX_PATHS) {
+      throw new PluginCliError(`A sync override accepts at most ${SYNC_MAX_PATHS} paths.`, {
+        code: "sync_override_invalid",
+      });
+    }
+    if (paths.some((path) => path === "" || path.length > SYNC_MAX_PATH_LEN)) {
+      throw new PluginCliError(
+        `Sync override paths must be non-empty and at most ${SYNC_MAX_PATH_LEN} characters.`,
+        { code: "sync_override_invalid" },
+      );
+    }
+    const rawMode = (args.mode ?? "ack").trim();
+    if (rawMode !== "ack" && rawMode !== "cancel_goal_and_cards") {
+      throw new PluginCliError(`Unknown sync override mode "${rawMode}".`, { code: "sync_override_invalid" });
+    }
+    const mode: ManualOverrideMode = rawMode;
+    const projects = await bb.sdk.projects.list({ includePersonal: false });
+    if (!projects.some((project) => project.id === projectId)) {
+      throw new PluginCliError(`Project ${projectId} was not found.`, { code: "project_not_found" });
+    }
+    const explicitGoalId = (args.goalId ?? "").trim();
+    let goal: GoalRecord | undefined;
+    let tracked: GoalSyncRecord | null = null;
+    if (explicitGoalId !== "") {
+      goal = goalById(explicitGoalId);
+      if (goal === undefined) {
+        throw new PluginCliError(`Goal ${explicitGoalId} was not found.`, { code: "goal_not_found" });
+      }
+      if (goal.projectId !== projectId) {
+        throw new PluginCliError(`Goal ${goal.id} belongs to project ${goal.projectId}, not ${projectId}.`, {
+          code: "goal_wrong_project",
+        });
+      }
+    } else {
+      goal = latestGoal(projectId);
+      if (goal === undefined) {
+        tracked = listGoalSyncRecords(projectId).find(isTrackedSyncRecord) ?? null;
+        if (tracked === null) {
+          throw new PluginCliError(`No Goal or tracked sync scope was found for project ${projectId}.`, {
+            code: "goal_not_found",
+          });
+        }
+        goal = goalById(tracked.goalId);
+      }
+    }
+    const targetGoalId = goal?.id ?? tracked!.goalId;
+    let threadId = (args.threadId ?? "").trim();
+    if (threadId === "" && args.allowThreadFallback === true) {
+      threadId = manualOverrideFallbackThread(goal) ?? "";
+    }
+    if (threadId === "") {
+      throw new PluginCliError("A thread context is required for a sync override.", { code: "thread_required" });
+    }
+    if (threadId.length > 128) {
+      throw new PluginCliError("A thread id for a sync override must be at most 128 characters.", {
+        code: "sync_override_invalid",
+      });
+    }
+
+    if (mode === "ack") {
+      const probeLocation =
+        goal !== undefined
+          ? { hostId: goal.location.hostId, rootPath: goal.location.rootPath }
+          : { hostId: tracked!.hostId, rootPath: tracked!.cwd };
+      const probe = await probeGoalGit(probeLocation);
+      if (!probe.ok) {
+        throw new PluginCliError(
+          `Goal Sync Guard git probe failed for ${targetGoalId}: ${probe.timedOut ? "timeout" : (probe.error ?? "probe failed")}. Nothing was acknowledged.`,
+          { code: "sync_probe_failed" },
+        );
+      }
+      const result = await applyGoalSyncOverride({
+        goalId: targetGoalId,
+        reason,
+        mode: "ack",
+        threadId,
+        paths,
+        probe,
+      });
+      if (result.outcome !== "acked") {
+        throw new PluginCliError(`Goal Sync Guard has no matching drift to acknowledge for ${targetGoalId}.`, {
+          code: "sync_no_drift",
+        });
+      }
+      const audit = result.record;
+      const notifications = recordManualOverrideEvent({
+        goal,
+        goalId: targetGoalId,
+        projectId,
+        threadId,
+        mode,
+        outcome: audit.outcome,
+        reason,
+        fingerprint: audit.fingerprint,
+        at: audit.at,
+        summary: result.sync?.drift?.summary ?? "",
+        totalCount: result.sync?.drift?.count ?? 0,
+        sentence: `Acknowledged Goal Sync Guard drift on ${goal === undefined ? "Goal" : runLabel(goal)} ${targetGoalId}: ${reason}`,
+      });
+      return {
+        saved: true,
+        goalId: targetGoalId,
+        outcome: audit.outcome,
+        state: result.state,
+        fingerprint: result.fingerprint,
+        mode,
+        record: audit,
+        sync: result.sync,
+        stopped: audit.stopped,
+        cleared: audit.cleared,
+        ...notifications,
+      };
+    }
+
+    if (goal === undefined) {
+      throw new PluginCliError(`Goal ${targetGoalId} was not found.`, { code: "goal_not_found" });
+    }
+    const current = resolveGoalForMutation(projectId, goal.id);
+    // awaiting_acceptance still needs the explicit stop:true flag, though its workers are already done.
+    const needsStopGuard = !GOAL_TERMINAL_STATUSES.includes(current.status);
+    if (needsStopGuard && args.stop !== true) {
+      throw new PluginCliError(
+        `${runLabel(current)} is ${current.status}; pass stop:true to cancel the Goal and its cards.`,
+        { code: "stop_required" },
+      );
+    }
+    const meta = syncMetaFor(current);
+    const existingRecord = readGoalSyncRecord(current.id);
+    let stopped = false;
+    if (needsStopGuard && !goalIsFinished(current.status)) {
+      await stopGoal(projectId, current.id);
+      stopped = true;
+    }
+    const priorRecord = readGoalSyncRecord(current.id) ?? existingRecord;
+    await clearGoal(projectId, current.id);
+    const now = Date.now();
+    const auditFingerprint = priorRecord?.drift?.fingerprint ?? priorRecord?.lastFingerprint ?? "";
+    const baseScope = priorRecord === null ? createScope(current.id, now) : syncScopeFromRecord(priorRecord);
+    const applied = applyOverride(
+      baseScope,
+      {
+        reason,
+        paths,
+        threadId,
+        ...(auditFingerprint === "" ? {} : { fingerprint: auditFingerprint }),
+        mode: "cancel_goal_and_cards",
+        stopped,
+      },
+      now,
+    );
+    const nextRecord = syncRecordFrom(applied.scope, meta, priorRecord);
+    writeGoalSyncRecord(nextRecord, { allowDisposed: true });
+    onSyncTrackingChanged();
+    const notifications = recordManualOverrideEvent({
+      goal: current,
+      goalId: current.id,
+      projectId,
+      threadId,
+      mode,
+      outcome: applied.record.outcome,
+      reason,
+      fingerprint: applied.record.fingerprint,
+      at: applied.record.at,
+      summary: "",
+      totalCount: 0,
+      sentence: `Cancelled ${runLabel(current)} and cleared its cards via manual override: ${reason}`,
+    });
+    return {
+      saved: true,
+      goalId: current.id,
+      outcome: applied.record.outcome,
+      state: applied.scope.state,
+      fingerprint: applied.record.fingerprint,
+      mode,
+      record: applied.record,
+      sync: goalSyncSummaryFor(current.id),
+      stopped,
+      cleared: applied.record.cleared,
+      ...notifications,
+    };
+  }
+
   const SYNC_COALESCE_MS = 200;
   const SYNC_SWEEP_INTERVAL_MS = 60_000;
   const SYNC_SWEEP_JITTER_MS = 15_000;
@@ -9838,7 +10125,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
   }
 
+  // A cancel_goal_and_cards record is the kept audit for a cleared Goal, not live tracking.
+  function isManualCancelAuditRecord(record: GoalSyncRecord): boolean {
+    return record.override?.mode === "cancel_goal_and_cards";
+  }
+
   function isTrackedSyncRecord(record: GoalSyncRecord): boolean {
+    if (isManualCancelAuditRecord(record)) return false;
     if (record.pendingSiblingPropagation === true) return true;
     if (record.stopped) return false;
     const goal = goalById(record.goalId);
@@ -10016,6 +10309,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   async function pruneGoalSyncScopes(now: number): Promise<string[]> {
     const pruned: string[] = [];
     const goalGoneOrComplete = (record: GoalSyncRecord): boolean => {
+      if (isManualCancelAuditRecord(record)) return false;
       if (record.pendingSiblingPropagation === true) return false;
       const goal = goalById(record.goalId);
       return goal === undefined || goal.status === "complete";
@@ -10027,6 +10321,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const expired = pruneOrphanScopes(remaining, now, SYNC_ORPHAN_WINDOW_MS);
     for (const goalId of expired.pruned) {
       const stillExpired = (record: GoalSyncRecord): boolean => {
+        if (isManualCancelAuditRecord(record)) return false;
         if (goalGoneOrComplete(record)) return true;
         const scope = syncScopeFromRecord(record);
         return pruneOrphanScopes([scope], now, SYNC_ORPHAN_WINDOW_MS).pruned.length > 0;
@@ -17380,45 +17675,32 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_manual_override",
     description:
-      "Record an audited manual override for Goal Sync Guard drift: acknowledge, clear, or stop a drifted scope with a required reason. Optionally pass the drifted paths and fingerprint shown in the alert. The override stores reason, paths, actor thread, fingerprint, mode and outcome on the goal_sync record.",
+      "Record an audited manual override for Goal Sync Guard drift with a required reason. mode ack acknowledges only the current probed drift fingerprint; mode cancel_goal_and_cards stops (when active, requires stop:true) then clears the Goal through the existing primitives and marks its cards superseded. Writes a bounded audit record, one feed entry and one coordinator event.",
     presentation: {
       label: { pending: "Recording sync override", completed: "Recorded sync override" },
     },
     parameters: z.object({
-      goalId: z.string().trim().min(1).max(128),
-      mode: z.enum(["ack", "clear", "stop"]).optional(),
-      reason: z.string().trim().min(1).max(500),
-      paths: z.array(z.string().trim().min(1).max(512)).max(50).optional(),
-      fingerprint: z.string().trim().max(128).optional(),
-      projectId: z.string().optional(),
+      projectId: z.string().trim().min(1).max(128),
+      goalId: z.string().trim().min(1).max(128).optional(),
+      reason: z.string().trim().min(1).max(SYNC_MAX_REASON_LEN),
+      paths: z.array(z.string().trim().min(1).max(SYNC_MAX_PATH_LEN)).max(SYNC_MAX_PATHS).optional(),
+      mode: z.enum(["ack", "cancel_goal_and_cards"]).default("ack"),
+      stop: z.boolean().optional(),
     }),
-    async execute({ goalId, mode, reason, paths, fingerprint, projectId }, context) {
-      if (context.threadId === undefined) {
+    async execute({ projectId, goalId, reason, paths, mode, stop }, context) {
+      if (context.threadId === undefined || context.threadId.trim() === "") {
         throw new Error("orchestrate_manual_override must run inside a thread.");
       }
-      const goal = goalById(goalId);
-      const existing = readGoalSyncRecord(goalId);
-      const goalProjectId = goal?.projectId ?? existing?.projectId ?? null;
-      if (goalProjectId === null) {
-        throw new PluginCliError(`Goal ${goalId} was not found for a sync override.`, {
-          code: "sync_scope_missing",
-        });
-      }
-      const actorProjectId = projectId ?? context.projectId;
-      if (actorProjectId !== undefined && actorProjectId !== goalProjectId) {
-        throw new PluginCliError(`Goal ${goalId} belongs to project ${goalProjectId}, not ${actorProjectId}.`, {
-          code: "sync_override_wrong_project",
-        });
-      }
-      const result = await applyGoalSyncOverride({
-        goalId,
+      const result = await runManualOverride({
+        projectId,
+        ...(goalId === undefined ? {} : { goalId }),
         reason,
-        mode: mode ?? "ack",
-        threadId: context.threadId,
         ...(paths === undefined ? {} : { paths }),
-        ...(fingerprint === undefined ? {} : { fingerprint }),
+        mode,
+        ...(stop === undefined ? {} : { stop }),
+        threadId: context.threadId,
       });
-      return JSON.stringify({ saved: true, ...result });
+      return JSON.stringify(result);
     },
   });
 
@@ -18758,6 +19040,108 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 : goal.status === "queued"
                   ? `${goalSummary(goal)}\n\nQueued behind the plan in progress; it starts planning when that goal's plan is approved.`
                   : `${goalSummary(goal)}\n\n${goal.planMarkdown ?? "Planner is drafting the plan. Run `bb orchestrate goal-status` to follow it."}`,
+            };
+          },
+        }),
+        "sync-guard": cliCommand({
+          summary: "Inspect Goal Sync Guard state or record an audited manual override",
+          positionals: [
+            {
+              name: "action",
+              description: "status or override",
+              required: true,
+            },
+          ],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            goal: { type: "string", description: "Goal id (defaults to the project's latest Goal or tracked scope)" },
+            reason: { type: "string", description: "Required for override: why the drift is accepted or cancelled" },
+            path: {
+              type: "string",
+              repeatable: true,
+              description: "Drifted path to record in the override audit (repeatable, max 50)",
+            },
+            mode: {
+              type: "enum",
+              values: ["ack", "cancel_goal_and_cards"],
+              default: "ack",
+              description: "Override mode: ack (default) or cancel_goal_and_cards",
+            },
+            stop: { type: "boolean", description: "Required with cancel_goal_and_cards while the Goal is active" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const action = input.positionals.action.trim();
+            if (action !== "status" && action !== "override") {
+              throw new PluginCliError(`Unknown sync-guard action "${action}".`, {
+                code: "invalid_action",
+                hint: "Use status or override.",
+              });
+            }
+            const projectId = (input.options.project ?? context.projectId ?? "").trim();
+            if (projectId === "") {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const projects = await bb.sdk.projects.list({ includePersonal: false });
+            if (!projects.some((project) => project.id === projectId)) {
+              throw new PluginCliError(`Project ${projectId} was not found.`, { code: "project_not_found" });
+            }
+            if (action === "status") {
+              const goalId = (input.options.goal ?? "").trim();
+              if (goalId !== "") {
+                const goal = goalById(goalId);
+                const record = readGoalSyncRecord(goalId);
+                if (goal === undefined && record === null) {
+                  throw new PluginCliError(`Goal ${goalId} was not found.`, { code: "goal_not_found" });
+                }
+                if (
+                  (goal !== undefined && goal.projectId !== projectId) ||
+                  (record !== null && record.projectId !== projectId)
+                ) {
+                  throw new PluginCliError(`Goal ${goalId} does not belong to project ${projectId}.`, {
+                    code: "goal_wrong_project",
+                  });
+                }
+                const summary = goalSyncSummaryFor(goalId);
+                return {
+                  exitCode: 0,
+                  stdout: input.options.json
+                    ? JSON.stringify(summary)
+                    : summary === null
+                      ? `No Goal Sync Guard state for goal ${goalId}.`
+                      : `Goal Sync Guard ${goalId}: ${summary.state}${summary.drift === null ? "" : ` — ${summary.drift.count} change${summary.drift.count === 1 ? "" : "s"}`}`,
+                };
+              }
+              const summaries = listGoalSyncRecords(projectId)
+                .map((record) => {
+                  const summary = goalSyncSummaryFor(record.goalId);
+                  return summary === null ? null : { goalId: record.goalId, ...summary };
+                })
+                .filter((item): item is NonNullable<typeof item> => item !== null);
+              return {
+                exitCode: 0,
+                stdout: input.options.json
+                  ? JSON.stringify(summaries)
+                  : summaries.length === 0
+                    ? "No tracked Goal Sync Guard scopes for this project."
+                    : summaries.map((item) => `${item.goalId}: ${item.state}`).join("\n"),
+              };
+            }
+            const result = await runManualOverride({
+              projectId,
+              ...(input.options.goal === undefined ? {} : { goalId: input.options.goal }),
+              reason: input.options.reason ?? "",
+              paths: input.options.path ?? [],
+              mode: input.options.mode,
+              ...(input.options.stop === undefined ? {} : { stop: input.options.stop }),
+              threadId: context.threadId,
+              allowThreadFallback: true,
+            });
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(result)
+                : `Sync override ${result.mode} (${result.outcome}) on ${result.goalId}: ${result.state}`,
             };
           },
         }),

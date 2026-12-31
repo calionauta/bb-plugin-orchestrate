@@ -8374,12 +8374,9 @@ test("a coordinator escalation wakes the coordinator thread with the digest and 
   const sendGate = new Promise((resolve) => {
     releaseSend = resolve;
   });
-  let markSendStarted = () => {};
-  const sendStarted = new Promise((resolve) => {
-    markSendStarted = resolve;
-  });
+  let sendStarted = false;
   hooks.beforeSend = async () => {
-    markSendStarted();
+    sendStarted = true;
     await sendGate;
   };
 
@@ -8393,7 +8390,7 @@ test("a coordinator escalation wakes the coordinator thread with the digest and 
   assert.equal(result.coordinatorWake, "queued");
   assert.equal(result.goalId, goalId);
 
-  await sendStarted;
+  await waitFor(() => sendStarted, "coordinator wake send started");
   const inFlight = await env.api.storage.kv.get("coordinator-wake-queue:v1");
   assert.ok(inFlight.pending.p1, "in-flight batch stays in the persisted queue until delivery finishes");
   const secondRaw = await harness.behavior.callAgentTool(

@@ -83,7 +83,7 @@ export type DriftInfo = {
   detectedAt: number;
 };
 
-export type OverrideMode = "ack" | "clear" | "stop";
+export type OverrideMode = "ack" | "clear" | "stop" | "cancel_goal_and_cards";
 export type OverrideOutcome = "acked" | "cleared" | "stopped" | "noop";
 
 export type OverrideRecord = {
@@ -163,6 +163,7 @@ export type SyncOverrideInput = {
   threadId: string;
   fingerprint?: string | null;
   mode?: OverrideMode;
+  stopped?: boolean;
 };
 
 const ACTIVE_SCOPE_STATUSES = new Set(["planning", "running"]);
@@ -661,6 +662,25 @@ export function applyOverride(
     };
     outcome = "stopped";
     stopped = true;
+    cleared = true;
+  } else if (mode === "cancel_goal_and_cards") {
+    stopped = override.stopped === true;
+    next = {
+      ...scope,
+      state: "resolved",
+      stopped: scope.stopped || stopped,
+      fingerprint: null,
+      entries: [],
+      totalCount: 0,
+      summary: "",
+      reason: "override cancel_goal_and_cards",
+      drift: null,
+      ackedFingerprint: null,
+      lastAlertAt: null,
+      orphanedAt: null,
+      updatedAt: now,
+    };
+    outcome = stopped ? "stopped" : "cleared";
     cleared = true;
   } else {
     // ack requires a current drift and only suppresses the matching fingerprint
