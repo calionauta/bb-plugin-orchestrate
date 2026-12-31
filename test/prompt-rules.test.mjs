@@ -116,7 +116,6 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
       "1574c7d938194c1dd73d06b5e5f728e921b2981f490ea2f17af204dd06d5050e",
       "b940004bbdc21f698ff064d4ef2e5ac39b41ceeb02c19cbc6e0ea7524b911655",
       "7644fd505a2a3fa0ddfdb3b030107bfaf40acd23713fccf53dcf6b1c89396980",
-      "93385ab6056796b173d0f8abbc9b6e21d567d46ebf5af2a42f55d7d3cf7329ee",
     ],
     planPrompt: [
       "d91b2c103f1b25e05123beb6de94157662435061008d13c3e150a12217c80862",
@@ -141,18 +140,13 @@ test("legacy prompt hash table covers released and previous branch defaults", ()
     planReviewPrompt: [
       "66ed02d97e29967b9ec16c2477f603d79afc7972ef24fcb511a8c1733bbd85b4",
       "ab6d08b9ddc4a474838008a9a5f1f0f04d8b9ff7008fde0f0381cfce1a6b7994",
-      "0a02ec41f1298f2689474b5599d4e2e58c62e1b942c9f20a13b55e96a7759a38",
-    ],
-    reviewAcceptancePrompt: [
-      "765434d7a43d2b83203774259e041ebf8c6033563651c5e1929185aaad518b33",
-      "65544527dccb8ed6ba8b3d0891dea4a330d8496710ff373b5868062e484c5a40",
     ],
     interfaceProposalPrompt: ["27e299fe81e332b3c4f9ab01f26ea711c5721852d9c382c50a43d71568d5d177"],
     interfaceHybridPrompt: ["9fcc9478826c30d839dd4486b2ccb50e944d4cecb738116383622989dae6cfaa"],
     interfaceContrastPrompt: ["7f364aa4b54ada99146efbb5b66774adb43a420e6432dde44c39920adf591962"],
     goalPlannerPrompt: [
-      "440f98f0a56697122a9d78e0e09f7d8bc88b15c4c468b038ef681463a5440dc7",
       "2d295c4dd07ccf1d19e8ac172300b67d0b7af512924011ddd4ad4963c1094d90",
+      "440f98f0a56697122a9d78e0e09f7d8bc88b15c4c468b038ef681463a5440dc7",
     ],
     goalWorkerPrompt: ["80d85c91be8003ba1f6ab4056b55631014b7afe58db6e9c5bdd11d585f847d82"],
     kanvasCardPrompt: ["828263ce34650447970e91c87065d8ca0f99ccc5f91e31c1f7b0197bf1228dde"],
@@ -202,36 +196,28 @@ test("one-shot workflow appends configured task kinds to the planner prompt", as
   assert.match(captured, /Configured task kinds:\n- ui \(Changes visible UI components or flows\) -> stage worker/);
 });
 
+test("planner and critique prompts require path:line evidence and treat user-visible text as interface surfaces", async () => {
+  assert.match(DEFAULT_PLAN_PROMPT, /Evidence rule: for every existing API/);
+  assert.match(DEFAULT_PLAN_PROMPT, /path\/file\.ts:123/);
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /path:line citation/);
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /User-visible text surfaces/);
+  assert.match(DEFAULT_PLAN_CRITIQUE_PROMPT, /thread messages, feed entries, CLI or tool output/);
+  assert.match(DEFAULT_LITE_PLAN_PROMPT, /Evidence rule: for every existing API/);
+  assert.match(DEFAULT_GOAL_PLANNER_PROMPT, /Evidence rule: for every existing API/);
+  const refs = new URL("../skills/orchestrate/references/", import.meta.url);
+  const source = await readFile(new URL("plan-workflow.js", refs), "utf8");
+  assert.match(source, /Evidence rule: for every existing API/);
+  assert.match(source, /args\.contractDigest/);
+  assert.match(source, /User-visible text surfaces/);
+  for (const script of ["lite-plan-workflow.js", "one-shot-plan-workflow.js"]) {
+    const workflowSource = await readFile(new URL(script, refs), "utf8");
+    assert.match(workflowSource, /Evidence rule: for every existing API/, `${script} must carry the evidence rule`);
+    assert.match(workflowSource, /args\.contractDigest/, `${script} must render args.contractDigest`);
+  }
+});
+
 test("creation prompts ask for the UI flag and point structured shaping at the design vocabulary", () => {
   assert.match(DEFAULT_GOAL_PLANNER_PROMPT, /ui \(REQUIRED boolean; true when the card changes what a user sees or interacts with/);
   assert.match(DEFAULT_GOAL_PLANNER_PROMPT, /every card that changes a visible or interactive surface sets ui:true/);
   assert.match(DEFAULT_SHAPE_PROMPT, /~\/\.agents\/workflow-ui\.md/);
-});
-
-test("planner and reviewer prompts require contract tables, writer proofs, and advisory separation", async () => {
-  for (const prompt of [DEFAULT_SHAPE_PROMPT, DEFAULT_PLAN_PROMPT, DEFAULT_LITE_PLAN_PROMPT]) {
-    assert.match(prompt, /Contract table and negative constraints \(mandatory\)/);
-    assert.match(prompt, /producer -> transport\/read path -> consumer\/UI -> persistence\/writer/);
-    assert.match(prompt, /every existing writer\/persistence path/);
-  }
-  for (const prompt of [DEFAULT_PLAN_CRITIQUE_PROMPT, DEFAULT_PLAN_REVIEW_PROMPT]) {
-    assert.match(prompt, /contract table mapping producer -> transport\/read path -> consumer\/UI -> persistence\/writer/);
-    assert.match(prompt, /every existing writer\/persistence path/);
-  }
-  assert.match(DEFAULT_PLAN_REVIEW_PROMPT, /Fix hygiene: verify each blocking item against the actual code/);
-  assert.match(DEFAULT_PLAN_REVIEW_PROMPT, /verify the fix itself against the code it touches/);
-  assert.match(DEFAULT_PLAN_REVIEW_PROMPT, /notes are advisory, never trigger plan repair/);
-  assert.match(DEFAULT_PLAN_REVIEW_PROMPT, /blocked verdict requires at least one blocking item/);
-  assert.match(DEFAULT_GOAL_PLANNER_PROMPT, /record in notes a compact contract table/);
-
-  const refs = new URL("../skills/orchestrate/references/", import.meta.url);
-  for (const file of ["shape-workflow.js", "lite-plan-workflow.js", "plan-workflow.js", "one-shot-plan-workflow.js"]) {
-    const text = await readFile(new URL(file, refs), "utf8");
-    assert.match(text, /Contract table and negative constraints \(mandatory\)/, file);
-  }
-  const planWorkflow = await readFile(new URL("plan-workflow.js", refs), "utf8");
-  assert.match(planWorkflow, /Contract table checks:/);
-  const planReview = await readFile(new URL("plan-review-workflow.js", refs), "utf8");
-  assert.match(planReview, /Fix hygiene: verify each blocking item against the actual code/);
-  assert.match(planReview, /Advisory separation:/);
 });

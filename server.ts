@@ -351,6 +351,7 @@ import {
   type PlanningInteractionAction,
 } from "./lib/planning-interactions.ts";
 import { shellCommandProblem } from "./lib/shell-command.ts";
+import { buildContractDigest, listRepoFiles } from "./lib/plan-digest.ts";
 import {
   addDigestEntry,
   digestEntryForGoal,
@@ -376,6 +377,26 @@ import {
   type FeedChangeType,
   type FeedEntryView,
 } from "./lib/feed.ts";
+import {
+  SYNC_MAX_OVERRIDES,
+  SYNC_MAX_PATHS,
+  SYNC_MAX_PATH_LEN,
+  SYNC_MAX_REASON_LEN,
+  SYNC_MAX_SUMMARY_LEN,
+  SYNC_PLUGIN_OWNED_PATHS,
+  applyObservation,
+  applyOverride,
+  createScope,
+  parsePorcelainV2Z,
+  pathBloomFilter,
+  resolveScope,
+  type Baseline,
+  type OverrideMode,
+  type OverrideRecord,
+  type SyncObservation,
+  type SyncPathEntry,
+  type SyncScope,
+} from "./lib/sync-guard.ts";
 import {
   isWorkingOrchestrateThread,
   roleFromMetadata,
@@ -735,6 +756,7 @@ const planningSessionSchema = z.object({
   planInput: z.string(),
   attachments: z.array(z.object({ name: z.string(), content: z.string() })),
   definitionOfDone: z.string(),
+  contractDigest: z.string().optional(),
   prompts: z.record(z.string(), z.string()),
   challenge: z.string(),
   answers: z.array(z.unknown()),
@@ -1140,6 +1162,83 @@ const goalRecordSchema = z.object({
   worktreeNote: z.string().nullable().optional(),
 });
 const goalsSchema = z.record(z.string(), goalRecordSchema);
+const goalSyncPathEntrySchema = z.object({
+  path: z.string().max(SYNC_MAX_PATH_LEN),
+  status: z.string().max(8),
+});
+const goalSyncOverrideRecordSchema = z.object({
+  reason: z.string().max(SYNC_MAX_REASON_LEN),
+  paths: z.array(z.string().max(SYNC_MAX_PATH_LEN)).max(SYNC_MAX_PATHS),
+  at: z.number(),
+  threadId: z.string().max(128),
+  fingerprint: z.string().max(128),
+  mode: z.enum(["ack", "clear", "stop"]),
+  outcome: z.enum(["acked", "cleared", "stopped", "noop"]),
+  stopped: z.boolean(),
+  cleared: z.boolean(),
+});
+const goalSyncSummarySchema = z.object({
+  state: z.enum(["synced", "drifted", "ack", "resolved", "degraded"]),
+  lastFingerprint: z.string().max(128).nullable(),
+  drift: z
+    .object({
+      fingerprint: z.string().max(128),
+      kind: z.enum(["drift", "orphan"]),
+      reason: z.string().max(SYNC_MAX_REASON_LEN),
+      paths: z.array(z.string().max(SYNC_MAX_PATH_LEN)).max(SYNC_MAX_PATHS),
+      count: z.number().int().min(0),
+      detectedAt: z.number(),
+      summary: z.string().max(SYNC_MAX_SUMMARY_LEN),
+    })
+    .nullable(),
+  override: goalSyncOverrideRecordSchema.nullable(),
+  updatedAt: z.number(),
+});
+const SYNC_BASELINE_PATHS_MAX = 200;
+const goalSyncBaselineSchema = z.object({
+  head: z.string().max(128),
+  dirtyPaths: z.array(z.string().max(SYNC_MAX_PATH_LEN)).max(SYNC_BASELINE_PATHS_MAX),
+  overflowFilter: z
+    .object({ bits: z.string().max(8192), k: z.number().int().min(1).max(8) })
+    .nullable()
+    .default(null),
+  at: z.number(),
+});
+const goalSyncDriftSchema = z.object({
+  fingerprint: z.string().max(128),
+  kind: z.enum(["drift", "orphan"]),
+  reason: z.string().max(SYNC_MAX_REASON_LEN),
+  paths: z.array(goalSyncPathEntrySchema).max(SYNC_MAX_PATHS),
+  count: z.number().int().min(0),
+  detectedAt: z.number(),
+  head: z.string().max(128).default(""),
+  summary: z.string().max(SYNC_MAX_SUMMARY_LEN).default(""),
+});
+const goalSyncRecordSchema = z.object({
+  goalId: z.string(),
+  projectId: z.string(),
+  cwd: z.string(),
+  hostId: z.string().optional(),
+  goalStatus: z.string().max(32),
+  state: z.enum(["synced", "drifted", "ack", "resolved", "degraded"]),
+  head: z.string().max(128),
+  lastFingerprint: z.string().max(128).nullable(),
+  entries: z.array(goalSyncPathEntrySchema).max(SYNC_MAX_PATHS),
+  totalCount: z.number().int().min(0),
+  summary: z.string().max(SYNC_MAX_SUMMARY_LEN),
+  reason: z.string().max(SYNC_MAX_REASON_LEN),
+  baseline: goalSyncBaselineSchema.nullable(),
+  journal: z.array(z.string().max(SYNC_MAX_PATH_LEN)).max(200),
+  drift: goalSyncDriftSchema.nullable(),
+  override: goalSyncOverrideRecordSchema.nullable(),
+  overrides: z.array(goalSyncOverrideRecordSchema).max(SYNC_MAX_OVERRIDES),
+  ackedFingerprint: z.string().max(128).nullable(),
+  lastAlertAt: z.number().nullable(),
+  orphanedAt: z.number().nullable(),
+  stopped: z.boolean(),
+  updatedAt: z.number(),
+});
+type GoalSyncRecord = z.infer<typeof goalSyncRecordSchema>;
 const queuedGoalSchema = z.object({
   id: z.string(),
   objective: z.string(),
@@ -1220,6 +1319,7 @@ const goalViewSchema = z.object({
   approval: runApprovalSchema.nullable().optional(),
   provenance: runProvenanceSchema.optional(),
   boardError: z.string().nullable().optional(),
+  sync: goalSyncSummarySchema.nullable().optional(),
   plan: runPlanSchema.nullable().optional(),
   currentWorkerThreadId: z.string().nullable().optional(),
   canReplan: z.boolean(),
@@ -2447,6 +2547,56 @@ let planningPollIntervalMs = 1500;
 /** Test seam: let local planning-runner tests poll workflow status quickly. */
 export function setPlanningPollIntervalForTests(ms: number | null): void {
   planningPollIntervalMs = ms ?? 1500;
+}
+
+export type SyncGuardProbeResult = {
+  ok?: boolean;
+  exitCode?: number;
+  output?: string;
+  timedOut?: boolean;
+  error?: string | null;
+};
+export type SyncGuardProbeRequest = {
+  hostId?: string;
+  cwd: string;
+  command: string;
+  timeoutMs: number;
+};
+type SyncGuardProbeHook = (request: SyncGuardProbeRequest) => Promise<SyncGuardProbeResult> | SyncGuardProbeResult;
+let syncGuardProbeHook: SyncGuardProbeHook | null = null;
+/** Test seam: run the single git probe against a temp repo without spawning a real terminal. */
+export function setSyncGuardProbeForTests(probe: SyncGuardProbeHook | null): void {
+  syncGuardProbeHook = probe;
+}
+export type GoalSyncRuntimeTests = {
+  checkScope(goalId: string): Promise<unknown>;
+  checkProject(projectId: string): Promise<unknown[]>;
+  captureBaseline(goalId: string, reason?: string): Promise<void>;
+  recordCompletion(goalId: string, reason?: string): Promise<void>;
+  applyOverride(args: {
+    goalId: string;
+    reason: string;
+    mode?: OverrideMode;
+    paths?: Array<string | SyncPathEntry>;
+    threadId: string;
+    fingerprint?: string | null;
+  }): Promise<unknown>;
+  resolve(goalId: string, event: string): Promise<void>;
+  prune(goalId: string): void;
+  getRecord(goalId: string): GoalSyncRecord | null;
+  listRecords(projectId?: string): GoalSyncRecord[];
+  readFeedEntries(projectId: string): unknown[];
+  getCoordinatorWakeQueue(): unknown;
+  setGoalStatusForTests(goalId: string, status: string): void;
+  closeBoardWatchersForTests(): void;
+};
+let goalSyncRuntimeTests: GoalSyncRuntimeTests | null = null;
+export function setSyncGuardRuntimeForTests(runtime: GoalSyncRuntimeTests | null): void {
+  goalSyncRuntimeTests = runtime;
+}
+export function getSyncGuardRuntimeForTests(): GoalSyncRuntimeTests {
+  if (goalSyncRuntimeTests === null) throw new Error("Goal sync guard runtime is not loaded yet.");
+  return goalSyncRuntimeTests;
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -5494,6 +5644,8 @@ export default async function plugin(bb: BbPluginApi) {
         "CREATE INDEX IF NOT EXISTS planning_sessions_project ON planning_sessions (project_id, created_at)",
         "CREATE TABLE IF NOT EXISTS feed_entries (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, at INTEGER NOT NULL, payload TEXT NOT NULL, screenshot_type TEXT, screenshot_data TEXT)",
         "CREATE INDEX IF NOT EXISTS feed_entries_project ON feed_entries (project_id, at)",
+        "CREATE TABLE IF NOT EXISTS goal_sync (goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, cwd TEXT NOT NULL, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS goal_sync_project ON goal_sync (project_id, updated_at)",
       ]);
       stateDbReady = true;
     }
@@ -6156,6 +6308,7 @@ export default async function plugin(bb: BbPluginApi) {
   const planningRunner = new PlanningRunner({
     store: planningStore,
     executor: planningExecutor,
+    repoFiles: listRepoFiles,
     pollIntervalMs: planningPollIntervalMs,
     log: (message) => bb.log.warn(`planning: ${message}`),
     onSettled: (session) => {
@@ -6187,6 +6340,7 @@ export default async function plugin(bb: BbPluginApi) {
   }): Promise<PlanningSession> {
     const cfg = await getConfig();
     const projectRoot = input.projectRoot ?? (await planningProjectRoot(input.projectId));
+    const contractDigest = await buildContractDigest(projectRoot).catch(() => "");
     return planningRunner.start({
       projectId: input.projectId,
       projectRoot,
@@ -6207,6 +6361,7 @@ export default async function plugin(bb: BbPluginApi) {
       planInput: input.planInput ?? "",
       attachments: input.attachments ?? [],
       definitionOfDone: input.definitionOfDone ?? cfg.definitionOfDone,
+      contractDigest,
       prompts: planningPromptsForProject(cfg, input.projectId),
     });
   }
@@ -6315,6 +6470,9 @@ export default async function plugin(bb: BbPluginApi) {
       else await bb.storage.kv.set(RUNS_KEY, { storedInSqlite: true, bytes, at: Date.now() });
     } catch (error) {
       bb.log.warn(`runs kv mirror failed: ${errorText(error)}`);
+    }
+    for (const goal of Object.values(goals)) {
+      if (goal.status === "complete") deleteGoalSyncRecord(goal.id);
     }
     await recordGoalDigests();
     bb.realtime.publish(CHANGED, { at: Date.now() });
@@ -7580,6 +7738,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             )
             .join("\n")}`;
     const digest = projectDigestBlock(goal.projectId);
+    const contractDigest = existsSync(goal.location.rootPath)
+      ? await buildContractDigest(goal.location.rootPath).catch(() => "")
+      : "";
     const autoFollow = goal.autoFollow ?? null;
     const autoFollowCap = autoFollow?.policy?.maxCards ?? autoFollow?.maxCards ?? 0;
     const autoFollowKinds = autoFollow?.policy?.kinds ?? [];
@@ -7616,6 +7777,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ) +
         (startingMaterial === "" ? "" : `\n\n${startingMaterial}`) +
         kindNote +
+        (contractDigest === ""
+          ? ""
+          : `\n\nRepository contract digest (deterministic, path:line; cite lines you rely on):\n${contractDigest}`) +
         (digest === "" ? "" : `\n\n${digest}`) +
         autoFollowNote,
       goal.definitionOfDone,
@@ -8113,6 +8277,765 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await forceClose();
     }
   }
+
+  // ---- Goal Sync Guard runtime core --------------------------------------
+  const SYNC_GIT_PROBE_DELIMITER = "__ORCHESTRATE_SYNC_GUARD__";
+  const SYNC_GIT_PROBE_MARKER = `\u0000${SYNC_GIT_PROBE_DELIMITER}\u0000`;
+  const SYNC_GIT_PROBE_TIMEOUT_MS = 2000;
+  const SYNC_JOURNAL_MAX = 200;
+  const SYNC_GIT_PROBE_COMMAND = `GIT_OPTIONAL_LOCKS=0 git status --porcelain=v2 -z --untracked-files=normal && printf '\\000${SYNC_GIT_PROBE_DELIMITER}\\000' && git rev-parse HEAD`;
+
+  function syncBaselineFromProbe(head: string, entries: readonly SyncPathEntry[], at: number) {
+    const paths = Array.from(
+      new Set(entries.map((entry) => entry.path.slice(0, SYNC_MAX_PATH_LEN)).filter((path) => path !== "")),
+    );
+    return {
+      head,
+      dirtyPaths: paths.slice(0, SYNC_BASELINE_PATHS_MAX),
+      overflowFilter: paths.length > SYNC_BASELINE_PATHS_MAX ? pathBloomFilter(paths) : null,
+      at,
+    };
+  }
+
+  function syncObservedPaths(
+    entries: readonly SyncPathEntry[],
+    baselinePaths: ReadonlySet<string>,
+    pluginOwned: ReadonlySet<string>,
+  ): string[] {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const entry of entries) {
+      const path = entry.path.slice(0, SYNC_MAX_PATH_LEN);
+      if (path === "" || seen.has(path) || baselinePaths.has(path) || pluginOwned.has(path)) continue;
+      seen.add(path);
+      out.push(path);
+      if (out.length >= SYNC_JOURNAL_MAX) break;
+    }
+    return out;
+  }
+
+  function readGoalSyncRecord(goalId: string): GoalSyncRecord | null {
+    const row = stateDb()
+      .prepare("SELECT payload FROM goal_sync WHERE goal_id = ?")
+      .get(goalId) as { payload: string } | undefined;
+    if (row === undefined) return null;
+    try {
+      const parsed = goalSyncRecordSchema.safeParse(JSON.parse(row.payload) as unknown);
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeGoalSyncRecord(record: GoalSyncRecord): void {
+    const validated = goalSyncRecordSchema.parse(record);
+    stateDb()
+      .prepare(
+        "INSERT INTO goal_sync (goal_id, project_id, cwd, payload, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(goal_id) DO UPDATE SET project_id = excluded.project_id, cwd = excluded.cwd, payload = excluded.payload, updated_at = excluded.updated_at",
+      )
+      .run(validated.goalId, validated.projectId, validated.cwd, JSON.stringify(validated), validated.updatedAt);
+  }
+
+  function deleteGoalSyncRecord(goalId: string): void {
+    stateDb().prepare("DELETE FROM goal_sync WHERE goal_id = ?").run(goalId);
+  }
+
+  function listGoalSyncRecords(projectId?: string): GoalSyncRecord[] {
+    const rows = (
+      projectId === undefined
+        ? stateDb().prepare("SELECT payload FROM goal_sync ORDER BY updated_at DESC").all()
+        : stateDb()
+            .prepare("SELECT payload FROM goal_sync WHERE project_id = ? ORDER BY updated_at DESC")
+            .all(projectId)
+    ) as Array<{ payload: string }>;
+    const out: GoalSyncRecord[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = goalSyncRecordSchema.safeParse(JSON.parse(row.payload) as unknown);
+        if (parsed.success) out.push(parsed.data);
+      } catch {
+        // Ignore a corrupt row; the next check refreshes it.
+      }
+    }
+    return out;
+  }
+
+  function syncScopeFromRecord(record: GoalSyncRecord): SyncScope {
+    return {
+      goalId: record.goalId,
+      state: record.state,
+      head: record.head,
+      fingerprint: record.lastFingerprint,
+      entries: record.entries,
+      totalCount: record.totalCount,
+      summary: record.summary,
+      reason: record.reason,
+      drift:
+        record.drift === null
+          ? null
+          : {
+              goalId: record.goalId,
+              head: record.drift.head,
+              fingerprint: record.drift.fingerprint,
+              kind: record.drift.kind,
+              reason: record.drift.reason,
+              paths: record.drift.paths,
+              totalCount: record.drift.count,
+              summary: record.drift.summary,
+              detectedAt: record.drift.detectedAt,
+            },
+      ackedFingerprint: record.ackedFingerprint,
+      lastAlertAt: record.lastAlertAt,
+      overrides: record.overrides,
+      orphanedAt: record.orphanedAt,
+      stopped: record.stopped,
+      updatedAt: record.updatedAt,
+    };
+  }
+
+  function syncRecordFrom(
+    scope: SyncScope,
+    meta: { goalId: string; projectId: string; cwd: string; hostId: string | undefined; goalStatus: string },
+    prior: GoalSyncRecord | null,
+  ): GoalSyncRecord {
+    return {
+      goalId: meta.goalId,
+      projectId: meta.projectId,
+      cwd: meta.cwd,
+      ...(meta.hostId === undefined ? {} : { hostId: meta.hostId }),
+      goalStatus: meta.goalStatus,
+      state: scope.state,
+      head: scope.head,
+      lastFingerprint: scope.fingerprint,
+      entries: scope.entries,
+      totalCount: scope.totalCount,
+      summary: scope.summary,
+      reason: scope.reason,
+      baseline: prior?.baseline ?? null,
+      journal: prior?.journal ?? [],
+      drift:
+        scope.drift === null
+          ? null
+          : {
+              fingerprint: scope.drift.fingerprint,
+              kind: scope.drift.kind,
+              reason: scope.drift.reason,
+              paths: scope.drift.paths,
+              count: scope.drift.totalCount,
+              detectedAt: scope.drift.detectedAt,
+              head: scope.drift.head,
+              summary: scope.drift.summary,
+            },
+      override: scope.overrides.length > 0 ? scope.overrides[scope.overrides.length - 1] ?? null : null,
+      overrides: scope.overrides,
+      ackedFingerprint: scope.ackedFingerprint,
+      lastAlertAt: scope.lastAlertAt,
+      orphanedAt: scope.orphanedAt,
+      stopped: scope.stopped,
+      updatedAt: scope.updatedAt,
+    };
+  }
+
+  function syncMetaFor(goal: GoalRecord): {
+    goalId: string;
+    projectId: string;
+    cwd: string;
+    hostId: string | undefined;
+    goalStatus: string;
+  } {
+    return {
+      goalId: goal.id,
+      projectId: goal.projectId,
+      cwd: goal.location.rootPath,
+      hostId: goal.location.hostId ?? undefined,
+      goalStatus: goal.status,
+    };
+  }
+
+  function goalSyncSummaryFor(goalId: string): z.infer<typeof goalSyncSummarySchema> | null {
+    const record = readGoalSyncRecord(goalId);
+    if (record === null) return null;
+    return {
+      state: record.state,
+      lastFingerprint: record.lastFingerprint,
+      drift:
+        record.drift === null
+          ? null
+          : {
+              fingerprint: record.drift.fingerprint,
+              kind: record.drift.kind,
+              reason: record.drift.reason,
+              paths: record.drift.paths.slice(0, SYNC_MAX_PATHS).map((entry) => entry.path),
+              count: record.drift.count,
+              detectedAt: record.drift.detectedAt,
+              summary: record.drift.summary,
+            },
+      override: record.override,
+      updatedAt: record.updatedAt,
+    };
+  }
+
+  function goalViewWithSync(goal: GoalRecord) {
+    return { ...goalView(goal), sync: goalSyncSummaryFor(goal.id) };
+  }
+
+  type SyncProbeOutcome =
+    | { ok: true; head: string; entries: SyncPathEntry[] }
+    | { ok: false; timedOut: boolean; error: string | null };
+
+  async function probeGoalGit(location: {
+    hostId: string | null | undefined;
+    rootPath: string;
+  }): Promise<SyncProbeOutcome> {
+    const request: SyncGuardProbeRequest = {
+      ...(location.hostId === null || location.hostId === undefined ? {} : { hostId: location.hostId }),
+      cwd: location.rootPath,
+      command: SYNC_GIT_PROBE_COMMAND,
+      timeoutMs: SYNC_GIT_PROBE_TIMEOUT_MS,
+    };
+    let outcome: SyncGuardProbeResult;
+    if (syncGuardProbeHook !== null) {
+      try {
+        outcome = await syncGuardProbeHook(request);
+      } catch (error) {
+        return { ok: false, timedOut: false, error: errorText(error) };
+      }
+    } else {
+      try {
+        const cfg = await bb.sdk.system.config();
+        const primary = cfg.primaryHostId ?? undefined;
+        const hostId = location.hostId ?? primary;
+        if (primary !== undefined && hostId === primary && !existsSync(location.rootPath)) {
+          return { ok: false, timedOut: false, error: "checkout path is missing on this host" };
+        }
+      } catch {
+        // Fall through to the host command; it will report any host error.
+      }
+      try {
+        const result = await runHostCommand(
+          {
+            hostId: location.hostId ?? undefined,
+            rootPath: location.rootPath,
+            path: join(location.rootPath, "kanvas.json"),
+          },
+          SYNC_GIT_PROBE_COMMAND,
+          SYNC_GIT_PROBE_TIMEOUT_MS,
+        );
+        outcome = { ok: result.exitCode === 0, exitCode: result.exitCode, output: result.output };
+      } catch (error) {
+        const message = errorText(error);
+        return { ok: false, timedOut: /timeout|stopped the command/i.test(message), error: message };
+      }
+    }
+    if (outcome.timedOut === true) {
+      return { ok: false, timedOut: true, error: outcome.error ?? "probe timeout" };
+    }
+    if (outcome.ok === false || (outcome.exitCode !== undefined && outcome.exitCode !== 0) || outcome.error) {
+      return {
+        ok: false,
+        timedOut: false,
+        error: outcome.error ?? `probe failed (exit ${outcome.exitCode ?? 1})`,
+      };
+    }
+    const output = outcome.output ?? "";
+    const markerIndex = output.indexOf(SYNC_GIT_PROBE_MARKER);
+    if (markerIndex === -1) {
+      return { ok: false, timedOut: false, error: "probe output missing delimiter" };
+    }
+    const statusPart = output.slice(0, markerIndex);
+    const headPart = output.slice(markerIndex + SYNC_GIT_PROBE_MARKER.length);
+    const head = headPart.trim().split(/\r?\n/)[0]?.trim() ?? "";
+    if (head === "") return { ok: false, timedOut: false, error: "probe output missing head" };
+    return {
+      ok: true,
+      head,
+      entries: parsePorcelainV2Z(statusPart).map((entry) => ({
+        path: entry.path.slice(0, SYNC_MAX_PATH_LEN),
+        status: entry.status,
+      })),
+    };
+  }
+
+  function syncBaselineFromRecord(record: GoalSyncRecord): Baseline | null {
+    if (record.baseline === null) return null;
+    return {
+      goalId: record.goalId,
+      head: record.baseline.head,
+      entries: record.baseline.dirtyPaths.map((path) => ({ path, status: "" })),
+      fingerprint: "",
+      at: record.baseline.at,
+      overflowFilter: record.baseline.overflowFilter,
+    };
+  }
+
+  const goalSyncLocks = new Map<string, Promise<void>>();
+
+  function withGoalSyncLock<T>(goalId: string, task: () => Promise<T>): Promise<T> {
+    const previous = goalSyncLocks.get(goalId) ?? Promise.resolve();
+    const run = previous.then(task);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    goalSyncLocks.set(goalId, settled);
+    void settled.then(() => {
+      if (goalSyncLocks.get(goalId) === settled) goalSyncLocks.delete(goalId);
+    });
+    return run;
+  }
+
+  async function runGoalSyncLocked(
+    goalId: string,
+    mode: "check" | "baseline" | "completion",
+  ): Promise<GoalSyncCheckResult | null> {
+    const goal = goalById(goalId);
+    const existing = readGoalSyncRecord(goalId);
+    if (goal === undefined && existing === null) return null;
+    if (goal !== undefined && goal.status === "complete") {
+      deleteGoalSyncRecord(goalId);
+      return null;
+    }
+    const now = Date.now();
+    const meta =
+      goal !== undefined
+        ? syncMetaFor(goal)
+        : {
+            goalId: existing!.goalId,
+            projectId: existing!.projectId,
+            cwd: existing!.cwd,
+            hostId: existing!.hostId,
+            goalStatus: existing!.goalStatus,
+          };
+    const scope = existing === null ? createScope(goalId, now) : syncScopeFromRecord(existing);
+    const probe = await probeGoalGit({ hostId: meta.hostId, rootPath: meta.cwd });
+    if (goal !== undefined && goal.status === "complete") {
+      deleteGoalSyncRecord(goalId);
+      return null;
+    }
+    let journal = existing?.journal ?? [];
+    let baselineRecord = existing?.baseline ?? null;
+    let baselineForClassify = existing === null ? null : syncBaselineFromRecord(existing);
+    if (probe.ok) {
+      if (mode === "completion") {
+        const baselinePaths = new Set(existing?.baseline?.dirtyPaths ?? []);
+        const pluginOwned = new Set<string>(SYNC_PLUGIN_OWNED_PATHS);
+        const observed = syncObservedPaths(probe.entries, baselinePaths, pluginOwned);
+        journal = Array.from(new Set([...journal, ...observed])).slice(-SYNC_JOURNAL_MAX);
+      }
+      if (mode !== "check") {
+        baselineRecord = syncBaselineFromProbe(probe.head, probe.entries, now);
+        baselineForClassify = {
+          goalId,
+          head: baselineRecord.head,
+          entries: baselineRecord.dirtyPaths.map((path) => ({ path, status: "" })),
+          fingerprint: "",
+          at: baselineRecord.at,
+          overflowFilter: baselineRecord.overflowFilter,
+        };
+      }
+    }
+    const pendingNonGreenCards =
+      goal === undefined ? 0 : goal.cards.filter((card) => card.status !== "green").length;
+    const observation: SyncObservation = probe.ok
+      ? {
+          goalId,
+          status: meta.goalStatus,
+          head: probe.head,
+          entries: probe.entries,
+          baseline: baselineForClassify,
+          journal,
+          pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
+          probe: { ok: true },
+          pendingNonGreenCards,
+        }
+      : {
+          goalId,
+          status: meta.goalStatus,
+          baseline: baselineForClassify,
+          journal,
+          pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
+          probe: { ok: false, timedOut: probe.timedOut, error: probe.error },
+          pendingNonGreenCards,
+        };
+    const applied = applyObservation(scope, observation, now);
+    const prior = existing === null ? null : { ...existing, journal };
+    const observedRecord = syncRecordFrom(applied.scope, meta, prior);
+    const nextRecord: GoalSyncRecord = { ...observedRecord, baseline: baselineRecord, journal };
+    const stateChanged = existing === null || JSON.stringify(nextRecord) !== JSON.stringify(existing);
+    if (stateChanged) writeGoalSyncRecord(nextRecord);
+    let threadId: string | null = null;
+    let feedId: string | null = null;
+    let coordinatorQueued = false;
+    if (applied.alert !== null) {
+      const alert = applied.alert;
+      const label = goal === undefined ? "Goal" : runLabel(goal);
+      threadId = await syncAlertThreadId(goal, meta.projectId);
+      if (threadId !== null) {
+        try {
+          await sendText(threadId, syncAlertMessage(goalId, label, alert));
+        } catch (error) {
+          bb.log.warn(`goal sync alert message failed for ${goalId}: ${errorText(error)}`);
+        }
+      }
+      const activeCard =
+        goal?.cards.find((card) => card.status === "running") ??
+        goal?.cards.find((card) => card.status !== "green");
+      if (configCache.coordinatorWakeEnabled) {
+        enqueueCoordinatorEvent({
+          projectId: meta.projectId,
+          goalId,
+          goalLabel: label,
+          cardId: activeCard?.id ?? "",
+          cardKey: activeCard?.key ?? "",
+          cardTitle: activeCard?.title ?? (goal?.objective ?? "Goal sync").slice(0, 120),
+          kind: "drift_detected",
+          text: `${alert.reason}: ${alert.summary}`.slice(0, 500),
+        });
+        coordinatorQueued = true;
+      }
+      feedId = insertGoalSyncFeed({
+        goal,
+        goalId,
+        projectId: meta.projectId,
+        fingerprint: alert.fingerprint,
+        at: alert.at,
+        summary: alert.summary,
+        totalCount: alert.totalCount,
+        threadId,
+      });
+    }
+    return {
+      goalId,
+      projectId: meta.projectId,
+      state: applied.scope.state,
+      alerted: applied.alert !== null,
+      alert: applied.alert,
+      fingerprint: applied.scope.fingerprint,
+      stateChanged,
+      threadId,
+      feedId,
+      coordinatorQueued,
+      record: nextRecord,
+    };
+  }
+
+  async function captureGoalSyncBaseline(goalId: string, _reason = "capture"): Promise<void> {
+    await withGoalSyncLock(goalId, async () => {
+      await runGoalSyncLocked(goalId, "baseline");
+    });
+  }
+
+  async function recordGoalSyncCompletion(goalId: string, _reason = "completion"): Promise<void> {
+    await withGoalSyncLock(goalId, async () => {
+      await runGoalSyncLocked(goalId, "completion");
+    });
+  }
+
+  function resolveGoalSyncScope(goalId: string, event: string): void {
+    const existing = readGoalSyncRecord(goalId);
+    if (existing === null) return;
+    const now = Date.now();
+    const nextScope = resolveScope(syncScopeFromRecord(existing), event, now);
+    const nextRecord = syncRecordFrom(
+      nextScope,
+      {
+        goalId: existing.goalId,
+        projectId: existing.projectId,
+        cwd: existing.cwd,
+        hostId: existing.hostId,
+        goalStatus: existing.goalStatus,
+      },
+      { ...existing, journal: [] },
+    );
+    writeGoalSyncRecord(nextRecord);
+  }
+
+  async function syncThreadUsable(threadId: string): Promise<boolean> {
+    try {
+      const thread = (await bb.sdk.threads.get({ threadId })) as {
+        status?: string;
+        archivedAt?: unknown;
+        deletedAt?: unknown;
+      } | null;
+      if (thread === null || thread === undefined) return false;
+      if (thread.archivedAt !== undefined && thread.archivedAt !== null) return false;
+      if (thread.deletedAt !== undefined && thread.deletedAt !== null) return false;
+      const status = thread.status ?? "";
+      return status !== "archived" && status !== "deleted" && status !== "cancelled";
+    } catch {
+      return false;
+    }
+  }
+
+  async function syncAlertThreadId(
+    goal: GoalRecord | undefined,
+    projectId: string,
+  ): Promise<string | null> {
+    const candidates: string[] = [];
+    const addCandidate = (threadId: string | null | undefined): void => {
+      if (threadId === null || threadId === undefined || threadId === "" || threadId.startsWith("starting:")) return;
+      if (!candidates.includes(threadId)) candidates.push(threadId);
+    };
+    if (goal !== undefined) {
+      const origin = goal.origin.kind === "thread" ? goal.origin.threadId : goal.originThreadId;
+      addCandidate(origin);
+      addCandidate(goal.plannerThreadId);
+      const runningCard = goal.cards.find(
+        (card) => card.status === "running" && (card.threadId || card.workerThreadId),
+      );
+      addCandidate(goal.currentWorkerThreadId);
+      addCandidate(runningCard?.threadId ?? runningCard?.workerThreadId ?? null);
+      for (const card of [...goal.cards].reverse()) {
+        addCandidate(card.workerThreadId ?? card.threadId ?? null);
+      }
+    }
+    addCandidate(coordinatorThreads[projectId]?.threadId);
+    for (const threadId of candidates) {
+      if (await syncThreadUsable(threadId)) return threadId;
+    }
+    return null;
+  }
+
+  function syncAlertMessage(goalId: string, label: string, alert: {
+    summary: string;
+    totalCount: number;
+    paths: SyncPathEntry[];
+  }): string {
+    const shown = alert.paths.slice(0, 5).map((entry) => entry.path).join(", ");
+    const more = alert.totalCount > 5 ? ` (+${alert.totalCount - 5} more)` : "";
+    const changeText = `${alert.totalCount} change${alert.totalCount === 1 ? "" : "s"}: ${shown}${more}`;
+    return `Goal Sync Guard: ${label} ${goalId} has unexpected repo drift (${changeText}).\nNext: run Goal to integrate the change, run \`bb orchestrate goal-clear\` to clear it, or call \`orchestrate_manual_override\` to acknowledge it.`;
+  }
+
+  function insertGoalSyncFeed(args: {
+    goal: GoalRecord | undefined;
+    goalId: string;
+    projectId: string;
+    fingerprint: string;
+    at: number;
+    summary: string;
+    totalCount: number;
+    threadId: string | null;
+  }): string {
+    const activeCard =
+      args.goal?.cards.find((card) => card.status === "running") ??
+      args.goal?.cards.find((card) => card.status !== "green");
+    const cardId = activeCard?.id ?? "sync";
+    const cardTitle = (activeCard?.title ?? args.goal?.objective ?? "Goal sync guard").slice(0, 120);
+    const label = args.goal === undefined ? "Goal" : runLabel(args.goal);
+    const sentence = normalizeFeedSentence(
+      `Unexpected repo change on ${label} ${args.goalId}: ${args.summary}`,
+    ).slice(0, FEED_SENTENCE_MAX);
+    const entry: FeedEntryView = {
+      id: `sync:${args.goalId}:${args.fingerprint}`,
+      projectId: args.projectId,
+      at: args.at,
+      cardId,
+      cardTitle,
+      runId: args.goalId,
+      runLabel: label,
+      sentence,
+      type: "fix",
+      threadId: args.threadId,
+      hasScreenshot: false,
+      kind: "card",
+    };
+    stateDb()
+      .prepare(
+        "INSERT INTO feed_entries (id, project_id, at, payload, screenshot_type, screenshot_data) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+      )
+      .run(entry.id, entry.projectId, entry.at, JSON.stringify(entry), null, null);
+    return entry.id;
+  }
+
+  type GoalSyncCheckResult = {
+    goalId: string;
+    projectId: string;
+    state: SyncScope["state"];
+    alerted: boolean;
+    alert: unknown;
+    fingerprint: string | null;
+    stateChanged: boolean;
+    threadId: string | null;
+    feedId: string | null;
+    coordinatorQueued: boolean;
+    record: GoalSyncRecord | null;
+  };
+
+  function checkGoalSyncScope(goalId: string): Promise<GoalSyncCheckResult | null> {
+    return withGoalSyncLock(goalId, () => runGoalSyncLocked(goalId, "check"));
+  }
+
+  async function checkGoalSyncProject(projectId: string): Promise<GoalSyncCheckResult[]> {
+    const ids = new Set<string>();
+    for (const goal of Object.values(goals)) {
+      if (goal.projectId === projectId && goal.status !== "complete") ids.add(goal.id);
+    }
+    for (const record of listGoalSyncRecords(projectId)) ids.add(record.goalId);
+    const out: GoalSyncCheckResult[] = [];
+    for (const goalId of ids) {
+      const result = await checkGoalSyncScope(goalId);
+      if (result !== null) out.push(result);
+    }
+    return out;
+  }
+
+  async function applyGoalSyncOverride(args: {
+    goalId: string;
+    reason: string;
+    mode?: OverrideMode;
+    paths?: Array<string | SyncPathEntry>;
+    threadId: string;
+    fingerprint?: string | null;
+  }): Promise<{
+    goalId: string;
+    outcome: OverrideRecord["outcome"];
+    state: SyncScope["state"];
+    fingerprint: string | null;
+    record: OverrideRecord;
+    sync: z.infer<typeof goalSyncSummarySchema> | null;
+  }> {
+    const goalId = args.goalId.trim();
+    const reason = args.reason.trim();
+    const threadId = args.threadId.trim();
+    const fingerprintInput =
+      args.fingerprint === undefined || args.fingerprint === null ? args.fingerprint : args.fingerprint.trim();
+    const mode: OverrideMode = args.mode ?? "ack";
+    if (goalId === "") {
+      throw new PluginCliError("A goal id is required for a sync override.", { code: "sync_override_invalid" });
+    }
+    if (reason === "") {
+      throw new PluginCliError("A reason is required for a sync override.", { code: "sync_override_invalid" });
+    }
+    if (threadId === "") {
+      throw new PluginCliError("A thread id is required for a sync override.", { code: "sync_override_invalid" });
+    }
+    if (threadId.length > 128) {
+      throw new PluginCliError("A thread id for a sync override must be at most 128 characters.", {
+        code: "sync_override_invalid",
+      });
+    }
+    if (typeof fingerprintInput === "string" && fingerprintInput.length > 128) {
+      throw new PluginCliError("A fingerprint for a sync override must be at most 128 characters.", {
+        code: "sync_override_invalid",
+      });
+    }
+    if (mode !== "ack" && mode !== "clear" && mode !== "stop") {
+      throw new PluginCliError(`Unknown sync override mode "${String(mode)}".`, { code: "sync_override_invalid" });
+    }
+    return withGoalSyncLock(goalId, async () => {
+    const goal = goalById(goalId);
+    const existing = readGoalSyncRecord(goalId);
+    if (goal === undefined && existing === null) {
+      throw new PluginCliError(`Goal ${goalId} was not found for a sync override.`, { code: "sync_scope_missing" });
+    }
+    const now = Date.now();
+    const meta =
+      goal !== undefined
+        ? syncMetaFor(goal)
+        : {
+            goalId: existing!.goalId,
+            projectId: existing!.projectId,
+            cwd: existing!.cwd,
+            hostId: existing!.hostId,
+            goalStatus: existing!.goalStatus,
+          };
+    let scope = existing === null ? createScope(goalId, now) : syncScopeFromRecord(existing);
+    const probe = await probeGoalGit({ hostId: meta.hostId, rootPath: meta.cwd });
+    const pendingNonGreenCards =
+      goal === undefined ? 0 : goal.cards.filter((card) => card.status !== "green").length;
+    const observed = applyObservation(
+      scope,
+      probe.ok
+        ? {
+            goalId,
+            status: meta.goalStatus,
+            head: probe.head,
+            entries: probe.entries,
+            baseline: existing === null ? null : syncBaselineFromRecord(existing),
+            journal: existing?.journal ?? [],
+            pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
+            probe: { ok: true },
+            pendingNonGreenCards,
+          }
+        : {
+            goalId,
+            status: meta.goalStatus,
+            baseline: existing === null ? null : syncBaselineFromRecord(existing),
+            journal: existing?.journal ?? [],
+            pluginOwnedPaths: SYNC_PLUGIN_OWNED_PATHS,
+            probe: { ok: false, timedOut: probe.timedOut, error: probe.error },
+            pendingNonGreenCards,
+          },
+      now,
+    );
+    scope = observed.scope;
+    const applied = applyOverride(
+      scope,
+      {
+        reason,
+        ...(args.paths === undefined ? {} : { paths: args.paths }),
+        threadId,
+        ...(fingerprintInput === undefined ? {} : { fingerprint: fingerprintInput }),
+        mode,
+      },
+      now,
+    );
+    if (applied.record.outcome === "noop") {
+      return {
+        goalId,
+        outcome: applied.record.outcome,
+        state: applied.scope.state,
+        fingerprint: applied.scope.fingerprint,
+        record: applied.record,
+        sync: goalSyncSummaryFor(goalId),
+      };
+    }
+    const clearsJournal = applied.scope.state === "resolved" || applied.record.cleared === true;
+    const nextRecord = syncRecordFrom(
+      applied.scope,
+      meta,
+      clearsJournal
+        ? { ...(existing ?? syncRecordFrom(scope, meta, null)), journal: [] }
+        : existing ?? syncRecordFrom(scope, meta, null),
+    );
+    writeGoalSyncRecord(nextRecord);
+    return {
+      goalId,
+      outcome: applied.record.outcome,
+      state: applied.scope.state,
+      fingerprint: applied.scope.fingerprint,
+      record: applied.record,
+      sync: goalSyncSummaryFor(goalId),
+    };
+    });
+  }
+
+  setSyncGuardRuntimeForTests({
+    checkScope: (goalId) => checkGoalSyncScope(goalId),
+    checkProject: (projectId) => checkGoalSyncProject(projectId),
+    captureBaseline: (goalId, reason) => captureGoalSyncBaseline(goalId, reason),
+    recordCompletion: (goalId, reason) => recordGoalSyncCompletion(goalId, reason),
+    applyOverride: (args) => applyGoalSyncOverride(args),
+    resolve: async (goalId, event) => resolveGoalSyncScope(goalId, event),
+    prune: (goalId) => deleteGoalSyncRecord(goalId),
+    getRecord: (goalId) => readGoalSyncRecord(goalId),
+    listRecords: (projectId) => listGoalSyncRecords(projectId),
+    readFeedEntries: (projectId) => readFeedEntries(projectId),
+    getCoordinatorWakeQueue: () => coordinatorWakeQueue,
+    setGoalStatusForTests: (goalId, status) => {
+      const goal = goalById(goalId);
+      if (goal !== undefined) goal.status = status as GoalStatus;
+    },
+    closeBoardWatchersForTests: () => {
+      for (const feed of feeds.values()) {
+        feed.watcher?.close();
+        feed.watcher = null;
+        wake(feed);
+      }
+      feeds.clear();
+    },
+  });
 
   const runnerBusy = new Set<string>();
   const runnerAgain = new Set<string>();
@@ -8659,6 +9582,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       requestKick(projectId);
       return;
     }
+    await captureGoalSyncBaseline(prepared.goalId, "card-dispatch");
     try {
       const basePrompt = await goalWorkerPrompt(prepared);
       const prompt = prepared.brief === "" ? basePrompt : `${basePrompt}\n\n${prepared.brief}`;
@@ -9306,6 +10230,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       };
     });
 
+    if (applied.kind !== "discard" && applied.kind !== "waiting") {
+      await recordGoalSyncCompletion(goalId, applied.kind === "green" ? "worker-complete" : "worker-settled");
+    }
     if (applied.kind === "review") {
       if (!handoffEnabled || snapshot === null) return;
       await dispatchGoalReviewHandoff({
@@ -9322,6 +10249,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     if (applied.kind === "green") {
       await commitGoalCardGit(goalId, cardKey);
+      await captureGoalSyncBaseline(goalId, "merge");
       requestKick(projectId);
       return;
     }
@@ -10065,6 +10993,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (next === null) return;
     if (next.adoptedChain !== null && next.adoptedChain !== undefined) {
       requestKick(next.projectId);
+      await captureGoalSyncBaseline(next.id, "goal-start");
       return;
     }
     try {
@@ -10072,6 +11001,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     } catch (error) {
       bb.log.warn(`queued goal planner failed to start: ${errorText(error)}`);
     }
+    await captureGoalSyncBaseline(next.id, "goal-start");
   }
 
   async function ensureProjectBoard(projectId: string): Promise<BoardLocation> {
@@ -10329,6 +11259,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         await persistGoals();
       });
     }
+    await captureGoalSyncBaseline(createdRun.id, "scope-created");
     return createdRun;
   }
 
@@ -10537,7 +11468,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (kindIssue !== null) {
       throw new PluginCliError(kindIssue, { code: "plan_kind_unrouted" });
     }
-    let issues = lintRunPlan(plan, { autonomy: current.autonomy });
+    const knownFiles = await listRepoFiles(current.location.rootPath).catch(() => undefined);
+    let issues = lintRunPlan(plan, { autonomy: current.autonomy, knownFiles });
     let downgradeReason: string | null = null;
     let downgradeOverride: string | null = null;
     if (current.autonomy === "auto") {
@@ -10553,7 +11485,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             : `${existingOverride}; plan-lint:auto_without_command`
         ).slice(0, 200);
         downgradeReason = `Autonomy lowered to supervised: criteria ${judgedIds.join(", ")} are judged; auto requires a shell command for every criterion.`;
-        issues = lintRunPlan(plan, { autonomy: "supervised" });
+        issues = lintRunPlan(plan, { autonomy: "supervised", knownFiles });
       }
     }
     if (issues.length > 0) {
@@ -10685,7 +11617,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           { code: "stale_plan_version" },
         );
       }
-      const issues = lintRunPlan(plan, { autonomy: current.autonomy });
+      const knownFiles = await listRepoFiles(current.location.rootPath).catch(() => undefined);
+      const issues = lintRunPlan(plan, { autonomy: current.autonomy, knownFiles });
       if (issues.length > 0) {
         const autoIssue = issues.find((issue) => issue.code === "auto_without_command");
         throw new PluginCliError(
@@ -10854,6 +11787,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
+    await captureGoalSyncBaseline(approved.id, "goal-start");
     requestKick(approved.projectId);
     await startNextQueuedGoal(approved.projectId);
     if (approved.origin.kind === "thread") {
@@ -11140,6 +12074,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
+    await captureGoalSyncBaseline(resumed.id, "goal-start");
     cancelVerification(resumed.id);
     requestKick(projectId);
     return resumed;
@@ -11311,7 +12246,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
     });
     for (const accepted of acceptedCards) {
+      await recordGoalSyncCompletion(accepted.goalId, "worker-complete");
       await commitGoalCardGit(accepted.goalId, accepted.cardKey);
+      await captureGoalSyncBaseline(accepted.goalId, "merge");
     }
     for (const item of rejected) await recordGoalWorktreeNote(item.id);
     if (kick) requestKick(projectId);
@@ -11607,6 +12544,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
+    await captureGoalSyncBaseline(retried.id, "goal-start");
     requestKick(projectId);
     return retried;
   }
@@ -11694,6 +12632,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       if (current.status === "queued") {
         delete goals[current.id];
+        deleteGoalSyncRecord(current.id);
         storeProtectedSnapshots(current.id, []);
         await persistGoals();
         return true;
@@ -11713,6 +12652,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         throw new PluginCliError(supersededError, { code: "board_sync_failed" });
       }
       delete goals[current.id];
+      deleteGoalSyncRecord(current.id);
       storeProtectedSnapshots(current.id, []);
       await persistGoals();
       return true;
@@ -11968,6 +12908,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return record;
     });
+    await captureGoalSyncBaseline(created.id, created.status === "running" ? "goal-start" : "scope-created");
     if (created.status === "running") requestKick(created.projectId);
     else {
       void startNextQueuedGoal(created.projectId).catch((error: unknown) => {
@@ -12205,6 +13146,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       .run(target.id, projectId, JSON.stringify(snapshot), archivedAt);
     await enqueue(async () => {
       delete goals[target.id];
+      deleteGoalSyncRecord(target.id);
       storeProtectedSnapshots(target.id, []);
       await persistGoals();
     });
@@ -12281,7 +13223,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return [
         {
           archivedAt: row.archived_at,
-          goal: goalView(parsed.data),
+          goal: goalViewWithSync(parsed.data),
           cards: cards
             .filter((card) => card.goalId === row.goal_id)
             .map((card) => ({ archivedId: card.archivedId, cardId: card.cardId, title: card.title })),
@@ -12417,6 +13359,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       stateDb().prepare("DELETE FROM archive_cards WHERE project_id = ? AND goal_id = ?").run(projectId, archivedId);
       await persistGoals();
     });
+    await captureGoalSyncBaseline(snapshot.id, "scope-restored");
     bb.realtime.publish(CHANGED, { at: Date.now() });
     return { restored: true, cards: restoredCards, goal: requireRunById(archivedId) };
   }
@@ -12964,7 +13907,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
-    if (acceptedCardKey !== null) await commitGoalCardGit(accepted.id, acceptedCardKey);
+    if (acceptedCardKey !== null) {
+      await recordGoalSyncCompletion(accepted.id, "worker-complete");
+      await commitGoalCardGit(accepted.id, acceptedCardKey);
+      await captureGoalSyncBaseline(accepted.id, "merge");
+    }
     requestKick(accepted.projectId);
     return accepted;
   }
@@ -13165,6 +14112,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       };
     });
     if (result.adopted) {
+      await captureGoalSyncBaseline(result.goalId, "goal-start");
       requestKick(result.projectId);
       return requireRunById(result.goalId);
     }
@@ -14045,7 +14993,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(limits === undefined ? {} : { limits }),
         ...(startMode === undefined ? {} : { startMode }),
       });
-      return { goal: goalView(goal) };
+      return { goal: goalViewWithSync(goal) };
     },
     kanvas_archive_cards: async ({ projectId, taskIds }) => ({
       archived: await archiveKanvasCards(projectId, taskIds),
@@ -14057,7 +15005,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return {
         restored: result.restored,
         cards: result.cards,
-        goal: result.goal === null ? null : goalView(result.goal),
+        goal: result.goal === null ? null : goalViewWithSync(result.goal),
       };
     },
     kanvas_init: async ({ projectId }) => initKanvasAt(await boardLocation(projectId)),
@@ -14094,10 +15042,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     },
     goal_get: async ({ projectId }) => {
       const goal = latestGoal(projectId);
-      return { goal: goal === undefined ? null : goalView(goal) };
+      return { goal: goal === undefined ? null : goalViewWithSync(goal) };
     },
     goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush }) => ({
-      goal: goalView(
+      goal: goalViewWithSync(
         await createGoal({
           projectId,
           objective,
@@ -14117,15 +15065,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ),
     }),
     goal_approve: async ({ projectId, planVersion, planGeneration }) => ({
-      goal: goalView(await approveGoal(projectId, planVersion, planGeneration)),
+      goal: goalViewWithSync(await approveGoal(projectId, planVersion, planGeneration)),
     }),
     goal_request_changes: async ({ projectId, comment, annotations, inputs }) => ({
-      goal: goalView(await requestGoalChanges(projectId, { comment, annotations, inputs })),
+      goal: goalViewWithSync(await requestGoalChanges(projectId, { comment, annotations, inputs })),
     }),
-    goal_pause: async ({ projectId }) => ({ goal: goalView(await pauseGoal(projectId)) }),
-    goal_resume: async ({ projectId }) => ({ goal: goalView(await resumeGoal(projectId)) }),
-    goal_stop: async ({ projectId }) => ({ goal: goalView(await stopGoal(projectId)) }),
-    goal_retry_blocked: async ({ projectId }) => ({ goal: goalView(await retryBlockedGoal(projectId)) }),
+    goal_pause: async ({ projectId }) => ({ goal: goalViewWithSync(await pauseGoal(projectId)) }),
+    goal_resume: async ({ projectId }) => ({ goal: goalViewWithSync(await resumeGoal(projectId)) }),
+    goal_stop: async ({ projectId }) => ({ goal: goalViewWithSync(await stopGoal(projectId)) }),
+    goal_retry_blocked: async ({ projectId }) => ({ goal: goalViewWithSync(await retryBlockedGoal(projectId)) }),
     goal_clear: async ({ projectId, runId }) => ({ cleared: await clearGoal(projectId, runId) }),
     run_create: async (args) => {
       if (args.originThreadId === undefined) {
@@ -14146,7 +15094,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
         ...(args.provenance === undefined ? {} : { provenance: args.provenance }),
       });
-      return { run: goalView(run) };
+      return { run: goalViewWithSync(run) };
     },
     run_get: async ({ runId, threadId, projectId }) => {
       let run: GoalRecord | undefined;
@@ -14166,7 +15114,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               objective: item.objective,
               createdAt: item.createdAt,
             }));
-      const runs = projectId === undefined ? [] : projectActiveGoals(projectId).map(goalView);
+      const runs = projectId === undefined ? [] : projectActiveGoals(projectId).map(goalViewWithSync);
       const finished =
         projectId === undefined
           ? []
@@ -14174,20 +15122,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               .filter((item) => item.projectId === projectId && goalIsTerminal(item.status))
               .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
               .slice(0, 5)
-              .map(goalView);
-      return { run: run === undefined ? null : goalView(run), queued, runs, finished };
+              .map(goalViewWithSync);
+      return { run: run === undefined ? null : goalViewWithSync(run), queued, runs, finished };
     },
     run_list: async ({ projectId }) => ({
       runs: Object.values(goals)
         .filter((run) => run.projectId === projectId)
         .sort((a, b) => b.updatedAt - a.updatedAt)
-        .map(goalView),
+        .map(goalViewWithSync),
     }),
     run_submit_plan: async ({ runId, threadId, ...payload }) => ({
-      run: goalView(await submitThreadPlan(runId, payload, threadId)),
+      run: goalViewWithSync(await submitThreadPlan(runId, payload, threadId)),
     }),
     run_approve: async ({ runId, planVersion, planGeneration, source }) => ({
-      run: goalView(
+      run: goalViewWithSync(
         await approveRunInternal(runId, {
           source: source ?? "run-dialog",
           planVersion,
@@ -14197,20 +15145,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }),
     run_request_changes: async ({ runId, comment, annotations, inputs }) => {
       const run = requireRunById(runId);
-      return { run: goalView(await requestGoalChanges(run.projectId, { comment, annotations, inputs }, runId)) };
+      return { run: goalViewWithSync(await requestGoalChanges(run.projectId, { comment, annotations, inputs }, runId)) };
     },
     run_pause: async ({ runId }) => {
       const run = requireRunById(runId);
-      return { run: goalView(await pauseGoal(run.projectId, runId)) };
+      return { run: goalViewWithSync(await pauseGoal(run.projectId, runId)) };
     },
     run_resume: async ({ runId }) => {
       const run = requireRunById(runId);
-      return { run: goalView(await resumeGoal(run.projectId, runId)) };
+      return { run: goalViewWithSync(await resumeGoal(run.projectId, runId)) };
     },
     run_cancel: async ({ runId }) => {
       const run = requireRunById(runId);
       try {
-        return { run: goalView(await stopGoal(run.projectId, runId)) };
+        return { run: goalViewWithSync(await stopGoal(run.projectId, runId)) };
       } catch (error) {
         if (error instanceof PluginCliError && error.code === "goal_terminal") {
           throw new PluginCliError(`Run ${run.id} is ${run.status}; terminal runs are read-only.`, {
@@ -14222,11 +15170,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     },
     run_retry_blocked: async ({ runId }) => {
       const run = requireRunById(runId);
-      return { run: goalView(await retryBlockedGoal(run.projectId, runId)) };
+      return { run: goalViewWithSync(await retryBlockedGoal(run.projectId, runId)) };
     },
     run_request_fix: async ({ runId, instruction }) => {
       const result = await requestFixWorker(runId, instruction);
-      return { run: goalView(result.run), threadId: result.threadId };
+      return { run: goalViewWithSync(result.run), threadId: result.threadId };
     },
     run_clear: async ({ runId }) => {
       const current = requireRunById(runId);
@@ -14234,10 +15182,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     },
     run_lane_set: async ({ runId, lane }) => {
       const result = await applyRunLaneChange(runId, lane, true);
-      return { run: goalView(result.run) };
+      return { run: goalViewWithSync(result.run) };
     },
     run_replan: async ({ runId, lane, reason }) => ({
-      run: goalView(
+      run: goalViewWithSync(
         await resetRunPlanning(runId, {
           ...(lane === undefined ? {} : { lane }),
           ...(reason === undefined ? {} : { reason }),
@@ -14245,16 +15193,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ),
     }),
     run_accept: async ({ runId, comment }) => ({
-      run: goalView(await acceptRunReview(runId, comment)),
+      run: goalViewWithSync(await acceptRunReview(runId, comment)),
     }),
     run_reject: async ({ runId, comment }) => ({
-      run: goalView(await rejectRunReview(runId, comment)),
+      run: goalViewWithSync(await rejectRunReview(runId, comment)),
     }),
     run_accept_result: async ({ runId, comment }) => ({
-      run: goalView(await acceptGoalResult(runId, comment)),
+      run: goalViewWithSync(await acceptGoalResult(runId, comment)),
     }),
     run_send_back: async ({ runId, comment }) => ({
-      run: goalView(await sendBackGoal(runId, comment)),
+      run: goalViewWithSync(await sendBackGoal(runId, comment)),
     }),
     intake: async (args) =>
       createIntake({
@@ -14658,7 +15606,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(gitPush === undefined ? {} : { gitPush }),
         originThreadId: context.threadId ?? null,
       });
-      return JSON.stringify({ goal: goalView(goal) });
+      return JSON.stringify({ goal: goalViewWithSync(goal) });
     },
   });
 
@@ -14699,7 +15647,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(planningMode === undefined ? {} : { planningMode }),
         ...(provenance === undefined ? {} : { provenance }),
       });
-      return JSON.stringify({ run: goalView(run) });
+      return JSON.stringify({ run: goalViewWithSync(run) });
     },
   });
 
@@ -14719,7 +15667,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return JSON.stringify({
         saved: true,
         message: `Run plan saved (planGeneration ${run.planGeneration}, planVersion ${run.planVersion}) — awaiting human approval in the Run bar.`,
-        run: goalView(run),
+        run: goalViewWithSync(run),
       });
     },
   });
@@ -14740,7 +15688,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return JSON.stringify({
         saved: true,
         message: `Review evidence saved for task ${input.taskKey} (${input.verdict}).`,
-        run: goalView(run),
+        run: goalViewWithSync(run),
       });
     },
   });
@@ -14765,7 +15713,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return JSON.stringify({
         saved: true,
         message: `Feed entry saved for task ${input.taskKey} (${input.type}).`,
-        run: goalView(run),
+        run: goalViewWithSync(run),
       });
     },
   });
@@ -14792,7 +15740,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return JSON.stringify({
         saved: true,
         message: `Goal plan saved for "${goalShort(goal.objective, 60)}" — awaiting human approval in Orchestrate.`,
-        goal: goalView(goal),
+        goal: goalViewWithSync(goal),
       });
     },
   });
@@ -15829,7 +16777,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             return {
               exitCode: 0,
               stdout: input.options.json
-                ? JSON.stringify(goalView(goal))
+                ? JSON.stringify(goalViewWithSync(goal))
                 : goal.status === "queued"
                   ? `${goalSummary(goal)}\n\nQueued behind the plan in progress; it starts planning when that goal's plan is approved.`
                   : `${goalSummary(goal)}\n\n${goal.planMarkdown ?? "Planner is drafting the plan. Run `bb orchestrate goal-status` to follow it."}`,
@@ -15848,7 +16796,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               throw new PluginCliError("No project id available", { code: "project_required" });
             }
             const goal = latestGoal(projectId);
-            const view = goal === undefined ? null : goalView(goal);
+            const sync = goal === undefined ? null : goalSyncSummaryFor(goal.id);
+            const view = goal === undefined ? null : goalViewWithSync(goal);
             return {
               exitCode: 0,
               stdout: input.options.json
@@ -15861,6 +16810,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                       `Cards: ${view.cards.map((card) => `${card.id}=${card.status}`).join(" ") || "(none)"}`,
                       view.status === "awaiting_acceptance"
                         ? `Acceptance: awaiting your decision${view.acceptance?.reasons.length ? ` (${view.acceptance.reasons.join("; ")})` : ""}`
+                        : "",
+                      sync !== null && (sync.state === "drifted" || sync.state === "degraded")
+                        ? `Sync: ${sync.state}${sync.drift === null ? "" : ` — ${sync.drift.count} change${sync.drift.count === 1 ? "" : "s"}: ${sync.drift.paths.slice(0, 3).join(", ")}`}`
                         : "",
                       goal.error === null ? "" : `Error: ${goal.error}`,
                     ]
@@ -15883,7 +16835,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             const runs = Object.values(goals)
               .filter((goal) => goal.projectId === projectId)
               .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
-              .map((goal) => goalView(goal));
+              .map((goal) => goalViewWithSync(goal));
             const archived = archiveList(projectId);
             if (input.options.json === true) {
               return { exitCode: 0, stdout: JSON.stringify({ runs, archived: archived.goals }) };
@@ -15977,7 +16929,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             return {
               exitCode: 0,
               stdout: input.options.json
-                ? JSON.stringify(goalView(goal))
+                ? JSON.stringify(goalViewWithSync(goal))
                 : `${goalSummary(goal)}\n\nAdopted cards (self-verified; the Goal stops once for result acceptance): ${goal.cards.map((card) => card.id).join(", ")}${goal.finalChecks.length === 0 ? "\nNo shell final check configured: workers self-check each card; accept the Goal result when it finishes." : `\nFinal check: ${goal.finalChecks.join(" && ")}`}`,
             };
           },
@@ -16062,7 +17014,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 ? JSON.stringify({
                     restored: result.restored,
                     cards: result.cards,
-                    goal: result.goal === null ? null : goalView(result.goal),
+                    goal: result.goal === null ? null : goalViewWithSync(result.goal),
                   })
                 : `Restored ${kindRaw} ${input.positionals.archivedId ?? ""} (${result.cards} card${result.cards === 1 ? "" : "s"} back on the board).`,
             };
@@ -16093,7 +17045,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             const goal = await approveGoal(projectId, planVersion, planGeneration);
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+              stdout: input.options.json ? JSON.stringify(goalViewWithSync(goal)) : goalSummary(goal),
             };
           },
         }),
@@ -16113,7 +17065,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             const goal = await requestGoalChanges(projectId, { comment: input.positionals.comment ?? "" });
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+              stdout: input.options.json ? JSON.stringify(goalViewWithSync(goal)) : goalSummary(goal),
             };
           },
         }),
@@ -16135,7 +17087,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             const accepted = await acceptGoalResult(goal.id, comment);
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify(goalView(accepted)) : goalSummary(accepted),
+              stdout: input.options.json ? JSON.stringify(goalViewWithSync(accepted)) : goalSummary(accepted),
             };
           },
         }),
@@ -16156,7 +17108,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             const changed = await sendBackGoal(goal.id, input.positionals.comment ?? "");
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify(goalView(changed)) : goalSummary(changed),
+              stdout: input.options.json ? JSON.stringify(goalViewWithSync(changed)) : goalSummary(changed),
             };
           },
         }),
@@ -16173,7 +17125,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             const goal = await pauseGoal(projectId);
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+              stdout: input.options.json ? JSON.stringify(goalViewWithSync(goal)) : goalSummary(goal),
             };
           },
         }),
@@ -16190,7 +17142,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             const goal = await resumeGoal(projectId);
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+              stdout: input.options.json ? JSON.stringify(goalViewWithSync(goal)) : goalSummary(goal),
             };
           },
         }),
@@ -16207,7 +17159,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             const goal = await stopGoal(projectId);
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+              stdout: input.options.json ? JSON.stringify(goalViewWithSync(goal)) : goalSummary(goal),
             };
           },
         }),
@@ -16224,7 +17176,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             const goal = await retryBlockedGoal(projectId);
             return {
               exitCode: 0,
-              stdout: input.options.json ? JSON.stringify(goalView(goal)) : goalSummary(goal),
+              stdout: input.options.json ? JSON.stringify(goalViewWithSync(goal)) : goalSummary(goal),
             };
           },
         }),
@@ -16615,7 +17567,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 ...(attachments.length === 0 ? {} : { attachments }),
                 ...(provenance === undefined ? {} : { provenance }),
               });
-              return emit({ run: goalView(run) }, goalSummary(run));
+              return emit({ run: goalViewWithSync(run) }, goalSummary(run));
             }
             if (action === "list") {
               if (projectOption === undefined) {
@@ -16624,7 +17576,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               const runs = Object.values(goals)
                 .filter((run) => run.projectId === projectOption)
                 .sort((a, b) => b.updatedAt - a.updatedAt)
-                .map(goalView);
+                .map(goalViewWithSync);
               return emit(
                 { runs },
                 runs.length === 0
@@ -16651,7 +17603,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             let run: GoalRecord;
             switch (action) {
               case "get": {
-                const view = goalView(requireRunById(runId));
+                const view = goalViewWithSync(requireRunById(runId));
                 return emit({ run: view }, `${view.id} — ${view.status} (${view.lane}/${view.autonomy})`);
               }
               case "submit": {
@@ -16784,7 +17736,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                   hint: "Use create, get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept or reject.",
                 });
             }
-            return emit({ run: goalView(run) }, goalSummary(run));
+            return emit({ run: goalViewWithSync(run) }, goalSummary(run));
           },
         }),
         "preflight-advice": cliCommand({
@@ -19456,7 +20408,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
     }
     if (changed) await persistWatchState();
-    for (const projectId of resumeGoalProjects) requestKick(projectId);
+    for (const projectId of resumeGoalProjects) {
+      for (const goal of Object.values(goals)) {
+        if (goal.projectId === projectId && goal.status === "running") {
+          await captureGoalSyncBaseline(goal.id, "goal-start");
+        }
+      }
+      requestKick(projectId);
+    }
     for (const { goalId, projectId } of resumePlannerGoals) {
       void spawnGoalPlanner(goalId, projectId).catch((error: unknown) => {
         bb.log.warn(`goal planner resume failed: ${errorText(error)}`);

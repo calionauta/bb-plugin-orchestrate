@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin, { setPlanningPollIntervalForTests } from "../server.ts";
 import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
-import { createPlanningSession, fitStageArgs, lintPlanWithDowngrade, MAX_WORKFLOW_ARGS_BYTES, planReviewTriggers } from "../lib/planning.ts";
+import { buildStageDescriptor, createPlanningSession, fitStageArgs, lintPlanWithDowngrade, MAX_WORKFLOW_ARGS_BYTES, PlanningRunner, planReviewTriggers } from "../lib/planning.ts";
 import { normalizeRunPlan } from "../lib/run.ts";
 
 const criteria = [
@@ -32,6 +32,70 @@ test("lintPlanWithDowngrade lowers auto to supervised for judged criteria instea
     { planGeneration: 1 },
   );
   assert.equal(lintPlanWithDowngrade(okay, "auto").downgraded, false);
+});
+
+test("runLint drops stale snapshots after an async repo scan instead of overwriting cancel or revision", async () => {
+  const makeSession = () => {
+    const session = createPlanningSession(
+      {
+        projectId: "p1",
+        projectRoot: "/repo",
+        origin: { kind: "thread", threadId: "th_1" },
+        mode: "one-shot",
+        lane: "lite",
+        autonomy: "supervised",
+        request: "Do X",
+      },
+      1000,
+    );
+    session.stage = "lint";
+    session.plan = {
+      tasks: [{ id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], deps: [], criteriaIds: ["c1"], ui: false }],
+      criteria: [{ id: "c1", criterion: "Works", verify: "node --test a.test.mjs 'alpha'", command: "node --test a.test.mjs 'alpha'" }],
+      questions: [],
+      interface: null,
+    };
+    return session;
+  };
+  for (const mutate of [
+    (session) => {
+      session.status = "cancelled";
+      session.version += 1;
+    },
+    (session) => {
+      session.generation += 1;
+      session.version += 1;
+    },
+  ]) {
+    const initial = makeSession();
+    const rows = new Map([[initial.id, JSON.stringify(initial)]]);
+    const store = {
+      get: (id) => (rows.has(id) ? JSON.parse(rows.get(id)) : null),
+      save: (session) => rows.set(session.id, JSON.stringify(session)),
+      list: () => [...rows.values()].map((raw) => JSON.parse(raw)),
+    };
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const runner = new PlanningRunner({
+      store,
+      executor: {},
+      repoFiles: async () => {
+        await gate;
+        return new Map([["lib/a.ts", 5]]);
+      },
+    });
+    const snapshot = store.get(initial.id);
+    const pending = runner["runLint"](snapshot);
+    const concurrent = store.get(initial.id);
+    mutate(concurrent);
+    store.save(concurrent);
+    const expected = JSON.stringify(concurrent);
+    release();
+    await pending;
+    assert.equal(JSON.stringify(store.get(initial.id)), expected, "concurrent mutation must survive the repo scan");
+  }
 });
 
 test("fitStageArgs keeps bb workflows run args under the Linux argv limit", () => {
@@ -244,6 +308,46 @@ async function waitSession(harness, sessionId, predicate, label) {
     return session && predicate(session) ? session : null;
   }, label);
 }
+
+test("contract digest reaches planner args, prompts and is droppable under the argv budget", async () => {
+  const digest = "## lib/a.ts\n1: export const A = 1;";
+  const session = createPlanningSession(
+    {
+      projectId: "p1",
+      projectRoot: "/repo",
+      origin: { kind: "thread", threadId: "th_origin" },
+      mode: "structured",
+      request: "Do work",
+      contractDigest: digest,
+    },
+    1000,
+  );
+  session.shape = {
+    scope: "Do work",
+    questions: [],
+    assumptions: [],
+    criteria,
+    interface: noInterface,
+    risks: [],
+    scopeChallenge: "",
+  };
+  for (const stage of ["plan", "lite-plan", "one-shot"]) {
+    const descriptor = buildStageDescriptor(session, stage);
+    assert.equal(descriptor.args.contractDigest, digest, `${stage} args carry the contract digest`);
+  }
+  const prompts = await renderWorkflowPrompts("plan-workflow.js", buildStageDescriptor(session, "plan").args);
+  assert.equal(prompts.length, 2, "plan workflow runs the planner and the critic");
+  for (const prompt of prompts) assert.match(prompt, /## lib\/a\.ts\n1: export const A = 1;/);
+  for (const [script, stage] of [["lite-plan-workflow.js", "lite-plan"], ["one-shot-plan-workflow.js", "one-shot"]]) {
+    const stagePrompts = await renderWorkflowPrompts(script, buildStageDescriptor(session, stage).args);
+    assert.equal(stagePrompts.length, 1, `${script} builds one prompt`);
+    assert.match(stagePrompts[0], /Repository contract digest/);
+    assert.match(stagePrompts[0], /## lib\/a\.ts\n1: export const A = 1;/);
+  }
+  const fitted = fitStageArgs("plan", { request: "r", contractDigest: "x".repeat(MAX_WORKFLOW_ARGS_BYTES + 10) });
+  assert.deepEqual(fitted.dropped, ["contractDigest"]);
+  assert.equal(fitted.args.contractDigest, undefined);
+});
 
 test("structured planning runs shape, plan+critic, questions, interface pick, lint and conditional plan review with persisted state", async (t) => {
   const env = await setup();

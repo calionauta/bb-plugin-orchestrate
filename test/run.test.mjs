@@ -473,3 +473,177 @@ test("plan lint rejects task files that leave the project root or are absolute",
   const issues = lintRunPlan(plan, { autonomy: "auto" });
   assert.equal(issues.filter((issue) => issue.code === "task_file_path").length, 2);
 });
+test("plan lint flags ui=false tasks editing UI files and criteria sharing a test case name", () => {
+  const plan = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "Panel", description: "Add panel", files: ["components/panel.tsx"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "Helper", description: "Add helper", files: ["lib/helper.ts"], criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Panel renders", verify: "node --test test/panel.test.mjs — case 'panel renders'" },
+      { id: "C2", criterion: "Helper works", verify: "node --test test/helper.test.mjs — case 'panel renders'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const issues = lintRunPlan(plan, { autonomy: "supervised" });
+  assert.ok(issues.some((issue) => issue.code === "task_ui_flag"), JSON.stringify(issues));
+  assert.ok(issues.some((issue) => issue.code === "criterion_shared_case"), JSON.stringify(issues));
+  const clean = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "Panel", description: "Add panel", files: ["components/panel.tsx"], ui: true, criteriaIds: ["C1"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Panel renders", verify: "node --test test/panel.test.mjs — case 'panel renders'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  assert.deepEqual(lintRunPlan(clean, { autonomy: "supervised" }), []);
+  const sharedCommand = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/b.ts"], criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "A works", verify: "'npm run check' exits 0 — case 'alpha case'" },
+      { id: "C2", criterion: "B works", verify: "'npm run check' exits 0 — case 'beta case'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  assert.deepEqual(lintRunPlan(sharedCommand, { autonomy: "supervised" }), []);
+  const sharedNaturalCase = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/b.ts"], criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Endpoint works", verify: "node --test test/api.test.mjs — case 'GET /api/export rejects empty body'" },
+      { id: "C2", criterion: "Endpoint variant works", verify: "node --test test/api.test.mjs — case 'GET /api/export rejects empty body'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  assert.ok(
+    lintRunPlan(sharedNaturalCase, { autonomy: "supervised" }).some((issue) => issue.code === "criterion_shared_case"),
+    "slash-containing case names must still be treated as case names",
+  );
+  const sharedOtherCommands = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/b.ts"], criteriaIds: ["C2"], deps: [] },
+      { id: "T3", title: "C", description: "Do C", files: ["lib/c.ts"], criteriaIds: ["C3"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Typechecks", verify: "'tsc --noEmit' exits 0 — case 'alpha case'" },
+      { id: "C2", criterion: "Typechecks again", verify: "'tsc --noEmit' exits 0 — case 'beta case'" },
+      { id: "C3", criterion: "Env command", verify: "'FOO=1 npm test' exits 0 — case 'gamma case'" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  assert.deepEqual(lintRunPlan(sharedOtherCommands, { autonomy: "supervised" }), []);
+});
+
+test("case-name flags without the word case and double-quoted names still catch duplicate cases", () => {
+  const make = (verify) => normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/b.ts"], criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Endpoint works", verify },
+      { id: "C2", criterion: "Endpoint variant works", verify },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const singleQuoted = make("node --test test/api.test.mjs --test-name-pattern 'GET /api/export rejects empty body'");
+  assert.ok(
+    lintRunPlan(singleQuoted, { autonomy: "supervised" }).some((issue) => issue.code === "criterion_shared_case"),
+    "--test-name-pattern value must be treated as a case name",
+  );
+  const doubleQuoted = make('node --test test/api.test.mjs --test-name-pattern "shared double quoted name"');
+  assert.ok(
+    lintRunPlan(doubleQuoted, { autonomy: "supervised" }).some((issue) => issue.code === "criterion_shared_case"),
+    "double-quoted flag case names must be detected",
+  );
+});
+
+test("lint allows new task files, validates cited lines and protected paths when a file index is provided", () => {
+  const knownFiles = new Map([
+    ["lib/a.ts", 3],
+    ["server.ts", 10],
+    ["tests", 0],
+  ]);
+  const plan = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "A", description: "Do A", files: ["lib/a.ts"], ui: false, criteriaIds: ["C1"], deps: [] },
+      { id: "T2", title: "B", description: "Do B", files: ["lib/new.ts"], ui: false, criteriaIds: ["C2"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Cites a real line and a bad line", verify: "node --test a.test.mjs 'alpha' lib/a.ts:2 lib/a.ts:99" },
+      { id: "C2", criterion: "Cites a missing file", verify: "node --test b.test.mjs 'beta' lib/missing.ts:1" },
+    ],
+    protectedPaths: ["tests", "lib/gone.ts"],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const issues = lintRunPlan(plan, { autonomy: "supervised", knownFiles });
+  assert.ok(!issues.some((issue) => issue.code === "task_file_missing"), "task files may be newly created");
+  assert.ok(!issues.some((issue) => issue.message.includes("lib/new.ts")), "a new task file is allowed");
+  assert.ok(issues.some((issue) => issue.code === "criterion_citation_missing" && issue.message.includes("lib/missing.ts:1")), JSON.stringify(issues));
+  assert.ok(issues.some((issue) => issue.code === "criterion_citation_line" && issue.message.includes("lib/a.ts:99")), JSON.stringify(issues));
+  assert.ok(!issues.some((issue) => issue.message.includes("lib/a.ts:2")), "a valid citation must pass");
+  assert.ok(issues.some((issue) => issue.code === "protected_path_missing" && issue.message.includes("lib/gone.ts")), JSON.stringify(issues));
+  assert.ok(!issues.some((issue) => issue.message.includes('"tests"')), "an existing protected directory passes");
+});
+
+test("lint flags ui=false on normalized UI directories and user-visible text surfaces", () => {
+  const make = ({ files, title, description }) => normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title, description, files, ui: false, criteriaIds: ["C1"], deps: [] },
+    ],
+    criteria: [{ id: "C1", criterion: "Works", verify: "node --test one.test.mjs 'alpha'" }],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const uiDir = make({ files: ["components/"], title: "Panel", description: "Add panel" });
+  assert.ok(
+    lintRunPlan(uiDir, { autonomy: "supervised" }).some((issue) => issue.code === "task_ui_flag"),
+    "normalized directory path must still match as UI",
+  );
+  const textSurface = make({
+    files: ["server.ts"],
+    title: "Drift notice",
+    description: "Sends a thread message when the goal drifts",
+  });
+  assert.ok(
+    lintRunPlan(textSurface, { autonomy: "supervised" }).some((issue) => issue.code === "task_ui_flag"),
+    "thread message output is a user-visible surface",
+  );
+});

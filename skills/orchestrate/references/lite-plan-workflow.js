@@ -19,6 +19,7 @@ const doneWhen = typeof args.doneWhen === "string" ? args.doneWhen.trim() : "";
 const limits = typeof args.limits === "string" ? args.limits.trim() : "";
 const planInput = typeof args.planInput === "string" ? args.planInput.trim() : "";
 const attachments = Array.isArray(args.attachments) ? args.attachments : [];
+const contractDigest = typeof args.contractDigest === "string" ? args.contractDigest.trim() : "";
 const specBlock =
   (doneWhen ? "Final verification command (whole task): " + doneWhen + "\n\n" : "") +
   (limits ? "Constraints / non-goals: " + limits + "\n\n" : "") +
@@ -86,7 +87,7 @@ Task bundling rule: bundle implementation and its tests in the same delivery tas
 
 Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example node --test test/area.test.js or npm test); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
 
-Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`) + "\n\n" +
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria. Evidence rule: for every existing API, helper, config key, schema field, status/enum value or route the plan relies on, cite the repository path and line (path/file.ts:123) that you read in the checkout; a provided repository contract digest is a starting point, not proof — never name a signature or value you did not read, and drop the dependency instead of guessing.`) + "\n\n" +
   "Request:\n" + args.request + "\n\n" +
   specBlock +
   dodBlock +
@@ -95,6 +96,9 @@ Semantics rule: never invent an unstated exclusion or override (for example deny
     : "") +
   (humanAnswers.length
     ? "Human answers to fold in:\n" + JSON.stringify(humanAnswers) + "\n\n"
+    : "") +
+  (contractDigest
+    ? "Repository contract digest (deterministic, path:line; cite lines you rely on):\n" + contractDigest + "\n\n"
     : "") +
   "Inspect the repository read-only at the current checkout.",
   {

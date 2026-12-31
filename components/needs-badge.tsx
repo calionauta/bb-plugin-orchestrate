@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+
 import {
   experimental_useRpcKeyedQuery,
   useRealtime,
@@ -8,8 +8,10 @@ import {
   type ExperimentalThreadRowMetadataDataInput,
   type ExperimentalThreadRowMetadataProps,
 } from "@get-bb/plugin-sdk/app";
+
 import { z } from "zod";
 import { needsBadgePresentation, type NeedsBadgeSnapshot } from "@/lib/needs-badge-view";
+const defineRpcContract: typeof import("@get-bb/plugin-sdk").defineRpcContract = (contract) => contract;
 
 const needsBadgeContract = defineRpcContract({
   needs_badge: {

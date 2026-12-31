@@ -290,7 +290,71 @@ export function normalizeRunPlan(
 }
 
 /** Deterministic lint shared by the server RPC/tool and tests. */
-export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): PlanIssue[] {
+// A quoted token is a path only when it has no spaces and looks like a repo-relative path or file name.
+const QUOTED_REPO_PATH = /^(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_./-]*$|^[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|json|md|sh|py)$/;
+// A quoted token is a command only when the whole token is env assignments + a known tool + real syntax,
+// so sentence-like case names (even with '/' or a file extension) stay case names.
+const COMMAND_VERBS: Record<string, RegExp> = {
+  npm: /^(?:run|test|exec|ci|install|version)(?:\s|$)|^--/,
+  pnpm: /^(?:run|test|exec|install|dlx)(?:\s|$)|^--/,
+  yarn: /^(?:run|test|exec|install)(?:\s|$)|^--/,
+  npx: /^\S+/,
+  node: /^(?:--|test(?:\s|$)|-e$|-p$)/,
+  git: /^(?:status|diff|log|show|rev-parse|checkout|commit|merge-base|branch|worktree|push|fetch)(?:\s|$)/,
+  bash: /^\S+/,
+  sh: /^\S+/,
+  rg: /^\S+/,
+  bb: /^[a-z-]+/,
+  go: /^(?:test|build|run|vet|fmt|version)(?:\s|$)/,
+  cargo: /^(?:test|build|run|check|fmt|clippy)(?:\s|$)/,
+  python: /^\S+\.py/,
+  python3: /^\S+\.py/,
+  pytest: /^(?:-|\S+\.py|\S+::)/,
+  tsc: /^--/,
+  vitest: /^(?:--|run(?:\s|$)|\S+\.test\.)/,
+  jest: /^(?:--|\S+\.test\.)/,
+  eslint: /^--/,
+  prettier: /^--/,
+  make: /^\S+/,
+  docker: /^(?:compose|run|exec|ps|logs|build|images)(?:\s|$)/,
+  curl: /^(?:-|https?:\/\/)/,
+  bun: /^(?:run|test|install|x)(?:\s|$)|^--/,
+  deno: /^(?:test|run|task|lint|fmt)(?:\s|$)|^--/,
+};
+// Test case names are the quoted tokens listed after a case/row marker or a runner's case-name flag.
+const CASE_MARKER = /\b(?:named\s+)?(?:test\s+)?(?:cases?|rows?)\b\s*[:=]?\s*((?:(?:'[^']+'|"[^"]+")\s*(?:(?:,|and)\s*)?)+)/gi;
+const CASE_FLAG = /--(?:test-name-pattern|grep)(?:=|\s+)['"]([^'"]+)['"]/g;
+
+function isQuotedCommandOrPath(name: string): boolean {
+  const trimmed = name.trim();
+  if (QUOTED_REPO_PATH.test(trimmed)) return true;
+  const parts = trimmed.split(/\s+/);
+  while (parts.length > 2 && /^[A-Za-z_][A-Za-z0-9_]*=\S+$/.test(parts[0])) parts.shift();
+  if (parts.length < 2) return false;
+  const syntax = COMMAND_VERBS[parts[0]];
+  return syntax !== undefined && syntax.test(parts[1]);
+}
+
+function quotedNames(verify: string): string[] {
+  const marked: string[] = [];
+  for (const block of verify.matchAll(CASE_FLAG)) marked.push(block[1]);
+  for (const block of verify.matchAll(CASE_MARKER)) {
+    for (const quoted of block[1].matchAll(/'([^']+)'|"([^"]+)"/g)) {
+      marked.push(quoted[1] ?? quoted[2]);
+    }
+  }
+  if (marked.length > 0) return marked;
+  const fallback: string[] = [];
+  for (const quoted of verify.matchAll(/'([^']{4,})'/g)) {
+    if (!isQuotedCommandOrPath(quoted[1])) fallback.push(quoted[1]);
+  }
+  return fallback;
+}
+
+export function lintRunPlan(
+  plan: RunPlan,
+  args: { autonomy: RunAutonomy; knownFiles?: ReadonlyMap<string, number> },
+): PlanIssue[] {
   const issues: PlanIssue[] = [];
   const add = (code: string, message: string): void => {
     issues.push({ code, message });
@@ -353,6 +417,61 @@ export function lintRunPlan(plan: RunPlan, args: { autonomy: RunAutonomy }): Pla
               : ` (protected by task ${owners.join(", ")})`;
         add("task_protected_overlap", `task ${task.id} lists protected path "${file}" in files${owner}; workers must not edit protected paths (protectedPaths is plan-wide: the union of every task's protectedPaths)`);
       }
+    }
+  }
+  const uiFile = /^(?:components|assets)(?:\/|$)|\.[jt]sx$/;
+  const uiTextSurface = /\b(?:thread message|chat message|feed entr(?:y|ies)|feed_entries|coordinator (?:wake|event)|CLI (?:command|output|subcommand)|command-line output|tool output|registerTool|notification|status line|user-visible|visible to the user)\b/i;
+  for (const task of plan.tasks) {
+    if (task.ui === true) continue;
+    const editsUi = task.files.some((rawFile) => uiFile.test(normalizeRepoPath(rawFile)));
+    const createsTextSurface = uiTextSurface.test(task.description);
+    if (editsUi || createsTextSurface) {
+      add(
+        "task_ui_flag",
+        `task ${task.id} ${editsUi ? "edits UI files" : "creates user-visible text output"} but is marked ui=false`,
+      );
+    }
+  }
+  if (args.knownFiles) {
+    const known = args.knownFiles;
+    for (const protectedPath of plan.protectedPaths) {
+      if (protectedPath.includes("*")) continue;
+      const exists =
+        known.has(protectedPath) ||
+        [...known.keys()].some((file) => file.startsWith(`${protectedPath}/`));
+      if (!exists) {
+        add("protected_path_missing", `protected path "${protectedPath}" does not exist in the checkout`);
+      }
+    }
+    const seenCitations = new Set<string>();
+    const citation = /([A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:ts|tsx|js|mjs|cjs|json|md|sh|py)):(\d+)/g;
+    for (const criterion of plan.criteria) {
+      for (const text of [criterion.criterion, criterion.verify]) {
+        for (const match of text.matchAll(citation)) {
+          const citedPath = normalizeRepoPath(match[1]);
+          const lineNumber = Number(match[2]);
+          const key = `${citedPath}:${lineNumber}`;
+          if (seenCitations.has(key)) continue;
+          seenCitations.add(key);
+          const lineCount = known.get(citedPath);
+          if (lineCount === undefined) {
+            add("criterion_citation_missing", `criterion ${criterion.id} cites ${citedPath}:${lineNumber} but ${citedPath} does not exist in the checkout`);
+          } else if (lineNumber < 1 || lineNumber > lineCount) {
+            add("criterion_citation_line", `criterion ${criterion.id} cites ${citedPath}:${lineNumber} but the file has ${lineCount} lines`);
+          }
+        }
+      }
+    }
+  }
+  const quotedCases = new Map<string, string[]>();
+  for (const criterion of plan.criteria) {
+    for (const name of new Set(quotedNames(criterion.verify))) {
+      quotedCases.set(name, [...(quotedCases.get(name) ?? []), criterion.id]);
+    }
+  }
+  for (const [name, ids] of quotedCases) {
+    if (ids.length > 1) {
+      add("criterion_shared_case", `criteria ${ids.join(", ")} name the same test case '${name}'; each criterion needs a distinct named assertion`);
     }
   }
   const covered = new Set(plan.tasks.flatMap((task) => task.criteriaIds));
