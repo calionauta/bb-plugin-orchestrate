@@ -5877,7 +5877,6 @@ export default async function plugin(bb: BbPluginApi) {
     if (!stateDbReady) {
       bb.storage.migrate(db, [
         "CREATE TABLE IF NOT EXISTS protected_snapshots (goal_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL, content_encoding TEXT NOT NULL, PRIMARY KEY (goal_id, path))",
-        "CREATE TABLE IF NOT EXISTS protected_workspace_snapshots (goal_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL, content_encoding TEXT NOT NULL, PRIMARY KEY (goal_id, path))",
         "CREATE TABLE IF NOT EXISTS goal_runs (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS goal_runs_backup (key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS archive_goals (goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload TEXT NOT NULL, archived_at INTEGER NOT NULL)",
@@ -5891,6 +5890,7 @@ export default async function plugin(bb: BbPluginApi) {
         "CREATE INDEX IF NOT EXISTS feed_entries_project ON feed_entries (project_id, at)",
         "CREATE TABLE IF NOT EXISTS goal_sync (goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, cwd TEXT NOT NULL, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)",
         "CREATE INDEX IF NOT EXISTS goal_sync_project ON goal_sync (project_id, updated_at)",
+        "CREATE TABLE IF NOT EXISTS protected_workspace_snapshots (goal_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL, content_encoding TEXT NOT NULL, PRIMARY KEY (goal_id, path))",
       ]);
       const stageColumns = (db.prepare("PRAGMA table_info(planning_stage_records)").all() as Array<{ name: string }>).map(
         (column) => column.name,
