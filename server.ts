@@ -4643,6 +4643,8 @@ export default async function plugin(bb: BbPluginApi) {
         if (filename !== null && filename.toString() !== "kanvas.json") return;
         feed.sha256 = null;
         wake(feed);
+        // Worker threads write kanvas.json directly (kanvas.py); let open pages refetch.
+        bb.realtime.publish(CHANGED, { at: Date.now() });
       });
       watcher.on("error", () => {});
       feed.watcher = watcher;
@@ -8037,6 +8039,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         const feed = feedFor(location);
         feed.sha256 = saved.sha256;
         wake(feed);
+        bb.realtime.publish(CHANGED, { at: Date.now() });
         return;
       }
       throw new Error("Could not update kanvas.json: concurrent writes kept conflicting.");

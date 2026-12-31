@@ -1014,3 +1014,45 @@ test("host context changes refresh the project list without re-landing", () => {
   assert.ok(!refresh.includes("setProjectId"));
   assert.ok(!refresh.includes("setOverviewFilter"));
 });
+
+test("kanvas.json writes publish orchestrate-changed so open board pages refresh", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kanvas-realtime-"));
+  const boardPath = join(dir, "kanvas.json");
+  const board = {
+    kanvas: 1,
+    title: "Repo",
+    groups: [],
+    tasks: [{ id: "G-01", title: "Todo card", state: "todo", deps: [] }],
+  };
+  writeFileSync(boardPath, JSON.stringify(board));
+  const { harness, files } = await setup(
+    null,
+    { [boardPath]: JSON.stringify(board) },
+    [{ id: "p1", name: "Repo", path: dir }],
+  );
+  await harness.behavior.callRpc("kanvas_run_card", { taskId: "G-01", projectId: "p1" });
+  assert.ok(
+    harness.realtimeSignals.some((signal) => signal.channel === "orchestrate-changed"),
+    "card claim write should publish an orchestrate-changed signal",
+  );
+  const before = harness.realtimeSignals.length;
+  const updated = { ...board, tasks: [{ ...board.tasks[0], state: "doing" }] };
+  files.set(boardPath, JSON.stringify(updated));
+  writeFileSync(boardPath, JSON.stringify(updated));
+  const deadline = Date.now() + 1500;
+  while (
+    Date.now() < deadline &&
+    !harness.realtimeSignals
+      .slice(before)
+      .some((signal) => signal.channel === "orchestrate-changed")
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(
+    harness.realtimeSignals
+      .slice(before)
+      .some((signal) => signal.channel === "orchestrate-changed"),
+    "external kanvas.json write should publish an orchestrate-changed signal",
+  );
+  await harness.lifecycle.dispose();
+});
