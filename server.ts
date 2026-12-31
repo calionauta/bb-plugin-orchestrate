@@ -293,7 +293,9 @@ import {
   normalizeTimezone,
   openWorkDuplicate,
   parseCliJson,
+  dismissProposal,
   proposalView,
+  updateProposal,
   type CoordinatorCheckin,
   type CoordinatorCheckinStore,
   type CoordinatorProposal,
@@ -17601,6 +17603,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     return attachments;
   };
+  const proposalRow = (item: CoordinatorProposal) => ({
+    ...proposalView(item),
+    status: item.status,
+    decidedAt: item.decidedAt ?? null,
+  });
+
   bb.cli.register(
     defineCli({
       name: "orchestrate",
@@ -18435,6 +18443,114 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               `Planning auto: structured ${view.planningAuto.structured} · one-shot ${view.planningAuto.oneShot}`,
             ];
             return { exitCode: 0, stdout: lines.join("\n") };
+          },
+        }),
+        proposals: cliCommand({
+          summary: "List coordinator proposals waiting for the human (--all includes decided ones)",
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            all: { type: "boolean", description: "Include approved and dismissed proposals" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const list = coordinatorProposals[projectId] ?? [];
+            const shown = (input.options.all === true ? list : list.filter((item) => item.status === "pending")).map(
+              proposalRow,
+            );
+            if (input.options.json === true) return { exitCode: 0, stdout: JSON.stringify(shown) };
+            return {
+              exitCode: 0,
+              stdout:
+                shown.length === 0
+                  ? "No coordinator proposals."
+                  : shown.map((row) => `${row.id} [${row.kind}/${row.status}] ${row.title}`).join("\n"),
+            };
+          },
+        }),
+        "proposal-update": cliCommand({
+          summary: "Rewrite a pending coordinator proposal in place (never approves it)",
+          positionals: [{ name: "id", description: "Proposal id", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            title: { type: "string", description: "New title" },
+            text: { type: "string", description: "New proposal text" },
+            textFile: { type: "string", description: "Read the new proposal text from a file" },
+            objective: { type: "string", description: "New Goal objective" },
+            doneWhen: { type: "string", description: "New Goal doneWhen" },
+            limits: { type: "string", description: "New Goal limits" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const id = String(input.positionals.id ?? "").trim();
+            if (id === "") throw new PluginCliError("Pass a proposal id", { code: "proposal_id_required" });
+            const text =
+              typeof input.options.textFile === "string"
+                ? await readFile(input.options.textFile, "utf8")
+                : typeof input.options.text === "string"
+                  ? input.options.text
+                  : undefined;
+            const patch = {
+              ...(typeof input.options.title === "string" ? { title: input.options.title } : {}),
+              ...(text === undefined ? {} : { text }),
+              ...(typeof input.options.objective === "string" ? { objective: input.options.objective } : {}),
+              ...(typeof input.options.doneWhen === "string" ? { doneWhen: input.options.doneWhen } : {}),
+              ...(typeof input.options.limits === "string" ? { limits: input.options.limits } : {}),
+            };
+            if (Object.keys(patch).length === 0) {
+              throw new PluginCliError("Pass at least one field to change (--title, --text, --textFile, --objective, --doneWhen, --limits)", {
+                code: "proposal_patch_required",
+              });
+            }
+            const updated = await withCoordinatorProposalWrite(async () => {
+              const next = updateProposal(coordinatorProposals, { projectId, id, ...patch });
+              coordinatorProposals = next.store;
+              await bb.storage.kv.set(COORDINATOR_PROPOSALS_KEY, coordinatorProposals);
+              return next.proposal;
+            });
+            bb.realtime.publish(CHANGED, { at: Date.now() });
+            return {
+              exitCode: 0,
+              stdout: input.options.json === true
+                ? JSON.stringify({ proposal: proposalRow(updated) })
+                : `Updated proposal ${updated.id}: ${updated.title}`,
+            };
+          },
+        }),
+        "proposal-dismiss": cliCommand({
+          summary: "Dismiss a pending coordinator proposal (queue edit only; approving stays with the human)",
+          positionals: [{ name: "id", description: "Proposal id", required: true }],
+          options: {
+            project: { type: "string", description: "Project id (defaults to the invoker's project)" },
+            ...jsonOption,
+          },
+          async run(input, context) {
+            const projectId = input.options.project ?? context.projectId;
+            if (projectId === undefined) {
+              throw new PluginCliError("No project id available", { code: "project_required" });
+            }
+            const id = String(input.positionals.id ?? "").trim();
+            if (id === "") throw new PluginCliError("Pass a proposal id", { code: "proposal_id_required" });
+            const dismissed = await withCoordinatorProposalWrite(async () => {
+              const next = dismissProposal(coordinatorProposals, { projectId, id });
+              coordinatorProposals = next.store;
+              await bb.storage.kv.set(COORDINATOR_PROPOSALS_KEY, coordinatorProposals);
+              return next.proposal;
+            });
+            bb.realtime.publish(CHANGED, { at: Date.now() });
+            return {
+              exitCode: 0,
+              stdout: input.options.json === true
+                ? JSON.stringify({ proposal: proposalRow(dismissed) })
+                : `Dismissed proposal ${dismissed.id}: ${dismissed.title}`,
+            };
           },
         }),
         "goal-history": cliCommand({
