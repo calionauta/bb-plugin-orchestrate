@@ -212,7 +212,7 @@ export function buildReviewDigest(args: {
     }
   }
   if (args.snapshot.diffStat !== "") {
-    lines.push("", `Diff stat:\n${args.snapshot.diffStat}`);
+    lines.push("", `Diff stat (tracked diffs and untracked files):\n${args.snapshot.diffStat}`);
   }
   if (args.snapshot.diff !== "") {
     lines.push("", "Diff (review only these changes):", "```diff", args.snapshot.diff, "```");
@@ -620,11 +620,18 @@ export function scopeWorktreeSnapshot(snapshot: WorktreeSnapshot, focusFiles: re
   const files = snapshot.files.filter(matches);
   const diff = filterUnifiedDiffByFiles(snapshot.diff, focus);
   const untracked = filterUntrackedByFiles(snapshot.untracked, focus);
+  const diffStat = snapshot.diffStat
+    .split("\n")
+    .filter((line) => {
+      const bar = line.indexOf("|");
+      return bar !== -1 && matches(normalizeReviewPath(line.slice(0, bar).trim()));
+    })
+    .join("\n");
   const fileHashes: Record<string, string> = {};
   for (const [file, hash] of Object.entries(snapshot.fileHashes)) {
     if (matches(file)) fileHashes[file] = hash;
   }
-  return { ...snapshot, files, diff, untracked, fileHashes };
+  return { ...snapshot, files, diffStat, diff, untracked, fileHashes };
 }
 
 /** Stable per-file hashes for the paths a review is responsible for. */

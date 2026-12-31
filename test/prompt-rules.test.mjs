@@ -221,3 +221,31 @@ test("creation prompts ask for the UI flag and point structured shaping at the d
   assert.match(DEFAULT_GOAL_PLANNER_PROMPT, /every card that changes a visible or interactive surface sets ui:true/);
   assert.match(DEFAULT_SHAPE_PROMPT, /~\/\.agents\/workflow-ui\.md/);
 });
+
+test("planner and reviewer prompts require contract tables, writer proofs, and advisory separation", async () => {
+  for (const prompt of [DEFAULT_SHAPE_PROMPT, DEFAULT_PLAN_PROMPT, DEFAULT_LITE_PLAN_PROMPT]) {
+    assert.match(prompt, /Contract table and negative constraints \(mandatory\)/);
+    assert.match(prompt, /producer -> transport\/read path -> consumer\/UI -> persistence\/writer/);
+    assert.match(prompt, /every existing writer\/persistence path/);
+  }
+  for (const prompt of [DEFAULT_PLAN_CRITIQUE_PROMPT, DEFAULT_PLAN_REVIEW_PROMPT]) {
+    assert.match(prompt, /contract table mapping producer -> transport\/read path -> consumer\/UI -> persistence\/writer/);
+    assert.match(prompt, /every existing writer\/persistence path/);
+  }
+  assert.match(DEFAULT_PLAN_REVIEW_PROMPT, /Fix hygiene: verify each blocking item against the actual code/);
+  assert.match(DEFAULT_PLAN_REVIEW_PROMPT, /verify the fix itself against the code it touches/);
+  assert.match(DEFAULT_PLAN_REVIEW_PROMPT, /notes are advisory, never trigger plan repair/);
+  assert.match(DEFAULT_PLAN_REVIEW_PROMPT, /blocked verdict requires at least one blocking item/);
+  assert.match(DEFAULT_GOAL_PLANNER_PROMPT, /record in notes a compact contract table/);
+
+  const refs = new URL("../skills/orchestrate/references/", import.meta.url);
+  for (const file of ["shape-workflow.js", "lite-plan-workflow.js", "plan-workflow.js", "one-shot-plan-workflow.js"]) {
+    const text = await readFile(new URL(file, refs), "utf8");
+    assert.match(text, /Contract table and negative constraints \(mandatory\)/, file);
+  }
+  const planWorkflow = await readFile(new URL("plan-workflow.js", refs), "utf8");
+  assert.match(planWorkflow, /Contract table checks:/);
+  const planReview = await readFile(new URL("plan-review-workflow.js", refs), "utf8");
+  assert.match(planReview, /Fix hygiene: verify each blocking item against the actual code/);
+  assert.match(planReview, /Advisory separation:/);
+});

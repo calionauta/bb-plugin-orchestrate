@@ -83,6 +83,7 @@ test("review digest carries bounded diff, changed files and authoritative runner
   assert.match(digest, /check-b` — exit 1/);
   assert.match(digest, /Command-backed criteria/);
   assert.match(digest, /\[C1\] works/);
+  assert.match(digest, /Diff stat \(tracked diffs and untracked files\)/);
   assert.match(digest, /```diff/);
   const tiny = buildReviewDigest({
     snapshot,
@@ -422,6 +423,10 @@ test("snapshot parser records per-file hashes and task-scoped review ignores unr
   assert.match(scopedDigest, /src\/a\.ts/);
   assert.doesNotMatch(scopedDigest, /docs\/huge\.md|unrelated unrelated/);
   assert.ok(scopedDigest.length < fullDigest.length / 2, `${scopedDigest.length} vs ${fullDigest.length}`);
+  const withStat = { ...snapshot, diffStat: " src/a.ts | 1 +\n docs/huge.md | 2 ++\n 2 files changed" };
+  const scopedStat = scopeWorktreeSnapshot(withStat, focus);
+  assert.equal(scopedStat.diffStat, " src/a.ts | 1 +");
+  assert.equal(withStat.diffStat.includes("docs/huge.md"), true);
   assert.deepEqual(Object.keys(snapshotScopeHashes(snapshot, focus)), ["src/a.ts"]);
 });
 

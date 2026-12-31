@@ -102,6 +102,8 @@ test("digest review mode proves command criteria deterministically, verifies fin
   assert.equal(acceptance.options.model, "accept-model");
   assert.equal(acceptance.options.reasoningLevel, "low");
   assert.match(acceptance.prompt, /Do NOT run commands or inspect files/);
+  assert.match(acceptance.prompt, /Treat the runner commands in the digest as the complete configured check set/);
+  assert.match(acceptance.prompt, /do NOT mark the shared DoD false merely because a check not listed there/);
   assert.match(acceptance.prompt, /DIGEST-EVIDENCE/);
   assert.equal(acceptance.prompt.includes('"C1"'), true, "proven command criteria are shown as already decided");
   assert.match(acceptance.prompt, /Criteria needing your judgment/);
