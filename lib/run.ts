@@ -3,6 +3,7 @@
 import { normalizeRepoPath } from "./repo-path.ts";
 import { createHash } from "node:crypto";
 import { normalizeTaskKind } from "./team.ts";
+import { plannerRulesCatalogBlock, type ProjectRule } from "./rules.ts";
 
 export type RunLane = "lite" | "full";
 export type RunAutonomy = "supervised" | "auto";
@@ -351,6 +352,38 @@ function quotedNames(verify: string): string[] {
   return fallback;
 }
 
+function commandFilePathTokens(command: string): string[] {
+  const paths = new Set<string>();
+  for (const segment of command.split(/(?:&&|\|\||[;|()\n])/)) {
+    for (const raw of segment.trim().split(/\s+/)) {
+      if (raw === "" || raw.startsWith("-") || raw.includes("://")) continue;
+      const token = normalizedCommandToken(raw);
+      if (token === "" || token.startsWith("/") || token === "." || token === ".." || token.includes("*")) continue;
+      if (!/\.[A-Za-z0-9]+$/.test(token)) continue;
+      paths.add(token);
+    }
+  }
+  return [...paths];
+}
+
+function isTestScopePath(path: string): boolean {
+  const segments = path.split("/");
+  const last = segments.at(-1) ?? "";
+  if (segments.some((segment) => ["test", "tests", "__tests__", "spec", "specs"].includes(segment))) return true;
+  return /\.(test|spec)\.[^.]+$/i.test(last);
+}
+
+function pathCoveredBy(path: string, files: Iterable<string>): boolean {
+  for (const file of files) {
+    if (path === file || path.startsWith(`${file}/`)) return true;
+  }
+  return false;
+}
+
+function isConfigOrDataScopePath(path: string): boolean {
+  return /\.(json|ya?ml|toml|ini|cfg|conf|lock|txt|md|markdown|env|csv|tsv|xml|log)$/i.test(path);
+}
+
 export function lintRunPlan(
   plan: RunPlan,
   args: { autonomy: RunAutonomy; knownFiles?: ReadonlyMap<string, number> },
@@ -377,6 +410,12 @@ export function lintRunPlan(
     criterionById.set(criterion.id, criterion);
     if (criterion.criterion === "") add("criterion_text", `criterion ${criterion.id} has no criterion text`);
     if (criterion.verify === "") add("criterion_verify", `criterion ${criterion.id} has no verify`);
+    if (criterion.command !== undefined) {
+      const command = criterion.command.trim();
+      if (/^(true|:|exit\s+0|echo(\s+[^|&;<>]*)?)$/i.test(command)) {
+        add("trivial_verify_command", `criterion ${criterion.id} command \`${command}\` cannot fail; use a real verification command`);
+      }
+    }
   }
   const protectedBy = new Map<string, string[]>();
   for (const task of plan.tasks) {
@@ -386,6 +425,31 @@ export function lintRunPlan(
     }
   }
   const protectedPaths = new Set(plan.protectedPaths);
+  const allTaskFiles = new Set(plan.tasks.flatMap((task) => task.files));
+  const declaredFileDirs = Array.from(
+    new Set(
+      plan.tasks.flatMap((task) =>
+        task.files.map((file) => {
+          const slash = file.lastIndexOf("/");
+          return slash >= 0 ? file.slice(0, slash) : "";
+        }),
+      ),
+    ),
+  ).filter((dir) => dir !== "");
+  for (const rawCommand of plan.finalChecks) {
+    const command = rawCommand.trim();
+    if (command === "") continue;
+    if (/^(true|:|exit\s+0|echo(\s+[^|&;<>]*)?)$/i.test(command)) {
+      add("trivial_verify_command", `final check \`${command}\` cannot fail; use a real verification command`);
+    }
+    for (const path of protectedPaths) {
+      if (!commandUsesProtectedArtifact(command, path)) continue;
+      add(
+        "verify_uses_protected_artifact",
+        `final check verifies with protected artifact "${path}" (\`${command}\`); remove the artifact reference from the verification command or drop "${path}" from protectedPaths`,
+      );
+    }
+  }
   for (const task of plan.tasks) {
     for (const id of task.criteriaIds) {
       if (!criterionById.has(id)) {
@@ -416,6 +480,27 @@ export function lintRunPlan(
               ? " (this task protects it)"
               : ` (protected by task ${owners.join(", ")})`;
         add("task_protected_overlap", `task ${task.id} lists protected path "${file}" in files${owner}; workers must not edit protected paths (protectedPaths is plan-wide: the union of every task's protectedPaths)`);
+      }
+    }
+    for (const id of task.criteriaIds) {
+      const criterion = criterionById.get(id);
+      if (criterion?.command === undefined) continue;
+      for (const path of protectedPaths) {
+        if (!commandUsesProtectedArtifact(criterion.command, path)) continue;
+        add(
+          "verify_uses_protected_artifact",
+          `task ${task.id} verifies with protected artifact "${path}" (\`${criterion.command}\`); remove the artifact reference from the verification command or drop "${path}" from protectedPaths`,
+        );
+      }
+      for (const referenced of commandFilePathTokens(criterion.command)) {
+        if (pathCoveredBy(referenced, allTaskFiles) || pathCoveredBy(referenced, protectedPaths)) continue;
+        if (isArtifactPath(referenced) || isTestScopePath(referenced) || referenced.startsWith("node_modules/")) continue;
+        if (isConfigOrDataScopePath(referenced)) continue;
+        if (!declaredFileDirs.some((dir) => referenced === dir || referenced.startsWith(`${dir}/`))) continue;
+        add(
+          "verify_file_outside_task_files",
+          `criterion ${criterion.id} command references "${referenced}" which is not covered by any task files; add it to a task's files (or a directory prefix) or remove the explicit file`,
+        );
       }
     }
   }
@@ -508,6 +593,86 @@ export function lintRunPlan(
     }
   }
   return issues;
+}
+
+const ARTIFACT_DIR_SEGMENTS = new Set(["dist", "build", "bin", "out", "target", "obj", "release", "debug"]);
+const PATH_OPERAND_COMMANDS = new Set([
+  "node", "nodejs", "deno", "bun", "python", "python3", "ruby", "perl", "bash", "sh", "zsh",
+  "cp", "mv", "rm", "cat", "chmod", "chown", "install", "ln", "tar", "zip", "unzip", "awk", "sed", "jq",
+  "file", "exec", "open", "xxd", "strings", "nm", "objdump", "readelf", "strip", "gcc", "g++", "clang",
+  "rustc", "javac", "java", "dotnet", "mono", "cd", "pushd", "ls", "find", "stat", "readlink", "realpath",
+]);
+
+function isArtifactPath(path: string): boolean {
+  const segments = path.split("/").filter((segment) => segment !== "");
+  if (segments.length === 0) return false;
+  return (
+    ARTIFACT_DIR_SEGMENTS.has(segments[0] ?? "") ||
+    /\.(exe|bin|out|o|so|dylib|class|jar|wasm|pyc)$/i.test(segments.at(-1) ?? "")
+  );
+}
+
+function isEnvAssignment(token: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(token);
+}
+
+function segmentCommand(tokens: readonly string[]): string {
+  let index = 0;
+  while (index < tokens.length && isEnvAssignment(tokens[index] ?? "")) index += 1;
+  if (["sudo", "command", "time", "env"].includes(tokens[index] ?? "")) {
+    index += 1;
+    while (index < tokens.length && (isEnvAssignment(tokens[index] ?? "") || (tokens[index] ?? "").startsWith("-"))) {
+      index += 1;
+    }
+  }
+  const raw = tokens[index] ?? "";
+  return raw.split("/").pop() ?? raw;
+}
+
+function isScriptRunnerTarget(tokens: readonly string[], index: number): boolean {
+  let start = 0;
+  while (start < tokens.length && isEnvAssignment(tokens[start] ?? "")) start += 1;
+  const cmd = (tokens[start] ?? "").split("/").pop() ?? "";
+  if (["npm", "pnpm", "yarn", "bun"].includes(cmd)) {
+    const runIndex = tokens.indexOf("run", start + 1);
+    if (runIndex >= 0 && runIndex + 1 === index) return true;
+    if (["exec", "x", "dlx"].includes(tokens[start + 1] ?? "")) return false;
+    const operandIndex = tokens.findIndex((token, i) => i > start && !token.startsWith("-"));
+    return operandIndex === index && !["run", "exec", "x", "dlx"].includes(tokens[operandIndex] ?? "");
+  }
+  if (cmd === "make") {
+    const token = tokens[index] ?? "";
+    return index > start && !token.startsWith("-") && !token.includes("/") && !token.includes(".");
+  }
+  return false;
+}
+
+function normalizedCommandToken(token: string): string {
+  return token
+    .replace(/^\d*[<>]+/, "")
+    .replace(/^["']|["']$/g, "")
+    .replace(/^\.\//, "")
+    .replace(/[?#].*$/, "");
+}
+
+function commandUsesProtectedArtifact(command: string, path: string): boolean {
+  if (!isArtifactPath(path)) return false;
+  const pathHasExtension = /\.[^/]+$/.test(path.split("/").at(-1) ?? "");
+  for (const segment of command.split(/(?:&&|\|\||[;|()\n])/)) {
+    const tokens = segment.trim().split(/\s+/).filter((token) => token !== "");
+    if (tokens.length === 0) continue;
+    const cmd = segmentCommand(tokens);
+    for (let index = 0; index < tokens.length; index += 1) {
+      const raw = tokens[index] ?? "";
+      if (isEnvAssignment(raw)) continue;
+      const token = normalizedCommandToken(raw);
+      if (token === "" || (token !== path && !token.startsWith(`${path}/`))) continue;
+      if (isScriptRunnerTarget(tokens, index)) continue;
+      if (token !== path) return true;
+      if (raw.includes("/") || pathHasExtension || PATH_OPERAND_COMMANDS.has(cmd)) return true;
+    }
+  }
+  return false;
 }
 
 export function canonicalTasksJson(tasks: RunTask[]): string {
@@ -725,6 +890,7 @@ export function buildRunPlanMarkdown(args: {
   plan: RunPlan;
   reviewPolicy?: "lenses" | "commands-only";
   label?: "Run" | "Goal";
+  projectRules?: readonly ProjectRule[];
 }): string {
   const { plan } = args;
   const label = args.label ?? "Run";
@@ -743,6 +909,8 @@ export function buildRunPlanMarkdown(args: {
   if (args.definitionOfDone.trim() !== "") {
     lines.push("## Definition of Done (shared baseline)", "", args.definitionOfDone.trim(), "");
   }
+  const rulesBlock = args.projectRules === undefined ? "" : plannerRulesCatalogBlock(args.projectRules);
+  if (rulesBlock !== "") lines.push(rulesBlock, "");
   const byId = new Map(plan.criteria.map((criterion) => [criterion.id, criterion]));
   lines.push(`## Tasks & acceptance criteria (${plan.tasks.length})`, "");
   plan.tasks.forEach((task, index) => {

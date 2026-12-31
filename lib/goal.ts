@@ -144,6 +144,9 @@ export type CardAttempt = {
   outcome: "passed" | "failed" | "rejected";
   durationMs: number;
   at: number;
+  /** Coarse deterministic class of the failure (see lib/telemetry.ts). */
+  failureClass?: string;
+  failureNote?: string;
 };
 
 export type GoalCardState = GoalCardSpec & {

@@ -2,6 +2,7 @@
 // interface -> lint -> conditional plan-review) and one-shot planning over persisted sessions.
 import { createHash } from "node:crypto";
 import type { PlanningMode } from "./config.ts";
+import { classifyFailure, failureNote } from "./telemetry.ts";
 import {
   lintRunPlan,
   normalizeRunPlan,
@@ -97,6 +98,9 @@ export type PlanningStageRecord = {
   output: unknown;
   receipt: unknown;
   error: string | null;
+  /** Coarse deterministic class of a failed stage error (lib/telemetry.ts). */
+  failureClass?: string;
+  failureNote?: string;
   startedAt: number;
   finishedAt: number | null;
 };
@@ -741,10 +745,19 @@ function addStageRecord(
       candidate.generation === (record.generation ?? session.generation) &&
       candidate.attempt === record.attempt,
   );
+  const { failureClass: _failureClass, failureNote: _failureNote, ...base } = record;
+  const failureText =
+    record.status === "failed" && typeof record.error === "string" ? record.error.trim() : "";
   const full: PlanningStageRecord = {
-    ...record,
+    ...base,
     generation: record.generation ?? session.generation,
     version: record.version ?? session.version,
+    ...(failureText === ""
+      ? {}
+      : {
+          failureClass: record.failureClass ?? classifyFailure(failureText),
+          failureNote: record.failureNote ?? failureNote(failureText),
+        }),
   };
   if (index >= 0) session.stageRecords[index] = full;
   else session.stageRecords.push(full);

@@ -570,6 +570,20 @@ test("one-shot planning fails clearly when the planner requires a new interface 
   assert.equal(failed.status, "failed");
   assert.match(failed.error ?? "", /one_shot_requires_structured/);
   assert.equal(failed.stageRecords.at(-1).status, "failed");
+  assert.equal(typeof failed.stageRecords.at(-1).failureClass, "string");
+  assert.match(failed.stageRecords.at(-1).failureNote ?? "", /one_shot_requires_structured/);
+  const failedRow = env.bb.storage
+    .database()
+    .prepare("SELECT failure_class, failure_note FROM planning_stage_records WHERE session_id = ? AND status = 'failed'")
+    .get(started.session.id);
+  assert.equal(typeof failedRow.failure_class, "string");
+  assert.match(failedRow.failure_note ?? "", /one_shot_requires_structured/);
+  const { harness: restarted } = await env.harness.lifecycle.reload(plugin);
+  const reloadedSession = (await restarted.behavior.callRpc("planning_get", { sessionId: started.session.id })).session;
+  const reloadedFailure = reloadedSession.stageRecords.find((record) => record.status === "failed");
+  assert.equal(reloadedFailure.failureClass, failed.stageRecords.at(-1).failureClass);
+  assert.match(reloadedFailure.failureNote ?? "", /one_shot_requires_structured/);
+  await restarted.lifecycle.dispose();
   assert.equal(workflows.runs.size, 1, "one-shot does not start the interface workflow");
 });
 
@@ -684,6 +698,12 @@ test("planning cancel and revision reject stale workflow output and stop orphane
     stillCancelled.stageRecords.filter((record) => record.stage === "shape" && record.status === "succeeded").length,
     0,
   );
+  assert.ok(stillCancelled.stageRecords.some((record) => record.status === "cancelled"));
+  assert.ok(
+    stillCancelled.stageRecords
+      .filter((record) => record.status === "cancelled" || record.status === "stale")
+      .every((record) => record.failureClass === undefined && record.failureNote === undefined),
+  );
 
   const second = await env.harness.behavior.callRpc("planning_start", {
     projectId: "p1",
@@ -715,6 +735,11 @@ test("planning cancel and revision reject stale workflow output and stop orphane
   assert.equal(
     movedOn.stageRecords.some((record) => record.error === "superseded by plan revision"),
     true,
+  );
+  assert.ok(
+    movedOn.stageRecords
+      .filter((record) => record.status === "stale")
+      .every((record) => record.failureClass === undefined && record.failureNote === undefined),
   );
 });
 
