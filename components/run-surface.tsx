@@ -1184,6 +1184,38 @@ function DeliverySection({ run }: { run: GoalView }) {
       delivery.git.commits.length > 0);
   return (
     <section aria-label="Delivery" className="flex flex-col gap-3 text-sm">
+      {delivery.workspaceState === "preparing" ? (
+        <div className="flex items-start gap-2.5 rounded-xl border border-border bg-card p-3.5 text-muted-foreground">
+          <Icon name="Info" aria-hidden className="mt-0.5 size-4 shrink-0" />
+          <p className="min-w-0 leading-relaxed">Preparing worktree…</p>
+        </div>
+      ) : null}
+      {delivery.workspaceState === "failed" ? (
+        <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-3.5 text-amber-800 dark:text-amber-300">
+          <Icon name="AlertTriangle" aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="min-w-0">
+            <p className="font-medium">Workspace unavailable</p>
+            <p className="mt-0.5 leading-relaxed break-words">
+              {delivery.workspaceError ?? "Could not prepare the Goal worktree."}
+            </p>
+          </div>
+        </div>
+      ) : null}
+      {delivery.workspaceState === "ready" && delivery.workspace !== null ? (
+        <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+          <h3 className="text-sm font-semibold text-foreground">Workspace</h3>
+          <dl className="grid gap-x-6 gap-y-2 sm:grid-cols-[max-content_minmax(0,1fr)]">
+            <dt className="text-xs font-medium text-muted-foreground">Branch</dt>
+            <dd className="min-w-0 font-mono text-xs break-all text-foreground">
+              {delivery.workspace.branch === "" ? "detached" : delivery.workspace.branch}
+            </dd>
+            <dt className="text-xs font-medium text-muted-foreground">Path</dt>
+            <dd className="min-w-0 font-mono text-xs break-all text-foreground" title={delivery.workspace.rootPath}>
+              {delivery.workspace.rootPath}
+            </dd>
+          </dl>
+        </div>
+      ) : null}
       {delivery.worktreeNote !== null ? (
         <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] p-3.5 text-amber-800 dark:text-amber-300">
           <Icon name="AlertTriangle" aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />

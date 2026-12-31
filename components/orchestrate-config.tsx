@@ -874,6 +874,12 @@ export function OrchestrateConfig() {
             description="Guard concurrent cards, let workers escalate a blocker, and wake the coordinator thread on events instead of a scheduled check-in."
           >
             <Toggle
+              label="Isolate each Goal in a managed worktree"
+              description="Run workers, reviews and Git delivery in a per-Goal worktree while kanvas.json stays in the canonical checkout. Off keeps the shared checkout."
+              checked={draft.goalWorktreeEnabled}
+              onCheckedChange={(checked) => update("goalWorktreeEnabled", checked)}
+            />
+            <Toggle
               label="Overlap guard before card spawn"
               description="Block a card before spawn when its declared files overlap a card running in the same checkout."
               checked={draft.overlapGuardEnabled}

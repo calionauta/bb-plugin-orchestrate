@@ -155,6 +155,18 @@ async function createEnv(options = {}) {
           return next;
         },
       },
+      environments: {
+        experimental_create: async (args) => ({
+          id: "env_sync",
+          projectId: args.projectId,
+          hostId: args.hostId ?? "h1",
+          path: repo,
+          branchName: "bb/sync",
+          status: "ready",
+          heldBy: "user",
+        }),
+        delete: async () => ({}),
+      },
       providers: {
         list: async () => [{ id: "pi" }],
         models: async () => ({ models: [{ model: "harness-coding", isDefault: true, defaultReasoningEffort: "medium" }] }),

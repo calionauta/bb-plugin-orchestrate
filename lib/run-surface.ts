@@ -610,6 +610,9 @@ export type DeliveryGitFact = {
 
 export type DeliveryFacts = {
   worktreeNote: string | null;
+  workspace: { rootPath: string; branch: string; hostId: string | null } | null;
+  workspaceState: "none" | "preparing" | "ready" | "failed";
+  workspaceError: string | null;
   baseline: string | null;
   git: DeliveryGitFact | null;
   gitNotes: string[];
@@ -643,6 +646,12 @@ export function deliveryFacts(g: GoalView): DeliveryFacts {
         };
   return {
     worktreeNote: g.worktreeNote ?? null,
+    workspace:
+      g.workspace === undefined || g.workspace === null
+        ? null
+        : { rootPath: g.workspace.rootPath, branch: g.workspace.branch, hostId: g.workspace.hostId ?? null },
+    workspaceState: g.workspaceState ?? (g.workspace ? "ready" : "none"),
+    workspaceError: g.workspaceError ?? null,
     baseline,
     git,
     gitNotes: gitNotes(g),
