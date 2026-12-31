@@ -62,12 +62,12 @@ Before calling the tool, audit your own plan: every card that changes a visible 
 
 export const DEFAULT_GOAL_WORKER_PROMPT = `You are executing card {{cardId}} — {{cardTitle}}.
 Objective: {{objective}}
-Project root: {{projectRoot}}
+Goal workspace root: {{projectRoot}}
 
 Card description:
 {{cardDesc}}
 
-Acceptance command (run from the project root; exit 0 proves the card): \`{{doneWhen}}\`
+Acceptance command (run from the Goal workspace root; exit 0 proves the card): \`{{doneWhen}}\`
 
 Rules:
 - Work on this card only; do not start or edit other cards.

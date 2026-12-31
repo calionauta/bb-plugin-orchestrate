@@ -442,6 +442,8 @@ async function setup({
   files: initialFiles = {},
   settings: extraSettings = {},
   rootPath = "/repo",
+  workspacePath = rootPath,
+  workspaceCreateError = null,
 } = {}) {
   const spawnCalls = [];
   const sendCalls = [];
@@ -463,6 +465,9 @@ async function setup({
   };
   if (board !== null) files.set(`${rootPath}/kanvas.json`, JSON.stringify(board, null, 2) + "\n");
   let nextThread = 0;
+  let nextEnvironment = 0;
+  const environmentCalls = [];
+  const environmentDeletes = [];
   const terminals = new Map();
 
   const queueCommand = (command, ...results) => {
@@ -569,6 +574,25 @@ async function setup({
           const next = { ...(threadMetadata.get(threadId) ?? {}), ...(set ?? {}) };
           threadMetadata.set(threadId, next);
           return next;
+        },
+      },
+      environments: {
+        experimental_create: async (args) => {
+          environmentCalls.push(args);
+          if (workspaceCreateError !== null) throw new Error(workspaceCreateError);
+          return {
+            id: `env_${++nextEnvironment}`,
+            projectId: args.projectId,
+            hostId: args.hostId ?? "h1",
+            path: workspacePath,
+            branchName: `bb/test-${nextEnvironment}`,
+            status: "ready",
+            heldBy: "user",
+          };
+        },
+        delete: async (args) => {
+          environmentDeletes.push(args);
+          return {};
         },
       },
       providers: {
@@ -680,6 +704,8 @@ async function setup({
     api: bb,
     files,
     hooks,
+    environmentCalls,
+    environmentDeletes,
     spawnCalls,
     sendCalls,
     stopCalls,
@@ -807,9 +833,8 @@ test("goal happy path: plan, approve, sequential verified cards, regression chec
   assert.match(workerA.prompt, /check-a/);
   assert.match(workerA.prompt, /tests\/test_a\.py/);
   assert.deepEqual(workerA.environment, {
-    type: "host",
-    hostId: "h1",
-    workspace: { type: "unmanaged", path: "/repo" },
+    type: "reuse",
+    environmentId: "env_1",
   });
   assert.doesNotMatch(workerA.prompt, /Review lens obligation/);
   const workerAId = "th_2";
@@ -7531,6 +7556,7 @@ test("per-goal git override commits once at finish and pushes the Goal branch; f
   );
   queueCommand(commitCommand, { exitCode: 1, output: "fatal: unable to write commit" });
   queueCommand(gitPushCommand(branch, "branch"), { exitCode: 1, output: "fatal: no remote" });
+  queueCommand("git rev-parse HEAD", { exitCode: 0, output: "def5678\n" });
   await waitFor(() => spawnCalls.length === 2, "worker A spawn");
   await settle("th_2", "completed", { lastAssistantText: "A done" });
   await waitFor(() => spawnCalls.length === 3, "worker B spawn");
@@ -8523,4 +8549,145 @@ test("failed card attempts keep failureClass and failureNote after plugin reload
   assert.equal(typeof attempts[0].failureClass, "string");
   assert.match(attempts[0].failureNote ?? "", /assertion failed|check-t/);
   await reloaded.lifecycle.dispose();
+test("Goal workers share one isolated workspace per Goal and clean it up on completion", async () => {
+  const env = await setup({
+    workspacePath: "/worktree",
+    files: { "/worktree/src/a.ts": "a\n", "/worktree/src/b.ts": "b\n" },
+  });
+  const { harness, spawnCalls, commands, environmentCalls, environmentDeletes, settle, queueCommand, boardTasks, files } = env;
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  queueCommand("check-b", { exitCode: 0, output: "ok" });
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Isolated Goal" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(created.goal.id, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] },
+      { key: "b", title: "Card B", desc: "Do B", deps: ["a"], doneWhen: "check-b", files: ["src/b.ts"] },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "first worker spawn");
+  assert.equal(environmentCalls.length, 1);
+  assert.equal(environmentCalls[0].provider.id, "git-worktree");
+  assert.equal(environmentCalls[0].hold, "user");
+  assert.equal(environmentCalls[0].wait, true);
+  assert.deepEqual(spawnCalls[1].environment, { type: "reuse", environmentId: "env_1" });
+  assert.match(spawnCalls[1].prompt, /Goal workspace root: \/worktree/);
+  const running = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.workspaceState === "ready" && res.goal.workspace ? res.goal : null;
+  }, "workspace ready in Goal view");
+  assert.equal(running.workspace.rootPath, "/worktree");
+  assert.equal(running.workspace.branch, "bb/test-1");
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  await waitFor(() => commands.some((entry) => entry.command === "check-a"), "check-a command");
+  assert.equal(commands.find((entry) => entry.command === "check-a").cwd, "/worktree");
+  await waitFor(() => spawnCalls.length === 3, "second worker spawn");
+  assert.deepEqual(spawnCalls[2].environment, { type: "reuse", environmentId: "env_1" });
+  assert.equal(environmentCalls.length, 1, "second card reuses the Goal environment");
+  await settle("th_3", "completed", { lastAssistantText: "B done" });
+  const done = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "Goal completes");
+  assert.equal(done.workspaceState, "none");
+  assert.equal(done.workspace, undefined);
+  assert.deepEqual(environmentDeletes, [{ environmentId: "env_1" }]);
+  assert.equal(boardTasks().find((task) => task.id === done.cards[0].id).state, "done");
+  assert.ok(files.get("/repo/kanvas.json").includes('"state": "done"'));
+  await harness.lifecycle.dispose();
+});
+
+test("Goal completion preserves a dirty isolated worktree and keeps its environment", async () => {
+  const env = await setup({
+    workspacePath: "/worktree",
+    files: { "/worktree/src/a.ts": "a\n" },
+  });
+  const { harness, spawnCalls, environmentDeletes, settle, queueCommand } = env;
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  queueCommand(
+    GIT_STATUS_COMMAND,
+    ...Array.from({ length: 6 }, () => ({ exitCode: 0, output: "?? src/a.ts\n" })),
+  );
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Dirty Goal" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(created.goal.id, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  const done = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "Goal completes with dirty workspace");
+  assert.equal(done.workspaceState, "ready");
+  assert.equal(done.workspace.rootPath, "/worktree");
+  assert.match(done.worktreeNote ?? "", /Worktree preserved/);
+  assert.deepEqual(environmentDeletes, []);
+  await harness.lifecycle.dispose();
+});
+
+test("Goal workspace setup failure blocks the card with the provisioning error", async () => {
+  const env = await setup({ workspacePath: "/worktree", workspaceCreateError: "git worktree setup failed" });
+  const { harness, spawnCalls } = env;
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Broken workspace" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(created.goal.id, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a" },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  const blocked = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    const card = res.goal.cards.find((item) => item.key === "a");
+    return card?.status === "blocked" ? res.goal : null;
+  }, "card blocked before spawn");
+  assert.equal(spawnCalls.length, 1, "no worker spawned without a workspace");
+  assert.match(blocked.cards[0].lastError ?? "", /Goal workspace unavailable: git worktree setup failed/);
+  assert.equal(blocked.workspaceState, "failed");
+  assert.match(blocked.workspaceError ?? "", /git worktree setup failed/);
+  await harness.lifecycle.dispose();
+});
+
+test("protected guard runs against the isolated workspace snapshot, not the canonical board checkout", async () => {
+  const env = await setup({
+    workspacePath: "/worktree",
+    files: {
+      "/repo/tests/keep.py": "board baseline\n",
+      "/worktree/tests/keep.py": "worktree baseline\n",
+      "/worktree/src/a.ts": "a\n",
+    },
+  });
+  const { harness, spawnCalls, sendCalls, commands, settle, files, queueCommand } = env;
+  queueCommand("check-a", { exitCode: 0, output: "ok" });
+  const created = await harness.behavior.callRpc("goal_create", { projectId: "p1", objective: "Protected workspace" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(
+      created.goal.id,
+      [{ key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] }],
+      { protectedPaths: ["tests/keep.py"] },
+    ),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  files.set("/worktree/tests/keep.py", "hacked in workspace\n");
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  await waitFor(() => sendCalls.some((call) => call.input[0].text.includes("Verification failed")), "retry send");
+  assert.match(
+    sendCalls.find((call) => call.input[0].text.includes("Verification failed")).input[0].text,
+    /protected/i,
+  );
+  assert.equal(files.get("/worktree/tests/keep.py"), "worktree baseline\n");
+  assert.equal(files.get("/repo/tests/keep.py"), "board baseline\n");
+  assert.equal(commands.filter((entry) => entry.command === "check-a").length, 0);
+  await harness.lifecycle.dispose();
 });

@@ -457,9 +457,12 @@ test("runDetailRows carries the internals that the state line dropped", () => {
   assert.equal(byLabel["Git delivery"], "commit per-card · branch goal · push off");
 });
 
-test("deliveryFacts exposes worktree, baseline and git notes", () => {
+test("deliveryFacts exposes workspace state and worktree baseline notes", () => {
   const facts = deliveryFacts(
     goal({
+      workspace: { type: "managed-worktree", hostId: "h1", rootPath: "/work/goal", branch: "bb/goal" },
+      workspaceState: "ready",
+      workspaceError: null,
       worktreeNote: "Working tree still has 1 uncommitted file(s): a.ts",
       baselineRefreshNotice: { at: 1, paths: ["a.ts", "b.ts"] },
       boardError: "offline",
@@ -467,6 +470,9 @@ test("deliveryFacts exposes worktree, baseline and git notes", () => {
     }),
   );
   assert.match(facts.worktreeNote ?? "", /uncommitted/);
+  assert.deepEqual(facts.workspace, { rootPath: "/work/goal", branch: "bb/goal", hostId: "h1" });
+  assert.equal(facts.workspaceState, "ready");
+  assert.equal(facts.workspaceError, null);
   assert.match(facts.baseline ?? "", /Protected baseline refreshed \(2 files\).*a\.ts, b\.ts/);
   assert.deepEqual(facts.gitNotes, ["skipped"]);
   assert.equal(facts.boardError, "offline");

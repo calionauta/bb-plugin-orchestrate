@@ -247,10 +247,12 @@ import {
   type GoalPacket,
   type GoalProtectedFile,
   type GoalRecord,
+  type GoalWorkspace,
   type GoalStartMode,
   type GoalStatus,
   type ReviewPolicy,
 } from "./lib/goal.ts";
+import { workspaceKey } from "./lib/goal-workspace.ts";
 import {
   BUILTIN_REVIEW_LENSES,
   MAX_CUSTOM_LENSES,
@@ -1052,6 +1054,15 @@ const goalProtectedFileSchema = z.object({
   content: z.string().nullable(),
   contentEncoding: z.enum(["utf8", "base64"]).nullable(),
 });
+const goalWorkspaceSchema = z.object({
+  type: z.literal("managed-worktree"),
+  hostId: z.string().nullable(),
+  rootPath: z.string(),
+  branch: z.string().default(""),
+  environmentId: z.string(),
+  baseHead: z.string().nullable().default(null),
+  protectedFiles: z.array(goalProtectedFileSchema).default([]),
+});
 const goalBlockedKindSchema = z.enum(["card", "final_check", "protected_file", "unreachable"]);
 const finalCheckAttemptSchema = z.object({
   at: z.number(),
@@ -1193,6 +1204,9 @@ const goalRecordSchema = z.object({
   adoptedChain: goalAdoptedChainSchema.nullable().default(null),
   git: goalGitStateSchema.nullable().optional(),
   worktreeNote: z.string().nullable().optional(),
+  workspace: goalWorkspaceSchema.nullable().default(null),
+  workspaceState: z.enum(["none", "preparing", "ready", "failed"]).default("none"),
+  workspaceError: z.string().nullable().default(null),
 });
 const goalsSchema = z.record(z.string(), goalRecordSchema);
 const goalSyncPathEntrySchema = z.object({
@@ -1397,6 +1411,17 @@ const goalViewSchema = z.object({
   adoptedChain: goalAdoptedChainSchema.nullable().default(null),
   git: goalGitStateSchema.nullable().optional(),
   worktreeNote: z.string().nullable().optional(),
+  workspace: z
+    .object({
+      type: z.literal("managed-worktree"),
+      hostId: z.string().nullable(),
+      rootPath: z.string(),
+      branch: z.string(),
+    })
+    .nullable()
+    .optional(),
+  workspaceState: z.enum(["none", "preparing", "ready", "failed"]).optional(),
+  workspaceError: z.string().nullable().optional(),
 });
 
 const topologyLaneSchema = z.enum(["direct", "lite", "full"]);
@@ -5851,6 +5876,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (!stateDbReady) {
       bb.storage.migrate(db, [
         "CREATE TABLE IF NOT EXISTS protected_snapshots (goal_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL, content_encoding TEXT NOT NULL, PRIMARY KEY (goal_id, path))",
+        "CREATE TABLE IF NOT EXISTS protected_workspace_snapshots (goal_id TEXT NOT NULL, path TEXT NOT NULL, content TEXT NOT NULL, content_encoding TEXT NOT NULL, PRIMARY KEY (goal_id, path))",
         "CREATE TABLE IF NOT EXISTS goal_runs (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS goal_runs_backup (key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS archive_goals (goal_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, payload TEXT NOT NULL, archived_at INTEGER NOT NULL)",
@@ -6631,6 +6657,36 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }
 
+  function storeWorkspaceProtectedSnapshots(goalId: string, files: GoalProtectedFile[]): void {
+    const db = stateDb();
+    const remove = db.prepare("DELETE FROM protected_workspace_snapshots WHERE goal_id = ?");
+    const insert = db.prepare(
+      "INSERT INTO protected_workspace_snapshots (goal_id, path, content, content_encoding) VALUES (?, ?, ?, ?)",
+    );
+    db.transaction(() => {
+      remove.run(goalId);
+      for (const file of files) {
+        if (file.content !== null && file.contentEncoding !== null) {
+          insert.run(goalId, file.path, file.content, file.contentEncoding);
+        }
+      }
+    })();
+  }
+
+  function loadWorkspaceProtectedSnapshots(
+    goalId: string,
+  ): Map<string, { content: string; contentEncoding: "utf8" | "base64" }> {
+    const rows = stateDb()
+      .prepare("SELECT path, content, content_encoding FROM protected_workspace_snapshots WHERE goal_id = ?")
+      .all(goalId) as { path: string; content: string; content_encoding: string }[];
+    return new Map(
+      rows.map((row) => [
+        row.path,
+        { content: row.content, contentEncoding: row.content_encoding as "utf8" | "base64" },
+      ]),
+    );
+  }
+
   const goalLocationOf = (location: BoardLocation): GoalLocation => ({
     hostId: location.hostId ?? null,
     rootPath: location.rootPath,
@@ -6642,6 +6698,11 @@ export default async function plugin(bb: BbPluginApi) {
     rootPath: goal.location.rootPath,
     path: goal.location.path,
   });
+
+  const workspaceLocationOfGoal = (goal: GoalRecord): BoardLocation => {
+    const source = goal.workspace ?? goal.location;
+    return { hostId: source.hostId ?? undefined, rootPath: source.rootPath, path: goal.location.path };
+  };
 
   const goalIsTerminal = (status: GoalStatus): boolean => GOAL_TERMINAL_STATUSES.includes(status);
   // Settled for execution: no worker/planner is running, but acceptance may still be pending.
@@ -6690,6 +6751,19 @@ export default async function plugin(bb: BbPluginApi) {
           content: null,
           contentEncoding: null,
         })),
+        ...(goal.workspace
+          ? {
+              workspace: {
+                ...goal.workspace,
+                protectedFiles: goal.workspace.protectedFiles.map((file) => ({
+                  path: file.path,
+                  sha256: file.sha256,
+                  content: null,
+                  contentEncoding: null,
+                })),
+              },
+            }
+          : {}),
       };
     }
     const serialized = JSON.stringify(stored);
@@ -7331,7 +7405,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   async function inspectWorktreeForGoal(goal: GoalRecord): Promise<WorktreeSnapshot> {
     try {
-      const location = { ...goal.location, hostId: goal.location.hostId ?? undefined };
+      const location = workspaceLocationOfGoal(goal);
       const result = await runHostCommand(location, worktreeSnapshotCommand(), 45_000, undefined, 131_072);
       return parseWorktreeSnapshot(result.output);
     } catch (error) {
@@ -7824,7 +7898,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       contextBrief,
       `Objective: ${active.objective.slice(0, 600)}`,
       `Task description: ${taskDescription.slice(0, 1500)}`,
-      `Project root: ${active.location.rootPath}`,
+      `Project root: ${workspaceLocationOfGoal(active).rootPath}`,
       `Shared Definition of Done:\n${definitionOfDoneOf(active.definitionOfDone).slice(0, 2000)}`,
       prepared.prompt,
     ]
@@ -7842,7 +7916,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         extraMetadata: { orchestrateGoalId: args.runId, orchestrateGoalCard: args.cardKey },
         watchdog: false,
         allowInheritFallback: true,
-        location: boardLocationOfGoal(active),
+        location: workspaceLocationOfGoal(active),
+        ...(active.workspace ? { environmentId: active.workspace.environmentId } : {}),
       });
       threadId = thread.threadId;
       const accepted = await enqueue(async () => {
@@ -8490,10 +8565,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     location: BoardLocation,
     goal: GoalRecord,
   ): Promise<string | null> {
+    const baseline = goal.workspace?.protectedFiles ?? goal.protectedFiles;
     const directories = (goal.plan?.protectedPaths ?? [])
       .map((path) => path.replace(/\/+$/, ""))
-      .filter((path) => goal.protectedFiles.some((file) => file.path.startsWith(`${path}/`)));
-    return guardProtectedFilesHelper(protectedFileIo(location), goal.protectedFiles, directories);
+      .filter((path) => baseline.some((file) => file.path.startsWith(`${path}/`)));
+    return guardProtectedFilesHelper(protectedFileIo(location), baseline, directories);
   }
 
   async function runHostCommand(
@@ -10225,12 +10301,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (goal === undefined) return;
     let note: string | null;
     try {
-      const result = await runHostCommand(boardLocationOfGoal(goal), GIT_STATUS_COMMAND, 15000);
+      const result = await runHostCommand(workspaceLocationOfGoal(goal), GIT_STATUS_COMMAND, 15000);
       if (result.exitCode !== 0) return;
       const dirty = parseGitStatusPaths(result.output);
       const baseline = goal.git?.baseline ?? null;
       const fresh = baseline === null ? dirty : dirty.filter((path) => !gitPathDirty(baseline, path));
-      const boardPath = boardPathInRepo(goal);
+      const boardPath = goal.workspace ? null : boardPathInRepo(goal);
       const declared = [
         ...new Set([
           ...(goal.plan?.tasks ?? []).flatMap((task) => task.files.map(normalizeRepoPath)),
@@ -10280,7 +10356,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   async function enterGoalBranch(goal: GoalRecord, git: GoalGitState, branch: string): Promise<boolean> {
     try {
-      const result = await runHostCommand(boardLocationOfGoal(goal), gitBranchCommand(branch), 20000);
+      const result = await runHostCommand(workspaceLocationOfGoal(goal), gitBranchCommand(branch), 20000);
       if (result.exitCode === 0) return true;
       const note = `git: branch ${branch} failed (exit ${result.exitCode}): ${result.output.trim().slice(-200)}`;
       if (!git.notes.includes(note)) git.notes.push(note);
@@ -10293,7 +10369,155 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   function goalCheckoutKey(goal: GoalRecord): string {
-    return `${goal.location.hostId ?? ""}\0${goal.location.rootPath}`;
+    return workspaceKey(workspaceLocationOfGoal(goal));
+  }
+
+  async function ensureGoalWorkspace(
+    goalId: string,
+  ): Promise<{ location: BoardLocation; environmentId: string } | { error: string }> {
+    const goal = goalById(goalId);
+    if (goal === undefined) return { error: "Goal disappeared before workspace setup." };
+    if (goal.workspace) {
+      if (goal.workspaceState === "ready") {
+        return { location: workspaceLocationOfGoal(goal), environmentId: goal.workspace.environmentId };
+      }
+      // Restored Goals carry workspace metadata without a verified environment. Reuse it only if alive.
+      let existing: Awaited<ReturnType<typeof bb.sdk.environments.get>> | null = null;
+      try {
+        if (typeof bb.sdk.environments.get === "function") {
+          existing = await bb.sdk.environments.get({ environmentId: goal.workspace.environmentId });
+        }
+      } catch {
+        existing = null;
+      }
+      if (existing?.status === "ready" && typeof existing.path === "string" && existing.path !== "") {
+        goal.workspace.rootPath = existing.path;
+        if (existing.branchName) goal.workspace.branch = existing.branchName;
+        const protectedFiles = await snapshotProtectedFiles(
+          {
+            hostId: existing.hostId ?? goal.workspace.hostId ?? undefined,
+            rootPath: existing.path,
+            path: goal.location.path,
+          },
+          goal.plan?.protectedPaths ?? [],
+        );
+        goal.workspace.protectedFiles = protectedFiles;
+        goal.workspaceState = "ready";
+        goal.workspaceError = null;
+        goal.updatedAt = Date.now();
+        storeWorkspaceProtectedSnapshots(goal.id, protectedFiles);
+        await persistGoals();
+        return { location: workspaceLocationOfGoal(goal), environmentId: goal.workspace.environmentId };
+      }
+      goal.workspace = null;
+    }
+    goal.workspaceState = "preparing";
+    goal.workspaceError = null;
+    goal.updatedAt = Date.now();
+    await persistGoals();
+    let environmentId: string | null = null;
+    try {
+      const env = await bb.sdk.environments.experimental_create({
+        projectId: goal.projectId,
+        ...(goal.location.hostId === null ? {} : { hostId: goal.location.hostId }),
+        provider: {
+          id: "git-worktree",
+          inputs: { branch: { kind: "default" }, folders: [] },
+        },
+        name: `orchestrate-${goal.id}`.slice(0, 120),
+        hold: "user",
+        wait: true,
+      });
+      environmentId = env.id;
+      if (env.status !== "ready" || typeof env.path !== "string" || env.path === "") {
+        throw new Error(`environment ${env.id} is ${env.status}${env.path ? "" : " without a workspace path"}`);
+      }
+      const location: BoardLocation = {
+        hostId: env.hostId ?? goal.location.hostId ?? undefined,
+        rootPath: env.path,
+        path: goal.location.path,
+      };
+      const rawBaseHead = goal.protectedBaseHead ?? null;
+      const baseHead =
+        rawBaseHead !== null && /^[0-9a-f]{4,64}$/i.test(rawBaseHead) ? rawBaseHead : null;
+      const protectedFiles = await snapshotProtectedFiles(location, goal.plan?.protectedPaths ?? []);
+      const workspace: GoalWorkspace = {
+        type: "managed-worktree",
+        hostId: env.hostId ?? goal.location.hostId ?? null,
+        rootPath: env.path,
+        branch: env.branchName ?? "",
+        environmentId: env.id,
+        baseHead,
+        protectedFiles,
+      };
+      const cleanGoal = goalById(goalId);
+      if (cleanGoal === undefined) {
+        await bb.sdk.environments.delete({ environmentId: env.id }).catch(() => {});
+        return { error: "Goal disappeared during workspace setup." };
+      }
+      cleanGoal.workspace = workspace;
+      cleanGoal.workspaceState = "ready";
+      cleanGoal.workspaceError = null;
+      cleanGoal.updatedAt = Date.now();
+      storeWorkspaceProtectedSnapshots(cleanGoal.id, protectedFiles);
+      await persistGoals();
+      return { location: workspaceLocationOfGoal(cleanGoal), environmentId: env.id };
+    } catch (error) {
+      if (environmentId !== null) {
+        await bb.sdk.environments.delete({ environmentId }).catch(() => {});
+      }
+      const failed = goalById(goalId);
+      if (failed !== undefined) {
+        failed.workspace = null;
+        failed.workspaceState = "failed";
+        failed.workspaceError = `Goal workspace unavailable: ${errorText(error)}`;
+        failed.updatedAt = Date.now();
+        await persistGoals();
+      }
+      return { error: `Goal workspace unavailable: ${errorText(error)}` };
+    }
+  }
+
+  async function releaseGoalWorkspace(goalId: string, reason: string): Promise<void> {
+    const goal = goalById(goalId);
+    const workspace = goal?.workspace ?? null;
+    if (goal === undefined || workspace === null) return;
+    const location = workspaceLocationOfGoal(goal);
+    let preserveNote: string | null = null;
+    try {
+      const status = await runHostCommand(location, GIT_STATUS_COMMAND, 15_000);
+      const dirty = status.exitCode === 0 ? parseGitStatusPaths(status.output) : [];
+      if (status.exitCode !== 0) {
+        preserveNote = `Worktree preserved after ${reason}: git status unavailable (exit ${status.exitCode}).`;
+      } else if (dirty.length > 0) {
+        const listed = dirty.slice(0, 10).join(", ");
+        const more = dirty.length > 10 ? ` (+${dirty.length - 10} more)` : "";
+        preserveNote = `Worktree preserved after ${reason} with ${dirty.length} uncommitted file(s): ${listed}${more}. Clean or commit it, then archive again.`;
+      } else if (workspace.baseHead !== null && /^[0-9a-f]{4,64}$/i.test(workspace.baseHead)) {
+        const head = await runHostCommand(location, "git rev-parse HEAD", 15_000);
+        const sha = head.exitCode === 0 ? lastOutputLine(head.output).trim() : null;
+        if (sha === null || !/^[0-9a-f]{4,64}$/i.test(sha) || sha !== workspace.baseHead) {
+          preserveNote = `Worktree preserved after ${reason}: HEAD ${sha ?? "unknown"} differs from base ${workspace.baseHead}.`;
+        }
+      }
+      if (preserveNote !== null) {
+        goal.worktreeNote = preserveNote;
+        goal.updatedAt = Date.now();
+        await persistGoals();
+        return;
+      }
+      await bb.sdk.environments.delete({ environmentId: workspace.environmentId });
+      goal.workspace = null;
+      goal.workspaceState = "none";
+      goal.workspaceError = null;
+      goal.updatedAt = Date.now();
+      await persistGoals();
+    } catch (error) {
+      goal.workspaceError = `Worktree cleanup failed: ${errorText(error)}`;
+      goal.updatedAt = Date.now();
+      await persistGoals();
+      bb.log.warn(`goal workspace cleanup failed: ${errorText(error)}`);
+    }
   }
 
   const goalSpawns = new Map<string, Set<Promise<unknown>>>();
@@ -10373,7 +10597,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const branch = git.branch;
     const base = git.baseBranch ?? null;
     if (base === null || base === branch) return;
-    const location = boardLocationOfGoal(goal);
+    const location = workspaceLocationOfGoal(goal);
     if (activeGoalOnCheckout(goal) !== undefined) {
       git.notes.push(`git: left checkout unchanged — another active Goal shares this checkout (branch ${branch})`);
       return;
@@ -10393,6 +10617,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return;
       }
       git.notes.push(`git: back on ${base}`);
+      if (goal.workspace) goal.workspace.branch = base;
       let ahead: number | null = null;
       try {
         const count = await runHostCommand(location, gitBranchAheadCommand(base, branch), 15000);
@@ -10448,10 +10673,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return;
     }
-    const location = boardLocationOfGoal(goal);
+    const location = workspaceLocationOfGoal(goal);
     try {
       const baseline = await runHostCommand(location, GIT_BASELINE_COMMAND, 20000);
       git.baseline = parseGitBaseline(baseline.output);
+      if (goal.workspace && git.baseline.head !== null) goal.workspace.baseHead = git.baseline.head;
       if (git.baseline.head === null && baseline.exitCode !== 0) {
         git.notes.push(
           `git: baseline unavailable (${baseline.output.trim().slice(0, 200) || `exit ${baseline.exitCode}`})`,
@@ -10470,6 +10696,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       if (await enterGoalBranch(goal, git, branch)) {
         git.branch = branch;
+        if (goal.workspace) goal.workspace.branch = branch;
         git.notes.push(`git: on branch ${branch}`);
       }
     }
@@ -10483,7 +10710,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     args: { cardKey: string | null; title?: string; files: string[] },
   ): Promise<void> {
     if (git.disabled === true) return;
-    const location = boardLocationOfGoal(goal);
+    const location = workspaceLocationOfGoal(goal);
     let changed: string[] = [];
     try {
       const status = await runHostCommand(location, GIT_STATUS_COMMAND, 20000);
@@ -10493,7 +10720,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const { paths, skipped } = gitCommitPaths({
       files: [...changed, ...args.files],
-      boardPath: boardPathInRepo(goal),
+      boardPath: goal.workspace ? null : boardPathInRepo(goal),
       baseline: git.baseline,
     });
     for (const path of skipped) {
@@ -10572,7 +10799,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           } else {
             try {
               const result = await runHostCommand(
-                boardLocationOfGoal(goal),
+                workspaceLocationOfGoal(goal),
                 gitPushCommand(git.branch, git.policy.push),
                 60000,
               );
@@ -10625,7 +10852,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (snapshotGoal !== undefined && snapshotCard !== undefined && (snapshotCard.attempts > 0 || snapshotCard.lastError !== null)) {
       try {
         const status = await runHostCommand(
-          { ...snapshotGoal.location, hostId: snapshotGoal.location.hostId ?? undefined },
+          workspaceLocationOfGoal(snapshotGoal),
           GIT_STATUS_COMMAND,
           15000,
         );
@@ -10667,8 +10894,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       };
       const routeProblem = routeProblemForCard(goal, card);
       if (routeProblem !== null) return blockBeforeSpawn(routeProblem);
+      const workspace = await ensureGoalWorkspace(goal.id);
+      if ("error" in workspace) return blockBeforeSpawn(workspace.error);
       await refreshProtectedBaseline(goal);
-      const guardFailure = await guardProtectedFiles(boardLocationOfGoal(goal), goal);
+      const guardFailure = await guardProtectedFiles(workspace.location, goal);
       if (guardFailure !== null) {
         return blockBeforeSpawn(
           guardFailure,
@@ -10713,7 +10942,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         originThreadId: goal.origin.kind === "thread" ? goal.origin.threadId : null,
         reviewPolicy: goal.reviewPolicy ?? "commands-only",
         objective: goal.objective,
-        location: boardLocationOfGoal(goal),
+        location: workspace.location,
+        environmentId: workspace.environmentId,
         card: { ...card },
         plan: goal.plan ?? null,
         protectedPaths: goal.plan?.protectedPaths ?? [],
@@ -10744,6 +10974,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             watchdog: false,
             allowInheritFallback: true,
             location: prepared.location,
+            environmentId: prepared.environmentId,
           });
           const accepted = await enqueue(async () => {
             const goal = goalById(prepared.goalId);
@@ -10869,7 +11100,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (goal.currentWorkerThreadId !== threadId) return;
     const card = goal.cards.find((item) => item.key === cardKey && item.threadId === threadId);
     if (card === undefined || card.status !== "running") return;
-    const location = boardLocationOfGoal(goal);
+    const location = workspaceLocationOfGoal(goal);
 
     // A dead worker cannot be retried in place; block the card and keep independent cards moving.
     if (event.outcome !== "completed") {
@@ -11655,7 +11886,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       return;
     }
 
-    const location = boardLocationOfGoal(goal);
+    const location = workspaceLocationOfGoal(goal);
     const finalStillOwned = async (): Promise<boolean> =>
       enqueue(async () => {
         const current = goalById(goalId);
@@ -11828,6 +12059,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         settled = completed;
       }
       await recordGoalWorktreeNote(settled.id);
+      if (settled.status === "complete") await releaseGoalWorkspace(settled.id, "completion");
       const finalText =
         settled.status === "awaiting_acceptance"
           ? `${goalSummary(settled)}\nResult awaits your acceptance${
@@ -12449,6 +12681,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         approval: null,
         provenance: args.provenance,
         boardError: null,
+        workspace: null,
+        workspaceState: "none",
+        workspaceError: null,
       };
       if (followMeta !== undefined) {
         created.autoFollow = {
@@ -13232,6 +13467,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   async function refreshProtectedBaseline(goal: GoalRecord): Promise<void> {
     const paths = goal.plan?.protectedPaths ?? [];
     if (paths.length === 0) return;
+    const sharedCheckout =
+      goal.workspace === null ||
+      goal.workspace === undefined ||
+      ((goal.workspace.hostId ?? null) === (goal.location.hostId ?? null) &&
+        goal.workspace.rootPath === goal.location.rootPath);
+    if (!sharedCheckout) return;
     const location = boardLocationOfGoal(goal);
     const head = await protectedHeadAt(location);
     const otherGoalChanged = (): boolean => {
@@ -13278,7 +13519,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     try {
       const protectedFiles = await snapshotProtectedFiles(location, paths);
-      const previous = new Map(goal.protectedFiles.map((file) => [file.path, file.sha256]));
+      const baseline = goal.workspace?.protectedFiles ?? goal.protectedFiles;
+      const previous = new Map(baseline.map((file) => [file.path, file.sha256]));
       const changed = protectedFiles
         .filter((file) => previous.get(file.path) !== file.sha256)
         .map((file) => file.path);
@@ -13287,8 +13529,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       );
       const changedPaths = [...new Set([...changed, ...removed])];
       if (changedPaths.length > 0) {
-        goal.protectedFiles = protectedFiles;
-        storeProtectedSnapshots(goal.id, protectedFiles);
+        if (goal.workspace) {
+          goal.workspace.protectedFiles = protectedFiles;
+          storeWorkspaceProtectedSnapshots(goal.id, protectedFiles);
+        } else {
+          goal.protectedFiles = protectedFiles;
+          storeProtectedSnapshots(goal.id, protectedFiles);
+        }
         goal.baselineRefreshNotice = { at: Date.now(), paths: changedPaths };
       }
       if (head !== null) goal.protectedBaseHead = head;
@@ -13399,6 +13646,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           });
         }
         await recordGoalWorktreeNote(stopped.id);
+        await releaseGoalWorkspace(stopped.id, "cancellation");
         await recordGoalSyncCompletion(stopped.id, "goal-stopped");
         scheduleProjectSync(projectId);
         const refreshed = goalById(stopped.id) ?? stopped;
@@ -13829,7 +14077,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const attempts = current.finalCheckAttempts ?? [];
     const lastFailure = [...attempts].reverse().find((attempt) => !attempt.ok) ?? null;
-    const location = boardLocationOfGoal(current);
+    const location = workspaceLocationOfGoal(current);
     const blockedCard = current.cards.find((card) => card.status === "blocked") ?? null;
     const blockedKind =
       current.blockedKind ??
@@ -13870,6 +14118,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           watchdog: false,
           allowInheritFallback: true,
           location,
+          ...(current.workspace ? { environmentId: current.workspace.environmentId } : {}),
         });
         const accepted = await enqueue(async () => {
           const latest = goalById(runId);
@@ -13902,6 +14151,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         delete goals[current.id];
         await pruneGoalSyncRecord(current.id);
         storeProtectedSnapshots(current.id, []);
+        storeWorkspaceProtectedSnapshots(current.id, []);
         await persistGoals();
         return true;
       }
@@ -13911,6 +14161,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           `${runLabel(current)} is ${current.status}; stop it before clearing.`,
           { code: isRun ? "run_active" : "goal_active" },
         );
+      }
+      if (current.workspace) {
+        await releaseGoalWorkspace(current.id, "clear");
+        const afterCleanup = goalById(current.id);
+        if (afterCleanup?.workspace) {
+          throw new PluginCliError(
+            `Worktree has work to preserve before clearing. ${afterCleanup.worktreeNote ?? "Clean or commit the workspace first."}`,
+            { code: "goal_workspace_dirty" },
+          );
+        }
       }
       const supersededError = await markRunCardsSuperseded(
         current,
@@ -13922,6 +14182,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       delete goals[current.id];
       await pruneGoalSyncRecord(current.id);
       storeProtectedSnapshots(current.id, []);
+      storeWorkspaceProtectedSnapshots(current.id, []);
       await persistGoals();
       return true;
     });
@@ -14386,6 +14647,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         { code: "goal_not_finished" },
       );
     }
+    if (target.workspace) {
+      await releaseGoalWorkspace(target.id, "archive");
+      const afterCleanup = goalById(target.id);
+      if (afterCleanup?.workspace) {
+        throw new PluginCliError(
+          `Worktree has work to preserve before archiving. ${afterCleanup.worktreeNote ?? "Clean or commit the workspace first."}`,
+          { code: "goal_workspace_dirty" },
+        );
+      }
+    }
     const location = boardLocationOfGoal(target);
     let boardMissing = false;
     let cards = 0;
@@ -14405,9 +14676,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       );
     }
     const archivedAt = Date.now();
+    const archivedTarget = goalById(target.id) ?? target;
     const snapshot: GoalRecord = {
-      ...target,
-      protectedFiles: target.protectedFiles.map((file) => ({ ...file, content: null })),
+      ...archivedTarget,
+      protectedFiles: archivedTarget.protectedFiles.map((file) => ({ ...file, content: null })),
+      ...(archivedTarget.workspace
+        ? {
+            workspace: {
+              ...archivedTarget.workspace,
+              protectedFiles: archivedTarget.workspace.protectedFiles.map((file) => ({
+                ...file,
+                content: null,
+              })),
+            },
+          }
+        : {}),
     };
     stateDb()
       .prepare(
@@ -14418,6 +14701,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       delete goals[target.id];
       await pruneGoalSyncRecord(target.id);
       storeProtectedSnapshots(target.id, []);
+      storeWorkspaceProtectedSnapshots(target.id, []);
       await persistGoals();
     });
     bb.realtime.publish(CHANGED, { at: Date.now() });
@@ -14624,7 +14908,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await restoreArchivedDeps(projectId, cardRows.map((row) => row.card_id), location);
     }
     await enqueue(async () => {
-      goals[snapshot.id] = { ...snapshot, protectedFiles: snapshot.protectedFiles.map((file) => ({ ...file, content: null })) };
+      goals[snapshot.id] = {
+        ...snapshot,
+        protectedFiles: snapshot.protectedFiles.map((file) => ({ ...file, content: null })),
+        workspaceState: "none",
+      };
       stateDb().prepare("DELETE FROM archive_goals WHERE goal_id = ?").run(archivedId);
       stateDb().prepare("DELETE FROM archive_cards WHERE project_id = ? AND goal_id = ?").run(projectId, archivedId);
       await persistGoals();
@@ -15275,8 +15563,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       await persistGoals();
       return current;
     });
+    await releaseGoalWorkspace(accepted.id, "acceptance");
     await startNextQueuedGoal(accepted.projectId);
-    return accepted;
+    return goalById(accepted.id) ?? accepted;
   }
 
   async function sendBackGoal(runId: string, comment: string): Promise<GoalRecord> {
@@ -15544,6 +15833,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     watchdog?: boolean;
     allowInheritFallback?: boolean;
     location?: BoardLocation;
+    environmentId?: string;
     visibility?: "visible" | "hidden";
   }): Promise<SpawnResult> {
     const role = roleForSpawn(args.roleName, args.stage);
@@ -15556,13 +15846,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
     }
     const environment =
-      hostId === undefined
-        ? ({ type: "project-default" } as const)
-        : ({
-            type: "host",
-            hostId,
-            workspace: { type: "unmanaged", path: location.rootPath },
-          } as const);
+      args.environmentId !== undefined
+        ? ({ type: "reuse", environmentId: args.environmentId } as const)
+        : hostId === undefined
+          ? ({ type: "project-default" } as const)
+          : ({
+              type: "host",
+              hostId,
+              workspace: { type: "unmanaged", path: location.rootPath },
+            } as const);
     const basePrompt =
       role.instructions !== "" ? `${role.instructions}\n\n${args.prompt}` : args.prompt;
     const prompt = applyExecutionDirectivesToPrompt(
@@ -22359,6 +22651,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       const snapshots = loadProtectedSnapshots(goal.id);
       goal.protectedFiles = goal.protectedFiles.map((file) => {
+        const snapshot = snapshots.get(file.path);
+        return snapshot === undefined ? file : { ...file, ...snapshot };
+      });
+    }
+    for (const goal of Object.values(goals)) {
+      const workspace = goal.workspace ?? null;
+      if (workspace === null || workspace.protectedFiles.length === 0) continue;
+      if (workspace.protectedFiles.some((file) => file.content !== null)) {
+        storeWorkspaceProtectedSnapshots(goal.id, workspace.protectedFiles);
+        goalsChanged = true;
+        continue;
+      }
+      const snapshots = loadWorkspaceProtectedSnapshots(goal.id);
+      workspace.protectedFiles = workspace.protectedFiles.map((file) => {
         const snapshot = snapshots.get(file.path);
         return snapshot === undefined ? file : { ...file, ...snapshot };
       });

@@ -1,9 +1,9 @@
 # Plano de worktree por Goal — Fase 1 (serial) e Fase 2 (Goals paralelos)
 
-- **Alvo:** `bb-plugin-orchestrate` versão **0.23.2** (commit `c9c16d0`; `package.json:3`).
-- **Tamanho verificado:** `server.ts` tem **18217 linhas** (`wc -l server.ts`).
-- **Natureza deste documento:** somente plano. Nenhum código foi implementado, `server.ts` está intocado e nenhuma configuração viva foi alterada.
-- **Regra de evidência:** toda afirmação sobre o código abaixo cita `arquivo:linha` verificada neste checkout.
+- **Alvo:** `bb-plugin-orchestrate` versão **0.29.6** (commit `384dfb2`; `package.json`).
+- **Tamanho de referência:** `server.ts` tem **20.448 linhas**; as citações `server.ts:NNNN` abaixo são do snapshot original do plano (`c9c16d0`, 0.23.2) e servem como pista — localize pelo símbolo citado antes de editar.
+- **Natureza deste documento:** plano de implementação; o estado validado mais recente está em *Atualização pós-probe* abaixo. A Fase 1 está implementada no branch `feat/goal-worktree-phase1` (workspace gerenciado por Goal, board canônico, cleanup seguro e UI/docs); falta revisão/merge e o A/B do reviewer generalista.
+- **Regra de evidência:** toda afirmação sobre o código abaixo cita `arquivo:linha` ou símbolo verificável neste checkout.
 
 ## Escopo e não-escopo
 
@@ -194,6 +194,18 @@ Hoje `spawnRole` monta o environment assim: sem `hostId`, `{ type: "project-defa
 **Custo de setup dentro do reset por Goal.** Com `managed-worktree`, cada Goal novo paga um setup (`npm ci`/`node_modules`, build) sobre o reset por Goal — a árvore parte da branch default limpa e o setup roda de novo a cada novo worktree. Como medir: registrar timestamp antes do create e quando o environment fica pronto (primeiro `created` com `ownsPath: true`, semântica em `bb-plugin-sdk.d.ts:23498-23503`), guardar a duração em `goal.workspace`/nota de execução, e comparar com o total do Goal (baseline de custo em `plans/orchestrate-efficiency-plan.md:11`, `plans/orchestrate-efficiency-plan.md:30-31`); `bb worktree pool status --json` mostra acertos e falhas da pool morna para decidir se vale habilitá-la. Neste repositório **não existe `.bb-env-setup.sh`** (verificado no checkout), então um worktree gerenciado hoje nasce sem `node_modules`: a Fase 1 exige que o projeto tenha o script de setup (ex. `npm ci`) ou que a verificação rode apenas o que não depende de deps instaladas. Mitigação de custo para Fase 2: pool morna de worktrees (`bb worktree pool set ...`) para reutilizar setup pronto entre Goals, sem criar mecanismo próprio.
 
 **Worktree sujo com commit policy `off`.** Alterações não commitadas nunca são descartadas (`git stash`, `reset`, `clean` proibidos no checkout do projeto e no worktree). Regra: **reuso só dentro do mesmo Goal** (`environmentId` de `goal.workspace`); **Goal novo sempre cria worktree novo** a partir da base default, jamais reusa o environment de outro Goal — em particular quando a commit policy é `off` e o worktree anterior ficou sujo. Assim o trabalho não commitado do Goal anterior permanece no worktree dele para inspeção humana (o teardown do core só remove o que é do environment, e em cancelamento/dispensa com sujeira o encerramento preserva o worktree e avisa na nota — decisão 6). Dentro do mesmo Goal, um worktree sujo é esperado (é o trabalho acumulado do Goal): os cards seguintes e a revisão reutilizam o mesmo environment, sem limpar nem recriar; o `git status` do worktree (`recordGoalWorktreeNote`, `server.ts:7506`) reporta o acumulado.
+
+### Atualização pós-probe (2026-12-31, v0.29.6)
+
+Probe vivo em projeto/repo descartáveis (bb 0.52.1, host `host_tdufjpy3x5`, provider `git-worktree`):
+
+- **Criação compartilhável validada:** `bb environment create --provider git-worktree --inputs '{"branch":{"kind":"default"},"folders":[]}'` cria environment `managed-worktree` com `heldBy: "user"` (worktree em `~/.bb/plugins/environment-git-worktree/...`, branch `bb/<name>-<envId>`), sem thread inicial. Isso substitui a suposição de que o primeiro worker precisaria criar o environment: `ensureGoalWorkspace` deve criar o environment antes do primeiro card e persistir `environmentId`, path, branch e baseline de protected paths.
+- **Reuse validado:** duas threads sequenciais com `environment: { type: "reuse", environmentId }` entraram no mesmo environment `heldBy: "user"`, rodaram no mesmo worktree e escreveram marcadores lá; o checkout canônico permaneceu limpo. O bloqueio `409` do CG-03 era de `hold: "plugin"`; com `hold: "user"` o reuse funciona.
+- **Cleanup é destrutivo no core:** `bb environment delete <env>` removeu o worktree e a branch mesmo com arquivos não commitados/untracked. Portanto `releaseGoalWorkspace` **obrigatoriamente** roda `git status --porcelain` no workspace antes de chamar `environments.delete`: só remove worktree limpo; sujo ou erro preserva o environment (`heldBy: "user"`) e registra aviso em `git.notes`/`worktreeNote`.
+- **Teardown não é automático para `heldBy: "user"`:** arquivar as threads não aposentou o environment; o runner precisa liberar explicitamente no estado terminal (após commits/final checks) e nunca durante cancelamento com árvore suja.
+- **Falha de setup:** não foi re-testada neste probe; o CG-03 observou erro assíncrono de provisioning sem environment/worktree remanescente. A Fase 1 deve bloquear o Goal com `workspaceState: "failed"` e `workspaceError` legível nesse caso.
+
+**Decisões atualizadas:** criar via `bb.sdk.environments.experimental_create({ projectId, hostId, provider: { id: "git-worktree", inputs: { branch: { kind: "default" }, folders: [] } }, hold: "user", wait: true })`; workers/revisores/fix usam `{ type: "reuse", environmentId }`; legado sem workspace continua no checkout canônico; `kanvas.json` continua no board canônico.
 
 ## Fase 1
 

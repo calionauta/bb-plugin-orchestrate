@@ -193,6 +193,18 @@ export type GoalLocation = {
   path: string;
 };
 
+export type GoalWorkspace = {
+  type: "managed-worktree";
+  hostId: string | null;
+  rootPath: string;
+  branch: string;
+  environmentId: string;
+  baseHead: string | null;
+  protectedFiles: GoalProtectedFile[];
+};
+
+export type GoalWorkspaceState = "none" | "preparing" | "ready" | "failed";
+
 export type GoalAutoFollow = {
   parentRunId: string;
   maxCards: number;
@@ -317,6 +329,10 @@ export type GoalRecord = {
   git?: GoalGitState | null;
   /** Visibility note recorded on stop/finish when the working tree still has uncommitted files. */
   worktreeNote?: string | null;
+  /** Isolated execution workspace; null means legacy/canonical checkout. */
+  workspace?: GoalWorkspace | null;
+  workspaceState?: GoalWorkspaceState;
+  workspaceError?: string | null;
 };
 
 export type GoalCardView = {
@@ -393,6 +409,9 @@ export type GoalView = {
   adoptedChain?: GoalAdoptedChain | null;
   git?: GoalGitState | null;
   worktreeNote?: string | null;
+  workspace?: Pick<GoalWorkspace, "type" | "hostId" | "rootPath" | "branch"> | null;
+  workspaceState?: GoalWorkspaceState;
+  workspaceError?: string | null;
 };
 
 export const TRAILING_ISO = (date: Date): string => date.toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -496,6 +515,18 @@ export function goalView(goal: GoalRecord): GoalView {
     previousPlanMarkdown: goal.previousPlanMarkdown ?? null,
     ...(goal.git !== undefined && goal.git !== null ? { git: goal.git } : {}),
   ...(goal.worktreeNote !== undefined && goal.worktreeNote !== null ? { worktreeNote: goal.worktreeNote } : {}),
+  workspaceState: goal.workspaceState ?? (goal.workspace ? "ready" : "none"),
+  workspaceError: goal.workspaceError ?? null,
+  ...(goal.workspace
+    ? {
+        workspace: {
+          type: goal.workspace.type,
+          hostId: goal.workspace.hostId,
+          rootPath: goal.workspace.rootPath,
+          branch: goal.workspace.branch,
+        },
+      }
+    : {}),
     progress,
     cards: goal.cards.map((card) => ({
       key: card.key,

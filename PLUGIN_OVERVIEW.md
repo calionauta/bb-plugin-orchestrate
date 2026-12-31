@@ -13,13 +13,13 @@ Both normalize to one linted RunPlan; origin defaults live in Settings and overr
 
 ## Delivery and runner
 - Thread Runs and board Goals share record, lifecycle and proof model. Board Goals default to `queue` (FIFO) or `--start parallel`; approved ones share one worker slot.
-- Runner restores protected files, runs `doneWhen`, rechecks green cards, retries once, blocks while others continue, then final checks; supervised/judged pauses for Accept/Reject with citations. Chain adoption runs `todo` cards in order; without `--finalCheck` no shell check runs.
+- Each approved Goal executes in its own managed worktree (board and planning stay in the canonical checkout); the runner restores protected files from the workspace baseline, runs `doneWhen`, rechecks green cards, retries once, blocks while others continue, then final checks; supervised/judged pauses for Accept/Reject with citations. Chain adoption runs `todo` cards in order; without `--finalCheck` no shell check runs.
 - History archives in SQLite and restores with dependencies; Runs/Goals keep evidence.
 - Feed `GET /feed?projectId=<id>`: Goal/Run summaries + individual cards; day-grouped tab with "Since you last looked".
 
 ## Planning and board
 - Annotated review: Markdown + Mermaid, highlights, comments, Approve / Request changes, 20 annotations; Goal dialog adds Edit inputs.
-- Kanvas board: view/create `kanvas.json`, ready cards; board Start adopts a card into a worker thread. Project Overview: Needs you/Ready/Running/Blocked filters, batch approvals, chain Goal, archive.
+- Kanvas board: view/create `kanvas.json` in the canonical project checkout, ready cards; board Start adopts a card into a worker thread. Project Overview: Needs you/Ready/Running/Blocked filters, batch approvals, chain Goal, archive.
 - Cards tie to their worker thread; a new turn reopens and rechecks it. State lines carry progress, one primary action and a menu without selecting first. Run room shows cards, findings, final check, delivery and details in tabs.
 - Sidebar badge counts Needs you and shows a pulsing green dot while a Run/Goal, planning workflow or Orchestrate thread is active.
 

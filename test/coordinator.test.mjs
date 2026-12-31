@@ -186,6 +186,18 @@ async function setup() {
           return { outcome: "written", sha256: sha(text), sizeBytes: text.length };
         },
       },
+      environments: {
+        experimental_create: async (args) => ({
+          id: "env_coord",
+          projectId: args.projectId,
+          hostId: args.hostId ?? "h1",
+          path: "/repo",
+          branchName: "bb/coord",
+          status: "ready",
+          heldBy: "user",
+        }),
+        delete: async () => ({}),
+      },
       threads: {
         spawn: async (args) => {
           if (hooks.failSpawn !== null && hooks.failSpawn(args)) throw new Error("spawn refused by test hook");
