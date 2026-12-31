@@ -7513,7 +7513,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     });
     const scopeFiles = reviewScopeFiles({ taskFiles: task.files ?? [], snapshot, lastReview, focusFiles });
     const narrowDelta = roundPlan.round > 1 && focusFiles.length > 0;
-    const reviewSnapshot = narrowDelta ? scopeWorktreeSnapshot(snapshot, focusFiles) : snapshot;
+    const reviewSnapshot = focusFiles.length > 0 ? scopeWorktreeSnapshot(snapshot, focusFiles) : snapshot;
+    const scopeLabel = narrowDelta
+      ? `delta/confirmation scoped to task/cited files (${focusFiles.slice(0, 30).join(", ")}${focusFiles.length > 30 ? ", …" : ""})`
+      : reviewSnapshot.files.length < snapshot.files.length
+        ? `round 1 scoped to task files (${focusFiles.slice(0, 30).join(", ")}${focusFiles.length > 30 ? ", …" : ""})`
+        : undefined;
     const digest = buildReviewDigest({
       snapshot: reviewSnapshot,
       commands,
@@ -7524,11 +7529,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         command: command?.trim() ?? undefined,
       })),
       maxChars: narrowDelta ? Math.min(REVIEW_DIGEST_MAX_CHARS, REVIEW_DELTA_DIGEST_MAX_CHARS) : REVIEW_DIGEST_MAX_CHARS,
-      ...(narrowDelta
-        ? {
-            scopeLabel: `delta/confirmation scoped to task/cited files (${focusFiles.slice(0, 30).join(", ")}${focusFiles.length > 30 ? ", …" : ""})`,
-          }
-        : {}),
+      ...(scopeLabel === undefined ? {} : { scopeLabel }),
     });
     const workflowArgs = {
       task: roundPlan.round > 1 ? task.description.slice(0, 1200) : task.description,
@@ -7605,6 +7606,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       `If blocking findings exist: fix ONLY those in scope, then call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`fixed\`, findings counts and \`blocking\` counts (verified critical/high findings), citations, summary, acceptanceFailed from the workflow, and copy non-blocking \`backlog\` items; then end your turn. The runner will verify your fix and start the next delta review.`,
       `If there are no findings but a runner command criterion failed (commandFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed false, summary/citations naming the failed command.`,
       `If there are no findings but a judged criterion / DoD failed (acceptanceFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed true, summary/citations explaining the failed acceptance item.`,
+      "After calling `orchestrate_run_review` with verdict passed, fixed or failed, END YOUR TURN immediately and do not call tools or edit files: a passed verdict locks the worktree, and any later edit invalidates it.",
       "Never start another review round yourself; wait for the runner's next digest. If the review cannot run, report that and end.",
       feedEntryPromptLine(goal.id, card.key),
     ].join("\n");
@@ -11045,6 +11047,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return { kind: "discard" as const };
       }
       let effectiveFailure = failure;
+      let postPassDrift = false;
       let roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean } | null = null;
       let reusedReviewDrift = false;
       const taskDef = current.plan?.tasks.find((item) => item.id === currentCard.key);
@@ -11158,8 +11161,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               } else if (recorded.verdict === "failed") {
                 effectiveFailure = `Review/acceptance failed for task ${currentCard.key} (round ${recorded.round ?? 1}): ${recorded.summary.slice(0, 1200)}`;
                 currentCard.review = null;
+              } else if (recorded.verdict === "passed") {
+                effectiveFailure = `Review tree changed after a passed verdict for task ${currentCard.key} (round ${recorded.round ?? 1}): the worktree differs from reviewed tree ${(recorded.treeHash ?? "unknown").slice(0, 24)}. Passed review locks editing; block this card for human inspection or retry it explicitly.`;
+                currentCard.review = null;
+                postPassDrift = true;
               } else {
-                // fixed findings, or passed evidence from an older tree -> delta/confirm round
+                // fixed findings -> delta/confirm round
                 needsHandoff = true;
               }
             } else {
@@ -11332,7 +11339,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       appendAttemptLog(currentCard, "failed", currentCard.durationMs, effectiveFailure);
       const baseWorkerStage = workerStageFor(current, currentCard, false);
       const environmentFailure = verification.failureKind === "environment";
-      if (!environmentFailure) {
+      if (!environmentFailure && !postPassDrift) {
         await recordCapability(currentCard, false, {
           ...(currentCard.durationMs === null ? {} : { durationMs: currentCard.durationMs }),
           escalated: assignmentWasEscalated(current, currentCard),
@@ -11343,14 +11350,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         current.autoFollow !== undefined && current.autoFollow !== null
           ? Math.min(current.autoFollow.policy?.maxAttempts ?? 1, autoFollowPolicy.maxAttempts)
           : GOAL_MAX_FAILS;
-      if (environmentFailure || currentCard.attempts >= goalAttemptCap) {
+      if (environmentFailure || postPassDrift || currentCard.attempts >= goalAttemptCap) {
         currentCard.status = "blocked";
         currentCard.threadId = null;
         current.currentWorkerThreadId = null;
         const label = runLabel(current);
-        const blockedReason = environmentFailure
-          ? "blocked: the verification environment could not find the check command (not retried)"
-          : `blocked after ${currentCard.attempts} failed verification attempt(s)`;
+        const blockedReason = postPassDrift
+          ? "blocked: the worktree changed after a passed review (not retried)"
+          : environmentFailure
+            ? "blocked: the verification environment could not find the check command (not retried)"
+            : `blocked after ${currentCard.attempts} failed verification attempt(s)`;
         const blockedText = `${label} ${blockedReason}:\n${effectiveFailure}\n\nQuestion: Fix this card (or the plan), then click Retry blocked in the ${label} bar.`;
         await updateGoalBoard(current, (board) => {
           const task = boardTaskObject(board, currentCard.id);

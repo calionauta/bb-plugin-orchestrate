@@ -225,7 +225,19 @@ without another cycle; they are listed in the Kanvas board review note and final
 Run summary (`non-blocking follow-up(s) pending your decision`) so the human can
 decide whether to address them. Pre-existing or unverified findings never block.
 The runner reuses verification results for an identical tree hash + command
-signature across cards in the same Digest Run (`verificationCache`).
+signature across cards in the same Digest Run (`verificationCache`). Round 1 of
+a digest is scoped to the task's declared files (unrelated dirty files in the
+shared checkout are excluded); later rounds send only the delta. A recorded
+`passed` verdict locks the worktree: if the tree changes in reviewed scope
+afterward, the runner blocks the card for human inspection instead of spending
+another review round.
+
+`commands-only` is the delegation contract for an external gate or human
+review: every acceptance criterion and the Definition of Done must be proven by
+runner commands (`auto` requires a command per criterion; judged-only criteria
+block under `auto`). No LLM review lenses, verify pass or acceptance round runs;
+the runner's command results are the review evidence. External hooks/gates own
+any further judgment and must fail a command or report back to the card.
 
 ## Stage -> role bindings
 
