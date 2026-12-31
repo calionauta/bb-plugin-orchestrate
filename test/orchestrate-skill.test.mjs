@@ -2,16 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-test("orchestrate skill and worker prompts keep worktrees out of ~/tmp and never delete their own environment folder", async () => {
+test("orchestrate skill and worker prompts keep worktrees out of ~/tmp and protect every environment before cleanup", async () => {
   const skill = await readFile(new URL("../skills/orchestrate/SKILL.md", import.meta.url), "utf8");
   const matches = skill.match(/Never create a worktree under `~\/tmp`|Worktree isolation never lives under `~\/tmp`/g) ?? [];
   assert.equal(matches.length, 2, "rule must appear in workflow obligations and worker brief obligations");
+  assert.equal((skill.match(/bb environment list --json/g) ?? []).length, 2);
+  assert.equal((skill.match(/referenced by ANY environment \(ready or active\), not only your own/g) ?? []).length, 2);
 });
 
-test("kanvas card and goal worker default prompts forbid ~/tmp worktrees and deleting the thread environment folder", async () => {
+test("kanvas card and goal worker default prompts forbid ~/tmp worktrees and deleting ANY thread's environment folder", async () => {
   const prompts = await import("../lib/prompts.ts");
   for (const prompt of [prompts.DEFAULT_GOAL_WORKER_PROMPT, prompts.DEFAULT_KANVAS_CARD_PROMPT]) {
-    assert.match(prompt, /Never create a worktree under `~\/tmp` and never delete the folder/);
+    assert.match(prompt, /Never create a worktree under `~\/tmp` and never delete the folder any thread's environment points at/);
+    assert.match(prompt, /bb environment list --json/);
+    assert.match(prompt, /referenced by ANY environment \(ready or active\), not only your own/);
   }
 });
 
