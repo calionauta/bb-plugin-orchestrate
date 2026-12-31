@@ -146,6 +146,9 @@ test("coordinator CLI still has no way to approve or start work from the coordin
       ["card-approve", "--card", "DDC-01", "--project", "p1"],
       ["card-complete", "--card", "DDC-01", "--project", "p1"],
       ["card-archive", "--card", "DDC-01", "--project", "p1"],
+      ["goal-clear", "--project", "p1"],
+      ["checkin-create", "--cron", "0 9 * * *", "--timezone", "UTC", "--project", "p1"],
+      ["checkin-update", "automation-1", "--cron", "0 9 * * *", "--timezone", "UTC", "--project", "p1"],
     ]) {
       const denied = await harness.behavior.runCli(argv, coordCtx);
       assert.notEqual(denied.exitCode, 0, argv.join(" "));
