@@ -28,12 +28,19 @@ export type SyncBloomFilter = {
   k: number;
 };
 
+export const SYNC_OVERFLOW_PATHS_MAX = 2000;
+
 export type Baseline = {
   goalId: string;
   head: string;
   entries: SyncPathEntry[];
   fingerprint: string;
   at: number;
+  /** Exact paths past the first 200 baseline entries, capped at SYNC_OVERFLOW_PATHS_MAX. */
+  overflowPaths?: string[] | null;
+  /** True when overflow exceeded SYNC_OVERFLOW_PATHS_MAX: classification fails closed as degraded. */
+  overflowTooLarge?: boolean;
+  /** Legacy fixed-size filter kept for stored-record compatibility; never treated as exact. */
   overflowFilter?: SyncBloomFilter | null;
 };
 
@@ -52,7 +59,7 @@ export function pathBloomFilter(paths: readonly string[]): SyncBloomFilter {
   return { bits: Buffer.from(bytes).toString("base64"), k: SYNC_BLOOM_HASHES };
 }
 
-function bloomContainsPath(filter: SyncBloomFilter, path: string): boolean {
+export function bloomContainsPath(filter: SyncBloomFilter, path: string): boolean {
   const bytes = Buffer.from(filter.bits, "base64");
   const totalBits = bytes.length * 8;
   if (totalBits === 0 || filter.k <= 0) return false;
@@ -76,7 +83,7 @@ export type DriftInfo = {
   detectedAt: number;
 };
 
-export type OverrideMode = "ack" | "clear" | "stop";
+export type OverrideMode = "ack" | "clear" | "stop" | "cancel_goal_and_cards";
 export type OverrideOutcome = "acked" | "cleared" | "stopped" | "noop";
 
 export type OverrideRecord = {
@@ -156,6 +163,7 @@ export type SyncOverrideInput = {
   threadId: string;
   fingerprint?: string | null;
   mode?: OverrideMode;
+  stopped?: boolean;
 };
 
 const ACTIVE_SCOPE_STATUSES = new Set(["planning", "running"]);
@@ -312,31 +320,51 @@ export function classify(input: SyncClassificationInput): SyncClassification {
   const goalId = input.goalId ?? "";
   const head = input.head ?? "";
   const entries = entriesFromInput(input.entries);
-  const fp = fingerprint(goalId, head, entries);
+  const emptyFp = fingerprint(goalId, head, []);
 
   if (input.probe && (input.probe.ok === false || input.probe.timedOut === true || input.probe.error)) {
     const reason = boundText(
       input.probe.timedOut ? "probe timeout" : input.probe.error ? `probe failed: ${input.probe.error}` : "probe failed",
       SYNC_MAX_REASON_LEN,
     );
-    return { kind: "degraded", alert: false, reason, fingerprint: fp, paths: [], totalCount: 0, summary: "" };
+    return { kind: "degraded", alert: false, reason, fingerprint: emptyFp, paths: [], totalCount: 0, summary: "" };
   }
 
   if (entries.length === 0) {
-    return { kind: "clean", alert: false, reason: "no repo delta", fingerprint: fp, paths: [], totalCount: 0, summary: "" };
+    return { kind: "clean", alert: false, reason: "no repo delta", fingerprint: emptyFp, paths: [], totalCount: 0, summary: "" };
   }
 
   const baselinePaths = new Set((input.baseline?.entries ?? []).map((e) => e.path));
-  const baselineFilter = input.baseline?.overflowFilter ?? null;
+  for (const path of input.baseline?.overflowPaths ?? []) baselinePaths.add(path);
+  const baselineUnrepresentable =
+    input.baseline?.overflowTooLarge === true ||
+    ((input.baseline?.overflowFilter ?? null) !== null && input.baseline?.overflowPaths == null);
+  if (baselineUnrepresentable) {
+    return {
+      kind: "degraded",
+      alert: false,
+      reason: "baseline overflow exceeds exact path representation cap",
+      fingerprint: emptyFp,
+      paths: [],
+      totalCount: 0,
+      summary: "",
+    };
+  }
   const journalPaths = pathSetFrom(input.journal);
   const pluginOwned = new Set(input.pluginOwnedPaths ?? SYNC_PLUGIN_OWNED_PATHS);
 
   const unexpected = entries.filter(
     (entry) =>
       !baselinePaths.has(entry.path) &&
-      !(baselineFilter !== null && bloomContainsPath(baselineFilter, entry.path)) &&
       !journalPaths.has(entry.path) &&
       !pluginOwned.has(entry.path),
+  );
+  // Plugin-owned and journaled paths are expected, so they must not change the drift
+  // identity or consume an ack; baseline coverage stays part of the identity.
+  const fp = fingerprint(
+    goalId,
+    head,
+    entries.filter((entry) => !pluginOwned.has(entry.path) && !journalPaths.has(entry.path)),
   );
 
   if (unexpected.length === 0) {
@@ -634,6 +662,25 @@ export function applyOverride(
     };
     outcome = "stopped";
     stopped = true;
+    cleared = true;
+  } else if (mode === "cancel_goal_and_cards") {
+    stopped = override.stopped === true;
+    next = {
+      ...scope,
+      state: "resolved",
+      stopped: scope.stopped || stopped,
+      fingerprint: null,
+      entries: [],
+      totalCount: 0,
+      summary: "",
+      reason: "override cancel_goal_and_cards",
+      drift: null,
+      ackedFingerprint: null,
+      lastAlertAt: null,
+      orphanedAt: null,
+      updatedAt: now,
+    };
+    outcome = stopped ? "stopped" : "cleared";
     cleared = true;
   } else {
     // ack requires a current drift and only suppresses the matching fingerprint

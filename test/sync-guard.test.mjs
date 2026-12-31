@@ -745,6 +745,41 @@ test("stop override persists across resolve events", () => {
   }
 });
 
+test("overflow baseline paths are matched exactly and novel paths still drift", () => {
+  const overflowPaths = Array.from({ length: 5000 }, (_, index) => `alias-${index}.ts`);
+  const baseline = { goalId: "g1", head: "h", entries: [{ path: "base.ts", status: "" }], fingerprint: "", at: T0, overflowPaths };
+  const covered = classify({
+    goalId: "g1",
+    status: "running",
+    head: "h",
+    entries: [{ path: "alias-4999.ts", status: "??" }],
+    baseline,
+  });
+  assert.equal(covered.kind, "expected");
+  const novel = classify({
+    goalId: "g1",
+    status: "running",
+    head: "h",
+    entries: [{ path: "alias-4999.ts", status: "??" }, { path: "new-drift.ts", status: "??" }],
+    baseline,
+  });
+  assert.equal(novel.kind, "drift");
+  assert.deepEqual(novel.paths.map((entry) => entry.path), ["new-drift.ts"]);
+});
+
+test("unrepresentable overflow baseline degrades instead of suppressing drift", () => {
+  const legacy = { goalId: "g1", head: "h", entries: [], fingerprint: "", at: T0, overflowFilter: { bits: "", k: 4 } };
+  assert.equal(
+    classify({ goalId: "g1", status: "running", head: "h", entries: [{ path: "new.ts", status: "??" }], baseline: legacy }).kind,
+    "degraded",
+  );
+  const tooLarge = { ...legacy, overflowPaths: ["a.ts"], overflowTooLarge: true };
+  assert.equal(
+    classify({ goalId: "g1", status: "running", head: "h", entries: [{ path: "new.ts", status: "??" }], baseline: tooLarge }).kind,
+    "degraded",
+  );
+});
+
 test("module is pure: no Date.now, fs, child_process or SDK imports", async () => {
   const { readFile } = await import("node:fs/promises");
   const source = await readFile(new URL("../lib/sync-guard.ts", import.meta.url), "utf8");

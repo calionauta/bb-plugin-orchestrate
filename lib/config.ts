@@ -502,3 +502,59 @@ export function configWithDefaults(raw: Partial<OrchestrateConfig> | null | unde
   if (out.goalGitPush === "pr" && out.goalGitCommit === "off") out.goalGitPush = "off";
   return out;
 }
+
+export function parseLegacyConfigRows(
+  rows: ReadonlyArray<{ key: string; value: string }>,
+): Partial<OrchestrateConfig> & Record<string, unknown> {
+  const migrated: Record<string, unknown> = {};
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.value);
+      if (parsed !== null && parsed !== undefined) migrated[row.key] = parsed;
+    } catch {
+      // Ignore a malformed legacy row; the default covers it.
+    }
+  }
+  return migrated as Partial<OrchestrateConfig> & Record<string, unknown>;
+}
+
+/** Overrides stored under keys this plugin version does not know (e.g. removed prompt fields). */
+export function unknownConfigOverrides(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!(CONFIG_KEYS as readonly string[]).includes(key)) out[key] = value;
+  }
+  return out;
+}
+
+const PROMPT_KEY_SET = new Set<string>(PROMPT_FIELDS.map((field) => field.key));
+
+export type PromptOverrides = Record<string, string>;
+
+/** Portable export of customized prompt/DoD/decision fields (defaults omitted). */
+export function exportPromptOverrides(config: Partial<OrchestrateConfig>): PromptOverrides {
+  const out: PromptOverrides = {};
+  for (const field of PROMPT_FIELDS) {
+    const value = config[field.key];
+    if (typeof value !== "string") continue;
+    if (value === CONFIG_DEFAULTS[field.key]) continue;
+    out[field.key] = value;
+  }
+  return out;
+}
+
+/** Validate an imported prompt-override map before applying it to the config. */
+export function parsePromptOverrides(raw: unknown): Partial<OrchestrateConfig> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Prompt overrides must be a JSON object keyed by prompt key.");
+  }
+  const patch: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!PROMPT_KEY_SET.has(key)) throw new Error(`Unknown prompt key "${key}".`);
+    if (typeof value !== "string") throw new Error(`Prompt override "${key}" must be a string.`);
+    if (value.length > 60000) throw new Error(`Prompt override "${key}" is longer than 60000 characters.`);
+    patch[key] = value;
+  }
+  return patch as Partial<OrchestrateConfig>;
+}
