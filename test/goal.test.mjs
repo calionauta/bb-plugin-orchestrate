@@ -3819,7 +3819,19 @@ test("runner-owned digest rounds localize review, cap confirmation for blocking 
       "",
       "@@ORCH_SNAPSHOT_END@@",
     ].join("\n");
-  const snapA = snapshotOutput(["src/a.ts"], "+const a = 1;");
+  const snapA = snapshotOutput(
+    ["src/a.ts", "docs/huge.md"],
+    [
+      "diff --git a/docs/huge.md b/docs/huge.md",
+      "--- a/docs/huge.md",
+      "+++ b/docs/huge.md",
+      "+unrelated dirty documentation",
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "+const a = 1;",
+    ].join("\n"),
+  );
   const snapB = snapshotOutput(["styles.css"], "+a { color: red; }");
   const snapC = snapshotOutput(["styles.css"], "+a { color: blue; }");
   const hashA = parseWorktreeSnapshot(snapA).treeHash;
@@ -3896,6 +3908,8 @@ test("runner-owned digest rounds localize review, cap confirmation for blocking 
   assert.equal(round1Args.evidence.commands[0].criterionId, "C1");
   assert.equal(round1Args.evidence.commands[0].exitCode, 0);
   assert.match(round1Args.evidence.digest, /src\/a\.ts/);
+  assert.doesNotMatch(round1Args.evidence.digest, /docs\/huge\.md|unrelated dirty documentation/);
+  assert.match(round1Args.evidence.digest, /round 1 scoped to task files/);
   assert.match(round1Args.evidence.digest, /exit 0/);
   assert.match(round1Args.prompts.reviewCorrectness, /runner evidence digest/i);
 
@@ -4242,6 +4256,103 @@ test("a passed review is reused when tree drift only changes unrelated files", a
   assert.equal(finished.cards[0].review.treeHash, hashA);
   assert.match(finished.cards[0].evidence ?? "", /Review evidence reused/);
   assert.equal(sendCalls.some((call) => /Review round 2\/2/.test(call.input[0].text)), false);
+});
+
+test("runner blocks when the worktree changes after a passed review", async () => {
+  const env = await setup({ settings: { reviewMode: "digest" } });
+  const { harness, queueCommand, sendCalls, settle, spawnCalls } = env;
+  const snap = (content, hash) =>
+    [
+      "@@ORCH_SNAPSHOT_BEGIN@@",
+      "@@HEAD@@",
+      "same-head",
+      "@@HASH@@",
+      `git-${hash}`,
+      "@@FILEHASH@@",
+      `${hash}\tsrc/a.ts`,
+      "@@FILES@@",
+      "src/a.ts",
+      "@@DIFFSTAT@@",
+      " 1 file changed",
+      "@@DIFF@@",
+      `diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n+${content}`,
+      "@@UNTRACKED@@",
+      "",
+      "@@ORCH_SNAPSHOT_END@@",
+    ].join("\n");
+  const snapA = snap("const a = 1;", "hashA");
+  const snapB = snap("const a = 2;", "hashB");
+  const hashA = parseWorktreeSnapshot(snapA).treeHash;
+  queueCommand(worktreeSnapshotCommand(), ...[snapA, snapA, snapB, snapB, snapB, snapB].map((output) => ({ exitCode: 0, output })));
+  const ctx = { threadId: "thr_post_pass_drift", projectId: "p1", signal: new AbortController().signal };
+  const created = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_run",
+      { objective: "Post-pass drift", lane: "lite", autonomy: "supervised" },
+      ctx,
+    ),
+  );
+  const runId = created.run.id;
+  const submitted = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_run_plan",
+      {
+        runId,
+        planGeneration: 1,
+        lane: "lite",
+        tasks: [
+          {
+            id: "T1",
+            title: "Task",
+            description: "Change src/a.ts",
+            files: ["src/a.ts"],
+            constraints: "",
+            criteriaIds: ["C1"],
+            ui: false,
+            deps: [],
+          },
+        ],
+        criteria: [{ id: "C1", criterion: "Works", verify: "check", command: "check-a" }],
+        protectedPaths: [],
+        verifyDone: [],
+      },
+      ctx,
+    ),
+  );
+  await harness.behavior.callRpc("run_approve", {
+    runId,
+    planVersion: submitted.run.planVersion,
+    planGeneration: 1,
+  });
+  await waitFor(() => spawnCalls.length === 1, "worker spawn");
+  await waitForWorker(harness, runId, "th_1");
+  queueCommand("check-a", { exitCode: 0, output: "ok" }, { exitCode: 0, output: "ok" });
+  await settle("th_1", "completed", { lastAssistantText: "Done" });
+  await waitFor(() => sendCalls.some((call) => /Review round 1\/2/.test(call.input[0].text)), "round 1 handoff");
+  await harness.behavior.callAgentTool(
+    "orchestrate_run_review",
+    {
+      runId,
+      taskKey: "T1",
+      treeHash: hashA,
+      round: 1,
+      verdict: "passed",
+      summary: "Passed on tree A",
+      citations: ["src/a.ts:1"],
+      lenses: [
+        { lens: "correctness", findings: 0, unverified: [] },
+        { lens: "standards", findings: 0, unverified: [] },
+      ],
+    },
+    { ...ctx, threadId: "th_1" },
+  );
+  await settle("th_1", "completed", { lastAssistantText: "Edited after passing" });
+  const blocked = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("run_get", { runId });
+    return res.run.status === "blocked" ? res.run : null;
+  }, "post-pass edit blocks the card");
+  assert.match(blocked.cards[0].lastError, /Review tree changed after a passed verdict/);
+  assert.equal(sendCalls.some((call) => /Review round 2\/2/.test(call.input[0].text)), false, "no extra review round is spent");
 });
 
 test("guard before spawn restores protected drift and blocks without spawning a worker", async () => {
