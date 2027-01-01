@@ -448,6 +448,52 @@ test("thread-origin grill gates planning_start until the origin thread passes As
   assert.equal(after.run.grill.threadId, "th_origin");
 });
 
+test("thread-origin Run creation accepts settled grillRounds and planning_start inherits the grill without re-asking", async (t) => {
+  const env = await setup();
+  installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const rpc = (name, input) => env.harness.behavior.callRpc(name, input);
+  const rounds = [
+    { index: 1, answers: [{ id: "q1", question: "Where should it deploy?", answer: "Staging" }] },
+  ];
+  const created = await rpc("run_create", {
+    projectId: "p1",
+    objective: "Ship pre-grilled run",
+    originThreadId: "th_origin",
+    planningMode: "structured",
+    grill: true,
+    grillRounds: rounds,
+  });
+  assert.equal(created.run.grill.status, "answered");
+  assert.equal(created.run.grill.rounds[0].answers[0].answer, "Staging");
+  const started = await rpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "th_origin",
+    targetId: created.run.id,
+    mode: "structured",
+    request: "Ship pre-grilled run",
+  });
+  assert.equal(started.session.grill.rounds[0].answers[0].answer, "Staging");
+  const after = await rpc("run_get", { runId: created.run.id });
+  assert.equal(after.run.grill.status, "answered");
+  assert.equal(after.run.grill.rounds[0].answers[0].question, "Where should it deploy?");
+  await assert.rejects(
+    () =>
+      rpc("run_create", {
+        projectId: "p1",
+        objective: "Missing grill flag",
+        originThreadId: "th_origin",
+        grillRounds: rounds,
+      }),
+    /grillRounds requires grill: true/,
+  );
+});
+
 async function getSession(harness, sessionId) {
   return (await harness.behavior.callRpc("planning_get", { sessionId })).session;
 }

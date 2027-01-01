@@ -21,5 +21,8 @@ test("standalone orchestrate-grill-me skill runs only the interview and offers R
   assert.match(skill, /2\. Board Goal/);
   assert.match(skill, /I won't create either unless you choose\./);
   assert.match(skill, /grillRounds: settledRounds\.rounds/);
+  assert.match(skill, /skip `AskUserQuestion` and record that in the summary/);
+  assert.match(skill, /multiSelect, join the selected labels with `, `/);
+  assert.match(skill, /inherits those fixed decisions from the Run record/);
   assert.match(skill, /do not fall back to an un-answered `--grill` Goal/);
 });
