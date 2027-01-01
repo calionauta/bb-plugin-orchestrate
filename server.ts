@@ -805,7 +805,19 @@ const planningGrillSchema = z
   })
   .nullable()
   .optional();
-const preAnsweredGrillRoundsSchema = z.array(grillRoundSchema).min(1).max(2);
+const preAnsweredGrillRoundsSchema = z.array(grillRoundSchema).min(1).max(2).superRefine((rounds, ctx) => {
+  const seen = new Set<number>();
+  for (const [index, round] of rounds.entries()) {
+    if (seen.has(round.index)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [index, "index"],
+        message: "grillRounds must use unique round indexes (1 and 2).",
+      });
+    }
+    seen.add(round.index);
+  }
+});
 const planningSessionSchema = z.object({
   id: z.string(),
   projectId: z.string(),
@@ -6828,8 +6840,8 @@ export default async function plugin(bb: BbPluginApi) {
     return [
       header,
       material,
-      "Interview rules: ask only decisions, one frontier at a time, in at most 2 rounds and at most 10 questions per AskUserQuestion call. Each question needs 2-4 concrete options with the recommended option first and clearly marked (Recommended); the human can always use Other for free text. Look up facts in the repository read-only yourself instead of asking the human. Call AskUserQuestion with { header, question, options: [{ label, description? }], multiSelect? }; keep any ids only for recording the answers, never send extra id/recommended fields.",
-      "Do not answer for the human and do not continue after the answers. When the interview is done, call orchestrate_goal_grill_record({ goalId: \"" + goal.id + "\", status: \"answered\", rounds: [{ index: 1, answers: [{ id, question, answer }] }] }) exactly once. If AskUserQuestion is unavailable, fails, or times out, call the same tool with status \"failed\" and a short error instead. Then end your turn; the plugin starts planning itself after a successful record.",
+      "Interview rules: ask only frontier decisions, in at most 2 rounds and in batches of at most 10 questions per AskUserQuestion call. Each question needs a short header (max 12 chars), a complete question ending with ?, a unique question text, and 2-4 concrete options with unique labels, a short description, and the recommended option first clearly marked (Recommended); the human can always use Other for free text. Look up facts in the repository read-only yourself instead of asking the human. Call AskUserQuestion with exactly { questions: [{ header, question, options: [{ label, description? }], multiSelect? }] }; never send extra id/recommended fields, and keep any ids only for recording the answers.",
+      "Do not answer for the human and do not continue after the answers. A result saying the question was dismissed, timed out or got no response is a failure, not an answer. When the interview is done, call orchestrate_goal_grill_record({ goalId: \"" + goal.id + "\", status: \"answered\", rounds: [{ index: 1, answers: [{ id, question, answer }] }] }) exactly once. If AskUserQuestion is unavailable or fails (including timeout/dismissed), call the same tool with status \"failed\" and a short error instead. Then end your turn; the plugin starts planning itself after a successful record.",
     ].join("\n\n");
   }
 
@@ -6846,9 +6858,9 @@ export default async function plugin(bb: BbPluginApi) {
           }))
         : [];
     return [
-      `You are the question host for Orchestrate planning session ${session.id} (generation ${session.generation}, version ${session.version}) in project ${session.projectId}. Do not change the plan and do not implement anything. Ask the human the structured questions below using bb's AskUserQuestion tool, preserving each question id and its options and recommended option (2-4 options, recommended first, Other is always available). If a question has fewer than 2 options (for example from a legacy stored session or a custom prompt), derive 2-4 concrete options from the question and plan context yourself, mark the recommended one first as (Recommended), and keep its id and question; never fall back to free text only. Call AskUserQuestion with { header, question, options: [{ label, description? }], multiSelect? }, put the recommended option first with (Recommended) appended to its label, and keep ids only for recording the answers. Ask in batches of at most 10 questions per call.`,
+      `You are the question host for Orchestrate planning session ${session.id} (generation ${session.generation}, version ${session.version}) in project ${session.projectId}. Do not change the plan and do not implement anything. Ask the human the structured questions below using bb's AskUserQuestion tool. Keep each stored question id only for recording its answer; map each question to the real AskUserQuestion call shape: choose a short header (max 12 chars), send the complete question ending with ?, and send 2-4 options as { label, description? } with unique labels, the recommended option first and (Recommended) appended to its label; Other is always available. Never send stored id/recommended fields to AskUserQuestion (its schema rejects extra fields). If a question has fewer than 2 options (for example from a legacy stored session or a custom prompt), derive 2-4 concrete options from the question and plan context yourself, mark the recommended one first as (Recommended), and keep its id and question; never fall back to free text only. Call AskUserQuestion with exactly { questions: [{ header, question, options: [{ label, description? }], multiSelect? }] }; ask in batches of at most 10 questions per call, with unique question texts and unique option labels within each question.`,
       `Questions JSON:\n${JSON.stringify(items, null, 2)}`,
-      `After all questions are answered, call orchestrate_planning_answer_questions({ sessionId: "${session.id}", generation: ${session.generation}, version: ${session.version}, answers: [{ id, question, answer }] }) exactly once, covering every question. If AskUserQuestion is unavailable, fails, or times out, call orchestrate_planning_questions_fail({ sessionId: "${session.id}", generation: ${session.generation}, version: ${session.version}, reason }) exactly once instead. Then end your turn; the planning runner continues itself.`,
+      `After all questions are answered, call orchestrate_planning_answer_questions({ sessionId: "${session.id}", generation: ${session.generation}, version: ${session.version}, answers: [{ id, question, answer }] }) exactly once, covering every question. If AskUserQuestion is unavailable or fails, or a result says the question was dismissed, timed out or got no response, treat it as a failure (never record that message as an answer) and call orchestrate_planning_questions_fail({ sessionId: "${session.id}", generation: ${session.generation}, version: ${session.version}, reason }) exactly once instead. Then end your turn; the planning runner continues itself.`,
     ].join("\n\n");
   }
 
