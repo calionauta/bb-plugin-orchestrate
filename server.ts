@@ -2231,6 +2231,14 @@ export const rpcContract = defineRpcContract({
           usable: z.boolean(),
         })
         .nullable(),
+      lastRun: z
+        .object({
+          threadId: z.string(),
+          outcome: z.string(),
+          summary: z.string(),
+          updatedAt: z.number(),
+        })
+        .nullable(),
       proposals: z.array(
         z.object({
           id: z.string(),
@@ -3259,6 +3267,9 @@ export default async function plugin(bb: BbPluginApi) {
   const AUTO_FOLLOW_POLICY_KEY = "auto-follow-policy:v1";
   const AUTO_FOLLOW_LOG_KEY = "auto-follow-log:v1";
   const COORDINATOR_THREADS_KEY = "coordinator-threads:v1";
+  const COORDINATOR_FRESH_THREADS_KEY = "coordinator-fresh-threads:v1";
+  const COORDINATOR_REPORTS_KEY = "coordinator-reports:v1";
+  const COORDINATOR_REPORT_MAX = 8000;
   const COORDINATOR_PROPOSALS_KEY = "coordinator-proposals:v1";
   const COORDINATOR_CHECKINS_KEY = "coordinator-checkins:v1";
   type CoordinatorThreadRecord = {
@@ -3272,6 +3283,10 @@ export default async function plugin(bb: BbPluginApi) {
     lastMessage: string;
   };
   let coordinatorThreads: Record<string, CoordinatorThreadRecord> = {};
+  type CoordinatorFreshThreadRecord = { projectId: string; updatedAt: number };
+  type CoordinatorRunReport = { threadId: string; outcome: string; summary: string; updatedAt: number };
+  let coordinatorFreshThreads: Record<string, CoordinatorFreshThreadRecord> = {};
+  let coordinatorReports: Record<string, CoordinatorRunReport> = {};
   const coordinatorThreadIds = new Set<string>();
   // Pending wake events are persisted on every queue change and reloaded at startup.
   let coordinatorWakeQueue: CoordinatorWakeQueue = emptyCoordinatorWakeQueue();
@@ -3289,8 +3304,19 @@ export default async function plugin(bb: BbPluginApi) {
   let coordinatorCheckins: CoordinatorCheckinStore = {};
   const coordinatorRunPolicies = new Map<
     string,
-    { projectId: string; threadId: string | null; policy: CoordinatorRunPolicy; expiresAt: number }
+    { projectId: string; threadId: string | null; policy: CoordinatorRunPolicy; expiresAt: number; epoch: number }
   >();
+  const coordinatorThreadPolicyEpochs = new Map<string, number>();
+  const coordinatorThreadRunTokens = new Map<string, string[]>();
+  let coordinatorStateWriteQueue: Promise<void> = Promise.resolve();
+  function withCoordinatorStateWrite<T>(task: () => Promise<T>): Promise<T> {
+    const run = coordinatorStateWriteQueue.then(task, task);
+    coordinatorStateWriteQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
   const COORDINATOR_RUN_POLICY_TTL_MS = 10 * 60 * 1000;
   type AutoFollowLogEntry = {
     at: number;
@@ -5481,7 +5507,32 @@ export default async function plugin(bb: BbPluginApi) {
       event.thread.id,
       event.outcome === "completed" ? (event.lastAssistantText ?? "") : "",
     );
-    clearCoordinatorRunPoliciesForThread(event.thread.id);
+    settleCoordinatorRunPolicyForThread(event.thread.id);
+    const coordinatorProjectId =
+      Object.entries(coordinatorThreads).find(([, record]) => record.threadId === event.thread.id)?.[0] ??
+      coordinatorFreshThreads[event.thread.id]?.projectId;
+    if (coordinatorProjectId !== undefined) {
+      const nextReports = {
+        ...coordinatorReports,
+        [coordinatorProjectId]: {
+          threadId: event.thread.id,
+          outcome: String(event.outcome),
+          summary: ("lastAssistantText" in event ? (event.lastAssistantText ?? "") : "")
+            .trim()
+            .slice(0, COORDINATOR_REPORT_MAX),
+          updatedAt: Date.now(),
+        },
+      };
+      coordinatorReports = nextReports;
+      try {
+        await withCoordinatorStateWrite(async () => {
+          await bb.storage.kv.set(COORDINATOR_REPORTS_KEY, coordinatorReports);
+        });
+        bb.realtime.publish(CHANGED, { at: Date.now() });
+      } catch (error) {
+        bb.log.warn(`coordinator report persistence failed: ${errorText(error)}`);
+      }
+    }
     await handlePendingQuestionHostThreadLost(
       event.thread.id,
       `question host thread settled (${event.outcome}) without recording answers`,
@@ -5517,10 +5568,9 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
 
-      if (event.outcome === "failed" || event.outcome === "cancelled") {
-        // Provider failures already have bb's own retry policy; the watchdog
-        // only covers "completed with no output". Stop tracking so nothing
-        // lingers forever.
+      if (event.outcome !== "completed") {
+        // Provider failures and other terminal non-completed outcomes already
+        // have bb's own handling; stop tracking so nothing lingers forever.
         if (child !== undefined) dropChild();
         if (orchestrator !== undefined) {
           delete orchestrators[threadId];
@@ -6905,6 +6955,7 @@ export default async function plugin(bb: BbPluginApi) {
         title: `Grill: ${goalShort(goal.objective, 48)}`,
         projectId: goal.projectId,
         parentThreadId: goal.originThreadId,
+        preserveRunPolicy: true,
       });
       const current = await enqueue(async () => {
         const found = goalById(goalId);
@@ -6993,6 +7044,7 @@ export default async function plugin(bb: BbPluginApi) {
         title: `Planning questions: ${goalShort(goal?.objective ?? session.request, 48)}`,
         projectId: session.projectId,
         parentThreadId: goal?.originThreadId ?? null,
+        preserveRunPolicy: true,
       });
       await planningRunner.attachQuestionHost(session.id, { threadId: created.threadId, deadlineAt, kind: "coordinator" });
       schedulePendingQuestionHost({
@@ -16751,6 +16803,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     location?: BoardLocation;
     environmentId?: string;
     visibility?: "visible" | "hidden";
+    onSpawned?: (result: SpawnResult) => void;
   }): Promise<SpawnResult> {
     const role = roleForSpawn(args.roleName, args.stage);
     const location = args.location ?? (await boardLocation(args.projectId));
@@ -16823,13 +16876,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       },
     });
     const threadId = thread.id;
-    if (args.watchdog !== false) {
-      // Register synchronously, before any await: the child's turn may settle
-      // before our next line resumes.
-      registerWatch(threadId, role.name, args.parentThreadId, args.title ?? null);
-      await enqueue(persistWatchState);
-    }
-    return {
+    const spawnResult: SpawnResult = {
       threadId,
       role: role.name,
       providerId,
@@ -16837,6 +16884,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       reasoningLevel,
       parentThreadId: args.parentThreadId,
     };
+    args.onSpawned?.(spawnResult);
+    if (args.watchdog !== false) {
+      // Register synchronously, before any await: the child's turn may settle
+      // before our next line resumes.
+      registerWatch(threadId, role.name, args.parentThreadId, args.title ?? null);
+      await enqueue(persistWatchState);
+    }
+    return spawnResult;
   }
 
   // ---- RPC (the settings/app UI) ---------------------------------------
@@ -18008,7 +18063,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_propose",
     description:
-      "Queue a Goal or Kanvas card proposal for the human to approve in the Coordinator dialog. Nothing starts until they approve it, unless a check-in policy passes its policyToken with kind \"goal\" to auto-create that Goal. kind \"goal\" takes objective (plus optional title/doneWhen/limits/planInput); kind \"card\" takes text (plus optional title/taskKind matching a configured route, and deps: existing Kanvas card ids this card must wait for, applied as the card's dependencies on approval). Pending duplicates are reused instead of adding a second proposal; proposals matching an open Kanvas card or unfinished Goal return created:false with duplicateOf.",
+      "Queue a Goal or Kanvas card proposal for the human to approve in the Coordinator dialog. Nothing starts until they approve it, unless a check-in policy passes its policyToken: with autoCreateGoals enabled kind \"goal\" auto-creates that Goal; with autoCreateCards enabled kind \"card\" auto-creates that card (and autoStartCards approves and starts its worker). kind \"goal\" takes objective (plus optional title/doneWhen/limits/planInput); kind \"card\" takes text (plus optional title/taskKind matching a configured route, and deps: existing Kanvas card ids this card must wait for, applied as the card's dependencies on approval). Pending duplicates are reused instead of adding a second proposal; proposals matching an open Kanvas card or unfinished Goal return created:false with duplicateOf.",
     presentation: {
       label: { pending: "Proposing work", completed: "Proposed work for approval" },
     },
@@ -18044,12 +18099,27 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(policyToken === undefined ? {} : { policyToken }),
       });
       const autoCreated = "autoCreated" in result && result.autoCreated === true;
+      const autoResult = result as Record<string, unknown>;
       const duplicateOf = "duplicateOf" in result ? result.duplicateOf : null;
       return JSON.stringify({
         ...result,
         awaitingApproval: !autoCreated && duplicateOf === null,
         note: autoCreated
-          ? "Goal created automatically by the check-in policy; its plan follows the policy's auto-approve setting."
+          ? typeof autoResult.goalId === "string"
+            ? "Goal created automatically by the check-in policy; its plan follows the policy's auto-approve setting."
+            : `Card automatically created by the check-in policy${
+                typeof autoResult.cardId === "string" ? ` (${autoResult.cardId})` : ""
+              }; ${
+                autoResult.cardStarted === true
+                  ? "its worker was started."
+                  : autoResult.cardApproved === true
+                    ? "it was approved, but the worker was not started."
+                    : "it stays proposed until the human approves and starts it with card-approve."
+              }${
+                typeof autoResult.startError === "string"
+                  ? ` Worker start error: ${autoResult.startError}`
+                  : ""
+              }`
           : duplicateOf !== null
             ? `Already open as ${duplicateOf.kind} ${duplicateOf.id} (${duplicateOf.state}): ${duplicateOf.title}. Not queued again.`
             : result.policyApplied === false
@@ -21483,6 +21553,38 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return out;
   }
 
+  function normalizeCoordinatorFreshThreads(raw: unknown): Record<string, CoordinatorFreshThreadRecord> {
+    const out: Record<string, CoordinatorFreshThreadRecord> = {};
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return out;
+    for (const [threadId, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (threadId === "" || typeof value !== "object" || value === null || Array.isArray(value)) continue;
+      const v = value as Record<string, unknown>;
+      if (typeof v.projectId !== "string" || v.projectId === "") continue;
+      out[threadId] = {
+        projectId: v.projectId,
+        updatedAt: typeof v.updatedAt === "number" && Number.isFinite(v.updatedAt) ? v.updatedAt : 0,
+      };
+    }
+    return out;
+  }
+
+  function normalizeCoordinatorReports(raw: unknown): Record<string, CoordinatorRunReport> {
+    const out: Record<string, CoordinatorRunReport> = {};
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return out;
+    for (const [projectId, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (projectId === "" || typeof value !== "object" || value === null || Array.isArray(value)) continue;
+      const v = value as Record<string, unknown>;
+      if (typeof v.threadId !== "string" || v.threadId === "" || typeof v.outcome !== "string") continue;
+      out[projectId] = {
+        threadId: v.threadId,
+        outcome: v.outcome,
+        summary: typeof v.summary === "string" ? v.summary.slice(0, COORDINATOR_REPORT_MAX) : "",
+        updatedAt: typeof v.updatedAt === "number" && Number.isFinite(v.updatedAt) ? v.updatedAt : 0,
+      };
+    }
+    return out;
+  }
+
   function requireProjectId(projectId: string | undefined): string {
     if (projectId === undefined || projectId.trim() === "") {
       throw new PluginCliError("No project id available", {
@@ -21764,7 +21866,28 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   function bindCoordinatorRunPolicy(token: string, threadId: string | null): void {
     const entry = coordinatorRunPolicies.get(token);
-    if (entry !== undefined) entry.threadId = threadId;
+    if (entry === undefined) return;
+    if (threadId === null) {
+      if (entry.threadId !== null) {
+        const queue = coordinatorThreadRunTokens.get(entry.threadId);
+        if (queue !== undefined) {
+          const next = queue.filter((item) => item !== token);
+          if (next.length === 0) coordinatorThreadRunTokens.delete(entry.threadId);
+          else coordinatorThreadRunTokens.set(entry.threadId, next);
+        }
+        entry.epoch = 0;
+      }
+      entry.threadId = null;
+      return;
+    }
+    if (entry.threadId === threadId && entry.epoch > 0) return;
+    entry.threadId = threadId;
+    const nextEpoch = (coordinatorThreadPolicyEpochs.get(threadId) ?? 0) + 1;
+    coordinatorThreadPolicyEpochs.set(threadId, nextEpoch);
+    entry.epoch = nextEpoch;
+    const queue = coordinatorThreadRunTokens.get(threadId) ?? [];
+    queue.push(token);
+    coordinatorThreadRunTokens.set(threadId, queue);
   }
 
   function issueCoordinatorRunPolicy(projectId: string, policy: CoordinatorRunPolicy): string {
@@ -21775,6 +21898,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       threadId: null,
       policy,
       expiresAt: Date.now() + COORDINATOR_RUN_POLICY_TTL_MS,
+      epoch: 0,
     });
     return token;
   }
@@ -21793,14 +21917,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   function clearCoordinatorRunPoliciesForThread(threadId: string): void {
-    const projectIds = Object.entries(coordinatorThreads)
-      .filter(([, record]) => record.threadId === threadId)
-      .map(([projectId]) => projectId);
     for (const [token, entry] of coordinatorRunPolicies) {
-      if (entry.threadId === threadId || (entry.threadId === null && projectIds.includes(entry.projectId))) {
-        coordinatorRunPolicies.delete(token);
-      }
+      if (entry.threadId === threadId) coordinatorRunPolicies.delete(token);
     }
+  }
+
+  function settleCoordinatorRunPolicyForThread(threadId: string): void {
+    const queue = coordinatorThreadRunTokens.get(threadId);
+    const token = queue?.shift();
+    if (queue !== undefined && queue.length === 0) coordinatorThreadRunTokens.delete(threadId);
+    if (token !== undefined) {
+      coordinatorRunPolicies.delete(token);
+      return;
+    }
+    clearCoordinatorRunPoliciesForThread(threadId);
   }
 
   async function coordinatorPromptFor(
@@ -22125,6 +22255,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const pending = (coordinatorProposals[projectId] ?? []).filter((item) => item.status === "pending");
     return {
       thread,
+      lastRun: coordinatorReports[projectId] ?? null,
       proposals: pending.map(proposalView),
       checkins: coordinatorCheckins[projectId] ?? [],
       setup: await coordinatorSetupState(),
@@ -22426,14 +22557,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     } catch (error) {
       throw new PluginCliError(`Could not create the BB automation: ${errorText(error)}`, {
         code: "checkin_create_failed",
-        hint: `Create it in Automations with: ${coordinatorCheckinScript(args.projectId, message, policy)}`,
+        hint: `Create it in Automations with: ${coordinatorCheckinScript(args.projectId, message, policy, args.freshThread)}`,
       });
     }
     const automationId = automationIdFromCli(parseCliJson(stdout));
     if (automationId === null) {
       throw new PluginCliError("BB automation create returned no automation id.", {
         code: "checkin_create_failed",
-        hint: `Check Automations in BB, or create it with: ${coordinatorCheckinScript(args.projectId, message, policy)}`,
+        hint: `Check Automations in BB, or create it with: ${coordinatorCheckinScript(args.projectId, message, policy, args.freshThread)}`,
       });
     }
     const checkin: CoordinatorCheckin = {
@@ -22613,6 +22744,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     parentThreadId: string | null;
     policy?: CoordinatorRunPolicy;
     freshThread?: boolean;
+    preserveRunPolicy?: boolean;
   }) {
     const message = args.message.trim();
     if (message === "") {
@@ -22632,13 +22764,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         { code: "plan_unbound", hint: "Bind a role to Plan in Flow → Pipeline, or turn off Auto-create Goals." },
       );
     }
-    revokeCoordinatorRunPoliciesForProject(args.projectId);
+    const stored = args.freshThread === true ? undefined : coordinatorThreads[args.projectId];
+    if (args.freshThread !== true && stored !== undefined && args.preserveRunPolicy !== true) {
+      clearCoordinatorRunPoliciesForThread(stored.threadId);
+    }
     let runPolicy: { token: string; policy: CoordinatorRunPolicy } | undefined;
     if (policy !== undefined && (policy.autoCreateGoals || policy.autoCreateCards)) {
       runPolicy = { token: issueCoordinatorRunPolicy(args.projectId, policy), policy };
     }
     const prompt = await coordinatorPromptFor(args.projectId, message, runPolicy);
-    const stored = args.freshThread === true ? undefined : coordinatorThreads[args.projectId];
     let replacedStale = false;
     if (stored !== undefined) {
       if (await coordinatorThreadUsable(stored)) {
@@ -22662,8 +22796,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               lastMessage: message.slice(0, COORDINATOR_MESSAGE_MAX),
             },
           };
-          await bb.storage.kv.set(COORDINATOR_THREADS_KEY, nextThreads);
           coordinatorThreads = nextThreads;
+          await withCoordinatorStateWrite(async () => {
+            await bb.storage.kv.set(COORDINATOR_THREADS_KEY, coordinatorThreads);
+          });
           coordinatorThreadIds.add(stored.threadId);
           return {
             threadId: stored.threadId,
@@ -22680,6 +22816,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       replacedStale = true;
     }
     let result: Awaited<ReturnType<typeof spawnRole>>;
+    let spawned: Awaited<ReturnType<typeof spawnRole>> | undefined;
+    const rollbackSpawned = (threadId: string): void => {
+      if (args.freshThread === true) {
+        if (coordinatorFreshThreads[threadId]?.projectId === args.projectId) {
+          const nextFresh = { ...coordinatorFreshThreads };
+          delete nextFresh[threadId];
+          coordinatorFreshThreads = nextFresh;
+        }
+      } else if (coordinatorThreads[args.projectId]?.threadId === threadId) {
+        const nextThreads = { ...coordinatorThreads };
+        delete nextThreads[args.projectId];
+        coordinatorThreads = nextThreads;
+      }
+    };
     try {
       result = await spawnRole({
         stage: "coordinator",
@@ -22691,30 +22841,52 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         parentThreadId: args.parentThreadId,
         allowInheritFallback: true,
         visibility: args.freshThread === true ? "hidden" : "visible",
+        onSpawned: (spawnedResult) => {
+          spawned = spawnedResult;
+          coordinatorThreadIds.add(spawnedResult.threadId);
+          if (runPolicy !== undefined) bindCoordinatorRunPolicy(runPolicy.token, spawnedResult.threadId);
+          if (args.freshThread === true) {
+            coordinatorFreshThreads = {
+              ...coordinatorFreshThreads,
+              [spawnedResult.threadId]: { projectId: args.projectId, updatedAt: Date.now() },
+            };
+          } else {
+            coordinatorThreads = {
+              ...coordinatorThreads,
+              [args.projectId]: {
+                threadId: spawnedResult.threadId,
+                updatedAt: Date.now(),
+                role: spawnedResult.role,
+                providerId: spawnedResult.providerId,
+                model: spawnedResult.model,
+                reasoningLevel: spawnedResult.reasoningLevel,
+                parentThreadId: spawnedResult.parentThreadId,
+                lastMessage: message.slice(0, COORDINATOR_MESSAGE_MAX),
+              },
+            };
+          }
+        },
       });
     } catch (error) {
+      if (spawned !== undefined) rollbackSpawned(spawned.threadId);
       revokeCoordinatorRunPolicy(runPolicy?.token);
       throw error;
     }
-    if (runPolicy !== undefined) bindCoordinatorRunPolicy(runPolicy.token, result.threadId);
-    if (args.freshThread !== true) {
-      const nextThreads = {
-        ...coordinatorThreads,
-        [args.projectId]: {
-          threadId: result.threadId,
-          updatedAt: Date.now(),
-          role: result.role,
-          providerId: result.providerId,
-          model: result.model,
-          reasoningLevel: result.reasoningLevel,
-          parentThreadId: result.parentThreadId,
-          lastMessage: message.slice(0, COORDINATOR_MESSAGE_MAX),
-        },
-      };
-      await bb.storage.kv.set(COORDINATOR_THREADS_KEY, nextThreads);
-      coordinatorThreads = nextThreads;
+    try {
+      if (args.freshThread !== true) {
+        await withCoordinatorStateWrite(async () => {
+          await bb.storage.kv.set(COORDINATOR_THREADS_KEY, coordinatorThreads);
+        });
+      } else {
+        await withCoordinatorStateWrite(async () => {
+          await bb.storage.kv.set(COORDINATOR_FRESH_THREADS_KEY, coordinatorFreshThreads);
+        });
+      }
+    } catch (error) {
+      rollbackSpawned(result.threadId);
+      revokeCoordinatorRunPolicy(runPolicy?.token);
+      throw error;
     }
-    coordinatorThreadIds.add(result.threadId);
     return { ...result, reused: false, replacedStale };
   }
 
@@ -23217,7 +23389,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       [batch.projectId]: { ...stored, updatedAt: Date.now(), lastMessage: message.slice(0, COORDINATOR_MESSAGE_MAX) },
     };
     coordinatorThreads = nextThreads;
-    await bb.storage.kv.set(COORDINATOR_THREADS_KEY, nextThreads);
+    await withCoordinatorStateWrite(async () => {
+      await bb.storage.kv.set(COORDINATOR_THREADS_KEY, coordinatorThreads);
+    });
     return true;
   }
 
@@ -23782,6 +23956,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     autoFollowLog = normalizeAutoFollowLog(await bb.storage.kv.get<unknown>(AUTO_FOLLOW_LOG_KEY));
     coordinatorThreads = normalizeCoordinatorThreads(await bb.storage.kv.get<unknown>(COORDINATOR_THREADS_KEY));
     for (const record of Object.values(coordinatorThreads)) coordinatorThreadIds.add(record.threadId);
+    coordinatorFreshThreads = normalizeCoordinatorFreshThreads(
+      await bb.storage.kv.get<unknown>(COORDINATOR_FRESH_THREADS_KEY),
+    );
+    for (const threadId of Object.keys(coordinatorFreshThreads)) coordinatorThreadIds.add(threadId);
+    coordinatorReports = normalizeCoordinatorReports(await bb.storage.kv.get<unknown>(COORDINATOR_REPORTS_KEY));
     coordinatorProposals = normalizeProposals(await bb.storage.kv.get<unknown>(COORDINATOR_PROPOSALS_KEY));
     coordinatorCheckins = normalizeCheckins(await bb.storage.kv.get<unknown>(COORDINATOR_CHECKINS_KEY));
     stallState = normalizeStallState(await bb.storage.kv.get<unknown>(STALL_STATE_KEY));

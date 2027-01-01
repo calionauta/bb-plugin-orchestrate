@@ -154,7 +154,8 @@ async function setup() {
   const spawnCalls = [];
   const sendCalls = [];
   const threadStates = new Map();
-  const hooks = { failSpawn: null };
+  const hooks = { failSpawn: null, settleAfterSpawnMs: null, settleStoredOnRead: null };
+  let harnessRef;
   const files = new Map([
     [
       "/repo/kanvas.json",
@@ -177,6 +178,15 @@ async function setup() {
         read: async ({ path }) => {
           const content = files.get(path);
           if (content === undefined) throw new Error(`HTTP 404: Path does not exist: ${path}`);
+          if (hooks.settleStoredOnRead !== null) {
+            const storedThreadId = hooks.settleStoredOnRead;
+            hooks.settleStoredOnRead = null;
+            await harnessRef.behavior.emitThreadEvent("experimental_thread.settled", {
+              outcome: "completed",
+              thread: makeThreadResponse({ id: storedThreadId }),
+              lastAssistantText: "Old stored report",
+            });
+          }
           return { content, contentEncoding: "utf8", sha256: sha(content), path, sizeBytes: content.length };
         },
         write: async ({ path, content, contentEncoding }) => {
@@ -202,7 +212,19 @@ async function setup() {
         spawn: async (args) => {
           if (hooks.failSpawn !== null && hooks.failSpawn(args)) throw new Error("spawn refused by test hook");
           spawnCalls.push(args);
-          return makeThreadResponse({ id: `th_${spawnCalls.length}` });
+          const id = `th_${spawnCalls.length}`;
+          if (hooks.settleAfterSpawnMs !== null) {
+            const delay = hooks.settleAfterSpawnMs;
+            hooks.settleAfterSpawnMs = null;
+            setTimeout(() => {
+              void harnessRef.behavior.emitThreadEvent("experimental_thread.settled", {
+                outcome: "incomplete",
+                thread: makeThreadResponse({ id }),
+                lastAssistantText: "Early report",
+              });
+            }, delay);
+          }
+          return makeThreadResponse({ id });
         },
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, providerId: "pi" }),
         send: async (args) => {
@@ -223,6 +245,7 @@ async function setup() {
       },
     },
   });
+  harnessRef = harness;
   await plugin(bb);
   await harness.behavior.callRpc("roles_save", {
     roles: [
@@ -1816,4 +1839,305 @@ test("coordinator fresh thread option runs each check-in on a new hidden thread 
   assert.equal(sendCalls.length, 0, "fresh runs never reuse prior history");
   const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
   assert.equal(state.thread, null, "the stored interactive coordinator thread is untouched");
+});
+
+test("concurrent fresh coordinator check-ins keep their own policy tokens", async () => {
+  const { harness, spawnCalls } = await setup();
+  const first = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Fresh A", "--freshThread", "--autoCreateCards", "--json"],
+    {},
+  );
+  assert.equal(first.exitCode, 0, first.stderr);
+  const second = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Fresh B", "--freshThread", "--autoCreateCards", "--json"],
+    {},
+  );
+  assert.equal(second.exitCode, 0, second.stderr);
+  const firstThread = JSON.parse(first.stdout).threadId;
+  const token = spawnCalls[0].prompt.match(/policyToken "([a-f0-9]+)"/)?.[1];
+  assert.ok(token);
+  const proposed = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "card", text: "Concurrent fresh card", policyToken: token, projectId: "p1" },
+      { threadId: firstThread, projectId: "p1", signal: new AbortController().signal },
+    ),
+  );
+  assert.equal(proposed.created, true);
+  assert.equal(proposed.autoCreated, true);
+  assert.ok(proposed.cardId);
+  await harness.lifecycle.dispose();
+});
+
+test("fresh coordinator thread identity survives reload and guardrails still apply", async () => {
+  const { harness } = await setup();
+  const started = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Fresh guard", "--freshThread", "--json"],
+    {},
+  );
+  assert.equal(started.exitCode, 0, started.stderr);
+  const freshThread = JSON.parse(started.stdout).threadId;
+  const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+  await assert.rejects(
+    reloaded.behavior.callAgentTool(
+      "orchestrate_goal",
+      { objective: "Bypass after reload", projectId: "p1" },
+      { threadId: freshThread, projectId: "p1", signal: new AbortController().signal },
+    ),
+    /cannot start work from the coordinator thread/,
+  );
+  await reloaded.lifecycle.dispose();
+});
+
+test("coordinator settled report is captured and incomplete outcomes are not treated as completed", async () => {
+  const { harness, spawnCalls, sendCalls } = await setup();
+  const started = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Fresh report run", "--freshThread", "--json"],
+    {},
+  );
+  assert.equal(started.exitCode, 0, started.stderr);
+  const freshThread = JSON.parse(started.stdout).threadId;
+  await harness.behavior.emitThreadEvent("experimental_thread.settled", {
+    outcome: "incomplete",
+    thread: makeThreadResponse({ id: freshThread }),
+    lastAssistantText: "Decided X; implemented Y",
+  });
+  const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.deepEqual(state.lastRun, {
+    threadId: freshThread,
+    outcome: "incomplete",
+    summary: "Decided X; implemented Y",
+    updatedAt: state.lastRun.updatedAt,
+  });
+  assert.equal(sendCalls.length, 0, "incomplete coordinator outcome does not trigger watchdog resume");
+  assert.equal(spawnCalls.length, 1);
+  await harness.lifecycle.dispose();
+});
+
+test("default stored-thread check-in token is revoked when its run settles", async () => {
+  const { harness, spawnCalls } = await setup();
+  const started = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Policy run", "--autoCreateCards", "--json"],
+    {},
+  );
+  assert.equal(started.exitCode, 0, started.stderr);
+  const threadId = JSON.parse(started.stdout).threadId;
+  const token = spawnCalls[0].prompt.match(/policyToken "([a-f0-9]+)"/)?.[1];
+  assert.ok(token);
+  await harness.behavior.emitThreadEvent("experimental_thread.settled", {
+    outcome: "completed",
+    thread: makeThreadResponse({ id: threadId }),
+    lastAssistantText: "Done",
+  });
+  const proposed = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "card", text: "After settle card", policyToken: token, projectId: "p1" },
+      { threadId, projectId: "p1", signal: new AbortController().signal },
+    ),
+  );
+  assert.equal(proposed.autoCreated, undefined);
+  assert.equal(proposed.policyApplied, false);
+  await harness.lifecycle.dispose();
+});
+
+test("settling an older reused-thread run keeps the newer run's policy token", async () => {
+  const { harness, sendCalls } = await setup();
+  const first = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Run A", "--autoCreateCards", "--json"],
+    {},
+  );
+  assert.equal(first.exitCode, 0, first.stderr);
+  const storedThread = JSON.parse(first.stdout).threadId;
+  const second = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Run B", "--autoCreateCards", "--json"],
+    {},
+  );
+  assert.equal(second.exitCode, 0, second.stderr);
+  const tokenB = sendCalls[0].input[0].text.match(/policyToken "([a-f0-9]+)"/)?.[1];
+  assert.ok(tokenB);
+  await harness.behavior.emitThreadEvent("experimental_thread.settled", {
+    outcome: "completed",
+    thread: makeThreadResponse({ id: storedThread }),
+    lastAssistantText: "Run A settled",
+  });
+  const proposed = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "card", text: "Run B card", policyToken: tokenB, projectId: "p1" },
+      { threadId: storedThread, projectId: "p1", signal: new AbortController().signal },
+    ),
+  );
+  assert.equal(proposed.autoCreated, true);
+  assert.ok(proposed.cardId);
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator settle continues when report persistence fails", async () => {
+  const { harness, bb, sendCalls } = await setup();
+  const started = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Report write test", "--json"],
+    {},
+  );
+  assert.equal(started.exitCode, 0, started.stderr);
+  const coordinatorThread = JSON.parse(started.stdout).threadId;
+  const originalSet = bb.storage.kv.set;
+  bb.storage.kv.set = async (key, value) => {
+    if (key === "coordinator-reports:v1") throw new Error("report kv failed");
+    return originalSet(key, value);
+  };
+  try {
+    await harness.behavior.emitThreadEvent("experimental_thread.settled", {
+      outcome: "completed",
+      thread: makeThreadResponse({ id: coordinatorThread }),
+      lastAssistantText: "",
+    });
+    await sleep(20);
+    assert.equal(sendCalls.length, 1, "watchdog resume still runs after report persistence failure");
+  } finally {
+    bb.storage.kv.set = originalSet;
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("concurrent fresh coordinator writes do not drop fresh thread identity", async () => {
+  const { harness, bb } = await setup();
+  const originalSet = bb.storage.kv.set;
+  let delayedFresh = false;
+  bb.storage.kv.set = async (key, value) => {
+    if (!delayedFresh && key === "coordinator-fresh-threads:v1") {
+      delayedFresh = true;
+      await sleep(20);
+    }
+    return originalSet(key, value);
+  };
+  try {
+    const started = await Promise.all([
+      harness.behavior.runCli(
+        ["coordinator", "--project", "p1", "--message", "Concurrent one", "--freshThread", "--json"],
+        {},
+      ),
+      harness.behavior.runCli(
+        ["coordinator", "--project", "p1", "--message", "Concurrent two", "--freshThread", "--json"],
+        {},
+      ),
+    ]);
+    assert.equal(started.every((item) => item.exitCode === 0), true);
+    await sleep(40);
+    const secondThread = JSON.parse(started[1].stdout).threadId;
+    const { harness: reloaded } = await harness.lifecycle.reload(plugin);
+    await assert.rejects(
+      reloaded.behavior.callAgentTool(
+        "orchestrate_goal",
+        { objective: "Bypass second fresh", projectId: "p1" },
+        { threadId: secondThread, projectId: "p1", signal: new AbortController().signal },
+      ),
+      /cannot start work from the coordinator thread/,
+    );
+    await reloaded.lifecycle.dispose();
+  } finally {
+    bb.storage.kv.set = originalSet;
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("coordinator lastRun keeps reports longer than the message cap", async () => {
+  const { harness } = await setup();
+  const started = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Long report run", "--freshThread", "--json"],
+    {},
+  );
+  assert.equal(started.exitCode, 0, started.stderr);
+  const freshThread = JSON.parse(started.stdout).threadId;
+  const summary = `Decided: ${Array.from({ length: 40 }, (_, i) => `card-${i}`).join(", ")}`;
+  assert.ok(summary.length > 280);
+  await harness.behavior.emitThreadEvent("experimental_thread.settled", {
+    outcome: "completed",
+    thread: makeThreadResponse({ id: freshThread }),
+    lastAssistantText: summary,
+  });
+  const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.equal(state.lastRun?.summary, summary);
+  await harness.lifecycle.dispose();
+});
+
+test("coordinator settle during spawn await still records lastRun", async () => {
+  const { harness, bb } = await setup();
+  const originalSet = bb.storage.kv.set;
+  let delayed = false;
+  bb.storage.kv.set = async (key, value) => {
+    if (!delayed && key === "watched") {
+      delayed = true;
+      setTimeout(() => {
+        void harness.behavior.emitThreadEvent("experimental_thread.settled", {
+          outcome: "incomplete",
+          thread: makeThreadResponse({ id: "th_1" }),
+          lastAssistantText: "Early report",
+        });
+      }, 0);
+      await sleep(15);
+    }
+    return originalSet(key, value);
+  };
+  try {
+    const started = await harness.behavior.runCli(
+      ["coordinator", "--project", "p1", "--message", "Early settle run", "--freshThread", "--json"],
+      {},
+    );
+    assert.equal(started.exitCode, 0, started.stderr);
+    await sleep(20);
+    const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+    assert.equal(state.lastRun?.summary, "Early report");
+    assert.equal(state.lastRun?.outcome, "incomplete");
+  } finally {
+    bb.storage.kv.set = originalSet;
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("settling the stored coordinator keeps a concurrent fresh run's unbound token", async () => {
+  const { harness, spawnCalls, hooks } = await setup();
+  const stored = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Initial interactive", "--json"],
+    {},
+  );
+  assert.equal(stored.exitCode, 0, stored.stderr);
+  const storedThread = JSON.parse(stored.stdout).threadId;
+  hooks.settleStoredOnRead = storedThread;
+  const fresh = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Fresh concurrent", "--freshThread", "--autoCreateCards", "--json"],
+    {},
+  );
+  assert.equal(fresh.exitCode, 0, fresh.stderr);
+  const freshThread = JSON.parse(fresh.stdout).threadId;
+  const token = spawnCalls[1].prompt.match(/policyToken "([a-f0-9]+)"/)?.[1];
+  assert.ok(token);
+  const proposed = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "card", text: "Unbound token card", policyToken: token, projectId: "p1" },
+      { threadId: freshThread, projectId: "p1", signal: new AbortController().signal },
+    ),
+  );
+  assert.equal(proposed.autoCreated, true);
+  assert.ok(proposed.cardId);
+  await harness.lifecycle.dispose();
+});
+
+test("check-in create failure hint keeps --freshThread", async () => {
+  const { harness } = await setup();
+  setBbCliRunnerForTests(async () => {
+    throw new Error("automation create failed");
+  });
+  try {
+    const result = await harness.behavior.runCli(
+      ["checkin-create", "--project", "p1", "--cron", "0 9 * * *", "--timezone", "UTC", "--freshThread", "--json"],
+      {},
+    );
+    assert.notEqual(result.exitCode, 0);
+    assert.match(result.stderr, /--freshThread/);
+  } finally {
+    setBbCliRunnerForTests(null);
+    await harness.lifecycle.dispose();
+  }
 });
