@@ -1024,6 +1024,7 @@ const runCreateInputSchema = z.object({
   provenance: runConfigAdviceSchema.optional(),
   originThreadId: z.string().trim().min(1).max(128).optional(),
   grill: z.boolean().optional(),
+  grillRounds: preAnsweredGrillRoundsSchema.optional(),
 });
 const preflightAdviceSetSchema = z.object({
   threadId: z.string().trim().max(128).optional(),
@@ -7149,6 +7150,7 @@ export default async function plugin(bb: BbPluginApi) {
   }): Promise<PlanningSession> {
     const grill = normalizePlanningGrill(input.grill);
     const targetGoal = input.targetId !== null && input.targetId !== undefined ? goalById(input.targetId) : undefined;
+    let effectiveGrill = grill;
     if (targetGoal?.grill?.status === "waiting") {
       if (input.origin.kind !== "thread") {
         throw new PlanningError("grill_waiting", "Goal is waiting for its question host to record the grill answers before planning can start.");
@@ -7170,6 +7172,21 @@ export default async function plugin(bb: BbPluginApi) {
       };
       targetGoal.updatedAt = Date.now();
       await persistGoals();
+      effectiveGrill = normalizePlanningGrill({
+        rounds: targetGoal.grill.rounds,
+        answeredAt: targetGoal.grill.answeredAt ?? null,
+        threadId: targetGoal.grill.threadId ?? null,
+      });
+    } else if (
+      effectiveGrill === null &&
+      targetGoal?.grill?.status === "answered" &&
+      targetGoal.grill.rounds.length > 0
+    ) {
+      effectiveGrill = normalizePlanningGrill({
+        rounds: targetGoal.grill.rounds,
+        answeredAt: targetGoal.grill.answeredAt ?? null,
+        threadId: targetGoal.grill.threadId ?? null,
+      });
     }
     const cfg = await getConfig();
     const projectRoot = input.projectRoot ?? (await planningProjectRoot(input.projectId));
@@ -7197,7 +7214,7 @@ export default async function plugin(bb: BbPluginApi) {
       definitionOfDone: input.definitionOfDone ?? cfg.definitionOfDone,
       contractDigest,
       prompts: planningPromptsForProject(cfg, input.projectId),
-      ...(grill === null ? {} : { grill }),
+      ...(effectiveGrill === null ? {} : { grill: effectiveGrill }),
     });
   }
 
@@ -13772,7 +13789,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     planningMode?: PlanningMode;
     provenance?: z.infer<typeof runConfigAdviceSchema>;
     grill?: boolean;
+    grillRounds?: Array<z.infer<typeof grillRoundSchema>>;
   }): Promise<GoalRecord> {
+    if (args.grillRounds !== undefined && args.grill !== true) {
+      throw new PluginCliError("grillRounds requires grill: true.", { code: "grill_invalid_argument" });
+    }
+    if (args.grillRounds !== undefined && normalizePlanningGrill({ rounds: args.grillRounds }) === null) {
+      throw new PluginCliError("grillRounds needs at least one answered grill round.", { code: "grill_invalid_argument" });
+    }
     const lane = args.lane ?? "full";
     const autonomy = args.autonomy ?? configCache.runAutonomy;
     const gitPolicy = configuredGitPolicy();
@@ -13807,6 +13831,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       provenance,
       gitPolicy,
       ...(args.grill === true ? { grill: true } : {}),
+      ...(args.grillRounds === undefined ? {} : { grillRounds: args.grillRounds }),
     });
   }
 
@@ -17726,6 +17751,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
         ...(args.provenance === undefined ? {} : { provenance: args.provenance }),
         ...(args.grill === undefined ? {} : { grill: args.grill }),
+        ...(args.grillRounds === undefined ? {} : { grillRounds: args.grillRounds }),
       });
       return { run: goalViewWithSync(run) };
     },
@@ -18305,7 +18331,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_run",
     description:
-      "Start a thread-origin Orchestrate Run owned by this thread. It does not spawn a planner: shape, plan, questions and plan review stay in this thread's gates, then submit the plan with orchestrate_run_plan. After human approval the runner spawns workers, guards protected paths, runs verification commands and moves Kanvas cards. Lane (lite/full) and autonomy (supervised/auto) are fixed for the run.",
+      "Start a thread-origin Orchestrate Run owned by this thread. It does not spawn a planner: shape, plan, questions and plan review stay in this thread's gates, then submit the plan with orchestrate_run_plan. After human approval the runner spawns workers, guards protected paths, runs verification commands and moves Kanvas cards. Lane (lite/full) and autonomy (supervised/auto) are fixed for the run. grill: true gates planning on the origin-thread AskUserQuestion interview; pass grillRounds when those decisions are already settled (for example from /orchestrate-grill-me) so planning uses them without re-asking.",
     presentation: {
       label: { pending: "Starting orchestration run", completed: "Started orchestration run" },
     },
@@ -18320,9 +18346,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       planningMode: planningModeSchema.optional(),
       provenance: runConfigAdviceSchema.optional(),
       grill: z.boolean().optional(),
+      grillRounds: preAnsweredGrillRoundsSchema.optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, planInput, attachments, lane, autonomy, planningMode, provenance, grill, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, lane, autonomy, planningMode, provenance, grill, grillRounds, projectId }, context) {
       if (context.threadId === undefined) {
         throw new Error("orchestrate_run must run inside a thread.");
       }
@@ -18340,6 +18367,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(planningMode === undefined ? {} : { planningMode }),
         ...(provenance === undefined ? {} : { provenance }),
         ...(grill === undefined ? {} : { grill }),
+        ...(grillRounds === undefined ? {} : { grillRounds }),
       });
       return JSON.stringify({ run: goalViewWithSync(run) });
     },
