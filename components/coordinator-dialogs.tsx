@@ -48,6 +48,12 @@ export type CoordinatorStateView = {
     lastMessage: string;
     usable: boolean;
   } | null;
+  lastRun: {
+    threadId: string;
+    outcome: string;
+    summary: string;
+    updatedAt: number;
+  } | null;
   proposals: {
     id: string;
     kind: "goal" | "card";
@@ -313,6 +319,7 @@ export function CoordinatorDialogs({
   const checkins = coordState?.checkins ?? [];
   const coordSetup = coordState?.setup ?? null;
   const coordThread = coordState?.thread ?? null;
+  const coordLastRun = coordState?.lastRun ?? null;
 
   useEffect(() => {
     setTab("coordinator");
@@ -1459,10 +1466,36 @@ export function CoordinatorDialogs({
                   ) : null}
 
                   <p className="text-[11px] leading-4 text-muted-foreground">
-                    All check-ins message this project&apos;s single coordinator thread. Manage,
-                    pause or inspect runs of the underlying BB automations in Automations.
+                    Check-ins reuse this project&apos;s coordinator thread by default unless Fresh
+                    thread per check-in is enabled. Manage, pause or inspect runs of the
+                    underlying BB automations in Automations.
                   </p>
                 </section>
+              ) : null}
+
+              {tab === "coordinator" && coordLastRun !== null ? (
+                <div className="flex items-start justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">
+                      Last run: {coordLastRun.outcome}
+                    </p>
+                    <p className="mt-0.5 whitespace-pre-wrap break-words text-xs leading-5 text-muted-foreground">
+                      {coordLastRun.summary !== "" ? coordLastRun.summary : "No summary recorded."}
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 shrink-0 px-2 text-[11px]"
+                    onClick={() => {
+                      onOpenChange(false);
+                      navigate.toThread(coordLastRun.threadId, { split: true });
+                    }}
+                  >
+                    Open run
+                  </Button>
+                </div>
               ) : null}
 
               {tab === "coordinator" && coordThread !== null ? (
