@@ -212,9 +212,9 @@ Take the strategy from the Run's `planningMode`: the runner resolves it at creat
 
 If the Run has `grill: true` (the human opted in with `grill: true` on `orchestrate_run` or `--grill` on `bb orchestrate run create`), run the grill interview in this origin thread with bb `AskUserQuestion` before starting the session (for the interview alone in any thread without creating a Run/Goal, use the standalone `/orchestrate-grill-me` skill):
 
-- Build a design tree; ask only frontier decisions, in at most 2 rounds, at most 10 questions per call. Each question must be `{ id, question, options [2-4 concrete options], recommended (one option label, shown first as recommended), multiSelect? }`.
+- Build a design tree; ask only frontier decisions, in at most 2 rounds, at most 10 questions per `AskUserQuestion` call. Call `AskUserQuestion` with `{ questions: [{ header, question, options: [{ label, description? }], multiSelect? }] }` (2-4 concrete options; put the recommended option first with `(Recommended)` appended to its label; never send extra `id`/`recommended` fields or bare strings/fewer than 2 options/duplicate labels; `Other` free text is always available). When mapping the answers for `grill`, assign `id` `q1…qN` in question order and keep `{ id, question, answer }` (join `multiSelect` labels with `, `).
 - Facts belong to the agent (read repo files read-only); decisions belong to the human. Never answer for the human. If `AskUserQuestion` fails, times out or the human cannot answer, report the blocker and do not call `orchestrate_planning_start`.
-- Pass the final answers to `orchestrate_planning_start` as `grill: { rounds: [{ index, answers: [{ id?, question, answer }] }], answeredAt }`. These settled decisions are injected into shape/plan prompts and must not be re-asked.
+- Pass the final answers to `orchestrate_planning_start` as `grill: { rounds: [{ index, answers: [{ id?, question, answer }] }], answeredAt }`. These settled decisions are injected into shape/plan prompts and must not be re-asked. Make `AskUserQuestion` your final action in a turn and do not add a separate waiting message or repeat the question in prose.
 
 Start the session for the Run created in step 0:
 

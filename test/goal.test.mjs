@@ -8710,6 +8710,7 @@ test("grill on a board Goal waits for its question host and injects the answers 
   assert.ok(hostThread);
   assert.equal(spawnCalls.length, 1, "only the question host starts before planner");
   assert.match(spawnCalls[0].prompt, /AskUserQuestion/);
+  assert.match(spawnCalls[0].prompt, /Call AskUserQuestion with \{ header, question, options: \[\{ label, description\? \}\], multiSelect\? \}/);
   assert.match(spawnCalls[0].prompt, /orchestrate_goal_grill_record/);
   const rounds = [
     {
@@ -8894,6 +8895,7 @@ test("structured Goal asks questions through the coordinator host, rejects other
   }, "questions gate waits with a host thread");
   assert.ok(waiting.questionHostThreadId);
   assert.ok(spawnCalls.some((call) => /Questions JSON/.test(call.prompt ?? "")));
+  assert.ok(spawnCalls.some((call) => /Call AskUserQuestion with \{ header, question, options: \[\{ label, description\? \}\], multiSelect\? \}/.test(call.prompt ?? "")));
   const answer = [{ id: "q1", question: "Where should it live?", answer: "Toolbar" }];
   await assert.rejects(
     () =>
