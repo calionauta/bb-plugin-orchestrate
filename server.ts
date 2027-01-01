@@ -805,6 +805,7 @@ const planningGrillSchema = z
   })
   .nullable()
   .optional();
+const preAnsweredGrillRoundsSchema = z.array(grillRoundSchema).min(1).max(2);
 const planningSessionSchema = z.object({
   id: z.string(),
   projectId: z.string(),
@@ -2028,6 +2029,7 @@ export const rpcContract = defineRpcContract({
       gitBranch: gitBranchPolicySchema.optional(),
       gitPush: gitPushPolicySchema.optional(),
       grill: z.boolean().optional(),
+      grillRounds: preAnsweredGrillRoundsSchema.optional(),
     }),
     output: z.object({ goal: goalViewSchema }),
   },
@@ -13439,6 +13441,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     gitPolicy?: GoalGitPolicy;
     /** Opt-in grill interview before planning starts. */
     grill?: boolean;
+    /** Already-settled grill answers (e.g. from the standalone /orchestrate-grill-me interview). */
+    grillRounds?: Array<z.infer<typeof grillRoundSchema>>;
     /** Auto-follow only: replace a blocked parent goal with this follow-up. */
     supersedeBlockedParent?: string;
     /** Auto-follow only: atomically link this child to its parent and verify maxPerRun. */
@@ -13546,6 +13550,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       const prefix = args.origin.kind === "thread" ? "run" : "goal";
       const now = Date.now();
+      const settledGrill = args.grill === true && args.grillRounds !== undefined && args.grillRounds.length > 0
+        ? normalizePlanningGrill({ rounds: args.grillRounds, answeredAt: now })
+        : null;
       const created: GoalRecord = {
         id: `${prefix}-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         projectId: args.projectId,
@@ -13560,7 +13567,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         startMode,
         error: null,
         ...(args.grill === true
-          ? { grill: { status: "waiting" as const, threadId: null, deadlineAt: null, rounds: [], error: null } }
+          ? {
+              grill: settledGrill !== null
+                ? {
+                    status: "answered" as const,
+                    threadId: args.originThreadId ?? null,
+                    deadlineAt: null,
+                    rounds: settledGrill.rounds,
+                    error: null,
+                    answeredAt: settledGrill.answeredAt ?? now,
+                  }
+                : { status: "waiting" as const, threadId: null, deadlineAt: null, rounds: [], error: null },
+            }
           : {}),
         createdAt: now,
         updatedAt: now,
@@ -13668,7 +13686,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     gitBranch?: GoalGitPolicy["branch"];
     gitPush?: GoalGitPolicy["push"];
     grill?: boolean;
+    grillRounds?: Array<z.infer<typeof grillRoundSchema>>;
   }, options?: { onCreated?: (goal: GoalRecord) => void }): Promise<GoalRecord> {
+    if (args.grillRounds !== undefined && args.grill !== true) {
+      throw new PluginCliError("grillRounds requires grill: true.", { code: "grill_invalid_argument" });
+    }
+    if (args.grillRounds !== undefined && normalizePlanningGrill({ rounds: args.grillRounds }) === null) {
+      throw new PluginCliError("grillRounds needs at least one answered grill round.", { code: "grill_invalid_argument" });
+    }
     const gitPolicy: GoalGitPolicy = {
       commit: args.gitCommit ?? configCache.goalGitCommit,
       branch: args.gitBranch ?? configCache.goalGitBranch,
@@ -13696,6 +13721,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
       startMode: args.startMode ?? "queue",
       ...(args.grill === true ? { grill: true } : {}),
+      ...(args.grillRounds === undefined ? {} : { grillRounds: args.grillRounds }),
       provenance: { config: { source: "default" } },
       gitPolicy,
     });
@@ -17648,7 +17674,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const goal = latestGoal(projectId);
       return { goal: goal === undefined ? null : goalViewWithSync(goal) };
     },
-    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush, grill }) => ({
+    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush, grill, grillRounds }) => ({
       goal: goalViewWithSync(
         await createGoal({
           projectId,
@@ -17665,6 +17691,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           ...(gitBranch === undefined ? {} : { gitBranch }),
           ...(gitPush === undefined ? {} : { gitPush }),
           ...(grill === undefined ? {} : { grill }),
+          ...(grillRounds === undefined ? {} : { grillRounds }),
           originThreadId: null,
         }),
       ),
@@ -18230,7 +18257,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_goal",
     description:
-      "Start an Orchestrate Goal for the project (board-origin, autonomous command-verified): spawns a planner thread that decomposes the objective into verified Kanvas cards. The plan awaits human approval before the goal runner executes cards. startMode \"queue\" (default) waits for Goals still in setup to get their plan approved; \"parallel\" starts planning now while approved Goals run their cards (one worker at a time on the shared repo). For a thread-owned task where this thread shapes, plans, asks the human and reviews, use orchestrate_run instead.",
+      "Start an Orchestrate Goal for the project (board-origin, autonomous command-verified): spawns a planner thread that decomposes the objective into verified Kanvas cards. The plan awaits human approval before the goal runner executes cards. startMode \"queue\" (default) waits for Goals still in setup to get their plan approved; \"parallel\" starts planning now while approved Goals run their cards (one worker at a time on the shared repo). grill: true gates planning on the question-host grill interview; pass grillRounds when those answers are already settled (for example from /orchestrate-grill-me) so planning uses them without re-asking. For a thread-owned task where this thread shapes, plans, asks the human and reviews, use orchestrate_run instead.",
     presentation: {
       label: { pending: "Starting orchestration goal", completed: "Started orchestration goal" },
     },
@@ -18248,9 +18275,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       gitBranch: gitBranchPolicySchema.optional(),
       gitPush: gitPushPolicySchema.optional(),
       grill: z.boolean().optional(),
+      grillRounds: preAnsweredGrillRoundsSchema.optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush, grill, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush, grill, grillRounds, projectId }, context) {
       rejectCoordinatorDirectStart(context.threadId, "orchestrate_goal");
       const goal = await createGoal({
         projectId: projectId ?? context.projectId,
@@ -18267,6 +18295,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(gitBranch === undefined ? {} : { gitBranch }),
         ...(gitPush === undefined ? {} : { gitPush }),
         ...(grill === undefined ? {} : { grill }),
+        ...(grillRounds === undefined ? {} : { grillRounds }),
         originThreadId: context.threadId ?? null,
       });
       return JSON.stringify({ goal: goalViewWithSync(goal) });
