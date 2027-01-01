@@ -8946,3 +8946,46 @@ test("structured Goal asks questions through the coordinator host, rejects other
   }, "Goal stores the plan draft after the host answers");
   assert.equal(ready.grill ?? null, null);
 });
+
+test("board Goal creation accepts already-settled grillRounds and starts planning with them", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, sendCalls } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const rounds = [
+    {
+      index: 1,
+      answers: [{ id: "q1", question: "Where should it live?", answer: "Toolbar" }],
+    },
+  ];
+  try {
+    const created = await rpc("goal_create", {
+      projectId: "p1",
+      objective: "Pre-grilled board Goal",
+      planningMode: "one-shot",
+      grill: true,
+      grillRounds: rounds,
+    });
+    assert.equal(created.goal.status, "planning");
+    assert.equal(created.goal.grill?.status, "answered");
+    assert.equal(created.goal.grill?.rounds[0]?.answers[0]?.answer, "Toolbar");
+    const planner = await waitFor(
+      () => spawnCalls.find((call) => /Settled human decisions \(grill\)/.test(call.prompt ?? "")) ?? null,
+      "planner prompt carries settled grill decisions",
+    );
+    assert.match(planner.prompt, /Where should it live\?/);
+    assert.equal(sendCalls.length, 0);
+    assert.equal(spawnCalls.length, 1);
+    await assert.rejects(
+      () =>
+        rpc("goal_create", {
+          projectId: "p1",
+          objective: "Missing grill flag",
+          planningMode: "one-shot",
+          grillRounds: rounds,
+        }),
+      /grillRounds requires grill: true/,
+    );
+  } finally {
+    await env.harness.lifecycle.dispose();
+  }
+});
