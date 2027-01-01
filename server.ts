@@ -2912,16 +2912,32 @@ export default async function plugin(bb: BbPluginApi) {
         const threadId = context.threadId;
         if (threadId === null || threadId === undefined) return [];
         let stage: string | undefined;
+        let role: string | undefined;
         try {
-          const metadata = await bb.sdk.threads.getPluginMetadata({ threadId });
-          const value = (metadata as Record<string, unknown> | null | undefined)?.orchestrateStage;
-          if (typeof value === "string") stage = value;
+          const metadata = (await bb.sdk.threads.getPluginMetadata({ threadId })) as
+            | Record<string, unknown>
+            | null
+            | undefined;
+          if (typeof metadata?.orchestrateStage === "string" && metadata.orchestrateStage !== "") {
+            stage = metadata.orchestrateStage;
+          }
+          if (typeof metadata?.orchestrateRole === "string" && metadata.orchestrateRole !== "") {
+            role = metadata.orchestrateRole;
+          }
         } catch {
-          // Thread metadata is optional; a missing stage means a plain thread.
+          // Fail closed: unknown metadata must not make an Orchestrate thread look plain.
+          return [];
         }
+        const orchestrateManaged =
+          stage !== undefined ||
+          role !== undefined ||
+          threadId in watched ||
+          threadId in orchestrators ||
+          threadHasActiveOrchestrateWork(threadId);
         return executionDirectiveEnv(configCache.executionDirectives, {
           providerId,
           ...(stage === undefined ? {} : { stage }),
+          orchestrateManaged,
         }).map((entry) => ({
           name: entry.name,
           value: entry.value,
@@ -6998,6 +7014,16 @@ export default async function plugin(bb: BbPluginApi) {
         run.origin.threadId === threadId &&
         run.status !== "queued" &&
         !goalIsFinished(run.status),
+    );
+  }
+
+  function threadHasActiveOrchestrateWork(threadId: string): boolean {
+    return Object.values(goals).some(
+      (run) =>
+        !goalIsFinished(run.status) &&
+        (run.originThreadId === threadId ||
+          originThreadOf(run) === threadId ||
+          run.plannerThreadId === threadId),
     );
   }
 
