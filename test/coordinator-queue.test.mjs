@@ -10,7 +10,9 @@ import {
   automationIdFromCli,
   automationUpdateArgs,
   buildProposal,
+  checkinPolicyFlags,
   coordinatorCheckinScript,
+  normalizeCoordinatorPolicy,
   normalizeCheckins,
   normalizeCron,
   normalizeCheckinMessage,
@@ -298,4 +300,50 @@ test("openWorkDuplicate matches open cards by marker/title and unfinished Goals 
   });
   assert.equal(openWorkDuplicate(goalProposal, { goals: [{ ...goals[0], status: "complete" }] }), null);
   assert.equal(openWorkDuplicate(goalProposal, { goals: [goals[1]] }), null);
+});
+
+test("check-in policy supports card auto-create, card auto-start and fresh run threads", () => {
+  const legacy = { autoCreateGoals: false, autoApprovePlan: false, autonomy: "auto" };
+  assert.deepEqual(normalizeCoordinatorPolicy(legacy), {
+    autoCreateGoals: false,
+    autoCreateCards: false,
+    autoStartCards: false,
+    autoApprovePlan: false,
+    autonomy: "auto",
+  });
+  assert.deepEqual(checkinPolicyFlags(legacy), []);
+  assert.deepEqual(
+    checkinPolicyFlags({ ...legacy, autoCreateCards: true, autoStartCards: true }),
+    ["--autoCreateCards", "--autoStartCards"],
+  );
+  assert.equal(
+    coordinatorCheckinScript("p1", "Nightly", { ...legacy, autoCreateCards: true }, true),
+    "bb orchestrate coordinator --project 'p1' --message 'Nightly' --autoCreateCards --freshThread",
+  );
+  assert.throws(
+    () => normalizeCoordinatorPolicy({ ...legacy, autoStartCards: true }),
+    /requires autoCreateCards/,
+  );
+  const checkins = normalizeCheckins({
+    p1: [
+      { automationId: "a1", name: "Legacy", cron: "0 9 * * *", timezone: "UTC", message: "Check", createdAt: 1, ...legacy },
+      {
+        automationId: "a2",
+        name: "Cards",
+        cron: "0 9 * * *",
+        timezone: "UTC",
+        message: "Check",
+        createdAt: 2,
+        ...legacy,
+        autoCreateCards: true,
+        autoStartCards: true,
+        freshThread: true,
+      },
+    ],
+  });
+  assert.equal(checkins.p1[0].autoCreateCards, false);
+  assert.equal(checkins.p1[0].freshThread, false);
+  assert.equal(checkins.p1[1].autoCreateCards, true);
+  assert.equal(checkins.p1[1].autoStartCards, true);
+  assert.equal(checkins.p1[1].freshThread, true);
 });

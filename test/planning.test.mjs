@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin, { setPlanningPollIntervalForTests } from "../server.ts";
 import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
-import { buildStageDescriptor, createPlanningSession, fitStageArgs, lintPlanWithDowngrade, MAX_WORKFLOW_ARGS_BYTES, PlanningRunner, planReviewTriggers } from "../lib/planning.ts";
+import { buildStageDescriptor, createPlanningSession, fitStageArgs, grillDecisionsPromptBlock, lintPlanWithDowngrade, MAX_WORKFLOW_ARGS_BYTES, normalizePlanningGrill, normalizePlanningQuestions, PlanningError, PlanningRunner, planReviewTriggers } from "../lib/planning.ts";
 import { normalizeRunPlan } from "../lib/run.ts";
 
 const criteria = [
@@ -278,6 +278,9 @@ async function setup({ threads: threadOverrides = {} } = {}) {
       },
       threads: {
         list: async ({ projectId }) => (projectId === "p1" ? [{ id: "th_board" }] : []),
+        spawn: async (args) =>
+          makeThreadResponse({ id: `th_question_host_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, providerId: "pi", title: args.title ?? "" }),
+        send: async () => ({}),
         get: async ({ threadId }) => ({
           id: threadId,
           title: threadId,
@@ -295,8 +298,155 @@ async function setup({ threads: threadOverrides = {} } = {}) {
     },
   });
   await plugin(bb);
+  await harness.behavior.callRpc("roles_save", {
+    roles: [
+      { name: "coordinator", providerId: "pi", model: "harness-coding", reasoningLevel: "medium", instructions: "Host questions." },
+    ],
+  });
+  await harness.behavior.callRpc("stages_save", { bindings: [{ stage: "coordinator", role: "coordinator" }] });
   return { bb, harness };
 }
+
+test("structured planning questions require 2-4 options and a recommended option while legacy strings normalize with no options", () => {
+  assert.deepEqual(
+    normalizePlanningQuestions([
+      {
+        id: "q1",
+        question: "Where should it live?",
+        options: [{ label: "Toolbar", description: "Top bar" }, { label: "Row menu" }],
+        recommended: "Toolbar",
+      },
+    ]),
+    [
+      {
+        id: "q1",
+        question: "Where should it live?",
+        options: [{ label: "Toolbar", description: "Top bar" }, { label: "Row menu" }],
+        recommended: "Toolbar",
+      },
+    ],
+  );
+  assert.throws(
+    () =>
+      normalizePlanningQuestions([
+        { id: "q1", question: "Where?", options: [{ label: "Only one" }], recommended: "Only one" },
+      ]),
+    (error) => error instanceof PlanningError && /2-4 concrete options/.test(error.message),
+  );
+  assert.throws(
+    () =>
+      normalizePlanningQuestions([
+        {
+          id: "q1",
+          question: "Where?",
+          options: [{ label: "Toolbar" }, { label: "Menu" }],
+          recommended: "Sidebar",
+        },
+      ]),
+    (error) => error instanceof PlanningError && /not one of its options/.test(error.message),
+  );
+  assert.deepEqual(normalizePlanningQuestions(["Where?"]), [
+    { id: "q1", question: "Where?", options: [] },
+  ]);
+});
+
+test("grill decisions are injected as fixed decisions into every planner, critic, lite and one-shot prompt", async () => {
+  const grill = normalizePlanningGrill({
+    rounds: [
+      {
+        index: 1,
+        answers: [{ id: "q1", question: "Where should it live?", answer: "Toolbar" }],
+      },
+    ],
+    answeredAt: 5,
+  });
+  assert.ok(grill);
+  assert.match(grillDecisionsPromptBlock(grill), /Where should it live\?/);
+  const session = createPlanningSession(
+    {
+      projectId: "p1",
+      projectRoot: "/repo",
+      origin: { kind: "thread", threadId: "th_origin" },
+      mode: "structured",
+      request: "Do work",
+      grill,
+    },
+    1000,
+  );
+  session.shape = {
+    scope: "Do work",
+    questions: [],
+    assumptions: [],
+    criteria,
+    interface: noInterface,
+    risks: [],
+    scopeChallenge: "",
+  };
+  for (const [script, stage] of [
+    ["shape-workflow.js", "shape"],
+    ["plan-workflow.js", "plan"],
+    ["lite-plan-workflow.js", "lite-plan"],
+    ["one-shot-plan-workflow.js", "one-shot"],
+  ]) {
+    const prompts = await renderWorkflowPrompts(script, buildStageDescriptor(session, stage).args);
+    assert.ok(prompts.length > 0, `${script} built prompts`);
+    for (const prompt of prompts) {
+      assert.match(prompt, /Settled human decisions \(grill\)/);
+      assert.match(prompt, /Where should it live\?/);
+      assert.match(prompt, /Answer: Toolbar/);
+    }
+  }
+});
+
+test("thread-origin grill gates planning_start until the origin thread passes AskUserQuestion answers", async (t) => {
+  const env = await setup();
+  installWorkflowFake();
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await env.harness.lifecycle.dispose();
+  });
+  const rpc = (name, input) => env.harness.behavior.callRpc(name, input);
+  const created = await rpc("run_create", {
+    projectId: "p1",
+    objective: "Ship grilled run",
+    originThreadId: "th_origin",
+    planningMode: "structured",
+    grill: true,
+  });
+  assert.equal(created.run.grill.status, "waiting");
+  await assert.rejects(
+    () =>
+      rpc("planning_start", {
+        projectId: "p1",
+        originKind: "thread",
+        originThreadId: "th_origin",
+        targetId: created.run.id,
+        mode: "structured",
+        request: "Ship grilled run",
+      }),
+    /grill/i,
+  );
+  const started = await rpc("planning_start", {
+    projectId: "p1",
+    originKind: "thread",
+    originThreadId: "th_origin",
+    targetId: created.run.id,
+    mode: "structured",
+    request: "Ship grilled run",
+    grill: {
+      rounds: [
+        { index: 1, answers: [{ id: "q1", question: "Where should it deploy?", answer: "Staging" }] },
+      ],
+      answeredAt: 42,
+    },
+  });
+  assert.equal(started.session.grill.rounds[0].answers[0].answer, "Staging");
+  const after = await rpc("run_get", { runId: created.run.id });
+  assert.equal(after.run.grill.status, "answered");
+  assert.equal(after.run.grill.rounds[0].answers[0].question, "Where should it deploy?");
+  assert.equal(after.run.grill.threadId, "th_origin");
+});
 
 async function getSession(harness, sessionId) {
   return (await harness.behavior.callRpc("planning_get", { sessionId })).session;
@@ -1187,20 +1337,33 @@ test("structured lite planning asks its batched questions and lints without an i
     const asking = await waitSession(
       env.harness,
       sessionId,
-      (session) => session.status === "waiting" && session.waitingFor === "questions",
+      (session) =>
+        session.status === "waiting" &&
+        session.waitingFor === "questions" &&
+        (originKind === "thread" || session.questionHostThreadId !== null),
       `${originKind} lite questions gate`,
     );
-    const answered = await env.harness.behavior.callRpc("planning_answer_questions", {
-      sessionId,
-      generation: asking.generation,
-      version: asking.version,
-      answers: [{ id: "q1", question: "Where should the badge live?", answer: "Run header" }],
-    });
+    const answers = [{ id: "q1", question: "Where should the badge live?", answer: "Run header" }];
+    const answered =
+      originKind === "thread"
+        ? await env.harness.behavior.callRpc("planning_answer_questions", {
+            sessionId,
+            generation: asking.generation,
+            version: asking.version,
+            answers,
+          })
+        : JSON.parse(
+            await env.harness.behavior.callAgentTool(
+              "orchestrate_planning_answer_questions",
+              { sessionId, generation: asking.generation, version: asking.version, answers },
+              { threadId: asking.questionHostThreadId, projectId: "p1" },
+            ),
+          );
     assert.deepEqual(
       answered.session.receipts.filter((receipt) => receipt.kind === "answers").map((receipt) => receipt.payload),
       [
         {
-          questions: ["Where should the badge live?"],
+          questions: [{ id: "q1", question: "Where should the badge live?", options: [] }],
           answers: [{ id: "q1", question: "Where should the badge live?", answer: "Run header" }],
         },
       ],

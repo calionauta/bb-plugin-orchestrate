@@ -82,6 +82,8 @@ export type CoordinatorRunAutonomy = (typeof COORDINATOR_AUTONOMIES)[number];
 
 export type CoordinatorRunPolicy = {
   autoCreateGoals: boolean;
+  autoCreateCards: boolean;
+  autoStartCards: boolean;
   autoApprovePlan: boolean;
   autonomy: CoordinatorRunAutonomy;
 };
@@ -93,6 +95,8 @@ export type CoordinatorCheckin = CoordinatorRunPolicy & {
   timezone: string;
   message: string;
   createdAt: number;
+  /** Each run gets a new hidden coordinator thread instead of reusing the stored history. */
+  freshThread: boolean;
 };
 
 export type CoordinatorCheckinStore = Record<string, CoordinatorCheckin[]>;
@@ -474,10 +478,24 @@ export function normalizeCoordinatorPolicy(value: unknown): CoordinatorRunPolicy
   if (typeof v.autoCreateGoals !== "boolean" || typeof v.autoApprovePlan !== "boolean" || !isAutonomy(v.autonomy)) {
     throw new Error("Policy needs boolean autoCreateGoals, boolean autoApprovePlan and autonomy auto|supervised.");
   }
+  const autoCreateCards = v.autoCreateCards === undefined ? false : v.autoCreateCards;
+  const autoStartCards = v.autoStartCards === undefined ? false : v.autoStartCards;
+  if (typeof autoCreateCards !== "boolean" || typeof autoStartCards !== "boolean") {
+    throw new Error("Policy flags autoCreateCards and autoStartCards must be booleans.");
+  }
   if (v.autoApprovePlan && !v.autoCreateGoals) {
     throw new Error("Auto-approving the planner's plan requires autoCreateGoals to be enabled.");
   }
-  return { autoCreateGoals: v.autoCreateGoals, autoApprovePlan: v.autoApprovePlan, autonomy: v.autonomy };
+  if (autoStartCards && !autoCreateCards) {
+    throw new Error("Auto-starting auto-created cards requires autoCreateCards to be enabled.");
+  }
+  return {
+    autoCreateGoals: v.autoCreateGoals,
+    autoCreateCards,
+    autoStartCards,
+    autoApprovePlan: v.autoApprovePlan,
+    autonomy: v.autonomy,
+  };
 }
 
 export function normalizeCheckins(raw: unknown): CoordinatorCheckinStore {
@@ -519,6 +537,7 @@ export function normalizeCheckins(raw: unknown): CoordinatorCheckinStore {
         message: v.message.replace(/\r\n/g, "\n").trim(),
         createdAt: v.createdAt,
         ...policy,
+        freshThread: v.freshThread === true,
       });
     }
     if (list.length > 0) out[projectId] = list.slice(0, COORDINATOR_CHECKIN_MAX_COUNT);
@@ -582,12 +601,13 @@ export function shellQuote(value: string): string {
 
 export function checkinPolicyFlags(policy: CoordinatorRunPolicy): string[] {
   const valid = normalizeCoordinatorPolicy(policy);
-  if (!valid.autoCreateGoals) return [];
+  if (!valid.autoCreateGoals && !valid.autoCreateCards) return [];
   return [
-    "--autoCreateGoals",
+    ...(valid.autoCreateGoals ? ["--autoCreateGoals"] : []),
+    ...(valid.autoCreateCards ? ["--autoCreateCards"] : []),
+    ...(valid.autoStartCards ? ["--autoStartCards"] : []),
     ...(valid.autoApprovePlan ? ["--autoApprovePlan"] : []),
-    "--autonomy",
-    valid.autonomy,
+    ...(valid.autoCreateGoals ? ["--autonomy", valid.autonomy] : []),
   ];
 }
 
@@ -595,8 +615,9 @@ export function coordinatorCheckinScript(
   projectId: string,
   message: string,
   policy: CoordinatorRunPolicy,
+  freshThread = false,
 ): string {
-  const flags = checkinPolicyFlags(policy);
+  const flags = [...checkinPolicyFlags(policy), ...(freshThread ? ["--freshThread"] : [])];
   const base = `bb orchestrate coordinator --project ${shellQuote(projectId)} --message ${shellQuote(message)}`;
   return flags.length === 0 ? base : `${base} ${flags.join(" ")}`;
 }
@@ -608,6 +629,7 @@ export function automationCreateArgs(args: {
   timezone: string;
   message: string;
   policy: CoordinatorRunPolicy;
+  freshThread?: boolean;
 }): string[] {
   return [
     "automation",
@@ -621,7 +643,7 @@ export function automationCreateArgs(args: {
     "--timezone",
     args.timezone,
     "--script",
-    coordinatorCheckinScript(args.projectId, args.message, args.policy),
+    coordinatorCheckinScript(args.projectId, args.message, args.policy, args.freshThread === true),
     "--interpreter",
     "bash",
     "--working-directory",
@@ -638,6 +660,7 @@ export function automationUpdateArgs(args: {
   timezone: string;
   message: string;
   policy: CoordinatorRunPolicy;
+  freshThread?: boolean;
 }): string[] {
   return [
     "automation",
@@ -652,7 +675,7 @@ export function automationUpdateArgs(args: {
     "--timezone",
     args.timezone,
     "--script",
-    coordinatorCheckinScript(args.projectId, args.message, args.policy),
+    coordinatorCheckinScript(args.projectId, args.message, args.policy, args.freshThread === true),
     "--interpreter",
     "bash",
     "--working-directory",

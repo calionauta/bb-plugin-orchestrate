@@ -52,9 +52,40 @@ export type PlanningInterfaceBrief = {
   reactionPrompt: string;
 };
 
+export type PlanningQuestionOption = {
+  label: string;
+  description?: string;
+  preview?: string;
+};
+
+export type PlanningQuestion = {
+  id: string;
+  question: string;
+  options: PlanningQuestionOption[];
+  recommended?: string;
+  multiSelect?: boolean;
+};
+
+export type PlanningGrillAnswer = {
+  id?: string;
+  question: string;
+  answer: string;
+};
+
+export type PlanningGrillRound = {
+  index: number;
+  answers: PlanningGrillAnswer[];
+};
+
+export type PlanningGrillRecord = {
+  rounds: PlanningGrillRound[];
+  answeredAt?: number | null;
+  threadId?: string | null;
+};
+
 export type PlanningShape = {
   scope: string;
-  questions: string[];
+  questions: PlanningQuestion[];
   assumptions: string[];
   criteria: RunCriterion[];
   interface: PlanningInterfaceBrief | null;
@@ -64,7 +95,7 @@ export type PlanningShape = {
 
 export type PlanningPlanDraft = {
   scope: string;
-  questions: string[];
+  questions: PlanningQuestion[];
   assumptions: string[];
   criteria: RunCriterion[];
   interface: PlanningInterfaceBrief | null;
@@ -107,6 +138,7 @@ export type PlanningStageRecord = {
 
 export type PlanningReceiptKind =
   | "answers"
+  | "grill"
   | "first-reaction"
   | "interface-selection"
   | "interface-reuse"
@@ -142,6 +174,9 @@ export type PlanningSession = {
   projectRoot: string;
   origin: PlanningOrigin;
   hostThreadId?: string | null;
+  questionHostThreadId?: string | null;
+  questionHostDeadlineAt?: number | null;
+  questionHostKind?: "origin" | "coordinator" | null;
   targetId: string | null;
   mode: PlanningMode;
   lane: RunLane;
@@ -161,6 +196,7 @@ export type PlanningSession = {
   prompts: PlanningPromptSnapshot;
   challenge: string;
   answers: unknown[];
+  grill: PlanningGrillRecord | null;
   shape: PlanningShape | null;
   plan: PlanningPlanDraft | null;
   interfaceOutput: Record<string, unknown> | null;
@@ -197,6 +233,7 @@ export type PlanningStartInput = {
   definitionOfDone?: string;
   contractDigest?: string;
   prompts?: PlanningPromptSnapshot;
+  grill?: PlanningGrillRecord | null;
 };
 
 export type PlanningStageDescriptor = {
@@ -321,11 +358,136 @@ function interfaceFromLiteOutput(raw: Record<string, unknown>): PlanningInterfac
   };
 }
 
+export function normalizePlanningQuestions(raw: unknown): PlanningQuestion[] {
+  if (!Array.isArray(raw)) return [];
+  const questions: PlanningQuestion[] = [];
+  for (const [index, item] of raw.entries()) {
+    const isLegacyString = typeof item === "string";
+    if (item === null || (typeof item !== "object" && !isLegacyString)) {
+      throw new PlanningError("invalid_output", `Planning question ${index + 1} must be an object or string.`);
+    }
+    const value = isLegacyString ? {} : asRecord(item);
+    const question = isLegacyString ? (item as string).trim() : asString(value.question ?? value.text).trim();
+    if (question === "") {
+      throw new PlanningError("invalid_output", `Planning question ${index + 1} needs a question string.`);
+    }
+    const options: PlanningQuestionOption[] = [];
+    if (Array.isArray(value.options)) {
+      for (const rawOption of value.options) {
+        if (rawOption === null || (typeof rawOption !== "string" && typeof rawOption !== "object")) {
+          throw new PlanningError("invalid_output", `Planning question ${index + 1} has an invalid option.`);
+        }
+        const option = asRecord(rawOption);
+        const label = asString(typeof rawOption === "string" ? rawOption : option.label ?? option.value).trim();
+        if (label === "") {
+          throw new PlanningError("invalid_output", `Planning question ${index + 1} has an option without a label.`);
+        }
+        const description = asString(option.description).trim();
+        const preview = asString(option.preview).trim();
+        if (!isLegacyString && options.some((existing) => existing.label.toLowerCase() === label.toLowerCase())) {
+          throw new PlanningError("invalid_output", `Planning question ${index + 1} repeats option "${label}".`);
+        }
+        options.push({
+          label,
+          ...(description === "" ? {} : { description }),
+          ...(preview === "" ? {} : { preview }),
+        });
+      }
+    }
+    if (!isLegacyString) {
+      if (options.length < 2 || options.length > 4) {
+        throw new PlanningError(
+          "invalid_output",
+          `Planning question ${index + 1} needs 2-4 concrete options (got ${options.length}).`,
+        );
+      }
+    }
+    const id = asString(value.id).trim();
+    if (!isLegacyString && id === "") {
+      throw new PlanningError("invalid_output", `Planning question ${index + 1} needs a stable id.`);
+    }
+    const recommendedRaw = asString(value.recommended ?? value.recommendedOption).trim();
+    let recommended: string | undefined;
+    if (recommendedRaw !== "") {
+      if (options.length === 0) {
+        recommended = recommendedRaw;
+      } else {
+        const match = options.find((option) => option.label.toLowerCase() === recommendedRaw.toLowerCase());
+        if (match === undefined) {
+          throw new PlanningError(
+            "invalid_output",
+            `Planning question ${index + 1} marks recommended option "${recommendedRaw}", which is not one of its options.`,
+          );
+        }
+        recommended = match.label;
+      }
+    }
+    if (value.multiSelect !== undefined && typeof value.multiSelect !== "boolean") {
+      throw new PlanningError("invalid_output", `Planning question ${index + 1} has a non-boolean multiSelect.`);
+    }
+    questions.push({
+      id: id === "" ? `q${questions.length + 1}` : id,
+      question,
+      options,
+      ...(recommended === undefined ? {} : { recommended }),
+      ...(value.multiSelect === true ? { multiSelect: true } : {}),
+    });
+  }
+  return questions;
+}
+
+export function normalizePlanningGrill(raw: unknown): PlanningGrillRecord | null {
+  const value = asRecord(raw);
+  const roundsRaw = Array.isArray(value.rounds) ? value.rounds : [];
+  const rounds: PlanningGrillRound[] = [];
+  for (const [index, rawRound] of roundsRaw.entries()) {
+    const round = asRecord(rawRound);
+    const answersRaw = Array.isArray(round.answers) ? round.answers : [];
+    const answers: PlanningGrillAnswer[] = [];
+    for (const rawAnswer of answersRaw) {
+      const answer = asRecord(rawAnswer);
+      const question = asString(answer.question).trim();
+      const text = asString(answer.answer).trim();
+      if (question === "" || text === "") continue;
+      const id = asString(answer.id).trim();
+      answers.push({ ...(id === "" ? {} : { id }), question, answer: text });
+    }
+    if (answers.length === 0) continue;
+    const roundIndex =
+      typeof round.index === "number" && Number.isFinite(round.index) ? Math.max(1, Math.floor(round.index)) : index + 1;
+    rounds.push({ index: roundIndex, answers });
+  }
+  rounds.sort((a, b) => a.index - b.index);
+  if (rounds.length === 0) return null;
+  return {
+    rounds: rounds.slice(0, 2),
+    ...(typeof value.answeredAt === "number" && Number.isFinite(value.answeredAt)
+      ? { answeredAt: value.answeredAt }
+      : {}),
+    ...(typeof value.threadId === "string" && value.threadId.trim() !== ""
+      ? { threadId: value.threadId.trim() }
+      : {}),
+  };
+}
+
+export function grillDecisionsPromptBlock(grill: PlanningGrillRecord | null | undefined): string {
+  if (grill === null || grill === undefined || grill.rounds.length === 0) return "";
+  const lines: string[] = [
+    "Settled human decisions (grill) — treat every answer below as a fixed decision; do not re-ask it:",
+  ];
+  for (const round of grill.rounds) {
+    for (const answer of round.answers) {
+      lines.push(`- ${answer.id ? `[${answer.id}] ` : ""}${answer.question}\n  Answer: ${answer.answer}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 export function normalizePlanningShape(raw: unknown): PlanningShape {
   const value = asRecord(raw);
   return {
     scope: asString(value.scope),
-    questions: asStringArray(value.questions),
+    questions: normalizePlanningQuestions(value.questions),
     assumptions: asStringArray(value.assumptions),
     criteria: normalizeCriteria(value.criteria),
     interface: value.interface === null || value.interface === undefined ? null : normalizeInterfaceBrief(value.interface),
@@ -341,7 +503,7 @@ export function normalizePlanningPlan(raw: unknown, fallbackShape: PlanningShape
   const tasksRaw = Array.isArray(value.tasks) ? value.tasks : [];
   return {
     scope: asString(value.scope, shape?.scope ?? ""),
-    questions: Array.isArray(value.questions) ? asStringArray(value.questions) : (shape?.questions ?? []),
+    questions: Array.isArray(value.questions) ? normalizePlanningQuestions(value.questions) : (shape?.questions ?? []),
     assumptions: Array.isArray(value.assumptions) ? asStringArray(value.assumptions) : (shape?.assumptions ?? []),
     criteria: value.criteria !== undefined ? normalizeCriteria(value.criteria) : (shape?.criteria ?? []),
     interface: hasInterface
@@ -361,7 +523,7 @@ function planFromLiteOutput(raw: unknown): PlanningPlanDraft {
   const value = asRecord(raw);
   const shape: PlanningShape = {
     scope: asString(value.scope),
-    questions: asStringArray(value.questions),
+    questions: normalizePlanningQuestions(value.questions),
     assumptions: asStringArray(value.assumptions),
     criteria: normalizeCriteria(value.criteria),
     interface: interfaceFromLiteOutput(value),
@@ -418,6 +580,7 @@ export function buildStageDescriptor(
         attachments: session.attachments,
         definitionOfDone: session.definitionOfDone,
         challenge: session.challenge,
+        grill: session.grill,
         prompts: pickStagePrompts(prompts, ["shape"]),
       };
       break;
@@ -440,6 +603,7 @@ export function buildStageDescriptor(
         risks: shape.risks,
         answers: session.answers,
         challenge: session.challenge,
+        grill: session.grill,
         prompts: pickStagePrompts(prompts, ["plan", "planCritique"]),
       };
       break;
@@ -455,6 +619,7 @@ export function buildStageDescriptor(
         answers: session.answers,
         challenge: session.challenge,
         contractDigest: session.contractDigest,
+        grill: session.grill,
         prompts: pickStagePrompts(prompts, ["litePlan"]),
       };
       break;
@@ -468,6 +633,7 @@ export function buildStageDescriptor(
         definitionOfDone: session.definitionOfDone,
         challenge: session.challenge,
         contractDigest: session.contractDigest,
+        grill: session.grill,
         prompts: pickStagePrompts(prompts, ["oneShot", "taskKinds"]),
       };
       break;
@@ -653,12 +819,15 @@ export function createPlanningSession(input: PlanningStartInput, now = Date.now(
   if (input.projectId.trim() === "") throw new PlanningError("invalid_input", "projectId is required");
   const lane: RunLane = input.lane ?? "full";
   const stage = initialPlanningStage(input.mode, lane);
-  return {
+  const session: PlanningSession = {
     id: `pln_${now.toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
     projectId: input.projectId.trim(),
     projectRoot: input.projectRoot,
     origin: input.origin,
     hostThreadId: null,
+    questionHostThreadId: null,
+    questionHostDeadlineAt: null,
+    questionHostKind: null,
     targetId: input.targetId ?? null,
     mode: input.mode,
     lane,
@@ -678,6 +847,7 @@ export function createPlanningSession(input: PlanningStartInput, now = Date.now(
     prompts: input.prompts ?? {},
     challenge: "",
     answers: [],
+    grill: normalizePlanningGrill(input.grill),
     shape: null,
     plan: null,
     interfaceOutput: null,
@@ -697,6 +867,10 @@ export function createPlanningSession(input: PlanningStartInput, now = Date.now(
     createdAt: now,
     updatedAt: now,
   };
+  if (session.grill !== null) {
+    addReceipt(session, "grill", { rounds: session.grill.rounds }, now);
+  }
+  return session;
 }
 
 export function planningSessionView(session: PlanningSession): PlanningSession {
@@ -843,6 +1017,8 @@ export type PlanningRunnerOptions = {
   onSettled?: (session: PlanningSession) => void;
   /** Called after a session revision opens a new generation, before the next stage starts. */
   onRevision?: (session: PlanningSession) => void;
+  /** Called once each time a session enters an unanswered human gate. */
+  onWaiting?: (session: PlanningSession) => void;
   /** Relative path -> line count for deterministic file/citation lint; omitted disables those checks. */
   repoFiles?: (root: string) => Promise<Map<string, number>>;
 };
@@ -872,6 +1048,8 @@ export class PlanningRunner {
   private readonly log: (message: string) => void;
   private readonly onSettled: ((session: PlanningSession) => void) | undefined;
   private readonly onRevision: ((session: PlanningSession) => void) | undefined;
+  private readonly onWaiting: ((session: PlanningSession) => void) | undefined;
+  private readonly notifiedWaiting = new Set<string>();
   private readonly repoFiles: ((root: string) => Promise<Map<string, number>>) | undefined;
   private readonly activeLoops = new Set<string>();
   private readonly hostRecoveries = new Set<string>();
@@ -885,6 +1063,7 @@ export class PlanningRunner {
     this.log = options.log ?? (() => undefined);
     this.onSettled = options.onSettled;
     this.onRevision = options.onRevision;
+    this.onWaiting = options.onWaiting;
     this.repoFiles = options.repoFiles;
   }
 
@@ -908,6 +1087,17 @@ export class PlanningRunner {
   private save(session: PlanningSession): void {
     session.updatedAt = this.now();
     this.store.save(session);
+    if (session.status === "waiting" && session.waitingFor !== null) {
+      const key = `${session.id}:${session.generation}:${session.waitingFor}:${session.stage}`;
+      if (!this.notifiedWaiting.has(key)) {
+        this.notifiedWaiting.add(key);
+        try {
+          this.onWaiting?.(planningSessionView(session));
+        } catch (error) {
+          this.log(`planning waiting hook failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
     if (session.status !== "complete" && session.status !== "failed") return;
     try {
       this.onSettled?.(planningSessionView(session));
@@ -1812,6 +2002,9 @@ export class PlanningRunner {
       waitingRecord.finishedAt = now;
     }
     session.waitingFor = null;
+    session.questionHostThreadId = null;
+    session.questionHostDeadlineAt = null;
+    session.questionHostKind = null;
     session.status = "running";
     session.version += 1;
     const brief = session.plan?.interface ?? session.shape?.interface ?? null;
@@ -1822,6 +2015,77 @@ export class PlanningRunner {
     }
     this.save(session);
     await this.advance(id);
+    return this.get(id) ?? session;
+  }
+
+  async attachQuestionHost(
+    id: string,
+    args: { threadId: string; deadlineAt: number; kind: "origin" | "coordinator" },
+  ): Promise<PlanningSession> {
+    const session = this.requireSession(id);
+    if (session.status !== "waiting" || session.waitingFor !== "questions") {
+      throw new PlanningError("not_waiting", "planning session is not waiting for questions");
+    }
+    session.questionHostThreadId = args.threadId;
+    session.questionHostDeadlineAt = args.deadlineAt;
+    session.questionHostKind = args.kind;
+    this.save(session);
+    return this.get(id) ?? session;
+  }
+
+  async failQuestionHost(id: string, reason: string): Promise<PlanningSession> {
+    const session = this.requireSession(id);
+    if (session.status !== "waiting" || session.waitingFor !== "questions") {
+      return this.get(id) ?? session;
+    }
+    const now = this.now();
+    session.questionHostThreadId = null;
+    session.questionHostDeadlineAt = null;
+    session.questionHostKind = null;
+    session.status = "failed";
+    session.waitingFor = null;
+    session.error = `questions_host_failed: ${reason}`;
+    const waiting = session.stageRecords.find(
+      (record) =>
+        record.stage === "questions" &&
+        record.generation === session.generation &&
+        record.status === "waiting",
+    );
+    if (waiting !== undefined) {
+      waiting.status = "failed";
+      waiting.error = session.error;
+      waiting.finishedAt = now;
+    }
+    session.version += 1;
+    this.save(session);
+    return this.get(id) ?? session;
+  }
+
+  async rearmQuestions(id: string): Promise<PlanningSession> {
+    const session = this.requireSession(id);
+    if (session.status !== "failed" || !(session.error ?? "").startsWith("questions_host_failed:")) {
+      throw new PlanningError("not_rearmable", "planning session did not fail in the question-host gate");
+    }
+    const waiting = session.stageRecords.find(
+      (record) =>
+        record.stage === "questions" &&
+        record.generation === session.generation &&
+        record.status === "failed" &&
+        (record.error ?? "").startsWith("questions_host_failed:"),
+    );
+    session.status = "waiting";
+    session.waitingFor = "questions";
+    session.error = null;
+    session.questionHostThreadId = null;
+    session.questionHostDeadlineAt = null;
+    session.questionHostKind = null;
+    session.version += 1;
+    if (waiting !== undefined) {
+      waiting.status = "waiting";
+      waiting.error = null;
+      waiting.finishedAt = null;
+    }
+    this.save(session);
     return this.get(id) ?? session;
   }
 
@@ -2061,6 +2325,7 @@ export class PlanningRunner {
         limits?: string;
         planInput?: string;
         attachments?: Array<{ name: string; content: string }>;
+        grill?: PlanningGrillRecord | null;
       };
     },
   ): Promise<PlanningSession> {
@@ -2081,6 +2346,10 @@ export class PlanningRunner {
       if (next.planInput !== undefined) session.planInput = next.planInput;
       if (next.attachments !== undefined) {
         session.attachments = next.attachments.map((item) => ({ name: item.name, content: item.content }));
+      }
+      if (next.grill !== undefined) {
+        session.grill = normalizePlanningGrill(next.grill);
+        if (session.grill !== null) addReceipt(session, "grill", { rounds: session.grill.rounds }, now);
       }
     }
     const stopRunId = session.inFlight?.workflowRunId ?? null;
@@ -2186,6 +2455,9 @@ export class PlanningRunner {
     session.version += 1;
     session.status = "cancelled";
     session.waitingFor = null;
+    session.questionHostThreadId = null;
+    session.questionHostDeadlineAt = null;
+    session.questionHostKind = null;
     addReceipt(session, "cancel", { stage: session.stage, workflowRunId: inFlight?.workflowRunId ?? null }, now);
     this.save(session);
     if (inFlight?.workflowRunId !== null && inFlight?.workflowRunId !== undefined) {

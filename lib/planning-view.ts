@@ -131,12 +131,59 @@ export function planningSteps(session: PlanningSession): PlanningStep[] {
   });
 }
 
-export type PlanningQuestionItem = { id: string; text: string };
+export type PlanningQuestionItem = {
+  id: string;
+  text: string;
+  options: Array<{ label: string; description?: string; preview?: string }>;
+  recommended: string | null;
+  multiSelect: boolean;
+};
+
+export function planningQuestionHostThreadId(session: PlanningSession): string | null {
+  if (session.origin.kind === "thread" && session.origin.threadId !== null) {
+    return session.origin.threadId;
+  }
+  return session.questionHostThreadId ?? null;
+}
+
+export function planningQuestionHostKind(session: PlanningSession): "origin" | "coordinator" {
+  if (session.origin.kind === "thread") return "origin";
+  return session.questionHostKind === "origin" ? "origin" : "coordinator";
+}
 
 /** Questions of the current plan, each with the identity sent back with its answer. */
 export function planningQuestionItems(session: PlanningSession): PlanningQuestionItem[] {
-  const questions = session.plan?.questions ?? session.shape?.questions ?? [];
-  return questions.map((text, index) => ({ id: `q${index + 1}`, text }));
+  const questions: unknown[] = session.plan?.questions ?? session.shape?.questions ?? [];
+  return questions.map((raw, index) => {
+    if (typeof raw === "string") {
+      return { id: `q${index + 1}`, text: raw, options: [], recommended: null, multiSelect: false };
+    }
+    const value = asRecord(raw);
+    const optionsRaw = Array.isArray(value.options) ? value.options : [];
+    const options = optionsRaw
+      .map((option) => {
+        const item = asRecord(option);
+        const label = asString(typeof option === "string" ? option : item.label).trim();
+        if (label === "") return null;
+        const description = asString(item.description).trim();
+        const preview = asString(item.preview).trim();
+        return {
+          label,
+          ...(description === "" ? {} : { description }),
+          ...(preview === "" ? {} : { preview }),
+        };
+      })
+      .filter((option): option is NonNullable<typeof option> => option !== null)
+      .slice(0, 4);
+    const recommended = asString(value.recommended).trim();
+    return {
+      id: asString(value.id).trim() || `q${index + 1}`,
+      text: asString(value.question ?? value.text).trim(),
+      options,
+      recommended: recommended === "" ? null : recommended,
+      multiSelect: value.multiSelect === true,
+    };
+  });
 }
 
 export type PlanningAnswerRecord = { id: string | null; question: string | null; answer: string };
@@ -250,7 +297,13 @@ export function planningInterfaceContrast(
 }
 
 export type PlanningGate =
-  | { kind: "questions"; items: PlanningQuestionItem[]; answered: PlanningAnswerRecord[] }
+  | {
+      kind: "questions";
+      items: PlanningQuestionItem[];
+      answered: PlanningAnswerRecord[];
+      hostThreadId: string | null;
+      hostKind: "origin" | "coordinator";
+    }
   | { kind: "first-reaction"; prompt: string; shapeScope: string }
   | {
       kind: "interface-pick";
@@ -279,6 +332,8 @@ export function planningGate(session: PlanningSession): PlanningGate | null {
         kind: "questions",
         items: planningQuestionItems(session),
         answered: planningAnswerRecords(session),
+        hostThreadId: planningQuestionHostThreadId(session),
+        hostKind: planningQuestionHostKind(session),
       };
     case "first-reaction":
       return {
@@ -308,12 +363,13 @@ export function planningGate(session: PlanningSession): PlanningGate | null {
 /** Short next-step label for the button that opens the plan dialog at a waiting gate. */
 export function planningGateLabel(session: PlanningSession | null): string | null {
   const gate = session === null ? null : planningGate(session);
-  if (gate === null) return null;
+  if (gate === null || session === null) return null;
   switch (gate.kind) {
     case "questions": {
       const count = gate.items.length;
-      if (count === 0) return "Answer planning questions";
-      return `Answer ${count} planning question${count === 1 ? "" : "s"}`;
+      const host = gate.hostKind;
+      const thread = gate.hostThreadId === null ? "" : ` (${gate.hostThreadId})`;
+      return `Waiting for answers to ${count} planning question${count === 1 ? "" : "s"} in the ${host} thread${thread}`;
     }
     case "first-reaction":
       return "Share your first reaction";

@@ -66,6 +66,7 @@ type GoalCreateOverrides = {
   gitCommit?: GitCommitPolicy;
   gitBranch?: GitBranchPolicy;
   gitPush?: GitPushPolicy;
+  grill?: boolean;
 };
 
 export function useGoal(projectId: string) {
@@ -1682,6 +1683,7 @@ function DoneDefinitionCard({ dod, isDefault, className = "" }: { dod: string; i
 export function GoalCreateDialog({ goal }: { goal: GoalState }) {
   const [inputs, setInputs] = useState<GoalInputValues>(() => emptyGoalInputs());
   const [startMode, setStartMode] = useState<GoalStartMode>("queue");
+  const [grill, setGrill] = useState(false);
   const [reviewPolicy, setReviewPolicy] = useState<"" | "commands-only" | "lenses">("");
   const [autonomy, setAutonomy] = useState<"" | "auto" | "supervised">("");
   const [planningMode, setPlanningMode] = useState<"" | PlanningMode>("");
@@ -1704,6 +1706,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
   useEffect(() => {
     if (!goal.createOpen) return;
     setStartMode("queue");
+    setGrill(false);
     setReviewPolicy("");
     setAutonomy("");
     setPlanningMode("");
@@ -1769,6 +1772,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
       ...(gitCommit === "" ? {} : { gitCommit }),
       ...(gitBranch === "" ? {} : { gitBranch }),
       ...(gitPush === "" || !prAllowed ? {} : { gitPush }),
+      ...(grill ? { grill: true } : {}),
     });
     if (failure !== null) {
       setError(failure);
@@ -1809,6 +1813,23 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
             disabled={busy}
             onChange={(patch) => setInputs((previous) => ({ ...previous, ...patch }))}
           />
+          <label className="flex items-start gap-2 rounded-lg border border-border p-2.5 text-xs">
+            <input
+              type="checkbox"
+              checked={grill}
+              disabled={busy}
+              onChange={(event) => setGrill(event.target.checked)}
+              className="mt-0.5 size-3.5 shrink-0 accent-primary"
+            />
+            <span className="grid gap-0.5">
+              <span className="font-medium text-foreground">Grill first</span>
+              <span className="leading-relaxed text-muted-foreground">
+                Before planning, ask you the few decisions that shape this Goal through bb&apos;s
+                AskUserQuestion in the origin or coordinator thread. Answers become fixed decisions for
+                the planner.
+              </span>
+            </span>
+          </label>
           {hasActive ? (
             <fieldset className="grid gap-1.5">
               <legend className="text-xs font-medium text-foreground">When should it start?</legend>
@@ -2125,8 +2146,10 @@ function GoalPlanDialog({
   const [editingInputs, setEditingInputs] = useState(false);
   const [inputDraft, setInputDraft] = useState<GoalInputValues>(() => emptyGoalInputs());
   const g = goal.goal;
+  const navigate = useBbNavigate();
   const busy = goal.acting !== null;
   const awaiting = g !== null && g.status === "awaiting_approval";
+  const grillWaiting = g !== null && g.status === "planning" && g.grill?.status === "waiting";
   const planningLive =
     planningSession !== null &&
     (planningSession.status === "waiting" || planningSession.status === "running");
@@ -2257,7 +2280,7 @@ function GoalPlanDialog({
 
   return (
     <Dialog
-      open={open && (awaiting || planningLive)}
+      open={open && (awaiting || planningLive || grillWaiting)}
       onOpenChange={(next) => {
         if (!next && busy) return;
         onOpenChange(next);
@@ -2337,7 +2360,9 @@ function GoalPlanDialog({
               ? `Approve to promote the draft cards and start the runner · Request changes re-plans.${
                   queue.length > 1 ? " Next pending plan opens after approval." : ""
                 }`
-              : "Structured planning is running. Answer the planner's checkpoints here; the plan opens for review when planning finishes."}
+              : grillWaiting
+                ? "Grill interview is waiting for your answers in the question host thread. Planning starts after the answers are recorded."
+                : "Structured planning is running. Review the planner's checkpoints here; questions are asked in the origin or coordinator thread."}
           </DialogDescription>
         </DialogHeader>
         <DoneDefinitionCard
@@ -2401,6 +2426,28 @@ function GoalPlanDialog({
           </div>
         ) : planningSession !== null && !awaiting ? (
           <StructuredPlanningPanel session={planningSession} onSession={onPlanningSession} />
+        ) : grillWaiting && g !== null ? (
+          <div className="flex flex-col gap-2 rounded-md border border-border p-3 text-xs">
+            <p className="leading-5 text-foreground">
+              Waiting for grill answers in the {g.originThreadId !== null && g.grill?.threadId === g.originThreadId ? "origin" : "coordinator"}{" "}
+              thread. The host asks through bb&apos;s AskUserQuestion; recorded answers are passed to
+              the planner as fixed decisions.
+            </p>
+            {g.grill?.threadId ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-8 w-fit gap-1.5 rounded-lg text-xs"
+                onClick={() => navigate.toThread(g.grill!.threadId!, { split: true })}
+              >
+                <Icon name="MessageSquare" aria-hidden className="size-3.5" />
+                Open question host thread
+              </Button>
+            ) : (
+              <p className="leading-5 text-muted-foreground">Creating the question host thread…</p>
+            )}
+          </div>
         ) : (
           <>
             {config?.configured === true && open && awaiting ? (
@@ -2486,11 +2533,12 @@ export function GoalLayer({
     singleRunId === null ? goal.runs : goal.goal === null ? [] : [goal.goal],
   );
   const hasPlanningSession = planningSession !== null;
+  const grillWaiting = goal.goal?.status === "planning" && goal.goal.grill?.status === "waiting";
   const autoPlanKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (status !== "awaiting_approval" && !hasPlanningSession) goal.setPlanOpen(false);
-  }, [status, goalId, hasPlanningSession, goal.setPlanOpen]);
+    if (status !== "awaiting_approval" && !hasPlanningSession && !grillWaiting) goal.setPlanOpen(false);
+  }, [status, goalId, hasPlanningSession, grillWaiting, goal.setPlanOpen]);
 
   useEffect(() => {
     const current = goal.goal;
@@ -2498,15 +2546,18 @@ export function GoalLayer({
     const gateKey =
       current.status === "awaiting_approval"
         ? `${current.id}:approval:${current.planGeneration}`
-        : current.status === "planning" &&
-            planningSession !== null &&
-            planningGateLabel(planningSession) !== null
-          ? `${current.id}:${planningSession.id}:${planningSession.generation}:${planningSession.waitingFor ?? ""}:${planningSession.version}`
-          : null;
+        : current.status === "planning" && grillWaiting
+          ? `${current.id}:grill:${current.grill?.threadId ?? "pending"}`
+          : current.status === "planning" &&
+              planningSession !== null &&
+              planningSession.waitingFor !== "questions" &&
+              planningGateLabel(planningSession) !== null
+            ? `${current.id}:${planningSession.id}:${planningSession.generation}:${planningSession.waitingFor ?? ""}:${planningSession.version}`
+            : null;
     if (gateKey === null || autoPlanKeyRef.current === gateKey) return;
     autoPlanKeyRef.current = gateKey;
     goal.setPlanOpen(true);
-  }, [goal.goal, planningSession, goal.setPlanOpen]);
+  }, [goal.goal, planningSession, grillWaiting, goal.setPlanOpen]);
 
   return (
     <>
@@ -2514,7 +2565,11 @@ export function GoalLayer({
         <GoalBar
           goal={goal}
           gateLabels={gateLabels}
-          planningLabel={planningGateLabel(planningSession)}
+          planningLabel={
+            grillWaiting
+              ? `Waiting for grill answers in the ${goal.goal?.originThreadId !== null && goal.goal?.originThreadId !== undefined && goal.goal?.grill?.threadId === goal.goal?.originThreadId ? "origin" : "coordinator"} thread`
+              : planningGateLabel(planningSession)
+          }
           projectId={projectId}
           view={view}
         >

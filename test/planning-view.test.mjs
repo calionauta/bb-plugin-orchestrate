@@ -236,6 +236,12 @@ async function setup() {
     },
   });
   await plugin(bb);
+  await harness.behavior.callRpc("roles_save", {
+    roles: [
+      { name: "coordinator", providerId: "pi", model: "harness-coding", reasoningLevel: "medium", instructions: "Host questions." },
+    ],
+  });
+  await harness.behavior.callRpc("stages_save", { bindings: [{ stage: "coordinator", role: "coordinator" }] });
   return { bb, harness, files };
 }
 
@@ -329,9 +335,20 @@ test("plan dialog view model tracks stages, explicit item identity and gates thr
   );
   const questionsGate = planningGate(waitingQuestions);
   assert.equal(questionsGate.kind, "questions");
-  assert.deepEqual(questionsGate.items, [{ id: "q1", text: "Where should the export live?" }]);
+  assert.deepEqual(questionsGate.items, [
+    {
+      id: "q1",
+      text: "Where should the export live?",
+      options: [],
+      recommended: null,
+      multiSelect: false,
+    },
+  ]);
   assert.deepEqual(questionsGate.answered, []);
-  assert.equal(planningGateLabel(waitingQuestions), "Answer 1 planning question");
+  assert.equal(
+    planningGateLabel(waitingQuestions),
+    `Waiting for answers to 1 planning question in the coordinator thread (${waitingQuestions.questionHostThreadId})`,
+  );
 
   // Empty drafts are reported by item id, and submitted answers carry that id.
   assert.deepEqual(missingPlanningAnswers(questionsGate.items, {}), ["q1"]);
@@ -560,7 +577,7 @@ test("planning view model skips unneeded stages, ignores stale-generation record
   const gate = planningGate(retried);
   assert.deepEqual(gate.items.map((item) => item.id), ["q1", "q2"]);
   assert.deepEqual(missingPlanningAnswers(gate.items, { q1: "Toolbar" }), ["q2"]);
-  assert.equal(planningGateLabel(retried), "Answer 2 planning questions");
+  assert.equal(planningGateLabel(retried), "Waiting for answers to 2 planning questions in the coordinator thread");
 
   // Interface options keep the runner's exact option ids, hybrid flag and object tradeoff.
   const decision = bareSession({

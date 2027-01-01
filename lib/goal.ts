@@ -247,6 +247,26 @@ export type GoalAutoFollow = {
 
 export type GoalBlockedKind = "card" | "final_check" | "protected_file" | "unreachable";
 
+export type GoalGrillAnswer = {
+  id?: string;
+  question: string;
+  answer: string;
+};
+
+export type GoalGrillRound = {
+  index: number;
+  answers: GoalGrillAnswer[];
+};
+
+export type GoalGrillState = {
+  status: "waiting" | "answered" | "failed";
+  threadId: string | null;
+  deadlineAt: number | null;
+  rounds: GoalGrillRound[];
+  answeredAt?: number | null;
+  error?: string | null;
+};
+
 export type FinalCheckAttempt = {
   at: number;
   ok: boolean;
@@ -293,6 +313,8 @@ export type GoalRecord = {
   startMode: GoalStartMode;
   error: string | null;
   blockedKind?: GoalBlockedKind | null;
+  /** Opt-in pre-planning grill interview state (thread/board question host). */
+  grill?: GoalGrillState | null;
   finalCheckAttempts?: FinalCheckAttempt[];
   baselineRefreshNotice?: BaselineRefreshNotice | null;
   fixThreads?: GoalFixThread[];
@@ -378,6 +400,8 @@ export type GoalView = {
   status: GoalStatus;
   startMode: GoalStartMode;
   error: string | null;
+  originThreadId?: string | null;
+  grill?: GoalGrillState | null;
   blockedKind?: GoalBlockedKind | null;
   finalCheckAttempts?: FinalCheckAttempt[];
   baselineRefreshNotice?: BaselineRefreshNotice | null;
@@ -512,6 +536,8 @@ export function goalView(goal: GoalRecord): GoalView {
     status: goal.status,
     startMode: goal.startMode ?? "queue",
     error: goal.error,
+    originThreadId: goal.originThreadId ?? null,
+    ...(goal.grill !== undefined && goal.grill !== null ? { grill: goal.grill } : {}),
     blockedKind: goal.blockedKind ?? null,
     finalCheckAttempts: goal.finalCheckAttempts ?? [],
     baselineRefreshNotice: goal.baselineRefreshNotice ?? null,

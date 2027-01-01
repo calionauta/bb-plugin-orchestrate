@@ -1,10 +1,8 @@
 import { useEffect, useState } from "react";
-import { useRpc } from "@get-bb/plugin-sdk/app";
+import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server";
 import type { PlanningSession } from "@/lib/planning";
 import {
-  missingPlanningAnswers,
-  planningAnswersPayload,
   planningGate,
   planningTargetSession,
   planningSteps,
@@ -211,11 +209,11 @@ function PlanningGateForm({
   switch (gate.kind) {
     case "questions":
       return (
-        <QuestionsGate
-          session={session}
+        <QuestionsWaiting
           items={gate.items}
           answered={gate.answered}
-          onSession={onSession}
+          hostThreadId={gate.hostThreadId}
+          hostKind={gate.hostKind}
         />
       );
     case "first-reaction":
@@ -273,91 +271,52 @@ function AnsweredList({ records }: { records: PlanningAnswerRecord[] }) {
   );
 }
 
-function QuestionsGate({
-  session,
+function QuestionsWaiting({
   items,
   answered,
-  onSession,
+  hostThreadId,
+  hostKind,
 }: {
-  session: PlanningSession;
   items: PlanningQuestionItem[];
   answered: PlanningAnswerRecord[];
-  onSession: (session: PlanningSession) => void;
+  hostThreadId: string | null;
+  hostKind: "origin" | "coordinator";
 }) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const submit = async (): Promise<void> => {
-    const missing = missingPlanningAnswers(items, drafts);
-    if (missing.length > 0) {
-      setError(`Answer every question before sending — still empty: ${missing.join(", ")}.`);
-      return;
-    }
-    setError(null);
-    setBusy(true);
-    try {
-      const result = await rpc.call("planning_answer_questions", {
-        sessionId: session.id,
-        generation: session.generation,
-        version: session.version,
-        answers: planningAnswersPayload(items, drafts),
-      });
-      onSession(result.session as unknown as PlanningSession);
-    } catch (cause) {
-      setError(`Could not send answers: ${errorMessage(cause)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
+  const navigate = useBbNavigate();
+  const host = hostKind;
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-2.5" data-question-host={hostThreadId ?? "pending"}>
       <p className="text-xs leading-5 text-muted-foreground">
-        The planner paused for your answers. Each answer is recorded under its question id.
+        Questions are asked with bb&apos;s AskUserQuestion in the {host} thread. Answer there to
+        continue planning; this panel only shows the wait and what was already recorded.
       </p>
-      {answered.length > 0 ? <AnsweredList records={answered} /> : null}
-      {items.map((item) => {
-        const inputId = `${session.id}-${item.id}`;
-        return (
-          <div key={item.id} data-question={item.id} className="space-y-1">
-            <label htmlFor={inputId} className="flex items-start gap-1.5 text-xs">
-              <Badge variant="outline" className="font-mono text-[10px]">
-                {item.id}
-              </Badge>
-              <span className="font-medium leading-5 text-foreground">{item.text}</span>
-            </label>
-            <Textarea
-              id={inputId}
-              rows={2}
-              disabled={busy}
-              value={drafts[item.id] ?? ""}
-              onChange={(event) =>
-                setDrafts((previous) => ({ ...previous, [item.id]: event.target.value }))
-              }
-              placeholder="Your answer"
-              className="resize-y text-sm"
-            />
-          </div>
-        );
-      })}
-      <GateError error={error} />
-      <div className="flex justify-end">
+      {hostThreadId !== null ? (
         <Button
           type="button"
           size="sm"
+          variant="outline"
           className="h-8 gap-1.5 rounded-lg text-xs"
-          disabled={busy}
-          aria-busy={busy || undefined}
-          onClick={() => void submit()}
+          onClick={() => navigate.toThread(hostThreadId, { split: true })}
         >
-          <Icon
-            name={busy ? "Loader" : "MessageSquare"}
-            aria-hidden
-            className={cn("size-3.5", busy && "animate-spin")}
-          />
-          {busy ? "Sending…" : "Send answers"}
+          <Icon name="MessageSquare" aria-hidden className="size-3.5" />
+          Open {host} thread
         </Button>
-      </div>
+      ) : (
+        <p className="text-xs leading-5 text-muted-foreground">Waiting for a question host thread…</p>
+      )}
+      {items.length > 0 ? (
+        <ul className="space-y-1 rounded-md border border-border/70 px-2.5 py-2 text-xs">
+          {items.map((item) => (
+            <li key={item.id} data-question={item.id} className="flex items-start gap-1.5">
+              <Badge variant="outline" className="font-mono text-[10px]">
+                {item.id}
+              </Badge>
+              <span className="min-w-0 text-muted-foreground">{item.text}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {answered.length > 0 ? <AnsweredList records={answered} /> : null}
     </div>
   );
 }

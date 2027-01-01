@@ -6,6 +6,40 @@ export const meta = {
   ],
 };
 
+const questionOptionSchema = {
+  type: "object",
+  required: ["label"],
+  properties: {
+    label: { type: "string" },
+    description: { type: "string" },
+    preview: { type: "string" },
+  },
+};
+const questionSchema = {
+  type: "object",
+  required: ["id", "question", "options"],
+  properties: {
+    id: { type: "string" },
+    question: { type: "string" },
+    options: { type: "array", items: questionOptionSchema },
+    recommended: { type: "string" },
+    multiSelect: { type: "boolean" },
+  },
+};
+const grillBlock =
+  Array.isArray(args.grill?.rounds) && args.grill.rounds.length
+    ? "Settled human decisions (grill) — treat every answer below as a fixed decision; do not re-ask it:\n" +
+      args.grill.rounds
+        .flatMap((round) =>
+          (Array.isArray(round?.answers) ? round.answers : []).map(
+            (answer) =>
+              `- ${typeof answer?.id === "string" && answer.id !== "" ? `[${answer.id}] ` : ""}${answer?.question ?? ""}\n  Answer: ${answer?.answer ?? ""}`,
+          ),
+        )
+        .join("\n") +
+      "\n\n"
+    : "";
+
 const criteriaSchema = {
   type: "array",
   items: {
@@ -66,6 +100,7 @@ const result = await agent(
     : `You are planning an Orchestrate task in one pass. Inspect the repository read-only; do not edit files and do not ask the human questions — record non-blocking ambiguities as explicit assumptions.
 Return:
 - scope: what is in scope and explicitly out;
+- questions: [] (or structured { id, question, options (2-4 concrete options with distinct labels), recommended (exact label of one option), multiSelect? } only if a decision truly blocks the plan; never bare strings; do NOT re-ask settled grill decisions);
 - criteria: one per observable behaviour, each verifiable by a stranger with a concrete verify method and a shell command when it can exit 0; cover the error/empty paths the change touches and any docs or skill sentence the change makes false; goals keep one acceptance command per card when the work has cards;
 - tasks: ordered self-contained delivery units with id (T1, T2, ...), title, description (goal, edge cases, constraints), files to edit (disjoint where possible), constraints, criteriaIds listing the exact ids from criteria (never bare numbers or renamed ids) and covering every criterion, ui=true exactly when it changes what a user sees or interacts with (false only for backend/ops/docs; for ui=true tasks apply the compact UI checklist (interaction states, accessibility floor, rendered/observable evidence); consult __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md only when a specific rule is unclear), optional kind, deps (earlier task ids), protectedPaths (explicit existing checks/tests no task will edit; normalized relative paths, no trailing slash or glob; the union across tasks is plan-wide);
 - assumptions: explicit defaults for non-blocking ambiguities;
@@ -92,6 +127,7 @@ Before returning, self-audit your plan: every card that changes a visible or int
     : "") +
   attachmentBlock +
   dodBlock +
+  grillBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Challenge this pass must resolve:\n" + args.challenge.trim() + "\n\n"
     : "") +
@@ -122,7 +158,7 @@ Before returning, self-audit your plan: every card that changes a visible or int
       ],
       properties: {
         scope: { type: "string" },
-        questions: { type: "array", items: { type: "string" } },
+        questions: { type: "array", items: questionSchema },
         assumptions: { type: "array", items: { type: "string" } },
         criteria: criteriaSchema,
         tasks: tasksSchema,

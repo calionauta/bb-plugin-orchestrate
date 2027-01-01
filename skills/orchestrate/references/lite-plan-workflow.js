@@ -50,6 +50,40 @@ const tasksSchema = {
   },
 };
 
+const questionOptionSchema = {
+  type: "object",
+  required: ["label"],
+  properties: {
+    label: { type: "string" },
+    description: { type: "string" },
+    preview: { type: "string" },
+  },
+};
+const questionSchema = {
+  type: "object",
+  required: ["id", "question", "options"],
+  properties: {
+    id: { type: "string" },
+    question: { type: "string" },
+    options: { type: "array", items: questionOptionSchema },
+    recommended: { type: "string" },
+    multiSelect: { type: "boolean" },
+  },
+};
+const grillBlock =
+  Array.isArray(args.grill?.rounds) && args.grill.rounds.length
+    ? "Settled human decisions (grill) — treat every answer below as a fixed decision; do not re-ask it:\n" +
+      args.grill.rounds
+        .flatMap((round) =>
+          (Array.isArray(round?.answers) ? round.answers : []).map(
+            (answer) =>
+              `- ${typeof answer?.id === "string" && answer.id !== "" ? `[${answer.id}] ` : ""}${answer?.question ?? ""}\n  Answer: ${answer?.answer ?? ""}`,
+          ),
+        )
+        .join("\n") +
+      "\n\n"
+    : "";
+
 const criteriaSchema = {
   type: "array",
   items: {
@@ -70,7 +104,7 @@ const result = await agent(
     : `You are the single shaper+planner for a SMALL bounded task. Read the repository read-only; do not edit files.
 Return:
 - scope: what is in scope and explicitly out;
-- questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); the human gets at most one batched question round;
+- questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe); return each question as { id, question, options (2-4 concrete objects { label, description?, preview? }, distinct labels), recommended (exact label of one option, shown first), multiSelect? }. Never return bare strings or fewer than 2 options; treat settled grill decisions as fixed;
 - assumptions: explicit defaults for non-blocking ambiguities;
 - criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), covering the error/empty paths the change touches and any docs or skill sentence the change makes false, and adding to the shared Definition of Done without replacing it; return a shell \`command\` when it can exit 0 to prove it, omit only for judged criteria; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
 - tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds listing the exact ids from criteria (never bare numbers or renamed ids) and covering every criterion, ui=true exactly when it changes what a user sees or interacts with (for ui=true tasks apply the compact UI checklist (interaction states, accessibility floor, rendered/observable evidence) to description/criteria; consult __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md only when a specific rule is unclear), optional kind (a slug from the configured task kinds appended to this prompt when one matches; its route chooses the worker stage), optional deps (earlier task ids) and protectedPaths (explicit existing checks/tests no task will edit; normalized relative paths without trailing slash or glob; the union across tasks is plan-wide; each file at most 5 MB, never generated or bundled artifacts). Keep the task map as small as possible;
@@ -91,6 +125,7 @@ Semantics rule: never invent an unstated exclusion or override (for example deny
   "Request:\n" + args.request + "\n\n" +
   specBlock +
   dodBlock +
+  grillBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Challenge this pass must resolve:\n" + args.challenge + "\n\n"
     : "") +
@@ -123,7 +158,7 @@ Semantics rule: never invent an unstated exclusion or override (for example deny
       ],
       properties: {
         scope: { type: "string" },
-        questions: { type: "array", items: { type: "string" } },
+        questions: { type: "array", items: questionSchema },
         assumptions: { type: "array", items: { type: "string" } },
         criteria: criteriaSchema,
         tasks: tasksSchema,

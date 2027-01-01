@@ -362,10 +362,14 @@ import {
 import { runBbCli } from "./lib/bb-cli.ts";
 import {
   PlanningRunner,
+  PlanningError,
   fitStageArgs,
+  grillDecisionsPromptBlock,
+  normalizePlanningGrill,
   planningSessionIsWorking,
   runPlanFromSession,
   type PlanningExecutor,
+  type PlanningGrillRecord,
   type PlanningOrigin,
   type PlanningPromptSnapshot,
   type PlanningSession,
@@ -378,6 +382,7 @@ import {
   planningInteractionOf,
   planningInteractionReceipts,
   PlanningInteractionError,
+  validatePlanningAction,
   type PlanningInteractionAction,
 } from "./lib/planning-interactions.ts";
 import { shellCommandProblem } from "./lib/shell-command.ts";
@@ -782,12 +787,32 @@ const planningReceiptSchema = z.object({
   at: z.number(),
   payload: z.record(z.string(), z.unknown()),
 });
+const grillAnswerSchema = z.object({
+  id: z.string().max(64).optional(),
+  question: z.string().trim().min(1).max(2000),
+  answer: z.string().trim().min(1).max(8000),
+});
+const grillRoundSchema = z.object({
+  index: z.number().int().min(1).max(2),
+  answers: z.array(grillAnswerSchema).min(1).max(20),
+});
+const planningGrillSchema = z
+  .object({
+    rounds: z.array(grillRoundSchema).min(1).max(2),
+    answeredAt: z.number().nullable().optional(),
+    threadId: z.string().nullable().optional(),
+  })
+  .nullable()
+  .optional();
 const planningSessionSchema = z.object({
   id: z.string(),
   projectId: z.string(),
   projectRoot: z.string(),
   origin: z.object({ kind: z.enum(["board", "thread"]), threadId: z.string().nullable() }),
   hostThreadId: z.string().nullable().optional(),
+  questionHostThreadId: z.string().nullable().optional(),
+  questionHostDeadlineAt: z.number().nullable().optional(),
+  questionHostKind: z.enum(["origin", "coordinator"]).nullable().optional(),
   targetId: z.string().nullable(),
   mode: planningModeSchema,
   lane: runLaneSchema,
@@ -807,6 +832,7 @@ const planningSessionSchema = z.object({
   prompts: z.record(z.string(), z.string()),
   challenge: z.string(),
   answers: z.array(z.unknown()),
+  grill: planningGrillSchema,
   shape: z.unknown().nullable(),
   plan: z.unknown().nullable(),
   interfaceOutput: z.record(z.string(), z.unknown()).nullable(),
@@ -995,6 +1021,7 @@ const runCreateInputSchema = z.object({
   planningMode: planningModeSchema.optional(),
   provenance: runConfigAdviceSchema.optional(),
   originThreadId: z.string().trim().min(1).max(128).optional(),
+  grill: z.boolean().optional(),
 });
 const preflightAdviceSetSchema = z.object({
   threadId: z.string().trim().max(128).optional(),
@@ -1076,6 +1103,14 @@ const goalWorkspaceSchema = z.object({
   protectedFiles: z.array(goalProtectedFileSchema).default([]),
 });
 const goalBlockedKindSchema = z.enum(["card", "final_check", "protected_file", "unreachable"]);
+const goalGrillSchema = z.object({
+  status: z.enum(["waiting", "answered", "failed"]),
+  threadId: z.string().nullable(),
+  deadlineAt: z.number().nullable(),
+  rounds: z.array(grillRoundSchema).max(2).default([]),
+  error: z.string().nullable().optional(),
+  answeredAt: z.number().nullable().optional(),
+});
 const finalCheckAttemptSchema = z.object({
   at: z.number(),
   ok: z.boolean(),
@@ -1160,6 +1195,7 @@ const goalRecordSchema = z.object({
   startMode: z.enum(["queue", "parallel"]).default("queue"),
   error: z.string().nullable(),
   blockedKind: goalBlockedKindSchema.nullable().default(null),
+  grill: goalGrillSchema.nullable().optional(),
   finalCheckAttempts: z.array(finalCheckAttemptSchema).max(12).default([]),
   baselineRefreshNotice: baselineRefreshNoticeSchema.nullable().default(null),
   fixThreads: z.array(goalFixThreadSchema).max(5).default([]),
@@ -1331,7 +1367,9 @@ const goalViewSchema = z.object({
   status: goalStatusSchema,
   startMode: z.enum(["queue", "parallel"]).default("queue"),
   error: z.string().nullable(),
+  originThreadId: z.string().nullable().optional(),
   blockedKind: goalBlockedKindSchema.nullable().default(null),
+  grill: goalGrillSchema.nullable().optional(),
   finalCheckAttempts: z.array(finalCheckAttemptSchema).default([]),
   baselineRefreshNotice: baselineRefreshNoticeSchema.nullable().default(null),
   fixThreads: z.array(goalFixThreadSchema).default([]),
@@ -1977,6 +2015,7 @@ export const rpcContract = defineRpcContract({
       gitCommit: gitCommitPolicySchema.optional(),
       gitBranch: gitBranchPolicySchema.optional(),
       gitPush: gitPushPolicySchema.optional(),
+      grill: z.boolean().optional(),
     }),
     output: z.object({ goal: goalViewSchema }),
   },
@@ -2217,8 +2256,11 @@ export const rpcContract = defineRpcContract({
           message: z.string(),
           createdAt: z.number(),
           autoCreateGoals: z.boolean(),
+          autoCreateCards: z.boolean(),
+          autoStartCards: z.boolean(),
           autoApprovePlan: z.boolean(),
           autonomy: z.enum(["auto", "supervised"]),
+          freshThread: z.boolean(),
         }),
       ),
       setup: z.object({
@@ -2261,8 +2303,11 @@ export const rpcContract = defineRpcContract({
       timezone: z.string().trim().min(1).max(100),
       message: z.string().trim().max(COORDINATOR_CHECKIN_MAX_MESSAGE).optional(),
       autoCreateGoals: z.boolean(),
+      autoCreateCards: z.boolean().optional(),
+      autoStartCards: z.boolean().optional(),
       autoApprovePlan: z.boolean(),
       autonomy: z.enum(["auto", "supervised"]),
+      freshThread: z.boolean().optional(),
     }),
     output: z.object({
       checkin: z.object({
@@ -2273,8 +2318,11 @@ export const rpcContract = defineRpcContract({
         message: z.string(),
         createdAt: z.number(),
         autoCreateGoals: z.boolean(),
+        autoCreateCards: z.boolean(),
+        autoStartCards: z.boolean(),
         autoApprovePlan: z.boolean(),
         autonomy: z.enum(["auto", "supervised"]),
+        freshThread: z.boolean(),
       }),
     }),
   },
@@ -2287,8 +2335,11 @@ export const rpcContract = defineRpcContract({
       timezone: z.string().trim().min(1).max(100),
       message: z.string().trim().max(COORDINATOR_CHECKIN_MAX_MESSAGE).optional(),
       autoCreateGoals: z.boolean(),
+      autoCreateCards: z.boolean().optional(),
+      autoStartCards: z.boolean().optional(),
       autoApprovePlan: z.boolean(),
       autonomy: z.enum(["auto", "supervised"]),
+      freshThread: z.boolean().optional(),
     }),
     output: z.object({
       checkin: z.object({
@@ -2299,8 +2350,11 @@ export const rpcContract = defineRpcContract({
         message: z.string(),
         createdAt: z.number(),
         autoCreateGoals: z.boolean(),
+        autoCreateCards: z.boolean(),
+        autoStartCards: z.boolean(),
         autoApprovePlan: z.boolean(),
         autonomy: z.enum(["auto", "supervised"]),
+        freshThread: z.boolean(),
       }),
     }),
   },
@@ -2462,6 +2516,7 @@ export const rpcContract = defineRpcContract({
       planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
       attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
       definitionOfDone: z.string().max(60000).optional(),
+      grill: planningGrillSchema,
     }),
     output: z.object({ session: planningSessionSchema }),
   },
@@ -5427,6 +5482,10 @@ export default async function plugin(bb: BbPluginApi) {
       event.outcome === "completed" ? (event.lastAssistantText ?? "") : "",
     );
     clearCoordinatorRunPoliciesForThread(event.thread.id);
+    await handlePendingQuestionHostThreadLost(
+      event.thread.id,
+      `question host thread settled (${event.outcome}) without recording answers`,
+    );
     if (await handleGoalSettled(event)) return;
     const cfg = await getConfig();
     const maxAttempts = maxAttemptsOf(cfg.maxResumeAttempts);
@@ -5806,14 +5865,17 @@ export default async function plugin(bb: BbPluginApi) {
   bb.events.on("thread.failed", ({ thread }) => {
     publishThreadWorkChanged(thread);
     scheduleSyncForThreadEvent(thread);
+    void handlePendingQuestionHostThreadLost(thread.id, "question host thread failed").catch(() => undefined);
   });
   bb.events.on("thread.archived", ({ thread }) => {
     publishThreadWorkChanged(thread);
     scheduleSyncForThreadEvent(thread);
+    void handlePendingQuestionHostThreadLost(thread.id, "question host thread archived").catch(() => undefined);
   });
   bb.events.on("thread.deleted", ({ thread }) => {
     publishThreadWorkChanged(thread);
     scheduleSyncForThreadEvent(thread);
+    void handlePendingQuestionHostThreadLost(thread.id, "question host thread deleted").catch(() => undefined);
   });
   bb.events.on("turn.failed", (event) => {
     scheduleSyncForThreadEvent({ threadId: event.threadId });
@@ -6579,7 +6641,393 @@ export default async function plugin(bb: BbPluginApi) {
         bb.log.warn(`goal structured planning revision sync failed: ${errorText(error)}`);
       });
     },
+    onWaiting: (session) => {
+      void ensureBoardQuestionHost(session).catch((error: unknown) => {
+        bb.log.warn(`planning question host failed: ${errorText(error)}`);
+      });
+    },
   });
+
+  const QUESTION_HOST_TIMEOUT_MS = 35 * 60_000;
+  type PendingQuestionHost = {
+    kind: "goal" | "board-questions";
+    targetId: string;
+    generation: number;
+    threadId: string;
+    deadlineAt: number;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  const pendingQuestionHosts = new Map<string, PendingQuestionHost>();
+  const questionHostStarts = new Map<string, Promise<void>>();
+  const pendingKey = (pending: { kind: string; targetId: string; generation: number }): string =>
+    pending.kind === "goal" ? `goal:${pending.targetId}` : `session:${pending.targetId}:${pending.generation}`;
+
+  function clearPendingQuestionHost(key: string): void {
+    const pending = pendingQuestionHosts.get(key);
+    if (pending === undefined) return;
+    clearTimeout(pending.timer);
+    pendingQuestionHosts.delete(key);
+  }
+
+  function clearPendingQuestionHostsForSession(sessionId: string): void {
+    for (const [key, pending] of [...pendingQuestionHosts.entries()]) {
+      if (pending.kind === "board-questions" && pending.targetId === sessionId) clearPendingQuestionHost(key);
+    }
+  }
+
+  function schedulePendingQuestionHost(args: {
+    kind: "goal" | "board-questions";
+    targetId: string;
+    generation: number;
+    threadId: string;
+    deadlineAt: number;
+  }): void {
+    const key = pendingKey(args);
+    clearPendingQuestionHost(key);
+    const delay = Math.max(0, args.deadlineAt - Date.now());
+    const timer = setTimeout(() => {
+      if (args.kind === "goal") {
+        void failGoalGrill(args.targetId, "timeout waiting for grill answers").catch(() => undefined);
+      } else {
+        void failBoardQuestionHost(
+          args.targetId,
+          args.generation,
+          args.threadId,
+          "timeout waiting for answers",
+        ).catch(() => undefined);
+      }
+    }, delay);
+    timer.unref?.();
+    pendingQuestionHosts.set(key, { ...args, timer });
+  }
+
+  async function questionHostThreadUsable(threadId: string | null | undefined): Promise<string | null> {
+    if (threadId === null || threadId === undefined || threadId === "" || threadId.startsWith("starting:")) {
+      return null;
+    }
+    try {
+      const thread = await bb.sdk.threads.get({ threadId });
+      return planningHostThreadIsUsable(thread, null);
+    } catch {
+      return null;
+    }
+  }
+
+  function goalGrillPrompt(goal: GoalRecord): string {
+    const header = `You are the question host for Orchestrate Goal ${goal.id} in project ${goal.projectId}. Do not propose Goals or cards, do not start planning, and do not implement anything. Run the opt-in grill interview before this Goal is planned, using bb's AskUserQuestion tool.`;
+    const material = [
+      `Objective: ${goal.objective}`,
+      `Done when: ${goal.doneWhen !== "" ? goal.doneWhen : "(not specified)"}`,
+      `Limits: ${goal.limits !== "" ? goal.limits : "(none)"}`,
+      `Plan input: ${goal.planInput !== "" ? goal.planInput.slice(0, 6000) : "(none)"}`,
+      goal.attachments.length > 0 ? `Attachments: ${goal.attachments.map((item) => item.name).join(", ")}` : "",
+    ]
+      .filter((line) => line !== "")
+      .join("\n");
+    return [
+      header,
+      material,
+      "Interview rules: ask only decisions, one frontier at a time, in at most 2 rounds and at most 10 questions per AskUserQuestion call. Each question needs 2-4 concrete options with the recommended option first and clearly marked (Recommended); the human can always use Other for free text. Look up facts in the repository read-only yourself instead of asking the human.",
+      "Do not answer for the human and do not continue after the answers. When the interview is done, call orchestrate_goal_grill_record({ goalId: \"" + goal.id + "\", status: \"answered\", rounds: [{ index: 1, answers: [{ id, question, answer }] }] }) exactly once. If AskUserQuestion is unavailable, fails, or times out, call the same tool with status \"failed\" and a short error instead. Then end your turn; the plugin starts planning itself after a successful record.",
+    ].join("\n\n");
+  }
+
+  function boardQuestionHostPrompt(session: PlanningSession): string {
+    const interaction = planningInteractionOf(session);
+    const items =
+      interaction !== null && interaction.kind === "questions"
+        ? interaction.items.map((item) => ({
+            id: item.id,
+            question: item.text,
+            options: item.options,
+            recommended: item.recommended,
+            multiSelect: item.multiSelect,
+          }))
+        : [];
+    return [
+      `You are the question host for Orchestrate planning session ${session.id} (generation ${session.generation}, version ${session.version}) in project ${session.projectId}. Do not change the plan and do not implement anything. Ask the human the structured questions below using bb's AskUserQuestion tool, preserving each question id and its options and recommended option (2-4 options, recommended first, Other is always available). If a question has fewer than 2 options (for example from a legacy stored session or a custom prompt), derive 2-4 concrete options from the question and plan context yourself, mark the recommended one first as (Recommended), and keep its id and question; never fall back to free text only. Ask in batches of at most 10 questions per call.`,
+      `Questions JSON:\n${JSON.stringify(items, null, 2)}`,
+      `After all questions are answered, call orchestrate_planning_answer_questions({ sessionId: "${session.id}", generation: ${session.generation}, version: ${session.version}, answers: [{ id, question, answer }] }) exactly once, covering every question. If AskUserQuestion is unavailable, fails, or times out, call orchestrate_planning_questions_fail({ sessionId: "${session.id}", generation: ${session.generation}, version: ${session.version}, reason }) exactly once instead. Then end your turn; the planning runner continues itself.`,
+    ].join("\n\n");
+  }
+
+  function questionHostAllowedForSession(session: PlanningSession, threadId: string | null): boolean {
+    if (session.origin.kind === "thread" && session.origin.threadId !== null) {
+      return threadId === null || threadId === session.origin.threadId;
+    }
+    if (session.questionHostThreadId !== null) return threadId === session.questionHostThreadId;
+    if (threadId === null) return false;
+    if (coordinatorThreadIds.has(threadId)) return true;
+    if (session.targetId !== null) {
+      const goal = goalById(session.targetId);
+      if (goal?.originThreadId === threadId) return true;
+    }
+    return false;
+  }
+
+  async function failGoalGrill(goalId: string, reason: string): Promise<GoalRecord | null> {
+    clearPendingQuestionHost(`goal:${goalId}`);
+    const failed = await enqueue(async () => {
+      const current = goalById(goalId);
+      if (
+        current === undefined ||
+        current.grill?.status !== "waiting" ||
+        (current.status !== "planning" && current.status !== "queued")
+      ) {
+        return null;
+      }
+      current.grill = {
+        ...current.grill,
+        status: "failed",
+        threadId: null,
+        deadlineAt: null,
+        error: reason,
+      };
+      current.status = "blocked";
+      current.blockedKind = "unreachable";
+      current.error = `grill_failed: ${reason}`;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+    if (failed !== null) {
+      announceGoalFailure(failed);
+      scheduleFollowUpDiscovery(failed);
+      await startNextQueuedGoal(failed.projectId);
+    }
+    return failed;
+  }
+
+  async function failBoardQuestionHost(
+    sessionId: string,
+    generation: number,
+    hostThreadId: string | null,
+    reason: string,
+  ): Promise<void> {
+    clearPendingQuestionHost(`session:${sessionId}:${generation}`);
+    const current = planningRunner.get(sessionId);
+    if (current === null || current.generation !== generation) return;
+    if (current.status !== "waiting" || current.waitingFor !== "questions") return;
+    if (hostThreadId !== null && current.questionHostThreadId !== null && current.questionHostThreadId !== hostThreadId) {
+      return;
+    }
+    const failed = await planningRunner.failQuestionHost(sessionId, reason);
+    await reconcileBoardGoalPlanning(failed).catch((error: unknown) => {
+      bb.log.warn(`board questions failure sync failed: ${errorText(error)}`);
+    });
+  }
+
+  async function ensureGoalGrill(goalId: string): Promise<void> {
+    const goal = goalById(goalId);
+    if (
+      goal === undefined ||
+      goal.origin.kind !== "board" ||
+      goal.grill?.status !== "waiting" ||
+      (goal.status !== "planning" && goal.status !== "queued")
+    ) {
+      return;
+    }
+    const key = `goal:${goalId}`;
+    if (pendingQuestionHosts.has(key)) return;
+    const running = questionHostStarts.get(key);
+    if (running !== undefined) {
+      await running;
+      return;
+    }
+    const start = (async () => {
+      try {
+        await ensureGoalGrillInner(goalId);
+      } finally {
+        questionHostStarts.delete(key);
+      }
+    })();
+    questionHostStarts.set(key, start);
+    await start;
+  }
+
+  async function ensureGoalGrillInner(goalId: string): Promise<void> {
+    const goal = goalById(goalId);
+    if (
+      goal === undefined ||
+      goal.origin.kind !== "board" ||
+      goal.grill?.status !== "waiting" ||
+      (goal.status !== "planning" && goal.status !== "queued")
+    ) {
+      return;
+    }
+    const key = `goal:${goalId}`;
+    if (pendingQuestionHosts.has(key)) return;
+    const now = Date.now();
+    if (goal.grill.deadlineAt !== null && goal.grill.deadlineAt <= now) {
+      await failGoalGrill(goalId, "timeout waiting for grill answers");
+      return;
+    }
+    if (goal.grill.threadId !== null) {
+      const usable = await questionHostThreadUsable(goal.grill.threadId);
+      if (usable === null) {
+        await failGoalGrill(goalId, "question host thread is no longer usable");
+        return;
+      }
+      const deadlineAt = goal.grill.deadlineAt ?? now + QUESTION_HOST_TIMEOUT_MS;
+      const current = await enqueue(async () => {
+        const found = goalById(goalId);
+        if (found?.grill?.status === "waiting") {
+          found.grill.deadlineAt = deadlineAt;
+          found.updatedAt = Date.now();
+          await persistGoals();
+        }
+        return found;
+      });
+      if (current?.grill?.status === "waiting") {
+        schedulePendingQuestionHost({ kind: "goal", targetId: goalId, generation: 0, threadId: usable, deadlineAt });
+      }
+      return;
+    }
+    const message = goalGrillPrompt(goal);
+    const preferred = await questionHostThreadUsable(goal.originThreadId);
+    const deadlineAt = now + QUESTION_HOST_TIMEOUT_MS;
+    try {
+      if (preferred !== null) {
+        await enqueue(async () => {
+          const current = goalById(goalId);
+          if (current?.grill?.status !== "waiting") return;
+          current.grill.threadId = preferred;
+          current.grill.deadlineAt = deadlineAt;
+          current.updatedAt = Date.now();
+          await persistGoals();
+        });
+        await sendText(preferred, message);
+        schedulePendingQuestionHost({ kind: "goal", targetId: goalId, generation: 0, threadId: preferred, deadlineAt });
+        return;
+      }
+      const created = await startCoordinator({
+        message,
+        title: `Grill: ${goalShort(goal.objective, 48)}`,
+        projectId: goal.projectId,
+        parentThreadId: goal.originThreadId,
+      });
+      const current = await enqueue(async () => {
+        const found = goalById(goalId);
+        if (found?.grill?.status === "waiting") {
+          found.grill.threadId = created.threadId;
+          found.grill.deadlineAt = deadlineAt;
+          found.updatedAt = Date.now();
+          await persistGoals();
+        }
+        return found;
+      });
+      if (current?.grill?.status === "waiting") {
+        schedulePendingQuestionHost({ kind: "goal", targetId: goalId, generation: 0, threadId: created.threadId, deadlineAt });
+      }
+    } catch (error) {
+      await failGoalGrill(goalId, `could not reach question host: ${errorText(error)}`);
+    }
+  }
+
+  async function ensureBoardQuestionHost(view: PlanningSession): Promise<void> {
+    const key = `session:${view.id}:${view.generation}`;
+    if (pendingQuestionHosts.has(key)) return;
+    const running = questionHostStarts.get(key);
+    if (running !== undefined) {
+      await running;
+      return;
+    }
+    const start = (async () => {
+      try {
+        await ensureBoardQuestionHostInner(view);
+      } finally {
+        questionHostStarts.delete(key);
+      }
+    })();
+    questionHostStarts.set(key, start);
+    await start;
+  }
+
+  async function ensureBoardQuestionHostInner(view: PlanningSession): Promise<void> {
+    if (view.origin.kind !== "board" || view.status !== "waiting" || view.waitingFor !== "questions") return;
+    const session = planningRunner.get(view.id);
+    if (session === null || session.status !== "waiting" || session.waitingFor !== "questions") return;
+    const key = `session:${session.id}:${session.generation}`;
+    if (pendingQuestionHosts.has(key)) return;
+    const now = Date.now();
+    const storedDeadline = session.questionHostDeadlineAt;
+    const deadlineAt = storedDeadline ?? now + QUESTION_HOST_TIMEOUT_MS;
+    if (storedDeadline !== null && storedDeadline !== undefined && storedDeadline <= now) {
+      await failBoardQuestionHost(session.id, session.generation, null, "timeout waiting for answers");
+      return;
+    }
+    const hostThreadId = session.questionHostThreadId;
+    if (hostThreadId !== null && hostThreadId !== undefined) {
+      const usable = await questionHostThreadUsable(hostThreadId);
+      if (usable === null) {
+        await failBoardQuestionHost(session.id, session.generation, hostThreadId ?? null, "question host thread is no longer usable");
+        return;
+      }
+      schedulePendingQuestionHost({
+        kind: "board-questions",
+        targetId: session.id,
+        generation: session.generation,
+        threadId: usable,
+        deadlineAt,
+      });
+      return;
+    }
+    const goal = session.targetId !== null ? goalById(session.targetId) : undefined;
+    const preferred = await questionHostThreadUsable(goal?.originThreadId ?? null);
+    const message = boardQuestionHostPrompt(session);
+    try {
+      if (preferred !== null) {
+        await planningRunner.attachQuestionHost(session.id, { threadId: preferred, deadlineAt, kind: goal?.originThreadId === preferred ? "origin" : "coordinator" });
+        schedulePendingQuestionHost({
+          kind: "board-questions",
+          targetId: session.id,
+          generation: session.generation,
+          threadId: preferred,
+          deadlineAt,
+        });
+        await sendText(preferred, message);
+        return;
+      }
+      const created = await startCoordinator({
+        message,
+        title: `Planning questions: ${goalShort(goal?.objective ?? session.request, 48)}`,
+        projectId: session.projectId,
+        parentThreadId: goal?.originThreadId ?? null,
+      });
+      await planningRunner.attachQuestionHost(session.id, { threadId: created.threadId, deadlineAt, kind: "coordinator" });
+      schedulePendingQuestionHost({
+        kind: "board-questions",
+        targetId: session.id,
+        generation: session.generation,
+        threadId: created.threadId,
+        deadlineAt,
+      });
+    } catch (error) {
+      await failBoardQuestionHost(session.id, session.generation, null, `could not reach question host: ${errorText(error)}`);
+    }
+  }
+
+  async function recoverPendingQuestionHosts(): Promise<void> {
+    for (const goal of Object.values(goals)) {
+      if (goal.origin.kind === "board" && goal.grill?.status === "waiting") await ensureGoalGrill(goal.id);
+    }
+    for (const session of planningRunner.list()) {
+      if (session.origin.kind === "board" && session.status === "waiting" && session.waitingFor === "questions") {
+        await ensureBoardQuestionHost(session);
+      }
+    }
+  }
+
+  async function handlePendingQuestionHostThreadLost(threadId: string, reason: string): Promise<void> {
+    const affected = [...pendingQuestionHosts.values()].filter((pending) => pending.threadId === threadId);
+    for (const pending of affected) {
+      if (pending.kind === "goal") {
+        await failGoalGrill(pending.targetId, reason);
+      } else {
+        await failBoardQuestionHost(pending.targetId, pending.generation, pending.threadId, reason);
+      }
+    }
+  }
 
   async function startPlanningSession(input: {
     projectId: string;
@@ -6595,7 +7043,32 @@ export default async function plugin(bb: BbPluginApi) {
     planInput?: string;
     attachments?: Array<{ name: string; content: string }>;
     definitionOfDone?: string;
+    grill?: PlanningGrillRecord | null;
   }): Promise<PlanningSession> {
+    const grill = normalizePlanningGrill(input.grill);
+    const targetGoal = input.targetId !== null && input.targetId !== undefined ? goalById(input.targetId) : undefined;
+    if (targetGoal?.grill?.status === "waiting") {
+      if (input.origin.kind !== "thread") {
+        throw new PlanningError("grill_waiting", "Goal is waiting for its question host to record the grill answers before planning can start.");
+      }
+      if (grill === null || grill.rounds.length === 0) {
+        throw new PlanningError(
+          "grill_required",
+          "This Run has grill enabled: ask the frontier decisions with AskUserQuestion in the origin thread and pass the accepted answers as grill to orchestrate_planning_start.",
+        );
+      }
+      targetGoal.grill = {
+        ...targetGoal.grill,
+        status: "answered",
+        rounds: grill.rounds,
+        answeredAt: grill.answeredAt ?? Date.now(),
+        threadId: input.origin.threadId,
+        deadlineAt: null,
+        error: null,
+      };
+      targetGoal.updatedAt = Date.now();
+      await persistGoals();
+    }
     const cfg = await getConfig();
     const projectRoot = input.projectRoot ?? (await planningProjectRoot(input.projectId));
     const contractDigest = await buildContractDigest(projectRoot).catch(() => "");
@@ -6622,6 +7095,7 @@ export default async function plugin(bb: BbPluginApi) {
       definitionOfDone: input.definitionOfDone ?? cfg.definitionOfDone,
       contractDigest,
       prompts: planningPromptsForProject(cfg, input.projectId),
+      ...(grill === null ? {} : { grill }),
     });
   }
 
@@ -8130,6 +8604,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   async function goalPlannerPrompt(goal: GoalRecord): Promise<string> {
     const cfg = await getConfig();
+    const grillBlock =
+      goal.grill?.status === "answered"
+        ? grillDecisionsPromptBlock({
+            rounds: goal.grill.rounds,
+            answeredAt: goal.grill.answeredAt ?? null,
+          })
+        : "";
     const feedback =
       goal.plannerFeedback !== null
         ? `The human requested changes to the previous plan:\n${goal.plannerFeedback}\n\nPrevious plan:\n${goal.planMarkdown ?? goal.previousPlanMarkdown ?? "(none)"}`
@@ -8183,6 +8664,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         },
         GOAL_PLANNER_PLACEHOLDERS,
       ) +
+        (grillBlock === "" ? "" : `\n\n${grillBlock}`) +
         (startingMaterial === "" ? "" : `\n\n${startingMaterial}`) +
         kindNote +
         (contractDigest === ""
@@ -12491,8 +12973,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (session.generation !== current.planGeneration) return null;
       let planned = false;
       if (session.status === "failed") {
-        current.status = "failed";
-        current.error = `Structured planning failed: ${session.error ?? "planning session failed"}`;
+        if ((session.error ?? "").startsWith("questions_host_failed:")) {
+          current.status = "blocked";
+          current.blockedKind = "unreachable";
+          current.error = session.error ?? "questions_host_failed: question host failed";
+        } else {
+          current.status = "failed";
+          current.error = `Structured planning failed: ${session.error ?? "planning session failed"}`;
+        }
       } else {
         try {
           await storePlanDraft(current, runPlanFromSession(session));
@@ -12543,6 +13031,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   }
 
   async function spawnStructuredGoalPlanning(goal: GoalRecord, projectId: string): Promise<void> {
+    if (goal.grill?.status === "waiting") return;
     try {
       const found = boardGoalPlanningSession(goal.id, projectId);
       const existing = found !== null && found.status === "cancelled" ? null : found;
@@ -12552,6 +13041,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         limits: goal.limits,
         planInput: goal.planInput ?? "",
         attachments: goal.attachments ?? [],
+        ...(goal.grill?.status === "answered"
+          ? {
+              grill: {
+                rounds: goal.grill.rounds,
+                answeredAt: goal.grill.answeredAt ?? null,
+                threadId: goal.grill.threadId,
+              },
+            }
+          : {}),
       };
       if (existing !== null) {
         if (existing.generation === goal.planGeneration) {
@@ -12587,6 +13085,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         autonomy: goal.autonomy,
         ...inputs,
         definitionOfDone: goal.definitionOfDone,
+        ...(goal.grill?.status === "answered"
+          ? {
+              grill: {
+                rounds: goal.grill.rounds,
+                answeredAt: goal.grill.answeredAt ?? null,
+                threadId: goal.grill.threadId,
+              },
+            }
+          : {}),
       });
       await reconcileBoardGoalPlanning(started);
     } catch (error) {
@@ -12612,6 +13119,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   async function spawnGoalPlanner(goalId: string, projectId: string): Promise<void> {
     const goal = goalById(goalId);
     if (goal === undefined || goal.status !== "planning") return;
+    if (goal.grill?.status === "waiting") return;
     if (planningModeOf(goal) === "structured") {
       await spawnStructuredGoalPlanning(goal, projectId);
       return;
@@ -12690,6 +13198,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   async function startNextQueuedGoal(projectId: string): Promise<void> {
     const next = await enqueue(async () => {
       if (setupInProgress(projectId)) return null;
+      if (
+        Object.values(goals).some(
+          (goal) =>
+            goal.projectId === projectId &&
+            goal.grill?.status === "waiting" &&
+            goal.status !== "cancelled",
+        )
+      ) {
+        return null;
+      }
       while (true) {
         const queued = queuedGoals(projectId).find((candidate) => {
           const key = goalCheckoutKey(candidate);
@@ -12819,6 +13337,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     autoApprovePlan?: boolean;
     /** Opt-in git delivery policy resolved at creation (absent = no git side effects). */
     gitPolicy?: GoalGitPolicy;
+    /** Opt-in grill interview before planning starts. */
+    grill?: boolean;
     /** Auto-follow only: replace a blocked parent goal with this follow-up. */
     supersedeBlockedParent?: string;
     /** Auto-follow only: atomically link this child to its parent and verify maxPerRun. */
@@ -12939,6 +13459,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         status: queued ? "queued" : "planning",
         startMode,
         error: null,
+        ...(args.grill === true
+          ? { grill: { status: "waiting" as const, threadId: null, deadlineAt: null, rounds: [], error: null } }
+          : {}),
         createdAt: now,
         updatedAt: now,
         ...(args.autoApprovePlan === true ? { autoApprovePlan: true } : {}),
@@ -13044,6 +13567,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     gitCommit?: GoalGitPolicy["commit"];
     gitBranch?: GoalGitPolicy["branch"];
     gitPush?: GoalGitPolicy["push"];
+    grill?: boolean;
   }, options?: { onCreated?: (goal: GoalRecord) => void }): Promise<GoalRecord> {
     const gitPolicy: GoalGitPolicy = {
       commit: args.gitCommit ?? configCache.goalGitCommit,
@@ -13071,10 +13595,21 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ...(args.reviewPolicy === undefined ? {} : { reviewPolicy: args.reviewPolicy }),
       ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
       startMode: args.startMode ?? "queue",
+      ...(args.grill === true ? { grill: true } : {}),
       provenance: { config: { source: "default" } },
       gitPolicy,
     });
     options?.onCreated?.(goal);
+    if (goal.origin.kind === "board" && goal.grill?.status === "waiting") {
+      await ensureGoalGrill(goal.id);
+      const refreshed = goalById(goal.id) ?? goal;
+      if (refreshed.status === "queued") {
+        void startNextQueuedGoal(refreshed.projectId).catch((error: unknown) => {
+          bb.log.warn(`queued goal start failed: ${errorText(error)}`);
+        });
+      }
+      return refreshed;
+    }
     if (goal.status === "queued") {
       void startNextQueuedGoal(goal.projectId).catch((error: unknown) => {
         bb.log.warn(`queued goal start failed: ${errorText(error)}`);
@@ -13110,6 +13645,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     autonomy?: RunAutonomy;
     planningMode?: PlanningMode;
     provenance?: z.infer<typeof runConfigAdviceSchema>;
+    grill?: boolean;
   }): Promise<GoalRecord> {
     const lane = args.lane ?? "full";
     const autonomy = args.autonomy ?? configCache.runAutonomy;
@@ -13144,6 +13680,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
       provenance,
       gitPolicy,
+      ...(args.grill === true ? { grill: true } : {}),
     });
   }
 
@@ -13911,6 +14448,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }
         if (current.plannerThreadId !== null) threadsToStop.push(current.plannerThreadId);
         for (const fix of current.fixThreads ?? []) threadsToStop.push(fix.threadId);
+        if (current.grill?.status === "waiting") {
+          clearPendingQuestionHost(`goal:${current.id}`);
+          current.grill = {
+            ...current.grill,
+            status: "failed",
+            threadId: null,
+            deadlineAt: null,
+            error: "Goal stopped before grill answers.",
+          };
+        }
         current.currentWorkerThreadId = null;
         current.plannerThreadId = null;
         current.status = "cancelled";
@@ -13942,6 +14489,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         });
         const planning = boardGoalPlanningSession(stopped.id, projectId);
         if (planning !== null && (planning.status === "running" || planning.status === "waiting")) {
+          clearPendingQuestionHostsForSession(planning.id);
           void planningRunner.cancel(planning.id).catch((error: unknown) => {
             bb.log.warn(`goal planning cancel failed: ${errorText(error)}`);
           });
@@ -14292,6 +14840,42 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
 
   async function retryBlockedGoal(projectId: string, expectedRunId?: string): Promise<GoalRecord> {
     const cfg = await getConfig();
+    const precheck = resolveGoalForMutation(projectId, expectedRunId);
+    if (
+      precheck.status === "blocked" &&
+      precheck.origin.kind === "board" &&
+      planningModeOf(precheck) === "structured" &&
+      (precheck.error ?? "").startsWith("questions_host_failed:")
+    ) {
+      const failedSession = planningRunner
+        .list(precheck.projectId)
+        .find(
+          (session) =>
+            session.origin.kind === "board" &&
+            session.targetId === precheck.id &&
+            session.generation === precheck.planGeneration &&
+            session.status === "failed" &&
+            (session.error ?? "").startsWith("questions_host_failed:"),
+        );
+      if (failedSession !== undefined) {
+        const rearmed = await enqueue(async () => {
+          const current = goalById(precheck.id);
+          if (current === undefined || current.status !== "blocked") return precheck;
+          current.status = "planning";
+          current.error = null;
+          current.blockedKind = null;
+          current.updatedAt = Date.now();
+          await persistGoals();
+          return current;
+        });
+        await planningRunner.rearmQuestions(failedSession.id);
+        await captureGoalSyncBaseline(rearmed.id, "goal-start");
+        requestKick(projectId);
+        const rearmedSession = planningRunner.get(failedSession.id);
+        if (rearmedSession !== null) await ensureBoardQuestionHost(rearmedSession);
+        return rearmed;
+      }
+    }
     const retried = await enqueue(async () => {
       const current = resolveGoalForMutation(projectId, expectedRunId);
       if (current.status !== "blocked") {
@@ -14303,6 +14887,24 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               }
             : {}),
         });
+      }
+      if (
+        current.status === "blocked" &&
+        current.grill?.status === "failed"
+      ) {
+        current.grill = {
+          ...current.grill,
+          status: "waiting",
+          threadId: null,
+          deadlineAt: null,
+          error: null,
+        };
+        current.status = current.startMode === "queue" && setupInProgress(projectId) ? "queued" : "planning";
+        current.error = null;
+        current.blockedKind = null;
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return current;
       }
       for (const card of current.cards) {
         if (card.status !== "blocked") continue;
@@ -14365,6 +14967,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     });
     await captureGoalSyncBaseline(retried.id, "goal-start");
     requestKick(projectId);
+    if (retried.grill?.status === "waiting") {
+      await ensureGoalGrill(retried.id);
+      return goalById(retried.id) ?? retried;
+    }
     return retried;
   }
 
@@ -16627,6 +17233,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         planInput: args.planInput,
         attachments: args.attachments,
         definitionOfDone: args.definitionOfDone,
+        ...(args.grill === undefined ? {} : { grill: args.grill }),
       }),
     }),
     planning_get: async ({ sessionId }) => ({ session: planningRunner.get(sessionId) }),
@@ -16928,7 +17535,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const goal = latestGoal(projectId);
       return { goal: goal === undefined ? null : goalViewWithSync(goal) };
     },
-    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush }) => ({
+    goal_create: async ({ projectId, objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush, grill }) => ({
       goal: goalViewWithSync(
         await createGoal({
           projectId,
@@ -16944,6 +17551,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           ...(gitCommit === undefined ? {} : { gitCommit }),
           ...(gitBranch === undefined ? {} : { gitBranch }),
           ...(gitPush === undefined ? {} : { gitPush }),
+          ...(grill === undefined ? {} : { grill }),
           originThreadId: null,
         }),
       ),
@@ -16977,6 +17585,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         autonomy: args.autonomy,
         ...(args.planningMode === undefined ? {} : { planningMode: args.planningMode }),
         ...(args.provenance === undefined ? {} : { provenance: args.provenance }),
+        ...(args.grill === undefined ? {} : { grill: args.grill }),
       });
       return { run: goalViewWithSync(run) };
     },
@@ -17127,16 +17736,22 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       timezone,
       message,
       autoCreateGoals,
+      autoCreateCards,
+      autoStartCards,
       autoApprovePlan,
       autonomy,
+      freshThread,
     }) =>
       createCoordinatorCheckin({
         projectId: requireProjectId(projectId),
         cron,
         timezone,
         autoCreateGoals,
+        autoCreateCards: autoCreateCards === true,
+        autoStartCards: autoStartCards === true,
         autoApprovePlan,
         autonomy,
+        freshThread: freshThread === true,
         ...(name === undefined ? {} : { name }),
         ...(message === undefined ? {} : { message }),
       }),
@@ -17148,8 +17763,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       timezone,
       message,
       autoCreateGoals,
+      autoCreateCards,
+      autoStartCards,
       autoApprovePlan,
       autonomy,
+      freshThread,
     }) =>
       updateCoordinatorCheckin({
         projectId: requireProjectId(projectId),
@@ -17157,8 +17775,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         cron,
         timezone,
         autoCreateGoals,
+        autoCreateCards: autoCreateCards === true,
+        autoStartCards: autoStartCards === true,
         autoApprovePlan,
         autonomy,
+        freshThread: freshThread === true,
         ...(name === undefined ? {} : { name }),
         ...(message === undefined ? {} : { message }),
       }),
@@ -17498,9 +18119,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       gitCommit: gitCommitPolicySchema.optional(),
       gitBranch: gitBranchPolicySchema.optional(),
       gitPush: gitPushPolicySchema.optional(),
+      grill: z.boolean().optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush, grill, projectId }, context) {
       rejectCoordinatorDirectStart(context.threadId, "orchestrate_goal");
       const goal = await createGoal({
         projectId: projectId ?? context.projectId,
@@ -17516,6 +18138,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(gitCommit === undefined ? {} : { gitCommit }),
         ...(gitBranch === undefined ? {} : { gitBranch }),
         ...(gitPush === undefined ? {} : { gitPush }),
+        ...(grill === undefined ? {} : { grill }),
         originThreadId: context.threadId ?? null,
       });
       return JSON.stringify({ goal: goalViewWithSync(goal) });
@@ -17539,9 +18162,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       autonomy: runAutonomySchema.optional(),
       planningMode: planningModeSchema.optional(),
       provenance: runConfigAdviceSchema.optional(),
+      grill: z.boolean().optional(),
       projectId: z.string().optional(),
     }),
-    async execute({ objective, doneWhen, limits, planInput, attachments, lane, autonomy, planningMode, provenance, projectId }, context) {
+    async execute({ objective, doneWhen, limits, planInput, attachments, lane, autonomy, planningMode, provenance, grill, projectId }, context) {
       if (context.threadId === undefined) {
         throw new Error("orchestrate_run must run inside a thread.");
       }
@@ -17558,6 +18182,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         autonomy,
         ...(planningMode === undefined ? {} : { planningMode }),
         ...(provenance === undefined ? {} : { provenance }),
+        ...(grill === undefined ? {} : { grill }),
       });
       return JSON.stringify({ run: goalViewWithSync(run) });
     },
@@ -17724,13 +18349,122 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         threadId: originThreadId,
       });
       const outcome = await adapter.answer(action);
-      if (outcome.session !== null) return outcome.session;
+      if (outcome.session !== null) {
+        clearPendingQuestionHostsForSession(sessionId);
+        return outcome.session;
+      }
       const refreshed = planningRunner.get(sessionId);
       if (refreshed === null) throw new Error(`planning session ${sessionId} was not found`);
+      clearPendingQuestionHostsForSession(sessionId);
       return refreshed;
     }
-    return applyPlanningAction(planningRunner, session, action);
+    if (session.origin.kind === "board") {
+      const hostThread = typeof context.threadId === "string" && context.threadId !== "" ? context.threadId : null;
+      if (action.kind === "questions" && !questionHostAllowedForSession(session, hostThread)) {
+        throw new PlanningInteractionError(
+          "not_question_host",
+          "Only this session's question-host thread may record answers.",
+        );
+      }
+    }
+    const problem = validatePlanningAction(planningInteractionOf(session), action);
+    if (problem !== null) throw new PlanningInteractionError("invalid_action", problem);
+    const result = await applyPlanningAction(planningRunner, session, action);
+    clearPendingQuestionHostsForSession(sessionId);
+    return result;
   };
+
+  bb.agents.registerTool({
+    name: "orchestrate_goal_grill_record",
+    description:
+      "Record the grill interview result for an Orchestrate Goal from its question-host thread, or report that the grill failed. On answered, the plugin persists the settled decisions and starts planning; on failed the Goal becomes blocked with the reason. Only the Goal's current question-host thread may call this.",
+    presentation: {
+      label: { pending: "Recording grill result", completed: "Recorded grill result" },
+    },
+    parameters: z.object({
+      goalId: z.string().trim().min(1).max(128),
+      status: z.enum(["answered", "failed"]),
+      rounds: z
+        .array(
+          z.object({
+            index: z.number().int().min(1).max(2).optional(),
+            answers: z.array(grillAnswerSchema).min(1).max(20),
+          }),
+        )
+        .max(2)
+        .optional(),
+      error: z.string().trim().max(4000).optional(),
+    }),
+    async execute(input, context) {
+      const threadId =
+        typeof context.threadId === "string" && context.threadId !== "" ? context.threadId : null;
+      if (threadId === null) {
+        throw new Error("orchestrate_goal_grill_record must run inside the Goal's question-host thread.");
+      }
+      if (input.status === "answered" && (input.rounds === undefined || input.rounds.length === 0)) {
+        throw new Error("An answered grill record needs at least one round of answers.");
+      }
+      if (input.status === "failed" && (input.error === undefined || input.error === "")) {
+        throw new Error("A failed grill record needs an error reason.");
+      }
+      const goal = goalById(input.goalId);
+      if (goal === undefined) throw new Error(`Goal ${input.goalId} was not found`);
+      if (goal.grill?.status !== "waiting" || (goal.status !== "planning" && goal.status !== "queued")) {
+        throw new Error(`Goal ${goal.id} is not waiting for grill answers.`);
+      }
+      const allowed =
+        goal.grill.threadId === threadId ||
+        (goal.grill.threadId === null && coordinatorThreadIds.has(threadId));
+      if (!allowed) {
+        throw new Error(`Thread ${threadId} is not the question host for Goal ${goal.id}.`);
+      }
+      if (input.status === "failed") {
+        const reason = input.error!;
+        await failGoalGrill(goal.id, reason);
+        const latest = goalById(goal.id);
+        return JSON.stringify({ goal: latest === undefined ? null : goalViewWithSync(latest) });
+      }
+      clearPendingQuestionHost(`goal:${goal.id}`);
+      const saved = await enqueue(async () => {
+        const current = goalById(goal.id);
+        if (current === undefined || current.grill?.status !== "waiting") {
+          throw new Error(`Goal ${goal.id} is not waiting for grill answers.`);
+        }
+        current.grill = {
+          ...current.grill,
+          status: "answered",
+          threadId: current.grill.threadId ?? threadId,
+          deadlineAt: null,
+          rounds: (input.rounds ?? []).map((round, index) => ({
+            index: round.index ?? index + 1,
+            answers: round.answers.map((answer) => ({
+              ...(answer.id === undefined ? {} : { id: answer.id }),
+              question: answer.question.trim(),
+              answer: answer.answer.trim(),
+            })),
+          })),
+          answeredAt: Date.now(),
+          error: null,
+        };
+        current.updatedAt = Date.now();
+        await persistGoals();
+        return current;
+      });
+      if (saved.status === "planning") {
+        try {
+          await spawnGoalPlanner(saved.id, saved.projectId);
+        } catch (error) {
+          bb.log.warn(`goal planning start after grill failed: ${errorText(error)}`);
+        }
+      } else if (saved.status === "queued") {
+        void startNextQueuedGoal(saved.projectId).catch((error: unknown) => {
+          bb.log.warn(`queued goal start after grill failed: ${errorText(error)}`);
+        });
+      }
+      const latest = goalById(saved.id) ?? saved;
+      return JSON.stringify({ goal: goalViewWithSync(latest) });
+    },
+  });
 
   bb.agents.registerTool({
     name: "orchestrate_planning_start",
@@ -17751,6 +18485,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       planInput: z.string().max(GOAL_PLAN_INPUT_MAX).optional(),
       attachments: z.array(goalAttachmentSchema).max(GOAL_ATTACHMENT_MAX_COUNT).optional(),
       definitionOfDone: z.string().max(60000).optional(),
+      grill: planningGrillSchema,
     }),
     async execute(input, context) {
       const projectId = input.projectId ?? context.projectId;
@@ -17771,6 +18506,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         planInput: input.planInput,
         attachments: input.attachments,
         definitionOfDone: input.definitionOfDone,
+        ...(input.grill === undefined ? {} : { grill: input.grill }),
       });
       return JSON.stringify({ session });
     },
@@ -17826,6 +18562,46 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           },
         ),
       });
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "orchestrate_planning_questions_fail",
+    description:
+      "Report that the planning question-host could not get answers (AskUserQuestion unavailable, failed or timed out). Only this session's question-host thread may call it while the questions gate is waiting.",
+    presentation: { label: { pending: "Reporting question-host failure", completed: "Reported question-host failure" } },
+    parameters: z.object({
+      sessionId: z.string().trim().min(1).max(128),
+      generation: z.number().int().min(1),
+      version: z.number().int().min(1),
+      reason: z.string().trim().min(1).max(4000),
+    }),
+    async execute(input, context) {
+      const session = planningRunner.get(input.sessionId);
+      if (session === null) throw new Error(`planning session ${input.sessionId} was not found`);
+      if (session.generation !== input.generation) {
+        throw new Error(`generation ${input.generation} does not match current generation ${session.generation}`);
+      }
+      if (session.version !== input.version) {
+        throw new Error(`version ${input.version} does not match current version ${session.version}`);
+      }
+      if (session.status !== "waiting" || session.waitingFor !== "questions") {
+        throw new Error("The planning session is not waiting for questions.");
+      }
+      const threadId =
+        typeof context.threadId === "string" && context.threadId !== "" ? context.threadId : null;
+      if (!questionHostAllowedForSession(session, threadId)) {
+        throw new PlanningInteractionError(
+          "not_question_host",
+          "Only this session's question-host thread may report a question-host failure.",
+        );
+      }
+      clearPendingQuestionHostsForSession(session.id);
+      const failed = await planningRunner.failQuestionHost(session.id, input.reason);
+      await reconcileBoardGoalPlanning(failed).catch((error: unknown) => {
+        bb.log.warn(`board questions failure sync failed: ${errorText(error)}`);
+      });
+      return JSON.stringify({ session: failed });
     },
   });
 
@@ -18857,6 +19633,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               type: "string",
               description: "Per-goal git push override: off, branch or pr; requires gitBranch goal (default from settings)",
             },
+            grill: {
+              type: "boolean",
+              description: "Run a short grill interview (AskUserQuestion) before planning starts",
+            },
             ...jsonOption,
           },
           async run(input, context) {
@@ -18964,6 +19744,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               ...(gitCommit === undefined ? {} : { gitCommit }),
               ...(gitBranch === undefined ? {} : { gitBranch }),
               ...(gitPush === undefined ? {} : { gitPush }),
+              ...(input.options.grill === true ? { grill: true } : {}),
               originThreadId: context.threadId ?? null,
             });
             return {
@@ -19354,8 +20135,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             timezone: { type: "string", required: true, description: "IANA timezone" },
             message: { type: "string", description: "Message sent to the coordinator on every check-in run" },
             autoCreateGoals: { type: "boolean", description: "Allow check-in runs to create Goals unprompted" },
+            autoCreateCards: { type: "boolean", description: "Allow check-in runs to create Cards unprompted" },
+            autoStartCards: { type: "boolean", description: "Approve and start workers for auto-created Cards (requires autoCreateCards)" },
             autoApprovePlan: { type: "boolean", description: "Allow check-in runs to approve the Goal plan" },
             autonomy: { type: "string", description: "Run autonomy: auto (default) or supervised" },
+            freshThread: { type: "boolean", description: "Run each check-in on a new hidden coordinator thread instead of reusing the stored history" },
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
           },
@@ -19373,8 +20157,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               timezone: input.options.timezone,
               ...(input.options.message === undefined ? {} : { message: input.options.message }),
               autoCreateGoals: input.options.autoCreateGoals === true,
+              autoCreateCards: input.options.autoCreateCards === true,
+              autoStartCards: input.options.autoStartCards === true,
               autoApprovePlan: input.options.autoApprovePlan === true,
               autonomy,
+              freshThread: input.options.freshThread === true,
             });
             return {
               exitCode: 0,
@@ -19394,8 +20181,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             timezone: { type: "string", required: true, description: "IANA timezone" },
             message: { type: "string", description: "Message sent to the coordinator on every check-in run" },
             autoCreateGoals: { type: "boolean", description: "Allow check-in runs to create Goals unprompted" },
+            autoCreateCards: { type: "boolean", description: "Allow check-in runs to create Cards unprompted" },
+            autoStartCards: { type: "boolean", description: "Approve and start workers for auto-created Cards (requires autoCreateCards)" },
             autoApprovePlan: { type: "boolean", description: "Allow check-in runs to approve the Goal plan" },
             autonomy: { type: "string", description: "Run autonomy: auto (default) or supervised" },
+            freshThread: { type: "boolean", description: "Run each check-in on a new hidden coordinator thread instead of reusing the stored history" },
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             ...jsonOption,
           },
@@ -19414,8 +20204,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               timezone: input.options.timezone,
               ...(input.options.message === undefined ? {} : { message: input.options.message }),
               autoCreateGoals: input.options.autoCreateGoals === true,
+              autoCreateCards: input.options.autoCreateCards === true,
+              autoStartCards: input.options.autoStartCards === true,
               autoApprovePlan: input.options.autoApprovePlan === true,
               autonomy,
+              freshThread: input.options.freshThread === true,
             });
             return {
               exitCode: 0,
@@ -19977,7 +20770,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             project: { type: "string", description: "Project id (defaults to the invoker's project)" },
             autoCreateGoals: {
               type: "boolean",
-              description: "Check-in policy: auto-create Goals the coordinator proposes (Cards still wait for approval)",
+              description: "Check-in policy: auto-create Goals the coordinator proposes",
+            },
+            autoCreateCards: {
+              type: "boolean",
+              description: "Check-in policy: auto-create cards the coordinator proposes",
+            },
+            autoStartCards: {
+              type: "boolean",
+              description: "Check-in policy: approve and start auto-created cards (requires autoCreateCards)",
             },
             autoApprovePlan: {
               type: "boolean",
@@ -19987,15 +20788,33 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               type: "string",
               description: "Check-in policy autonomy for auto-created Goals: auto (default) or supervised",
             },
+            freshThread: {
+              type: "boolean",
+              description: "Start this run on a new hidden coordinator thread instead of reusing the stored thread history",
+            },
             ...jsonOption,
           },
           async run(input, context) {
             rejectCoordinatorRecursion(context.threadId, "bb orchestrate coordinator");
             const autoCreateGoals = input.options.autoCreateGoals === true;
+            const autoCreateCards = input.options.autoCreateCards === true;
+            const autoStartCards = input.options.autoStartCards === true;
             const autoApprovePlan = input.options.autoApprovePlan === true;
             const autonomyInput = input.options.autonomy;
+            if ((autoApprovePlan || autonomyInput !== undefined) && !autoCreateGoals) {
+              throw new PluginCliError(
+                "Check-in policy flags --autoApprovePlan and --autonomy require --autoCreateGoals.",
+                { code: "checkin_policy_invalid" },
+              );
+            }
+            if (autoStartCards && !autoCreateCards) {
+              throw new PluginCliError(
+                "Check-in policy flag --autoStartCards requires --autoCreateCards.",
+                { code: "checkin_policy_invalid" },
+              );
+            }
             let policy: CoordinatorRunPolicy | undefined;
-            if (autoCreateGoals) {
+            if (autoCreateGoals || autoCreateCards) {
               const autonomy: CoordinatorRunAutonomy =
                 autonomyInput === "supervised" ? "supervised" : "auto";
               if (autonomyInput !== undefined && autonomyInput !== "auto" && autonomyInput !== "supervised") {
@@ -20006,20 +20825,18 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               }
               policy = normalizeCoordinatorPolicy({
                 autoCreateGoals,
+                autoCreateCards,
+                autoStartCards,
                 autoApprovePlan,
                 autonomy,
               });
-            } else if (autoApprovePlan || autonomyInput !== undefined) {
-              throw new PluginCliError(
-                "Check-in policy flags --autoApprovePlan and --autonomy require --autoCreateGoals.",
-                { code: "checkin_policy_invalid" },
-              );
             }
             const result = await startCoordinator({
               message: input.options.message,
               ...(input.options.title === undefined ? {} : { title: input.options.title }),
               projectId: requireProjectId(input.options.project ?? context.projectId),
               parentThreadId: context.threadId ?? null,
+              freshThread: input.options.freshThread === true,
               ...(policy === undefined ? {} : { policy }),
             });
             return {
@@ -20184,6 +21001,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               type: "string",
               description: "one-shot or structured for create (default from settings)",
             },
+            grill: {
+              type: "boolean",
+              description: "Opt into the grill interview before planning (create)",
+            },
             doneWhen: { type: "string", description: "Shell command that proves the whole Run (create)" },
             limits: { type: "string", description: "Constraints / non-goals for create (advisory)" },
             planInput: {
@@ -20295,6 +21116,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 ...(typeof input.options.planInput === "string" ? { planInput: input.options.planInput } : {}),
                 ...(attachments.length === 0 ? {} : { attachments }),
                 ...(provenance === undefined ? {} : { provenance }),
+                ...(input.options.grill === true ? { grill: true } : {}),
               });
               return emit({ run: goalViewWithSync(run) }, goalSummary(run));
             }
@@ -20998,11 +21820,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (digest !== "") sections.push(digest);
     sections.push(`## Current state\n${await projectStateBlock(projectId)}`);
     sections.push(
-      `Tools: orchestrate_propose (kind "goal": objective plus optional doneWhen/limits/planInput; kind "card": text plus optional title/taskKind and deps — the existing Kanvas card ids this card must wait for, applied as the card's dependencies when approved) queues work for the human's approval in the Coordinator dialog — nothing starts until they approve; orchestrate_digest; CLI \`bb orchestrate followups <runId>\` (proposed follow-ups) and \`bb orchestrate goal-status --project ${projectId} --json\`. When a card you propose touches the same files as, or builds on, a card still in flight or not yet done, pass deps with the id of the LAST card of that chain (e.g. ["DDC-08"]) instead of only saying it in the text. Starting Goals, Runs or intake cards directly (tools or the bb orchestrate CLI) is blocked in this thread. Plan approval, card acceptance and cancellation stay with the human and are blocked from this thread too.`,
+      `Tools: orchestrate_propose (kind "goal": objective plus optional doneWhen/limits/planInput; kind "card": text plus optional title/taskKind and deps — the existing Kanvas card ids this card must wait for, applied as the card's dependencies when approved) queues work for the human's approval in the Coordinator dialog (unless this run's check-in policy token auto-creates it; nothing else starts until they approve); orchestrate_digest; CLI \`bb orchestrate followups <runId>\` (proposed follow-ups) and \`bb orchestrate goal-status --project ${projectId} --json\`. When a card you propose touches the same files as, or builds on, a card still in flight or not yet done, pass deps with the id of the LAST card of that chain (e.g. ["DDC-08"]) instead of only saying it in the text. Starting Goals, Runs or intake cards directly (tools or the bb orchestrate CLI) is blocked in this thread. Plan approval, card acceptance and cancellation stay with the human and are blocked from this thread too.`,
     );
     if (runPolicy !== undefined) {
+      const p = runPolicy.policy;
       sections.push(
-        `## Check-in automation policy (this run only)\nThe human opted this check-in into: auto-create Goals = yes; auto-approve the planner's plan = ${runPolicy.policy.autoApprovePlan ? "yes" : "no"}; default autonomy for auto-created Goals = ${runPolicy.policy.autonomy}. To create a Goal immediately instead of queuing it for approval, call orchestrate_propose with kind "goal" and policyToken "${runPolicy.token}". This token only works in this coordinator run; cards always wait for human approval. Mention every auto-created Goal (id and objective) in your concise report.`,
+        `## Check-in automation policy (this run only)\nThe human opted this check-in into: auto-create Goals = ${p.autoCreateGoals ? "yes" : "no"}; auto-create cards = ${p.autoCreateCards ? "yes" : "no"}; auto-start auto-created cards = ${p.autoStartCards ? "yes" : "no"}; auto-approve the planner's plan = ${p.autoApprovePlan ? "yes" : "no"}; default autonomy for auto-created Goals = ${p.autonomy}. To create work immediately instead of queuing it for approval, call orchestrate_propose with policyToken "${runPolicy.token}": use kind "goal" when related cards share one objective (the planner splits it into dependent cards) or kind "card" for standalone work. The token only works in this coordinator run, and only for the kinds this policy allows; kinds the policy does not auto-create still wait for human approval. Mention every auto-created Goal or card (id and title/objective) in your concise report.`,
       );
     }
     sections.push(`## ${directionHeading}\n${message}`);
@@ -21136,12 +21959,14 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(policyRequested ? { policyApplied: policy !== null } : {}),
       };
     }
-    if (args.kind === "goal" && policy?.autoCreateGoals === true) {
+    const autoCreateGoal = args.kind === "goal" && policy?.autoCreateGoals === true;
+    const autoCreateCard = args.kind === "card" && policy?.autoCreateCards === true;
+    if (autoCreateGoal || autoCreateCard) {
       const candidate = candidateForCheck;
       const list = coordinatorProposals[args.projectId] ?? [];
       const existing = list.find(
         (item) =>
-          item.kind === "goal" &&
+          item.kind === candidate.kind &&
           item.fingerprint === candidate.fingerprint &&
           item.status === "pending",
       );
@@ -21153,29 +21978,72 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           proposal: proposalView(existing),
         };
       }
-      const goal = await createGoal({
-        projectId: args.projectId,
-        objective: candidate.objective ?? "",
-        ...(candidate.doneWhen === undefined ? {} : { doneWhen: candidate.doneWhen }),
-        ...(candidate.limits === undefined ? {} : { limits: candidate.limits }),
-        ...(candidate.planInput === undefined ? {} : { planInput: candidate.planInput }),
-        originThreadId: args.threadId,
-        autonomy: policy.autonomy,
-        autoApprovePlan: policy.autoApprovePlan,
-      });
       let id = candidate.id;
       let suffix = 1;
       while (list.some((item) => item.id === id)) {
         id = `${candidate.id}-${suffix}`;
         suffix += 1;
       }
-      const record: CoordinatorProposal = {
-        ...candidate,
-        id,
-        status: "approved",
-        decidedAt: Date.now(),
-        resultId: goal.id,
-      };
+      let record: CoordinatorProposal;
+      let autoFields: Record<string, unknown>;
+      if (autoCreateGoal) {
+        const goal = await createGoal({
+          projectId: args.projectId,
+          objective: candidate.objective ?? "",
+          ...(candidate.doneWhen === undefined ? {} : { doneWhen: candidate.doneWhen }),
+          ...(candidate.limits === undefined ? {} : { limits: candidate.limits }),
+          ...(candidate.planInput === undefined ? {} : { planInput: candidate.planInput }),
+          originThreadId: args.threadId,
+          autonomy: policy?.autonomy ?? "auto",
+          autoApprovePlan: policy?.autoApprovePlan === true,
+        });
+        record = {
+          ...candidate,
+          id,
+          status: "approved",
+          decidedAt: Date.now(),
+          resultId: goal.id,
+        };
+        autoFields = { goalId: goal.id, goalStatus: goal.status };
+      } else {
+        const card = await createIntake({
+          projectId: args.projectId,
+          text: candidate.text ?? "",
+          title: candidate.title,
+          ...(candidate.taskKind === undefined ? {} : { kind: candidate.taskKind }),
+          ...(candidate.deps === undefined ? {} : { deps: candidate.deps }),
+        });
+        if (card.card === null) {
+          return { created: false, policyApplied: true, autoCreated: false };
+        }
+        let cardApproved = false;
+        let cardStarted = false;
+        let startError: string | undefined;
+        if (policy?.autoStartCards === true) {
+          try {
+            await rpcHandlers.kanvas_approve_tasks({ projectId: args.projectId, taskIds: [card.card.id] });
+            cardApproved = true;
+            await rpcHandlers.kanvas_run_card({ projectId: args.projectId, taskId: card.card.id });
+            cardStarted = true;
+          } catch (error) {
+            startError = errorText(error);
+          }
+        }
+        record = {
+          ...candidate,
+          id,
+          status: "approved",
+          decidedAt: Date.now(),
+          resultId: card.card.id,
+        };
+        autoFields = {
+          cardId: card.card.id,
+          card: card.card,
+          cardApproved,
+          cardStarted,
+          ...(startError === undefined ? {} : { startError }),
+        };
+      }
       coordinatorProposals = {
         ...coordinatorProposals,
         [args.projectId]: [...list, record].slice(-COORDINATOR_PROPOSAL_MAX_STORED),
@@ -21186,8 +22054,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         created: true,
         policyApplied: true,
         autoCreated: true,
-        goalId: goal.id,
-        goalStatus: goal.status,
+        ...autoFields,
         proposal: proposalView(record),
       };
     }
@@ -21493,8 +22360,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     timezone: string;
     message?: string;
     autoCreateGoals: boolean;
+    autoCreateCards: boolean;
+    autoStartCards: boolean;
     autoApprovePlan: boolean;
     autonomy: CoordinatorRunAutonomy;
+    freshThread: boolean;
   }) {
     return withCoordinatorCheckinWrite(() => createCoordinatorCheckinLocked(args));
   }
@@ -21506,8 +22376,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     timezone: string;
     message?: string;
     autoCreateGoals: boolean;
+    autoCreateCards: boolean;
+    autoStartCards: boolean;
     autoApprovePlan: boolean;
     autonomy: CoordinatorRunAutonomy;
+    freshThread: boolean;
   }) {
     const list = coordinatorCheckins[args.projectId] ?? [];
     if (list.length >= COORDINATOR_CHECKIN_MAX_COUNT) {
@@ -21528,6 +22401,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       message = normalizeCheckinMessage(args.message);
       policy = normalizeCoordinatorPolicy({
         autoCreateGoals: args.autoCreateGoals,
+        autoCreateCards: args.autoCreateCards,
+        autoStartCards: args.autoStartCards,
         autoApprovePlan: args.autoApprovePlan,
         autonomy: args.autonomy,
       });
@@ -21545,6 +22420,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           timezone,
           message,
           policy,
+          freshThread: args.freshThread,
         }),
       ));
     } catch (error) {
@@ -21568,6 +22444,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       message,
       createdAt: Date.now(),
       ...policy,
+      freshThread: args.freshThread,
     };
     try {
       await persistCoordinatorCheckins({ ...coordinatorCheckins, [args.projectId]: [...list, checkin] });
@@ -21595,8 +22472,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     timezone: string;
     message?: string;
     autoCreateGoals: boolean;
+    autoCreateCards: boolean;
+    autoStartCards: boolean;
     autoApprovePlan: boolean;
     autonomy: CoordinatorRunAutonomy;
+    freshThread: boolean;
   }) {
     return withCoordinatorCheckinWrite(() => updateCoordinatorCheckinLocked(args));
   }
@@ -21609,8 +22489,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     timezone: string;
     message?: string;
     autoCreateGoals: boolean;
+    autoCreateCards: boolean;
+    autoStartCards: boolean;
     autoApprovePlan: boolean;
     autonomy: CoordinatorRunAutonomy;
+    freshThread: boolean;
   }) {
     const list = coordinatorCheckins[args.projectId] ?? [];
     const existing = list.find((item) => item.automationId === args.automationId);
@@ -21631,6 +22514,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       message = normalizeCheckinMessage(args.message ?? existing.message);
       policy = normalizeCoordinatorPolicy({
         autoCreateGoals: args.autoCreateGoals,
+        autoCreateCards: args.autoCreateCards,
+        autoStartCards: args.autoStartCards,
         autoApprovePlan: args.autoApprovePlan,
         autonomy: args.autonomy,
       });
@@ -21648,6 +22533,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           timezone,
           message,
           policy,
+          freshThread: args.freshThread,
         }),
       );
     } catch (error) {
@@ -21673,6 +22559,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       timezone,
       message,
       ...policy,
+      freshThread: args.freshThread,
     };
     const nextList = list.map((item) => (item.automationId === existing.automationId ? updated : item));
     await persistCoordinatorCheckins({ ...coordinatorCheckins, [args.projectId]: nextList });
@@ -21725,6 +22612,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     projectId: string;
     parentThreadId: string | null;
     policy?: CoordinatorRunPolicy;
+    freshThread?: boolean;
   }) {
     const message = args.message.trim();
     if (message === "") {
@@ -21746,11 +22634,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     revokeCoordinatorRunPoliciesForProject(args.projectId);
     let runPolicy: { token: string; policy: CoordinatorRunPolicy } | undefined;
-    if (policy !== undefined && policy.autoCreateGoals) {
+    if (policy !== undefined && (policy.autoCreateGoals || policy.autoCreateCards)) {
       runPolicy = { token: issueCoordinatorRunPolicy(args.projectId, policy), policy };
     }
     const prompt = await coordinatorPromptFor(args.projectId, message, runPolicy);
-    const stored = coordinatorThreads[args.projectId];
+    const stored = args.freshThread === true ? undefined : coordinatorThreads[args.projectId];
     let replacedStale = false;
     if (stored !== undefined) {
       if (await coordinatorThreadUsable(stored)) {
@@ -21796,32 +22684,36 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       result = await spawnRole({
         stage: "coordinator",
         prompt,
-        title: args.title ?? "Project coordinator",
+        title:
+          args.title ??
+          (args.freshThread === true ? "Coordinator check-in run" : "Project coordinator"),
         projectId: args.projectId,
         parentThreadId: args.parentThreadId,
         allowInheritFallback: true,
-        visibility: "visible",
+        visibility: args.freshThread === true ? "hidden" : "visible",
       });
     } catch (error) {
       revokeCoordinatorRunPolicy(runPolicy?.token);
       throw error;
     }
     if (runPolicy !== undefined) bindCoordinatorRunPolicy(runPolicy.token, result.threadId);
-    const nextThreads = {
-      ...coordinatorThreads,
-      [args.projectId]: {
-        threadId: result.threadId,
-        updatedAt: Date.now(),
-        role: result.role,
-        providerId: result.providerId,
-        model: result.model,
-        reasoningLevel: result.reasoningLevel,
-        parentThreadId: result.parentThreadId,
-        lastMessage: message.slice(0, COORDINATOR_MESSAGE_MAX),
-      },
-    };
-    await bb.storage.kv.set(COORDINATOR_THREADS_KEY, nextThreads);
-    coordinatorThreads = nextThreads;
+    if (args.freshThread !== true) {
+      const nextThreads = {
+        ...coordinatorThreads,
+        [args.projectId]: {
+          threadId: result.threadId,
+          updatedAt: Date.now(),
+          role: result.role,
+          providerId: result.providerId,
+          model: result.model,
+          reasoningLevel: result.reasoningLevel,
+          parentThreadId: result.parentThreadId,
+          lastMessage: message.slice(0, COORDINATOR_MESSAGE_MAX),
+        },
+      };
+      await bb.storage.kv.set(COORDINATOR_THREADS_KEY, nextThreads);
+      coordinatorThreads = nextThreads;
+    }
     coordinatorThreadIds.add(result.threadId);
     return { ...result, reused: false, replacedStale };
   }
@@ -23284,6 +24176,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     } catch (error) {
       bb.log.warn(`planning recovery failed: ${errorText(error)}`);
     }
+    await recoverPendingQuestionHosts().catch((error: unknown) => {
+      bb.log.warn(`question host recovery failed: ${errorText(error)}`);
+    });
     const queuedProjects = new Set(
       Object.values(goals)
         .filter((goal) => goal.status === "queued")

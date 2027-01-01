@@ -1761,3 +1761,59 @@ test("coordination-stats reports persisted counters and planning-auto choices", 
   assert.match(human.stdout, /Slot blocks: 2 .* overlap blocks: 1 .* Goal collisions: 3/);
   await reloaded.lifecycle.dispose();
 });
+
+test("coordinator check-in policy auto-creates and starts a card when the coordinator proposes kind card", async () => {
+  const { harness, spawnCalls, board } = await setup();
+  const started = await harness.behavior.runCli(
+    [
+      "coordinator",
+      "--project",
+      "p1",
+      "--message",
+      "Daily check-in",
+      "--autoCreateCards",
+      "--autoStartCards",
+      "--json",
+    ],
+    {},
+  );
+  assert.equal(started.exitCode, 0, started.stderr);
+  const coordinatorThread = JSON.parse(started.stdout).threadId;
+  const prompt = spawnCalls[0].prompt;
+  assert.match(prompt, /auto-create cards = yes/);
+  const token = prompt.match(/policyToken "([a-f0-9]+)"/)?.[1];
+  assert.ok(token, "card auto-create policy embeds a policy token");
+  const proposed = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_propose",
+      { kind: "card", text: "Standalone follow-up card", policyToken: token, projectId: "p1" },
+      { threadId: coordinatorThread, projectId: "p1", signal: new AbortController().signal },
+    ),
+  );
+  assert.equal(proposed.created, true);
+  assert.equal(proposed.autoCreated, true);
+  assert.ok(proposed.cardId);
+  const task = board().tasks.find((item) => item.id === proposed.cardId);
+  assert.equal(task.state, "todo", "auto-start approves the created card before spawning its worker");
+  assert.equal(spawnCalls.some((call) => call.pluginMetadata?.kanvasCardId === proposed.cardId), true);
+});
+
+test("coordinator fresh thread option runs each check-in on a new hidden thread and keeps the stored coordinator", async () => {
+  const { harness, spawnCalls, sendCalls } = await setup();
+  const first = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Fresh one", "--freshThread", "--json"],
+    {},
+  );
+  assert.equal(first.exitCode, 0, first.stderr);
+  const second = await harness.behavior.runCli(
+    ["coordinator", "--project", "p1", "--message", "Fresh two", "--freshThread", "--json"],
+    {},
+  );
+  assert.equal(second.exitCode, 0, second.stderr);
+  assert.notEqual(JSON.parse(first.stdout).threadId, JSON.parse(second.stdout).threadId);
+  assert.equal(spawnCalls.length, 2, "each fresh run spawns its own coordinator thread");
+  assert.equal(spawnCalls.every((call) => call.visibility === "hidden"), true);
+  assert.equal(sendCalls.length, 0, "fresh runs never reuse prior history");
+  const state = await harness.behavior.callRpc("coordinator_state", { projectId: "p1" });
+  assert.equal(state.thread, null, "the stored interactive coordinator thread is untouched");
+});
