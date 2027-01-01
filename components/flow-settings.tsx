@@ -100,7 +100,7 @@ const STAGE_META: Record<string, StageMeta> = {
     title: "Review",
     lane: "worker",
     summary:
-      "Fresh lenses on the worker's change — correctness, coding standards and UI — with batched finding verification and acceptance checks.",
+      "One fresh generalist reviewer applies every active focus checklist (correctness, coding standards, UI and custom lenses); one verifier checks critical/high candidates only, medium/low go to backlog, and acceptance runs only for judged criteria/DoD.",
     prompt: "Prompts: Review: correctness, coding standards, UI (Prompts → Review)",
   },
   "review-delta": {
@@ -108,15 +108,15 @@ const STAGE_META: Record<string, StageMeta> = {
     title: "Review delta",
     lane: "worker",
     summary:
-      "Localized re-review after fixes: only affected lenses that found real issues, driven by the runner digest and round cap.",
-    prompt: "Prompts: same review lens prompts (Prompts → Review)",
+      "Localized re-review after fixes: only affected focus checklists, driven by the runner digest and round cap.",
+    prompt: "Prompts: Review focus checklists (Prompts → Review)",
   },
   verify: {
     order: 8,
     title: "Verify & close",
     lane: "worker",
     summary:
-      "Bats evidence from lens findings and the runner verification digest; low reasoning by default, no repository scans.",
+      "Refutes only critical/high candidates using the runner digest; low reasoning by default, no repository scans.",
     prompt: "Prompt: Review: refute findings (Prompts → Review)",
   },
   acceptance: {
@@ -877,7 +877,7 @@ function PipelineSection() {
                     <p className="text-xs leading-relaxed text-muted-foreground">
                       After the worker reports, the orchestrating thread verifies the observed
                       evidence and closes the task. The lite lane runs one planning agent, one
-                      worker and the same batched review, with deterministic lint only (no
+                      worker and the same generalist review, with deterministic lint only (no
                       interface round or LLM plan review).
                     </p>
                   </div>

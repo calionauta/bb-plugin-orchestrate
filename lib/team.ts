@@ -29,31 +29,22 @@ export const MAX_CUSTOM_LENSES = 8;
 const routeStage = (value: unknown): string =>
   typeof value === "string" ? value.trim().slice(0, 64) : "";
 
-const routeLenses = (item: Record<string, unknown>): { lenses: string[]; hadUi: boolean } => {
+const routeLenses = (item: Record<string, unknown>): string[] => {
   const out: string[] = [];
   const seen = new Set<string>();
-  let hadUi = false;
   const raw = Array.isArray(item.lenses) ? item.lenses : [];
   for (const value of raw) {
     if (out.length >= MAX_ROUTE_LENSES) break;
     const lens = normalizeTaskKind(value);
-    if (lens === "") continue;
-    // Legacy shapes: "ui" in lenses, or ui:true before generic lenses, forced the built-in UI lens.
-    if (lens === "ui") {
-      hadUi = true;
-      continue;
-    }
-    if (!REVIEW_LENS_NAME.test(lens) || seen.has(lens)) continue;
+    if (lens === "" || lens === "ui" || !REVIEW_LENS_NAME.test(lens) || seen.has(lens)) continue;
     seen.add(lens);
     out.push(lens);
   }
-  return { lenses: out, hadUi: hadUi || item.ui === true };
+  return out;
 };
 
-const normalizeUiLens = (value: unknown, legacyForced: boolean): UiLensPolicy => {
-  if (value === "auto" || value === "always" || value === "never") return value;
-  return legacyForced ? "always" : "auto";
-};
+const normalizeUiLens = (value: unknown): UiLensPolicy =>
+  value === "auto" || value === "always" || value === "never" ? value : "auto";
 
 /** Normalize custom review lens definitions; validation reports duplicates/reserved names/prompts. */
 export function normalizeReviewLenses(value: unknown): ReviewLensDef[] {
@@ -96,13 +87,13 @@ export function normalizeTaskRoutes(value: unknown): TaskRoute[] {
     const description = typeof item.description === "string" ? item.description.trim().slice(0, 160) : "";
     // Keep duplicate kinds so config validation can reject them instead of silently dropping one.
     if (kind === "" || stage === "") continue;
-    const { lenses, hadUi } = routeLenses(item);
+    const lenses = routeLenses(item);
     out.push({
       kind,
       description,
       stage,
       lenses,
-      uiLens: normalizeUiLens(item.uiLens, hadUi),
+      uiLens: normalizeUiLens(item.uiLens),
       escalateStage: routeStage(item.escalateStage),
       reviewStage: routeStage(item.reviewStage),
       verifyStage: routeStage(item.verifyStage),

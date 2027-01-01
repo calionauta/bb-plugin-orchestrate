@@ -340,7 +340,7 @@ let focusSeq = 0;
 
 /** `focus` is the DOM id of a Flow section (e.g. `flow-stage-plan`) to scroll to. */
 const REVIEW_POLICY_HELP =
-  "lenses runs a fresh runner-owned review workflow per card; commands-only relies on the verified checks.";
+  "lenses runs one fresh generalist review per card; commands-only relies on the verified checks.";
 const AUTONOMY_HELP =
   "supervised pauses each card for human acceptance; auto requires a deterministic check for every criterion.";
 
@@ -1020,27 +1020,10 @@ export function OrchestrateConfig() {
             title="Reviews"
             description="Controls the runner-owned review workflow and its bounded reasoning escalation."
           >
-            <div className="grid gap-4 md:grid-cols-3">
-              <Field
-                label="Review mode"
-                description="Digest sends reviewers a bounded diff and command evidence. Full is the legacy worker-driven workflow."
-              >
-                <Select
-                  value={draft.reviewMode}
-                  onValueChange={(value) => update("reviewMode", value === "full" ? "full" : "digest")}
-                >
-                  <SelectTrigger className="h-9 text-[13px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="digest" className="text-[13px]">Digest (recommended)</SelectItem>
-                    <SelectItem value="full" className="text-[13px]">Full (legacy)</SelectItem>
-                  </SelectContent>
-                </Select>
-              </Field>
+            <div className="grid gap-4 md:grid-cols-2">
               <Field
                 label="Round cap"
-                description="Complete round + localized delta round, plus one confirmation round for blocking findings (1–4)."
+                description="Default 1: one complete round plus a targeted repair/confirmation round after a failed acceptance or blocking finding; high-risk tasks get at least 2 localized rounds (1–4)."
               >
                 <Input
                   type="number"
@@ -1052,7 +1035,7 @@ export function OrchestrateConfig() {
               </Field>
               <Field
                 label="Max reasoning escalations"
-                description="Maximum steps adaptive reasoning may raise a stage or lens above its baseline (0–4)."
+                description="Maximum steps adaptive reasoning may raise a stage or review focus above its baseline (0–4)."
               >
                 <Input
                   type="number"
@@ -1065,7 +1048,7 @@ export function OrchestrateConfig() {
             </div>
             <Toggle
               label="Adaptive review reasoning"
-              description="Raise a stage or lens one reasoning rung only after verified findings (or an acceptance failure), resetting on a clean round. Off keeps configured levels static."
+              description="Raise the generalist or acceptance one reasoning rung only on repeated failure, confirmation, or a failed runner command. Off keeps configured levels static."
               checked={draft.adaptiveReasoning}
               onCheckedChange={(checked) => update("adaptiveReasoning", checked)}
             />
@@ -1091,7 +1074,7 @@ export function OrchestrateConfig() {
                 </h4>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
                   Plans interactively in this thread. Shipped defaults: structured, fresh review
-                  lenses, supervised.
+                  per card, supervised.
                 </p>
               </div>
               <div className="grid gap-4 md:grid-cols-3">
@@ -1113,7 +1096,7 @@ export function OrchestrateConfig() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="lenses" className="text-[13px]">Fresh review lenses</SelectItem>
+                      <SelectItem value="lenses" className="text-[13px]">Fresh review per card</SelectItem>
                       <SelectItem value="commands-only" className="text-[13px]">Commands only</SelectItem>
                     </SelectContent>
                   </Select>
@@ -1146,7 +1129,7 @@ export function OrchestrateConfig() {
                 </h4>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
                   Spawns a planner thread that submits a plan packet for approval in the Goal dialog.
-                  Shipped defaults: one-shot, commands only, auto.
+                  Shipped defaults: one-shot, fresh review per card, auto.
                 </p>
               </div>
               <div className="grid gap-4 md:grid-cols-3">
@@ -1169,7 +1152,7 @@ export function OrchestrateConfig() {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="commands-only" className="text-[13px]">Commands only</SelectItem>
-                      <SelectItem value="lenses" className="text-[13px]">Fresh review lenses</SelectItem>
+                      <SelectItem value="lenses" className="text-[13px]">Fresh review per card</SelectItem>
                     </SelectContent>
                   </Select>
                 </Field>
@@ -1791,7 +1774,7 @@ export function OrchestrateConfig() {
           <SettingsSection
             icon="MessageSquare"
             title="Review lenses"
-            description="Each enabled lens spawns a fresh reviewer and verifies its findings the same way. Built-in prompts live in Prompts → Review."
+            description="Enabled lenses are focus checklists merged into one fresh generalist reviewer per round; one verifier checks critical/high candidates together and medium/low go unverified to backlog. Built-in prompts live in Prompts → Review."
             action={
               <Button
                 type="button"

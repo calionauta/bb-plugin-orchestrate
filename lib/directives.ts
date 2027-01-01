@@ -61,7 +61,7 @@ export function isExecutionDirectiveKindSupported(kind: ExecutionDirectiveKind):
 const trimmedString = (value: unknown, max: number): string =>
   typeof value === "string" ? value.trim().slice(0, max) : "";
 
-function normalizeEnvVars(raw: unknown, legacy?: Record<string, unknown>): ExecutionDirectiveEnvVar[] | null {
+function normalizeEnvVars(raw: unknown): ExecutionDirectiveEnvVar[] | null {
   const env: ExecutionDirectiveEnvVar[] = [];
   if (Array.isArray(raw)) {
     for (const entry of raw) {
@@ -73,10 +73,6 @@ function normalizeEnvVars(raw: unknown, legacy?: Record<string, unknown>): Execu
       if (!EXECUTION_DIRECTIVE_ENV.test(name) || value === "") continue;
       env.push({ name, value });
     }
-  } else if (legacy !== undefined) {
-    const name = trimmedString(legacy.envName, 128);
-    const value = trimmedString(legacy.envValue, 500);
-    if (EXECUTION_DIRECTIVE_ENV.test(name) && value !== "") env.push({ name, value });
   }
   return env.length > 0 ? env : null;
 }
@@ -90,7 +86,7 @@ function normalizeAction(actionObj: Record<string, unknown>): ExecutionDirective
   if (kind === "session-action" || kind === "env") {
     const providerId = trimmedString(actionObj.providerId, 48).toLowerCase();
     if (!EXECUTION_DIRECTIVE_PROVIDER.test(providerId)) return null;
-    const env = normalizeEnvVars(actionObj.env, actionObj);
+    const env = normalizeEnvVars(actionObj.env);
     if (env === null) return null;
     return { kind: "env", providerId, env };
   }

@@ -152,7 +152,7 @@ The decision model is not required: with no API key, Orchestrate behaves exactly
 
 Open **Settings → Plugins → Orchestrate** for the grouped **Orchestrate settings** screen:
 
-- **General:** `hideWorkerThreads` (default on: Orchestrate work threads spawn with `visibility: hidden` so they stay out of the BB sidebar, the coordinator thread stays visible, and the setting applies to threads spawned after saving), watchdog enable, max resume attempts, optional Kanvas board path, and **Coordination**: `overlapGuardEnabled` (block a card before spawn when its declared files overlap a card running in the same checkout under another project), `escalationEnabled` (workers may call `orchestrate_escalate`), `coordinatorWakeEnabled` with `coordinatorWakeCoalesceMinutes` (window for one digest turn; 0 wakes on the next tick) and `coordinatorWakeMaxPerHour` (turns per project per hour; over the cap batches are dropped and logged). Review policy: `reviewMode` (`digest` default, `full` legacy rollback), `reviewRoundCap` (default 2; plus one confirmation round only for blocking findings), `freshWorkerContext` (default on: retry attempts and review rounds get a new worker thread with a structured brief/digest instead of an ever-growing resumed conversation; `false` keeps legacy same-thread resume), `adaptiveReasoning` (default on: start at the configured stage/role level and escalate by evidence), `maxReasoningSteps` (default 2), and the worker budget (`workerTurnBudget` default 60, `workerTimeBudgetMinutes` default 45).
+- **General:** `hideWorkerThreads` (default on: Orchestrate work threads spawn with `visibility: hidden` so they stay out of the BB sidebar, the coordinator thread stays visible, and the setting applies to threads spawned after saving), watchdog enable, max resume attempts, optional Kanvas board path, and **Coordination**: `overlapGuardEnabled` (block a card before spawn when its declared files overlap a card running in the same checkout under another project), `escalationEnabled` (workers may call `orchestrate_escalate`), `coordinatorWakeEnabled` with `coordinatorWakeCoalesceMinutes` (window for one digest turn; 0 wakes on the next tick) and `coordinatorWakeMaxPerHour` (turns per project per hour; over the cap batches are dropped and logged). Review policy: `reviewRoundCap` (default 1; normal tasks get one targeted repair/confirmation round after failed acceptance or blocking findings, high-risk tasks get at least 2 localized rounds plus confirmation), `freshWorkerContext` (default on: retry attempts and review rounds get a new worker thread with a structured brief/digest instead of an ever-growing resumed conversation; `false` keeps same-thread resume), `adaptiveReasoning` (default on: start at the configured stage/role level and escalate by evidence), `maxReasoningSteps` (default 1; escalation only after repeated failure/confirmation), and the worker budget (`workerTurnBudget` default 60, `workerTimeBudgetMinutes` default 45, tiered by risk: low 12/8, normal 30/20, high uses configured values). Low-risk docs/config-text/test-only tasks skip LLM review; each review round uses one fresh generalist reviewer (two independent passes on high-risk tasks, deduped before verification) plus one global verifier for critical/high candidates only; medium/low go to backlog unverified; deterministic command criteria skip the acceptance agent; `review.telemetry` records reviewerAgents, verifierAgents, acceptanceAgents, verificationCandidates and skippedBacklogVerifications.
 - **Flow:** the pipeline (both lanes in execution order, each stage with its bound role, the prompts it uses and an inline role selector), the Roles editor (provider/model/reasoning, inherit checkbox, extra instructions), the capability ledger, Auto-follow policy and the Watchdog watched-thread list; extra stages such as `worker-ui` are added and bound under **Custom stages**.
 - **Team:** task-kind routing rows (kind → worker stage, lenses, UI lens policy, escalation/review/verify/acceptance stages) with inline validation, **Review lenses** (built-in lenses plus custom lens editor) and the follow-ups section: grouped-Goal vs cards mode (`followUpMode`), per-project overrides (`followUpModeOverrides`, `projectId=mode` pairs), the effective-behavior preview and the discovery toggle (`discoverFollowUps`).
 - **Decision model:** System One endpoint/model/API key, threshold, detector toggle, the lane/autonomy inference toggle (visible with the detector and editable when the model is configured), debounce/throttle settings, extra instructions, connection status and **Test decision model**.
@@ -160,7 +160,7 @@ Open **Settings → Plugins → Orchestrate** for the grouped **Orchestrate sett
 
 BB's provider/model picker configures agent execution models, not System One decision endpoints, so this configuration stays explicit instead of reusing the execution picker. Use **Test decision model** to verify the configured endpoint/model actually answers as a decision model; errors explain what to fix.
 
-Settings keys: `watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `definitionOfDone`, `reviewMode`, `reviewRoundCap`, `freshWorkerContext`, `adaptiveReasoning`, `maxReasoningSteps`, `workerTurnBudget`, `workerTimeBudgetMinutes`, `decisionBaseUrl`, `decisionModel`, `decisionApiKey`, `decisionThreshold`, `decisionDetectorEnabled`, `decisionInferRunConfigEnabled`, `decisionDebounceMs`, `decisionSuggestionThrottleMs`, `planningModeAuto`, `runPlanningMode`, `goalPlanningMode`, `decisionInstructions`, `goalGitPush`, `discoverFollowUps`, `followUpMode`, `followUpModeOverrides`, `overlapGuardEnabled`, `escalationEnabled`, `coordinatorWakeEnabled`, `coordinatorWakeCoalesceMinutes`, `coordinatorWakeMaxPerHour`, plus the prompt keys below.
+Settings keys: `watchdogEnabled`, `maxResumeAttempts`, `resumePrompt`, `kanvasBoardPath`, `definitionOfDone`, `reviewRoundCap`, `freshWorkerContext`, `adaptiveReasoning`, `maxReasoningSteps`, `workerTurnBudget`, `workerTimeBudgetMinutes`, `decisionBaseUrl`, `decisionModel`, `decisionApiKey`, `decisionThreshold`, `decisionDetectorEnabled`, `decisionInferRunConfigEnabled`, `decisionDebounceMs`, `decisionSuggestionThrottleMs`, `planningModeAuto`, `runPlanningMode`, `goalPlanningMode`, `decisionInstructions`, `goalGitPush`, `discoverFollowUps`, `followUpMode`, `followUpModeOverrides`, `overlapGuardEnabled`, `escalationEnabled`, `coordinatorWakeEnabled`, `coordinatorWakeCoalesceMinutes`, `coordinatorWakeMaxPerHour`, plus the prompt keys below.
 
 `definitionOfDone` is the shared Definition of Done baseline; an empty value falls back to the built-in default. It is appended automatically to board Goal planner prompts, shared Run/Goal worker prompts and Kanvas run-card prompts, and read by `/orchestrate` through `bb orchestrate dod`. Goals snapshot it at creation.
 
@@ -221,22 +221,17 @@ errors with `inherit_no_thread`.
 Recommended bindings shipped by experience: `shape -> shape`, `plan` (including
 lite) -> `plan`, `interface -> interface` and `plan-review -> plan-review` at
 medium reasoning; `worker -> worker` at medium (raise to high for risky code);
-`review -> review`: correctness lens high, standards/UI lenses medium; delta
-rounds use `review-delta` (correctness medium, standards/UI low) when bound, or
-the review binding with its lens defaults; `verify` and `acceptance` default to
-low. A stage binding's `--reasoning` override beats the role level, which beats
-the lens default; `adaptiveReasoning` escalates one rung per verified finding,
-failing command or judged gap (capped by `maxReasoningSteps`) and resets on a
-clean round or task close. Setting `adaptiveReasoning: false` or
-`reviewMode: "full"` is a one-toggle rollback to static levels / legacy
-acceptance.
+`review -> review`: generalist medium; confirmation/delta
+uses `review-delta` when bound or the review binding; `verify` and `acceptance`
+default to low. A stage binding's `--reasoning` override beats the role level,
+which beats the medium default; `adaptiveReasoning` escalates one rung only
+after repeated failure/confirmation or a failed runner command (capped by
+`maxReasoningSteps`). Setting `adaptiveReasoning: false` keeps configured
+reasoning levels static.
 
 Review findings follow a blocking rubric: a **verified** critical/high finding
 (concrete reachable bug, regression, security/data-loss issue, contract/DoD
-violation or failing test/build) blocks and starts a fix round. Verified
-medium/low findings (standards polish, maintainability, hypothetical edge cases,
-UI polish without a demonstrated failure) are recorded as non-blocking backlog
-without another cycle; they are listed in the Kanvas board review note and final
+violation or failing test/build) blocks and starts a fix round. Medium/low findings (standards polish, maintainability, hypothetical edge cases, UI polish without a demonstrated failure) go directly to non-blocking backlog without a verifier agent or another cycle; they are listed in the Kanvas board review note and final
 Run summary (`non-blocking follow-up(s) pending your decision`) so the human can
 decide whether to address them. Pre-existing or unverified findings never block.
 The runner reuses verification results for an identical tree hash + command
@@ -270,7 +265,7 @@ custom review lenses (`lenses: ["security", ...]`) beyond the baseline
 `reviewLenses: [{ name, prompt }]` (lowercase slug names, not
 `correctness`/`standards`/`ui`), are exposed by `bb orchestrate lenses --json`,
 and the review workflow receives their selected definitions through
-`args.customLenses`; each runs as its own fresh reviewer. A stage's bound role
+`args.customLenses`; each becomes an additional focus checklist in the single generalist review. A stage's bound role
 instructions are prepended to worker spawns and appended to the review,
 verify and acceptance workflow prompts when that stage is routed.
 

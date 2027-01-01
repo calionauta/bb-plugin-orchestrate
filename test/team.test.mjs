@@ -35,7 +35,7 @@ test("task kinds normalize to routed slugs and generic lenses are preserved", ()
     description: "Visible UI changes",
     stage: "worker-ui",
     lenses: ["security"],
-    uiLens: "always",
+    uiLens: "auto",
     escalateStage: "worker-escalated",
     reviewStage: "",
     verifyStage: "",
@@ -44,14 +44,14 @@ test("task kinds normalize to routed slugs and generic lenses are preserved", ()
   assert.equal(routes[1].kind, "ui");
   assert.equal(routes[1].stage, "ignored");
   assert.equal(routes[1].uiLens, "auto");
-  assert.deepEqual(routes[2], { kind: "docs", description: "", stage: "worker-docs", lenses: [], uiLens: "always", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" });
+  assert.deepEqual(routes[2], { kind: "docs", description: "", stage: "worker-docs", lenses: [], uiLens: "auto", escalateStage: "", reviewStage: "", verifyStage: "", acceptanceStage: "" });
   assert.deepEqual(routes[3].lenses, []);
   assert.equal(routes[3].uiLens, "auto");
   assert.equal(taskUsesUiLens({ ui: true, kind: "ui" }, routes[1]), true, "auto follows task.ui");
-  assert.equal(taskUsesUiLens({ ui: false, kind: "ui" }, routes[0]), true, "legacy ui lens forces the ui lens");
+  assert.equal(taskUsesUiLens({ ui: false, kind: "ui" }, routes[0]), false, "auto follows task.ui without route uiLens");
   assert.equal(taskUsesUiLens({ ui: true, kind: "ui" }, { ...routes[0], uiLens: "never" }), false, "never suppresses the ui lens");
   assert.equal(taskUsesUiLens({ ui: false }, undefined), false);
-  assert.equal(routeLensSummary(routes[0]), " (+ review lenses: security; ui lens: always)");
+  assert.equal(routeLensSummary(routes[0]), " (+ review lenses: security)");
   assert.equal(routeLensSummary(routes[3]), "");
   assert.equal(withStageInstructions("base prompt", "  "), "base prompt");
   assert.equal(

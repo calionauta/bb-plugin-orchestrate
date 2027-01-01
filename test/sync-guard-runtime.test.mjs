@@ -220,7 +220,6 @@ async function createEnv(options = {}) {
   await harness.behavior.callRpc("config_save", {
     values: {
       ...current,
-      reviewMode: "full",
       freshWorkerContext: false,
       goalReviewPolicy: "commands-only",
       coordinatorWakeEnabled: true,
@@ -2521,7 +2520,7 @@ test("per-goal finalize refreshes the sync baseline after committing", async () 
       const command = entry.command;
       let exitCode = 0;
       let stdout = "ok\n";
-      if (/(^|\s)git /.test(command)) {
+      if (command.includes("git ")) {
         const result = spawnSync("sh", ["-c", command], {
           cwd: entry.session.initialCwd,
           encoding: "utf8",
@@ -2559,6 +2558,15 @@ test("per-goal finalize refreshes the sync baseline after committing", async () 
     );
     const running = await approveGoal(env);
     const workerId = running.currentWorkerThreadId;
+    writeFileSync(join(env.repo, "src/worker.ts"), "export const worker = 1;\n");
+    env.harness.behavior.emitThreadEvent("experimental_thread.settled", {
+      outcome: "completed",
+      thread: makeThreadResponse({ id: workerId }),
+    });
+    await waitFor(async () => {
+      const run = (await env.harness.behavior.callRpc("run_get", { runId: goalId })).run;
+      return run.cards.some((card) => card.pendingReview !== null && card.pendingReview !== undefined) ? run : null;
+    }, "goal review handoff ready");
     const raw = await env.harness.behavior.callAgentTool(
       "orchestrate_run_review",
       {
@@ -2576,7 +2584,6 @@ test("per-goal finalize refreshes the sync baseline after committing", async () 
       { threadId: workerId, projectId: "p1", signal: new AbortController().signal },
     );
     assert.equal(JSON.parse(raw).saved, true);
-    writeFileSync(join(env.repo, "src/worker.ts"), "export const worker = 1;\n");
     env.harness.behavior.emitThreadEvent("experimental_thread.settled", {
       outcome: "completed",
       thread: makeThreadResponse({ id: workerId }),
@@ -2584,7 +2591,7 @@ test("per-goal finalize refreshes the sync baseline after committing", async () 
     await waitFor(async () => {
       const goal = (await env.harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal;
       return goal?.status === "awaiting_acceptance" && (goal.git?.commits?.length ?? 0) > 0 ? goal : null;
-    }, "goal awaiting acceptance after per-goal commit");
+    }, "goal finalized after per-goal commit");
     await scheduler.advance(0);
     await sleep(20);
     const head = git(env.repo, ["rev-parse", "HEAD"]).trim();

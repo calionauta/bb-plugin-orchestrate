@@ -1,10 +1,10 @@
 export const meta = {
   name: "orchestrate-review",
-  description: "Fresh heterogeneous review lenses over a worker's change, batched adversarial verification of findings, and one batched observed-evidence check for all acceptance criteria",
+  description: "One fresh generalist review pass over the selected focus checklists, one batched verifier for blocking findings only, and deterministic-first acceptance (LLM only for residual judged criteria)",
   phases: [
-    { title: "Review", detail: "Fresh requested-lens reviewers (correctness and standards baseline, plus UI or custom lenses)" },
-    { title: "Verify", detail: "Refute each lens's findings in one batched verifier" },
-    { title: "Acceptance", detail: "Check acceptance criteria and Definition of Done from runner evidence or observed commands" },
+    { title: "Review", detail: "One fresh generalist reviewer covering the requested focus areas with compact checklists" },
+    { title: "Verify", detail: "Refute only critical/high findings in one batched verifier" },
+    { title: "Acceptance", detail: "Runner-proven command criteria are skipped; an LLM judges only residual criteria/DoD" },
   ],
 };
 
@@ -18,14 +18,12 @@ const dodBlock = dod
   : "";
 const evidence = args.evidence && typeof args.evidence === "object" ? args.evidence : null;
 const digest = evidence && typeof evidence.digest === "string" ? evidence.digest.trim() : "";
-const mode = digest === "" ? "full" : "digest";
+if (digest === "") throw new Error("orchestrate-review requires args.evidence.digest: the runner-owned changed-file digest");
 const digestBlock =
-  digest === ""
-    ? ""
-    : "\n\n" +
-      "Runner evidence digest (authoritative for this exact tree): use it first; review only the changed files/diff in it; do NOT rerun runner verification commands, do NOT scan unrelated files, and run at most 2 commands only when a concrete defect cannot be decided from it.\n\n" +
-      digest +
-      "\n";
+  "\n\n" +
+  "Runner evidence digest (authoritative for this exact tree): use it first; review only the changed files/diff in it; do NOT rerun runner verification commands, do NOT scan unrelated files, and run at most 2 commands only when a concrete defect cannot be decided from it.\n\n" +
+  digest +
+  "\n";
 const findingsSchema = {
   type: "object",
   required: ["findings"],
@@ -41,6 +39,7 @@ const findingsSchema = {
           summary: { type: "string" },
           evidence: { type: "string" },
           principle: { type: "string" },
+          lens: { type: "string" },
         },
       },
     },
@@ -61,35 +60,29 @@ const taskBlock =
 
 const promptText = (value, fallback) =>
   typeof value === "string" && value.trim() !== "" ? value : fallback;
-const correctnessPrompt = promptText(args.prompts?.reviewCorrectness, "You did not write this change. Review it critically for correctness; do not edit files.\nInspect the change in the current checkout (git status, git diff, the files it touched), check the worker's claims by running the commands you need, and list only real defects (wrong logic, regressions, missing callers/test/doc updates, unsupported claims). Return an empty findings list if the work is sound.");
-const standardsPrompt = promptText(args.prompts?.reviewStandards, "You did not write this change. Review it against the repo's coding standards; do not edit files.\nFirst read __SKILL_DIR__/references/coding-standards.md in full.\nInspect the change in the current checkout (git status, git diff, the files it touched). Report only real defects of the changed code with the principle they violate (KISS, DRY, SOLID, SoC for backend, LoB for frontend, Convention over Configuration, Fail Fast, YAGNI), a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. Return an empty findings list if the code is sound.");
-const uiPrompt = promptText(args.prompts?.reviewUi, "You did not write this change. You are the UI review lens; do not edit files.\nFirst read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md in full. (If ~/.agents/workflow-ui.md is missing, do not invent its vocabulary \u2014 list the vocabulary gap in `unverified`.)\nIf a chosen interface direction is given in the context, check the implementation against that direction: the wireframe's regions/placement, the flow/diagram kind when present, the covered states and any accepted smell. Report divergence with a pointable location and the element it violates.\nInspect the change in the current checkout (git status, git diff, the changed components/templates/styles) and any rendered evidence the worker provided (screenshot path, DOM snapshot, route + viewport). Apply the checklist's applicability filter: a principle/smell/state applies only to a surface with the element it governs. Report a finding only when it names its source (principle, smell or state) and a pointable location (file:line, component/selector, route/DOM state, or screenshot path) with evidence. Anything you could not observe goes in `unverified` naming what was missing \u2014 never in findings, and never claim you saw it. Return an empty findings list if the user-facing result is sound.");
-const verifyPrompt = promptText(args.prompts?.reviewVerify, "Try to REFUTE every review finding below in the current checkout. Read the code and run what you need; do not edit files.\nReturn one verdict per finding index: isReal=true only when the defect survives your attempt to refute it; isReal=false when the evidence does not hold. Never drop an index.");
-const acceptancePrompt = promptText(args.prompts?.reviewAcceptance, "You did not write this change. Decide whether EACH acceptance criterion below is met with OBSERVED evidence; do not edit files.\nFor every criterion, run its verify command or method yourself in the current checkout and read the output. met is true only if you observed it passing; quote the observed output in evidence. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.\nIf a shared Definition of Done is given in the context, also judge it with observed evidence (run the relevant checks) and return definitionOfDone {met, evidence}.");
+const correctnessPrompt = promptText(args.prompts?.reviewCorrectness, "You did not write this change. Review it critically for correctness; do not edit files.\nWhen a runner evidence digest is provided, review only the changed files and diff in it; do NOT rerun runner verification commands, do NOT scan unrelated files, and run at most 2 commands only if a concrete defect cannot be decided from the digest. Report only real defects of the changed code: wrong logic, regressions, missing callers/test/doc updates, unsupported claims, with a pointable file and evidence. Return an empty findings list if the work is sound.");
+const standardsPrompt = promptText(args.prompts?.reviewStandards, "You did not write this change. Review it against the repo's coding standards; do not edit files.\nUse the compact checklist (no reference file read needed unless a specific rule is unclear): KISS, DRY, SOLID, SoC for backend, LoB for frontend, Convention over Configuration, Fail Fast, YAGNI. Inspect only the diff and changed files in the digest when one is provided; never scan unrelated files. Report only real defects of the changed code with the principle they violate, a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. Return an empty findings list if the code is sound.");
+const uiPrompt = promptText(args.prompts?.reviewUi, "You did not write this change. Review the user-facing change; do not edit files.\nUse the compact UI checklist (no reference file read needed unless a specific rule is unclear): chosen direction's regions/placement and flow; reachable states (idle, hover, active, focus, disabled, loading, empty, error, overflow); accessibility floor (contrast, labels/names, keyboard path/focus, touch targets, reduced motion); design smells only with a named accepted reason. Inspect only the changed UI files/diff in the digest and rendered evidence mentioned there when one is provided; never scan unrelated files. Report a finding only when it names its source (principle, smell or state) and a pointable location (file:line, component/selector, route/DOM state, or screenshot path) with evidence. Anything unobservable goes in `unverified`, never in findings. Return an empty findings list if the user-facing result is sound.");
+const verifyPrompt = promptText(args.prompts?.reviewVerify, "Try to REFUTE each blocking candidate (critical/high only; medium/low stay in backlog) below using the runner evidence digest first; do not edit files.\nThe digest is authoritative for runner command results; do not rerun verification commands, and run at most 2 commands only when a finding needs a concrete check the digest cannot settle.\nReturn one verdict per finding index: isReal=true only when the defect survives your attempt to refute it; isReal=false when the evidence does not hold. Never drop an index.");
+const acceptancePrompt = promptText(args.prompts?.reviewAcceptance, "You did not write this change. Decide whether EACH acceptance criterion listed for judgment is met with OBSERVED evidence; do not edit files.\nCommand-backed criteria were already decided by the runner. Do NOT run commands or inspect files: use ONLY the runner evidence digest, quote its output in evidence, and judge ONLY the remaining judged criteria and the shared Definition of Done. Treat the runner commands in the digest as the complete configured check set for this tree: do NOT mark the shared DoD false merely because a check not listed there has no separate result; mark a DoD item met=false only when the digest shows a failed command, missing requested behavior/tests, or contradictory changed files. Return exactly one entry per criterion, with its own id; do not skip or merge criteria.\nIf a shared Definition of Done is given in the context, also judge it with observed evidence and return definitionOfDone {met, evidence}.");
 
 const requested = Array.isArray(args.lenses) && args.lenses.length
   ? new Set(args.lenses.map(String))
   : null;
 const lenses = [
-  {
-    key: "correctness",
-    prompt: correctnessPrompt + "\n\n" + taskBlock + digestBlock,
-  },
-  {
-    key: "standards",
-    prompt: standardsPrompt + "\n\n" + taskBlock + digestBlock,
-  },
+  { key: "correctness", prompt: correctnessPrompt },
+  { key: "standards", prompt: standardsPrompt },
 ];
 if (args.ui === true || (requested !== null && requested.has("ui"))) {
   const iface = args.interface && typeof args.interface === "object" ? args.interface : null;
   lenses.push({
     key: "ui",
     prompt:
-      uiPrompt + "\n\n" + taskBlock +
+      uiPrompt +
       (iface
-        ? "Chosen interface direction (the human pick this change must implement, do not substitute another direction):\n" +
-          JSON.stringify(iface) + "\n\n"
-        : "") + digestBlock,
+        ? "\n\nChosen interface direction (the human pick this change must implement, do not substitute another direction):\n" +
+          JSON.stringify(iface)
+        : ""),
   });
 }
 for (const raw of Array.isArray(args.customLenses) ? args.customLenses : []) {
@@ -100,8 +93,7 @@ for (const raw of Array.isArray(args.customLenses) ? args.customLenses : []) {
   lenses.push({
     key: name,
     prompt:
-      "You did not write this change. Apply the custom \"" + name + "\" review lens below; do not edit files.\n" +
-      text + "\n\n" + taskBlock + digestBlock,
+      "Apply the custom \"" + name + "\" review lens below; do not edit files.\n" + text,
   });
 }
 if (requested !== null) {
@@ -114,144 +106,137 @@ const activeLenses = requested ? lenses.filter((lens) => requested.has(lens.key)
 if (activeLenses.length === 0) {
   throw new Error("orchestrate-review args.lenses selected no active lens");
 }
+const focusKeys = activeLenses.map((lens) => lens.key);
+const generalistPrompt =
+  "You did not write this change. Perform ONE coherent fresh generalist review covering every focus area below; do not edit files.\n" +
+  "Tag each finding with the focus key in `lens` that best matches it (" + focusKeys.join(", ") + "). Report each defect once even when it spans areas; do not repeat the same finding under multiple lenses.\n\n" +
+  taskBlock +
+  "Focus areas and compact checklists (apply only those relevant to this diff):\n\n" +
+  activeLenses.map((lens) => "### Focus: " + lens.key + "\n" + lens.prompt).join("\n\n") +
+  "\n\n" + digestBlock;
 
-const runReviewAgent = (lens) => {
-  if (lens.key === "correctness") {
-    return agent(lens.prompt, {
-      label: "review:correctness",
-      phase: "Review",
-      provider: "__PROVIDER__",
-      model: "__MODEL__",
-      reasoningLevel: "__REASONING_CORRECTNESS__",
-      schema: findingsSchema,
-    });
+const lensForFinding = (finding) => {
+  const raw = String(finding?.lens ?? "").trim();
+  return focusKeys.includes(raw) ? raw : focusKeys[0] ?? "correctness";
+};
+const normalizeSeverity = (finding) => String(finding?.severity ?? "medium").toLowerCase();
+const isBlockingSeverity = (finding) => {
+  const severity = normalizeSeverity(finding);
+  return severity === "critical" || severity === "high";
+};
+const dedupeFindings = (findings) => {
+  const seen = new Set();
+  const out = [];
+  for (const finding of findings) {
+    const key = [String(finding.file ?? "").trim().toLowerCase(), String(finding.summary ?? "").trim().toLowerCase()].join("\u0000");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(finding);
   }
-  if (lens.key === "standards") {
-    return agent(lens.prompt, {
-      label: "review:standards",
-      phase: "Review",
-      provider: "__PROVIDER__",
-      model: "__MODEL__",
-      reasoningLevel: "__REASONING_STANDARDS__",
-      schema: findingsSchema,
-    });
-  }
-  if (lens.key === "ui") {
-    return agent(lens.prompt, {
-      label: "review:ui",
-      phase: "Review",
-      provider: "__PROVIDER__",
-      model: "__MODEL__",
-      reasoningLevel: "__REASONING_UI__",
-      schema: findingsSchema,
-    });
-  }
-  return agent(lens.prompt, {
-    label: "review:" + lens.key,
+  return out;
+};
+const reviewPasses = [{ label: "review:generalist", prompt: generalistPrompt }];
+if (args.risk === "high") {
+  reviewPasses.push({
+    label: "review:generalist:2",
+    prompt:
+      generalistPrompt +
+      "\n\nIndependent second pass: re-read the same diff from scratch and look for defects the first pass could miss — contract/data-loss/security edges, missing states, accessibility failures, regression paths, and test gaps. Report only pointable defects; do not repeat style preferences.",
+  });
+}
+const reviewFindings = [];
+const reviewUnverified = [];
+for (const pass of reviewPasses) {
+  const review = await agent(pass.prompt, {
+    label: pass.label,
     phase: "Review",
     provider: "__PROVIDER__",
     model: "__MODEL__",
     reasoningLevel: "__REASONING__",
     schema: findingsSchema,
   });
-};
+  if (review && Array.isArray(review.findings)) reviewFindings.push(...review.findings);
+  if (review && Array.isArray(review.unverified)) {
+    reviewUnverified.push(...review.unverified.map((item) => ({ lens: "generalist", item })));
+  }
+}
+const dedupedFindings = dedupeFindings(reviewFindings);
+const blockingCandidates = dedupedFindings.filter(isBlockingSeverity);
+const nonBlocking = dedupedFindings.filter((finding) => !isBlockingSeverity(finding));
 
-const results = await pipeline(
-  activeLenses,
-  (lens) => runReviewAgent(lens),
-  (review, lens) => {
-    if (!review) return null;
-    const list = Array.isArray(review.findings) ? review.findings : [];
-    const reviewUnverified = (review.unverified || []).map((item) => ({ lens: lens.key, item }));
-    const finish = (confirmed, missing) => ({
-      findings: confirmed,
-      unverified: [
-        ...reviewUnverified,
-        ...missing.map((f) => ({
-          lens: lens.key,
-          item: "unverified finding (no verifier verdict): " + f.summary + " [" + f.file + "]",
-        })),
-      ],
-    });
-    if (list.length === 0) return Promise.resolve(finish([], []));
-    const numbered = list.map((f, index) => ({ index, ...f }));
-    return agent(
-      "Lens: " + lens.key + "\n" +
-      "Findings (JSON, each with an index):\n" + JSON.stringify(numbered) + "\n\n" +
-      verifyPrompt + digestBlock,
-      {
-        label: "verify:" + lens.key,
-        phase: "Verify",
-        provider: "__VERIFY_PROVIDER__",
-        model: "__VERIFY_MODEL__",
-        reasoningLevel: "__VERIFY_REASONING__",
-        schema: {
-          type: "object",
-          required: ["verdicts"],
-          properties: {
-            verdicts: {
-              type: "array",
-              items: {
-                type: "object",
-                required: ["index", "isReal"],
-                properties: {
-                  index: { type: "number" },
-                  isReal: { type: "boolean" },
-                  reason: { type: "string" },
-                },
+let confirmedFindings = [];
+if (blockingCandidates.length > 0) {
+  const numbered = blockingCandidates.map((finding, index) => ({
+    ...finding,
+    index,
+    lens: lensForFinding(finding),
+  }));
+  const verifyOut = await agent(
+    "Focus areas: " + focusKeys.join(", ") + "\n" +
+    "Blocking findings only (JSON, each with an index):\n" + JSON.stringify(numbered) + "\n\n" +
+    verifyPrompt + digestBlock,
+    {
+      label: "verify:findings",
+      phase: "Verify",
+      provider: "__VERIFY_PROVIDER__",
+      model: "__VERIFY_MODEL__",
+      reasoningLevel: "__VERIFY_REASONING__",
+      schema: {
+        type: "object",
+        required: ["verdicts"],
+        properties: {
+          verdicts: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["index", "isReal"],
+              properties: {
+                index: { type: "number" },
+                isReal: { type: "boolean" },
+                reason: { type: "string" },
               },
             },
           },
         },
       },
-    ).then((out) => {
-      const verdicts = out && Array.isArray(out.verdicts) ? out.verdicts : [];
-      const byIndex = new Map(verdicts.map((v) => [v.index, v]));
-      const confirmed = [];
-      const missing = [];
-      for (let i = 0; i < list.length; i++) {
-        const verdict = byIndex.get(i);
-        if (!verdict || typeof verdict.isReal !== "boolean") {
-          missing.push(list[i]);
-        } else if (verdict.isReal) {
-          confirmed.push({ ...list[i], lens: lens.key, verdict });
-        }
-      }
-      return finish(confirmed, missing);
-    });
-  },
-);
-
-const confirmedFindings = results.filter(Boolean).flatMap((r) => r.findings);
-const blockingFindings = [];
-const backlogFindings = [];
-for (const finding of confirmedFindings) {
-  const severity = String(finding.severity || "medium").toLowerCase();
-  if (severity === "critical" || severity === "high") blockingFindings.push(finding);
-  else {
-    backlogFindings.push({
-      lens: finding.lens,
-      severity,
-      file: String(finding.file ?? "").trim().slice(0, 1000),
-      summary: (String(finding.summary ?? "").trim() || "(no summary)").slice(0, 1200),
-      evidence: String(finding.evidence ?? "").trim().slice(0, 2000),
-    });
+    },
+  );
+  const verdicts = verifyOut && Array.isArray(verifyOut.verdicts) ? verifyOut.verdicts : [];
+  const byIndex = new Map(verdicts.map((verdict) => [verdict.index, verdict]));
+  for (let i = 0; i < numbered.length; i++) {
+    const finding = numbered[i];
+    const verdict = byIndex.get(i);
+    if (!verdict || typeof verdict.isReal !== "boolean") {
+      reviewUnverified.push({
+        lens: lensForFinding(finding),
+        item: "unverified blocking finding (no verifier verdict): " + finding.summary + " [" + finding.file + "]",
+      });
+      continue;
+    }
+    if (verdict.isReal) {
+      confirmedFindings.push({ ...finding, verdict });
+    }
   }
 }
-const findings = blockingFindings;
-const backlog = backlogFindings.slice(0, 30);
-const unverified = results.filter(Boolean).flatMap((r) => r.unverified);
 
-// In digest mode, command-backed criteria are proven by the runner's exit codes;
-// the acceptance agent only judges criteria without a command and the shared DoD.
-const evidenceCommands =
-  evidence && Array.isArray(evidence.commands)
-    ? evidence.commands.filter((entry) => entry && typeof entry.command === "string")
-    : null;
-const digestProofMode = mode === "digest" && evidenceCommands !== null;
+const findings = confirmedFindings.filter(isBlockingSeverity);
+const backlog = nonBlocking
+  .map((finding) => ({
+    lens: lensForFinding(finding),
+    severity: normalizeSeverity(finding) === "low" ? "low" : "medium",
+    file: String(finding.file ?? "").trim().slice(0, 1000),
+    summary: (String(finding.summary ?? "").trim() || "(no summary)").slice(0, 1200),
+    evidence: String(finding.evidence ?? "").trim().slice(0, 2000),
+  }))
+  .slice(0, 30);
+const unverified = reviewUnverified;
+
+const evidenceCommands = Array.isArray(evidence.commands)
+  ? evidence.commands.filter((entry) => entry && typeof entry.command === "string")
+  : [];
 const deterministicAcceptance = [];
 const judgedCriteria = [];
-if (digestProofMode) {
+if (evidenceCommands.length > 0) {
   for (const criterion of criteria) {
     const command = typeof criterion.command === "string" ? criterion.command.trim() : "";
     if (command === "") {
@@ -287,11 +272,7 @@ const acceptanceProperties = {
     items: {
       type: "object",
       required: ["id", "met", "evidence"],
-      properties: {
-        id: { type: "string" },
-        met: { type: "boolean" },
-        evidence: { type: "string" },
-      },
+      properties: { id: { type: "string" }, met: { type: "boolean" }, evidence: { type: "string" } },
     },
   },
 };
@@ -303,17 +284,16 @@ if (dod) {
   };
 }
 
+const skipAcceptance = judgedCriteria.length === 0;
 let acceptanceOut = null;
-if (judgedCriteria.length > 0 || dod !== "") {
+if (!skipAcceptance && (judgedCriteria.length > 0 || dod !== "")) {
   const provenBlock =
-    digestProofMode && deterministicAcceptance.length > 0
+    deterministicAcceptance.length > 0
       ? "Command-backed criteria already proven by the runner (authoritative, do not re-judge):\n" +
         JSON.stringify(deterministicAcceptance) + "\n\n"
       : "";
   const digestAcceptanceRule =
-    digestProofMode
-      ? "\n\nDo NOT run commands or inspect files: use ONLY the evidence digest above. Judge only the criteria listed for your judgment and the shared Definition of Done. Treat the runner commands in the digest as the complete configured check set for this tree: do NOT mark the shared DoD false merely because a check not listed there (for example lint, typecheck or build with no configured task command) has no separate result; mark a DoD item met=false only when the digest shows a failed command, missing requested behavior/tests, or contradictory changed files. When the digest cannot prove a judged criterion or requested behavior, mark it met=false and name what is missing."
-      : "";
+    "\n\nDo NOT run commands or inspect files: use ONLY the evidence digest above. Judge only the criteria listed for your judgment and the shared Definition of Done. Treat the runner commands in the digest as the complete configured check set for this tree: do NOT mark the shared DoD false merely because a check not listed there has no separate result; mark a DoD item met=false only when the digest shows a failed command, missing requested behavior/tests, or contradictory changed files. When the digest cannot prove a judged criterion or requested behavior, mark it met=false and name what is missing.";
   acceptanceOut = await agent(
     acceptancePrompt + "\n\n" +
     provenBlock +
@@ -345,19 +325,26 @@ if (judgedCriteria.length > 0 || dod !== "") {
 
 const rawAcceptance =
   acceptanceOut && Array.isArray(acceptanceOut.acceptance) ? acceptanceOut.acceptance : [];
+const allDeterministicMet = deterministicAcceptance.every((entry) => entry.met === true);
 const definitionOfDone = dod
-  ? acceptanceOut && acceptanceOut.definitionOfDone && typeof acceptanceOut.definitionOfDone === "object"
+  ? skipAcceptance
     ? {
-        met: acceptanceOut.definitionOfDone.met === true,
-        evidence: String(acceptanceOut.definitionOfDone.evidence || "no Definition of Done evidence observed"),
+        met: allDeterministicMet && findings.length === 0 && unverified.length === 0,
+        evidence:
+          "All criteria were runner-proven on this tree; the shared DoD is covered by those checks and the generalist review (no residual LLM acceptance call).",
       }
-    : { met: false, evidence: "no Definition of Done verdict observed" }
+    : acceptanceOut && acceptanceOut.definitionOfDone && typeof acceptanceOut.definitionOfDone === "object"
+      ? {
+          met: acceptanceOut.definitionOfDone.met === true,
+          evidence: String(acceptanceOut.definitionOfDone.evidence || "no Definition of Done evidence observed"),
+        }
+      : { met: false, evidence: "no Definition of Done verdict observed" }
   : null;
-const acceptanceList = criteria.map((c, i) => {
-  const id = c.id || String(i);
+const acceptanceList = criteria.map((criterion, index) => {
+  const id = criterion.id || String(index);
   const deterministic = deterministicAcceptance.find((entry) => entry.id === id);
   if (deterministic) return deterministic;
-  const match = rawAcceptance.find((a) => a && a.id === id);
+  const match = rawAcceptance.find((entry) => entry && entry.id === id);
   return match
     ? { ...match, id }
     : { id, met: false, evidence: "no acceptance verdict observed for this criterion" };
@@ -371,7 +358,6 @@ const acceptanceFailed =
 
 return {
   reviewed: true,
-  mode,
   treeHash: evidence ? evidence.treeHash ?? null : null,
   lenses: activeLenses.map((lens) => lens.key),
   findings,
@@ -383,7 +369,15 @@ return {
   acceptanceFailed,
   allMet:
     findings.length === 0 &&
+    unverified.length === 0 &&
     acceptanceList.length === criteria.length &&
     acceptanceList.every((a) => a.met) &&
     (definitionOfDone === null || definitionOfDone.met),
+  telemetry: {
+    reviewerAgents: reviewPasses.length,
+    verifierAgents: blockingCandidates.length > 0 ? 1 : 0,
+    acceptanceAgents: skipAcceptance ? 0 : acceptanceOut === null ? 0 : 1,
+    verificationCandidates: blockingCandidates.length,
+    skippedBacklogVerifications: nonBlocking.length,
+  },
 };

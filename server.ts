@@ -32,10 +32,7 @@ import {
   CONFIG_KEYS,
   configWithDefaults,
   exportPromptOverrides,
-  migrateLegacyPromptDefaults,
-  parseLegacyConfigRows,
   parsePromptOverrides,
-  unknownConfigOverrides,
   WORKFLOW_PROMPT_KEYS,
   type ConfigKey,
   type OrchestrateConfig,
@@ -104,6 +101,10 @@ import {
   planReviewRound,
   requiredLenses,
   resolveReasoningPlan,
+  generalistReasoningLevel,
+  reviewRiskLevel,
+  reviewRoundCapForRisk,
+  workerBudgetForRisk,
   retryReviewBudget,
   reviewFocusFiles,
   reviewScopeFiles,
@@ -645,6 +646,13 @@ const runCardReviewLensSchema = z.object({
   blocking: z.number().int().min(0).max(1000).optional(),
   unverified: z.array(z.string().trim().min(1).max(2000)).max(20).default([]),
 });
+const reviewTelemetrySchema = z.object({
+  reviewerAgents: z.number().int().min(0).max(10),
+  verifierAgents: z.number().int().min(0).max(10),
+  acceptanceAgents: z.number().int().min(0).max(10),
+  verificationCandidates: z.number().int().min(0).max(1000),
+  skippedBacklogVerifications: z.number().int().min(0).max(1000),
+});
 const reviewBacklogItemSchema = z.object({
   lens: reviewLensNameSchema,
   severity: z.enum(["medium", "low"]),
@@ -662,6 +670,7 @@ const runCardReviewSchema = z.object({
   treeHash: z.string().max(128).nullable().optional(),
   round: z.number().int().min(1).max(10).optional(),
   acceptanceFailed: z.boolean().optional(),
+  telemetry: reviewTelemetrySchema.optional(),
   backlog: z.array(reviewBacklogItemSchema).max(30).optional(),
   via: z.enum(["handoff", "direct"]).optional(),
   scopeFiles: z.array(z.string().max(500)).max(200).optional(),
@@ -680,6 +689,7 @@ const runReviewInputSchema = z.object({
   round: z.number().int().min(1).max(10).optional(),
   confirm: z.boolean().optional(),
   acceptanceFailed: z.boolean().optional(),
+  telemetry: reviewTelemetrySchema.optional(),
   backlog: z.array(reviewBacklogItemSchema).max(30).optional(),
 });
 const cardFeedDraftSchema = z.object({
@@ -1428,8 +1438,8 @@ const topologyLaneSchema = z.enum(["direct", "lite", "full"]);
 type TopologyLane = z.infer<typeof topologyLaneSchema>;
 const TOPOLOGY_LANE_LABELS: Record<TopologyLane, string> = {
   direct: "implement directly in this thread, without planning or review workflows",
-  lite: "use the lite lane: one shape+plan workflow, deterministic lint, one worker and batched review",
-  full: "use the full lane: shape, plan and critic, human approval, interface when needed, conditional plan review, workers, fresh review and verification",
+  lite: "use the lite lane: one shape+plan workflow, deterministic lint, one worker and generalist review",
+  full: "use the full lane: shape, plan and critic, human approval, interface when needed, conditional plan review, workers, generalist review and verification",
 };
 
 const executionDirectiveSchema = z.discriminatedUnion("kind", [
@@ -1493,7 +1503,6 @@ const configViewSchema = z.object({
   decisionDebounceMs: z.number().int().min(150).max(5000),
   decisionSuggestionThrottleMs: z.number().int().min(3000).max(120000),
   decisionInstructions: z.string().max(60000),
-  reviewMode: z.enum(["digest", "full"]),
   runReviewPolicy: reviewPolicySchema,
   runAutonomy: runAutonomySchema,
   runPlanningMode: planningModeSchema,
@@ -2820,7 +2829,6 @@ export default async function plugin(bb: BbPluginApi) {
   let configCache: OrchestrateConfig = configWithDefaults(null);
   let decisionApiKeyCache = "";
   // Unknown override keys in config:v1 are preserved across saves so removed prompt fields are never lost.
-  let configUnknownOverrides: Record<string, unknown> = {};
 
   // ---- execution directives state (plain-thread decisions + deterministic worker env) ----
   const PLAIN_DIRECTIVE_MATCH_TTL_MS = 120_000;
@@ -2946,14 +2954,6 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function reloadConfig(): Promise<OrchestrateConfig> {
     let stored = await bb.storage.kv.get<Partial<OrchestrateConfig>>(CONFIG_KV_KEY);
-    configUnknownOverrides = unknownConfigOverrides(stored);
-    if (stored !== undefined) {
-      const migrated = migrateLegacyPromptDefaults(stored, (value) => createHash("sha256").update(value).digest("hex"));
-      if (migrated.migrated.length > 0) {
-        stored = migrated.config;
-        await bb.storage.kv.set(CONFIG_KV_KEY, { ...configUnknownOverrides, ...migrated.config });
-      }
-    }
     configCache = configWithDefaults(stored);
     decisionApiKeyCache = await readStoredSecret();
     return configCache;
@@ -2971,41 +2971,7 @@ export default async function plugin(bb: BbPluginApi) {
     return { ...config };
   }
 
-  async function readLegacyConfig(): Promise<Partial<OrchestrateConfig> & Record<string, unknown>> {
-    let migrated: Partial<OrchestrateConfig> & Record<string, unknown> = {};
-    const dataDir = resolve(SECRET_DIR, "../../..");
-    try {
-      const { DatabaseSync } = (await import("node:sqlite")) as typeof import("node:sqlite");
-      const db = new DatabaseSync(join(dataDir, "bb.db"), { readOnly: true });
-      try {
-        const rows = db
-          .prepare("SELECT key, value FROM plugin_settings WHERE plugin_id = ?")
-          .all(bb.pluginId) as Array<{ key: string; value: string }>;
-        migrated = parseLegacyConfigRows(rows);
-      } finally {
-        db.close();
-      }
-    } catch {
-      // Fresh install or an older host without node:sqlite — nothing to migrate.
-    }
-    try {
-      const legacyKey = (await readFile(join(dataDir, "plugins", bb.pluginId, "secrets", "decisionApiKey"), "utf8")).trim();
-      if (legacyKey !== "") await writeStoredSecret(legacyKey);
-    } catch {
-      // No legacy secret.
-    }
-    return migrated;
-  }
-
-  async function initConfig(): Promise<void> {
-    const stored = await bb.storage.kv.get<Partial<OrchestrateConfig>>(CONFIG_KV_KEY);
-    if (stored === undefined) {
-      await bb.storage.kv.set(CONFIG_KV_KEY, await readLegacyConfig());
-    }
-    await reloadConfig();
-  }
-
-  await initConfig();
+  await reloadConfig();
   ensureDirectiveEnvProviders();
 
   function validateConfigValues(values: OrchestrateConfig): string | null {
@@ -3170,7 +3136,6 @@ export default async function plugin(bb: BbPluginApi) {
       const problem = validateConfigValues(normalized);
       if (problem !== null) throw new Error(problem);
       const overrides = {
-        ...configUnknownOverrides,
         ...Object.fromEntries(
           Object.entries(normalized).filter(
             ([key, value]) => JSON.stringify(value) !== JSON.stringify(CONFIG_DEFAULTS[key as ConfigKey]),
@@ -3348,6 +3313,21 @@ export default async function plugin(bb: BbPluginApi) {
 
   function taskUsesUiLens(task: { ui?: boolean; kind?: string } | undefined): boolean {
     return routeTaskUsesUiLens(task, routeForTask(task));
+  }
+
+  /** One risk value from the resolved task only — never from snapshot files (other cards may be dirty). */
+  function reviewRiskForTask(
+    task:
+      | { kind?: string; files?: readonly string[]; ui?: boolean; title?: string; description?: string }
+      | undefined,
+    card?: { kind?: string; title?: string; desc?: string },
+  ): ReturnType<typeof reviewRiskLevel> {
+    return reviewRiskLevel({
+      kind: task?.kind ?? card?.kind,
+      files: task?.files ?? [],
+      ui: task !== undefined && taskUsesUiLens(task),
+      task: `${card?.title ?? task?.title ?? ""} ${task?.description ?? card?.desc ?? ""}`,
+    });
   }
 
   function customLensesFor(selected: readonly string[]): Array<{ name: string; prompt: string }> {
@@ -6362,17 +6342,17 @@ export default async function plugin(bb: BbPluginApi) {
 
   function ensureUiReference(prompt: string, skillDir: string): string {
     if (prompt.includes("references/ui-review.md")) return prompt;
-    return `${prompt}\n\nFirst read ${skillDir}/references/ui-review.md and ~/.agents/workflow-ui.md in full (if workflow-ui.md is absent, report the vocabulary gap in unverified instead of guessing).`;
+    return `${prompt}\n\nCompact UI checklist (do not read reference files in full unless a specific rule is unclear): chosen direction regions/flow; interaction states idle/hover/active/focus/disabled/loading/empty/error/overflow; accessibility floor (contrast, labels/names, keyboard path/focus, touch targets, reduced motion); design smells only with a named accepted reason. Reference paths if a specific rule is unclear: ${skillDir}/references/ui-review.md and ~/.agents/workflow-ui.md (if absent, report the vocabulary gap in unverified instead of guessing).`;
   }
 
   function ensureCodingStandardsReference(prompt: string, skillDir: string): string {
     if (prompt.includes("references/coding-standards.md")) return prompt;
-    return `${prompt}\n\nFirst read ${skillDir}/references/coding-standards.md in full.`;
+    return `${prompt}\n\nCompact coding-standards checklist (do not read reference files in full unless a specific rule is unclear): KISS, DRY, SOLID, SoC (backend), LoB (frontend), Convention over Configuration, Fail Fast, YAGNI. Reference if a specific rule is unclear: ${skillDir}/references/coding-standards.md.`;
   }
 
   function withUiCreationReference(prompt: string, skillDir: string): string {
     if (prompt.includes("references/ui-review.md")) return prompt;
-    return `${prompt}\n\nUI creation reference: when this work changes what a user sees or interacts with, read \`${skillDir}/references/ui-review.md\` and \`~/.agents/workflow-ui.md\` in full (if workflow-ui.md is absent, note the vocabulary gap) and apply the applicable interaction states, accessibility floor and rendered/observable evidence.`;
+    return `${prompt}\n\nUI creation checklist (do not read reference files in full unless a specific rule is unclear): cover the chosen regions/flow, reachable idle/hover/active/focus/disabled/loading/empty/error/overflow states, accessibility floor (contrast, labels/names, keyboard path/focus, touch targets, reduced motion), and rendered/observable evidence. Reference paths only if needed: ${skillDir}/references/ui-review.md and ~/.agents/workflow-ui.md (if absent, note the vocabulary gap).`;
   }
 
   function replaceSkillDirDeep(value: unknown, skillDir: string): unknown {
@@ -7495,7 +7475,6 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     providerId: string;
     model: string;
     reasoningLevel: string;
-    levels: Record<string, string>;
     verifyProviderId: string;
     verifyModel: string;
     verifyReasoningLevel: string;
@@ -7509,9 +7488,6 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       replace("__PROVIDER__", args.providerId),
       replace("__MODEL__", args.model),
       replace("__REASONING__", args.reasoningLevel),
-      replace("__REASONING_CORRECTNESS__", args.levels.correctness ?? args.reasoningLevel),
-      replace("__REASONING_STANDARDS__", args.levels.standards ?? args.reasoningLevel),
-      replace("__REASONING_UI__", args.levels.ui ?? args.reasoningLevel),
       replace("__VERIFY_PROVIDER__", args.verifyProviderId),
       replace("__VERIFY_MODEL__", args.verifyModel),
       replace("__VERIFY_REASONING__", args.verifyReasoningLevel),
@@ -7605,7 +7581,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       acceptanceOverride,
       acceptanceRoleReasoning: acceptanceHarness.explicitReasoning ?? null,
       adaptive: cfg.adaptiveReasoning !== false,
-      maxSteps: cfg.maxReasoningSteps ?? 2,
+      maxSteps: cfg.maxReasoningSteps ?? 1,
       lastReview:
         lastReview === null || lastReview === undefined
           ? null
@@ -7643,6 +7619,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       maxChars: narrowDelta ? Math.min(REVIEW_DIGEST_MAX_CHARS, REVIEW_DELTA_DIGEST_MAX_CHARS) : REVIEW_DIGEST_MAX_CHARS,
       ...(scopeLabel === undefined ? {} : { scopeLabel }),
     });
+    const roundRisk = reviewRiskForTask(task);
     const workflowArgs = {
       task: roundPlan.round > 1 ? task.description.slice(0, 1200) : task.description,
       criteria: criteria.map(({ id, criterion, verify, command }) => ({
@@ -7652,6 +7629,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(command === undefined || command.trim() === "" ? {} : { command: command.trim() }),
       })),
       ui: taskUsesUiLens(task),
+      risk: roundRisk,
       interface: plan.interface ?? null,
       lenses: roundPlan.lenses,
       customLenses: customLensesFor(roundPlan.lenses).map((lens) => ({
@@ -7661,7 +7639,6 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       definitionOfDone: goal.definitionOfDone,
       round: roundPlan.round,
       evidence: {
-        mode: "digest",
         treeHash: snapshot.treeHash,
         digest,
         commands,
@@ -7688,13 +7665,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       evidenceRef: `round:${roundPlan.round - 1}/${snapshot.treeHash.slice(0, 16)}`,
       at: Date.now(),
     }));
-    const roundCap = Math.max(1, Math.min(4, Math.floor(cfg.reviewRoundCap ?? 2)));
-    const baseReasoning = reasoning.levels[roundPlan.lenses[0] ?? "correctness"] ?? reviewHarness.reasoningLevel;
+    const roundCap = reviewRoundCapForRisk(cfg.reviewRoundCap ?? 1, roundRisk);
+    const baseReasoning = generalistReasoningLevel(
+      reasoning.levels,
+      roundPlan.lenses,
+      reviewHarness.reasoningLevel,
+    );
     const sedArgs = reviewWorkflowSed({
       providerId: reviewHarness.providerId,
       model: reviewHarness.model,
       reasoningLevel: baseReasoning,
-      levels: reasoning.levels,
       verifyProviderId: verifyHarness.providerId,
       verifyModel: verifyHarness.model,
       verifyReasoningLevel: reasoning.levels.verify ?? verifyHarness.reasoningLevel,
@@ -7714,10 +7694,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       "```bash",
       commandLine,
       "```",
-      `When BB wakes you with the workflow result: if findings (blocking = critical/high only) are empty and allMet is true and acceptanceFailed is false, call \`orchestrate_run_review\` with runId \`${goal.id}\`, taskKey \`${card.key}\`, treeHash \`${snapshot.treeHash}\`, round ${roundPlan.round}, verdict \`passed\`, summary, non-empty citations (file:line or command evidence), lenses [${roundPlan.lenses.map((lens) => `{lens:"${lens}", findings:0, blocking:0, unverified:[]}`).join(", ")}], and copy the workflow's non-blocking \`backlog\` array (medium/low findings) into \`backlog\` for human follow-up; do NOT fix backlog items in this round.`,
-      `If blocking findings exist: fix ONLY those in scope, then call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`fixed\`, findings counts and \`blocking\` counts (verified critical/high findings), citations, summary, acceptanceFailed from the workflow, and copy non-blocking \`backlog\` items; then end your turn. The runner will verify your fix and start the next delta review.`,
-      `If there are no findings but a runner command criterion failed (commandFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed false, summary/citations naming the failed command.`,
-      `If there are no findings but a judged criterion / DoD failed (acceptanceFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed true, summary/citations explaining the failed acceptance item.`,
+      `When BB wakes you with the workflow result: if findings (blocking = critical/high only) are empty and allMet is true and acceptanceFailed is false, call \`orchestrate_run_review\` with runId \`${goal.id}\`, taskKey \`${card.key}\`, treeHash \`${snapshot.treeHash}\`, round ${roundPlan.round}, verdict \`passed\`, summary, non-empty citations (file:line or command evidence), lenses [${roundPlan.lenses.map((lens) => `{lens:"${lens}", findings:0, blocking:0, unverified:[]}`).join(", ")}], copy the workflow's non-blocking \`backlog\` array (medium/low findings) into \`backlog\` for human follow-up, and copy its \`telemetry\` object into \`telemetry\`; do NOT fix backlog items in this round.`,
+      `If blocking findings exist: fix ONLY those in scope, then call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`fixed\`, findings counts and \`blocking\` counts (verified critical/high findings), citations, summary, acceptanceFailed from the workflow, copy non-blocking \`backlog\` items, and copy its \`telemetry\` object; then end your turn. The runner will verify your fix and start the next delta/confirmation review.`,
+      `If there are no findings but a runner command criterion failed (commandFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed false, summary/citations naming the failed command, and copy the workflow \`telemetry\` object.`,
+      `If there are no findings but a judged criterion / DoD failed (acceptanceFailed): do not invent findings. Call \`orchestrate_run_review\` with the SAME treeHash \`${snapshot.treeHash}\` and round ${roundPlan.round}, verdict \`failed\`, findings 0, acceptanceFailed true, summary/citations explaining the failed acceptance item, and copy the workflow \`telemetry\` object.`,
       "After calling `orchestrate_run_review` with verdict passed, fixed or failed, END YOUR TURN immediately and do not call tools or edit files: a passed verdict locks the worktree, and any later edit invalidates it.",
       "Never start another review round yourself; wait for the runner's next digest. If the review cannot run, report that and end.",
       feedEntryPromptLine(goal.id, card.key),
@@ -7901,7 +7881,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const sentinel = `starting-review:${args.cardKey}:${args.roundPlan.round}`;
     const contextBrief = runTaskBrief(active, card);
-    const taskDescription = active.plan?.tasks.find((item) => item.id === card.key)?.description ?? card.desc;
+    const cardTask = active.plan?.tasks.find((item) => item.id === card.key);
+    const taskDescription = cardTask?.description ?? card.desc;
     const freshPrompt = [
       `## Fresh worker context for review round ${args.roundPlan.round}`,
       "You are a fresh worker thread; use only the structured task brief and bounded digest below plus the checkout state.",
@@ -7914,7 +7895,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     ]
       .filter((part) => part.trim() !== "")
       .join("\n\n");
-    const reviewStage = workerStageFor(active, card);
+    const routedReviewStage = reviewStageForTask(cardTask);
+    const reviewStage =
+      stages[routedReviewStage]?.role !== undefined && stages[routedReviewStage]?.role !== ""
+        ? routedReviewStage
+        : workerStageFor(active, card);
     let threadId: string;
     try {
       const thread = await spawnRole({
@@ -8182,110 +8167,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     const skillDir = orchestrateSkillDir();
     const resolved = prompt.includes("__SKILL_DIR__") ? prompt.replaceAll("__SKILL_DIR__", () => skillDir) : prompt;
     if (resolved.includes("references/ui-review.md")) return resolved;
-    return `${resolved}\n\n## UI creation reference\nFor every card that changes what a user sees or interacts with, read \`${skillDir}/references/ui-review.md\` and \`~/.agents/workflow-ui.md\` in full before writing its desc and doneWhen (if workflow-ui.md is absent, note the vocabulary gap in notes). Apply the applicable interaction states, accessibility floor and rendered/observable evidence so the UI lens later checks conformance rather than basics.`;
-  }
-
-  async function reviewObligationBrief(prepared: {
-    runId: string;
-    label?: "Run" | "Goal";
-    originThreadId: string | null;
-    card: GoalCardState;
-    plan: RunPlan | null;
-    definitionOfDone: string;
-  }): Promise<string> {
-    const task = prepared.plan?.tasks.find((item) => item.id === prepared.card.key);
-    const description = task?.description ?? prepared.card.desc;
-    const criteria =
-      prepared.plan === null || task === undefined
-        ? []
-        : criteriaForTask(prepared.plan, task.id).map(({ id, criterion, verify }) => ({ id, criterion, verify }));
-    let tupleLine = "Resolve the review stage tuple with `bb orchestrate stage review --json`.";
-    try {
-      const role = roleForSpawn(undefined, reviewStageForTask(task));
-      const tuple = await resolveRoleTuple(role, prepared.originThreadId);
-      tupleLine = `Review tuple (substitute into the script placeholders): __PROVIDER__=${tuple.providerId} __MODEL__=${tuple.model} __REASONING__=${tuple.reasoningLevel}.`;
-    } catch (error) {
-      tupleLine = `Could not resolve the review stage tuple (${errorText(error)}); run \`bb orchestrate stage review --json\` and use its provider/model/reasoning, or report the review unavailable.`;
-    }
-    const ui = taskUsesUiLens(task);
-    const lenses = requiredLenses(ui, routeLensesForTask(task));
-    let customLenses = customLensesFor(lenses);
-    let stagePrompts: Record<string, string> | null = null;
-    let scriptBuild = "Copy `$SKILL_DIR/references/review-workflow.js` to a temp script, substituting `__PROVIDER__`, `__MODEL__`, `__REASONING__`, `__REASONING_CORRECTNESS__`, `__REASONING_STANDARDS__`, `__REASONING_UI__`, `__VERIFY_PROVIDER__`, `__VERIFY_MODEL__`, `__VERIFY_REASONING__`, `__ACCEPTANCE_PROVIDER__`, `__ACCEPTANCE_MODEL__`, `__ACCEPTANCE_REASONING__`, `__SKILL_DIR__`.";
-    {
-      const originThreadId = prepared.originThreadId;
-      try {
-        const reviewHarness = await resolveStageHarness([reviewStageForTask(task), "review"], originThreadId);
-        const verifyHarness = await resolveStageHarness([verifyStageForTask(task), "verify", "review"], originThreadId);
-        const acceptanceHarness = await resolveStageHarness(
-          [acceptanceStageForTask(task), "acceptance", "verify", "review"],
-          originThreadId,
-        );
-        customLenses = customLenses.map((lens) => ({
-          ...lens,
-          prompt: withStageInstructions(lens.prompt, reviewHarness.instructions),
-        }));
-        stagePrompts = {
-          reviewCorrectness: withStageInstructions(effectivePrompt("reviewCorrectnessPrompt"), reviewHarness.instructions),
-          reviewStandards: withStageInstructions(
-            ensureCodingStandardsReference(effectivePrompt("reviewStandardsPrompt"), orchestrateSkillDir()),
-            reviewHarness.instructions,
-          ),
-          reviewUi: withStageInstructions(
-            ensureUiReference(effectivePrompt("reviewUiPrompt"), orchestrateSkillDir()),
-            reviewHarness.instructions,
-          ),
-          reviewVerify: withStageInstructions(effectivePrompt("reviewVerifyPrompt"), verifyHarness.instructions),
-          reviewAcceptance: withStageInstructions(effectivePrompt("reviewAcceptancePrompt"), acceptanceHarness.instructions),
-        };
-        const reasoning = resolveReasoningPlan({
-          round: 1,
-          lensKeys: lenses,
-          reviewOverride: stageReasoningOverride(reviewHarness.stage ?? "review") ?? null,
-          roleReasoning: reviewHarness.explicitReasoning ?? null,
-          verifyOverride: stageReasoningOverride(verifyHarness.stage ?? "verify") ?? null,
-          verifyRoleReasoning: verifyHarness.explicitReasoning ?? null,
-          acceptanceOverride: stageReasoningOverride(acceptanceHarness.stage ?? "acceptance") ?? null,
-          acceptanceRoleReasoning: acceptanceHarness.explicitReasoning ?? null,
-          adaptive: false,
-          maxSteps: 0,
-          lastReview: null,
-        });
-        const baseReasoning = reasoning.levels[lenses[0] ?? "correctness"] ?? reviewHarness.reasoningLevel;
-        const sedArgs = reviewWorkflowSed({
-          providerId: reviewHarness.providerId,
-          model: reviewHarness.model,
-          reasoningLevel: baseReasoning,
-          levels: reasoning.levels,
-          verifyProviderId: verifyHarness.providerId,
-          verifyModel: verifyHarness.model,
-          verifyReasoningLevel: reasoning.levels.verify ?? verifyHarness.reasoningLevel,
-          acceptanceProviderId: acceptanceHarness.providerId,
-          acceptanceModel: acceptanceHarness.model,
-          acceptanceReasoningLevel: reasoning.levels.acceptance ?? acceptanceHarness.reasoningLevel,
-        });
-        scriptBuild = `f=$(bb skill list --json | jq -r 'first(.skills[] | select(.name=="orchestrate" and .scope=="plugin") | .filePath) // empty'); [ -n "$f" ] && SKILL_DIR=$(dirname "$f") || { echo "orchestrate plugin skill not found" >&2; exit 1; }; src=$(mktemp); sed ${sedArgs} -e "s|__SKILL_DIR__|$SKILL_DIR|g" "$SKILL_DIR/references/review-workflow.js" > "$src"`;
-      } catch (error) {
-        bb.log.warn(`review obligation full-mode tuples: ${errorText(error)}`);
-      }
-    }
-    const label = prepared.label ?? "Run";
-    const skillDir = orchestrateSkillDir();
-    const resolvedStagePrompts =
-      stagePrompts === null
-        ? null
-        : (replaceSkillDirDeep(stagePrompts, skillDir) as Record<string, string>);
-    const resolvedCustomLenses = replaceSkillDirDeep(customLenses, skillDir) as typeof customLenses;
-    return [
-      "## Review lens obligation (required before you finish)",
-      `This ${label} has reviewPolicy=lenses: the runner will not accept this task without fresh review evidence recorded through \`orchestrate_run_review\`.`,
-      `1. Build the temp workflow script: ${scriptBuild}.`,
-      tupleLine,
-      `2. Build args JSON with: task=${JSON.stringify(description)}; criteria=${JSON.stringify(criteria)}; ui=${ui}; interface=${JSON.stringify(prepared.plan?.interface ?? null)}; lenses=${JSON.stringify(lenses)}; customLenses=${JSON.stringify(resolvedCustomLenses)}; definitionOfDone=${JSON.stringify(prepared.definitionOfDone)}; prompts=${resolvedStagePrompts === null ? "`bb orchestrate prompts --json`" : JSON.stringify(resolvedStagePrompts)}. Validate with \`bb workflows validate --script \"$(cat \"$src\")\"\`, then run \`bb workflows run --script \"$(cat \"$src\")\" --args \"$(cat \"$args\")\" --json\`.`,
-      "3. End your turn after starting the workflow; when BB wakes you with the result, fix ONLY blocking findings (critical/high verified findings), copy medium/low verified findings as backlog follow-ups without fixing them, and re-run only the affected lens(es) (at most 2 full rounds).",
-      `4. Before finishing, call \`orchestrate_run_review\` for runId \`${prepared.runId}\`, taskKey \`${prepared.card.key}\`, with verdict (\`passed\` only when blocking findings are zero, else \`fixed\` after resolving them), summary, non-empty cites (file:line or observed command output), one entry per tried lens with \`findings\` (blocking count), \`blocking\`, and \`unverified\` items, plus \`backlog\` copied from the workflow for human follow-up.`,
-      "If the review workflow cannot run in this environment, do not invent evidence: report that and end; the runner will block the card.",
-    ].join("\n");
+    return `${resolved}\n\n## UI creation reference\nFor every card that changes what a user sees or interacts with, apply the compact UI checklist: interaction states (idle/hover/active/focus/disabled/loading/empty/error/overflow), accessibility floor (keyboard/focus, labels, contrast, touch targets, reduced motion) and rendered/observable evidence in its description and doneWhen. Consult \`${skillDir}/references/ui-review.md\` or \`~/.agents/workflow-ui.md\` only when a specific rule is unclear (if absent, note the vocabulary gap in notes), so the reviewer checks conformance rather than basics.`;
   }
 
   function feedEntryPromptLine(runId: string, taskKey: string): string {
@@ -8333,11 +8215,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       prompt = prompt.replaceAll("__SKILL_DIR__", () => workerSkillDir as string);
     }
     if (cardTask?.ui === true && workerSkillDir !== null) {
-      prompt = `${prompt}\n\n## UI creation brief (this card changes a user-facing surface)\nBefore editing, read \`${workerSkillDir}/references/ui-review.md\` and \`~/.agents/workflow-ui.md\` in full (if workflow-ui.md is absent, proceed with the checklist and note the vocabulary gap in your summary). Apply what governs the surface you touch while building: the work pattern, reachable interaction states (idle, hover, active, focus, disabled, loading, empty, error, overflow), and the accessibility floor (contrast, labels/names, keyboard path/focus, touch targets, reduced motion). Avoid design smells without a named accepted reason. When the project can render or screenshot the app, capture and cite rendered evidence in your final summary; never claim visual checks you did not run.`;
+      prompt = `${prompt}\n\n## UI creation brief (this card changes a user-facing surface)\nApply this compact checklist while building (do not read reference files in full unless a specific rule is unclear): chosen regions/flow; reachable interaction states (idle, hover, active, focus, disabled, loading, empty, error, overflow); accessibility floor (contrast, labels/names, keyboard path/focus, touch targets, reduced motion); avoid design smells without a named accepted reason. Reference paths only if needed: \`${workerSkillDir}/references/ui-review.md\` and \`~/.agents/workflow-ui.md\` (if workflow-ui.md is absent, proceed with the checklist and note the vocabulary gap in your summary). When the project can render or screenshot the app, capture and cite rendered evidence in your final summary; never claim visual checks you did not run.`;
     }
+    const workerRisk = reviewRiskForTask(cardTask, card);
+    const budget = workerBudgetForRisk(workerRisk, {
+      turns: cfg.workerTurnBudget,
+      minutes: cfg.workerTimeBudgetMinutes,
+    });
     const budgetLines = [
       "## Execution budget (runner policy)",
-      `- Aim to finish within ${cfg.workerTimeBudgetMinutes} minutes or ${cfg.workerTurnBudget} assistant turns, whichever comes first. Work only in this task's declared files and stop when the acceptance checks pass.`,
+      `- Aim to finish within ${budget.minutes} minutes or ${budget.turns} assistant turns, whichever comes first. Work only in this task's declared files and stop when the acceptance checks pass.`,
       "- If the same command/check fails twice with the same error, stop and report the blocker and the observed output; do not loop.",
       "- Run targeted tests/checks for the files you change; the runner owns the full verification commands. If a full-suite command fails, run only the failing test once and report its exact output instead of rerunning the whole suite to chase a flake; the runner will re-verify after you end.",
       "- Run expensive build/test/render checks at most once after your last code change; reuse the runner's verification evidence and the last review digest. Do not re-render screenshots when UI files did not change; write long outputs under `$BB_THREAD_STORAGE` and cite the path instead of pasting them.",
@@ -8348,13 +8235,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       "- Do not run review or acceptance workflows unless the runner's handoff message asks you to; implementation output is verified by the runner.",
       feedEntryPromptLine(prepared.runId, prepared.card.key),
     ];
-    if (prepared.reviewPolicy === "lenses") {
-      if (cfg.reviewMode === "full") {
-        const reviewBrief = await reviewObligationBrief(prepared);
-        if (reviewBrief !== "") prompt = `${prompt}\n\n${reviewBrief}`;
-      } else {
-        prompt = `${prompt}\n\n## Review handoff (runner-owned digest)\nThis Run has reviewPolicy=lenses. The runner verify pass runs after you end this turn, snapshots your worktree, and sends you a bounded review digest plus the exact workflow command and 'orchestrate_run_review' instructions. Do not start the review yourself before that message: just implement, run your local checks, and end your turn. Fresh lens reviews still remain mandatory; after the digest message, run exactly that review round and record its evidence through 'orchestrate_run_review'. If the runner sends a delta round after your fixes, only the affected lenses are re-reviewed.`;
-      }
+    if (prepared.reviewPolicy === "lenses" && workerRisk !== "low") {
+      prompt = `${prompt}\n\n## Review handoff (runner-owned digest)\nThis Run has reviewPolicy=lenses. The runner verify pass runs after you end this turn, snapshots your worktree, and sends you a bounded review digest plus the exact workflow command and 'orchestrate_run_review' instructions. Do not start the review yourself before that message: just implement, run your local checks, and end your turn. The single generalist review remains mandatory; after the digest message, run exactly that review round and record its evidence through 'orchestrate_run_review'. If the runner sends a delta/confirmation round after your fixes, only the affected focus checklists are re-reviewed.`;
     }
     prompt = `${prompt}\n\n${budgetLines.join("\n")}`;
     return prompt;
@@ -8365,6 +8247,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     cardTitle: string;
     attempt: number;
     failure: string;
+    risk?: ReturnType<typeof reviewRiskLevel>;
   }): Promise<string> {
     const cfg = await getConfig();
     const rendered = renderPromptTemplate(
@@ -8378,7 +8261,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       },
       GOAL_RETRY_PLACEHOLDERS,
     );
-    return `${rendered}\n\nBudget: ${cfg.workerTimeBudgetMinutes} minutes / ${cfg.workerTurnBudget} turns; if the same check fails twice with the same output, stop and report the blocker instead of looping. Run only the failing/affected checks once; leave full-suite reruns to the runner.`;
+    const budget = workerBudgetForRisk(args.risk ?? "normal", {
+      turns: cfg.workerTurnBudget,
+      minutes: cfg.workerTimeBudgetMinutes,
+    });
+    return `${rendered}\n\nBudget: ${budget.minutes} minutes / ${budget.turns} turns; if the same check fails twice with the same output, stop and report the blocker instead of looping. Run only the failing/affected checks once; leave full-suite reruns to the runner.`;
   }
 
   async function kanvasCardPrompt(args: {
@@ -11492,9 +11379,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
 
     const cfg = await getConfig();
-    const reviewDigestMode = cfg.reviewMode !== "full";
+    const verificationCardForRisk = goal.cards.find((item) => item.key === cardKey);
+    const verificationTaskForRisk = goal.plan?.tasks.find((item) => item.id === cardKey);
     const handoffEnabled =
-      reviewDigestMode &&
       (goal.reviewPolicy ?? (goal.origin.kind === "thread" ? "lenses" : "commands-only")) === "lenses";
     const verificationCard = goal.cards.find((item) => item.key === cardKey);
     const verificationTask = goal.plan?.tasks.find((item) => item.id === cardKey);
@@ -11506,8 +11393,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     for (const command of houseChecks) {
       if (!verificationCommands.includes(command)) verificationCommands.push(command);
     }
-    let snapshot: WorktreeSnapshot | null =
-      cfg.reviewMode !== "full" ? await inspectWorktreeForGoal(goal) : null;
+    let snapshot: WorktreeSnapshot | null = await inspectWorktreeForGoal(goal);
 
     const verificationStillOwned = async (): Promise<boolean> =>
       enqueue(async () => {
@@ -11637,9 +11523,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       if (verificationCancelled || verificationController.signal.aborted || freshVerification === null) return;
       verification = freshVerification;
-      if (cfg.reviewMode !== "full") {
-        snapshot = await inspectWorktreeForGoal(goal);
-      }
+      snapshot = await inspectWorktreeForGoal(goal);
     }
     const failure = verification.failure;
 
@@ -11696,9 +11580,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const lastReview = lastReviewForPlanning(currentCard.reviewRounds ?? 0, currentCard.review, history);
       const filesForLocalization =
         snapshot !== null && snapshot.files.length > 0 ? snapshot.files : taskFiles;
+      const localizedRisk = reviewRiskForTask(taskDef, currentCard);
       const startReviewHandoff = (): { kind: "review"; roundPlan: { ok: true; round: number; lenses: ReviewLens[]; confirm: boolean }; priorRounds: number } => {
         const planned = planReviewRound({
-          roundCap: cfg.reviewRoundCap ?? 2,
+          roundCap: reviewRoundCapForRisk(cfg.reviewRoundCap ?? 1, localizedRisk),
           taskUi,
           extraLenses: routeLensesForTask(taskDef ?? { kind: currentCard.kind }),
           files: filesForLocalization,
@@ -11717,8 +11602,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }
         return { kind: "review", roundPlan: planned, priorRounds: currentCard.reviewRounds ?? 0 };
       };
-      if (effectiveFailure === null && current.reviewPolicy === "lenses") {
-        if (!reviewDigestMode || snapshot === null) {
+      if (effectiveFailure === null && current.reviewPolicy === "lenses" && localizedRisk !== "low") {
+        if (snapshot === null) {
           if (currentCard.review === null) {
             effectiveFailure = `Review evidence missing for task ${currentCard.key}: run the review workflow and call orchestrate_run_review before finishing.`;
           }
@@ -11984,11 +11869,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return { kind: "blocked" as const };
       }
       await persistGoals();
+      const retryTask = current.plan?.tasks.find((item) => item.id === currentCard.key);
       return {
         kind: "retry" as const,
         attempts: currentCard.attempts,
         failure: effectiveFailure,
         title: currentCard.title,
+        risk: reviewRiskForTask(retryTask, currentCard),
         escalated: workerStageFor(current, currentCard, true) !== baseWorkerStage,
       };
     });
@@ -12056,6 +11943,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       cardTitle: applied.title,
       attempt: applied.attempts,
       failure: applied.failure,
+      risk: applied.risk,
     })}\n${feedEntryPromptLine(goalId, cardKey)}`;
     try {
       const retryStarted = await enqueue(async () => {
@@ -14403,10 +14291,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         card.evidence = null;
         const history = card.reviewHistory ?? [];
         const lastReview = card.review ?? (history.length > 0 ? history[history.length - 1] : null);
+        const retryTask = current.plan?.tasks.find((item) => item.id === card.key);
+        const retryRisk = reviewRiskForTask(retryTask, card);
         const budget = retryReviewBudget({
           lastError: card.lastError,
           priorRounds: card.reviewRounds ?? 0,
-          roundCap: cfg.reviewRoundCap ?? 2,
+          roundCap: reviewRoundCapForRisk(cfg.reviewRoundCap ?? 1, retryRisk),
           lastReview,
         });
         if (budget.localized) {
@@ -15602,16 +15492,16 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         seen.add(entry.lens);
       }
       const pending = card.pendingReview ?? null;
-      if (pending === null && cfg.reviewMode !== "full") {
+      if (pending === null) {
         throw new PluginCliError(
-          "Review evidence must come from the runner's review handoff in digest mode.",
+          "Review evidence must come from the runner's review handoff.",
           { code: "review_handoff_required" },
         );
       }
       const priorHistory = card.reviewHistory ?? [];
       const historyLast = priorHistory.length > 0 ? priorHistory[priorHistory.length - 1] : null;
       const lastReviewBefore = card.review ?? historyLast;
-      const roundCap = Math.max(1, Math.min(4, Math.floor(cfg.reviewRoundCap ?? 2)));
+      const roundCap = reviewRoundCapForRisk(cfg.reviewRoundCap ?? 1, reviewRiskForTask(task, card));
       let round = input.round ?? pending?.round ?? (card.reviewRounds ?? 0) + 1;
       let treeHash: string | null = input.treeHash?.trim() || pending?.treeHash || null;
       if (pending !== null) {
@@ -15655,7 +15545,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             lastReviewBefore !== null &&
             lastReviewBefore.verdict === "fixed" &&
             lastReviewBefore.lenses.some((entry) => (entry.blocking ?? 0) > 0);
-          if (!(round === roundCap + 1 && input.confirm === true && hasBlocking)) {
+          const failedRepair = lastReviewBefore !== null && lastReviewBefore.verdict === "failed" && round === roundCap + 1;
+          if (!failedRepair && !(round === roundCap + 1 && input.confirm === true && hasBlocking)) {
             throw new PluginCliError(
               `Review round cap reached (${roundCap} round(s) configured; requested round ${round}).`,
               { code: "review_round_cap" },
@@ -15765,6 +15656,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(treeHash === null ? {} : { treeHash }),
         round,
         ...(input.acceptanceFailed === undefined ? {} : { acceptanceFailed: input.acceptanceFailed }),
+        ...(input.telemetry === undefined ? {} : { telemetry: input.telemetry }),
         ...(mergedBacklog.length === 0 ? {} : { backlog: mergedBacklog }),
         via: pending === null ? ("direct" as const) : ("handoff" as const),
         ...(reviewScopeFiles.length > 0 || Object.keys(reviewScopeHashes).length > 0
@@ -15827,7 +15719,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           );
         }
       }
-      if (current.reviewPolicy === "lenses" && card.review === null) {
+      const acceptTask = current.plan?.tasks.find((item) => item.id === card.key);
+      const acceptRisk = reviewRiskForTask(acceptTask, card);
+      if (current.reviewPolicy === "lenses" && acceptRisk !== "low" && card.review === null) {
         throw new PluginCliError("This task uses reviewPolicy=lenses; the card cannot be accepted without review evidence.", {
           code: "review_evidence_required",
         });
