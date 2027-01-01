@@ -1,4 +1,6 @@
-export type ExecutionRuleRef = { id: string; label: string };
+import type { ExecutionDirectiveKind } from "./directives.ts";
+
+export type ExecutionRuleRef = { id: string; label: string; actionKind: ExecutionDirectiveKind };
 
 export type ExecutionRulesState =
   | "Loading"
@@ -52,31 +54,38 @@ export function executionRulesStatus(
       active: false,
     };
   }
-  if (!directives.configured) {
+  const promptRules = plain.filter((rule) => rule.actionKind === "prompt");
+  const launchRules = plain.filter((rule) => rule.actionKind !== "prompt");
+  const otherParts = [
+    launchRules.length > 0 ? `${ruleNames(launchRules)} applied at session launch` : null,
+    workers.length > 0 ? `${ruleNames(workers)} still applies to Orchestrate workers` : null,
+  ].filter((part): part is string => part !== null);
+  if (promptRules.length > 0 && !directives.configured) {
     return {
       state: "Not set up",
-      summary: `${ruleNames(plain)} needs a Decision API key for plain threads${
-        workers.length > 0 ? `; ${ruleNames(workers)} still applies to Orchestrate workers` : ""
+      summary: `${ruleNames(promptRules)} needs a Decision API key for plain threads${
+        otherParts.length > 0 ? `; ${otherParts.join("; ")}` : ""
       }.`,
       active: false,
     };
   }
-  if (decision.health.state === "error") {
+  if (promptRules.length > 0 && decision.health.state === "error") {
     return {
       state: "Unavailable",
-      summary: `Plain-thread rules pause while the decision model is unavailable${
-        workers.length > 0 ? `; ${ruleNames(workers)} still applies to Orchestrate workers` : ""
+      summary: `Plain-thread prompts pause while the decision model is unavailable${
+        otherParts.length > 0 ? `; ${otherParts.join("; ")}` : ""
       }.`,
       active: false,
     };
   }
+  const parts = [
+    promptRules.length > 0 ? "plain-thread prompts via decision model" : null,
+    launchRules.length > 0 ? "plain threads at session launch" : null,
+    workers.length > 0 ? "Orchestrate workers" : null,
+  ].filter((part): part is string => part !== null);
   return {
     state: "On",
-    summary: `${ruleNames(plain)} — ${
-      workers.length > 0
-        ? "plain threads via decision model + Orchestrate workers"
-        : "plain threads via decision model"
-    }. Independent of the detector toggle.`,
+    summary: `${ruleNames(plain)} — ${parts.join(" + ")}. Independent of the detector toggle.`,
     active: true,
   };
 }

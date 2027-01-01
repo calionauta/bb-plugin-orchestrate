@@ -18,12 +18,12 @@ async function boot() {
       decisionThreshold: 0.7,
       executionDirectives: [
         {
-          id: "modulator-build",
-          label: "Modulator build",
+          id: "style-guide",
+          label: "Style guide",
           enabled: true,
           when: "Implementing a feature",
-          action: { kind: "env", providerId: "pi", env: [{ name: "MODULATOR_ROLE", value: "build" }] },
-          scopes: { plainThread: true, orchestrateExecution: false },
+          action: { kind: "prompt", text: "Follow the build rules." },
+          mode: "alternative",
           threshold: null,
         },
       ],
@@ -70,7 +70,7 @@ test("plain directive metadata clears when a later message no longer matches", a
       });
       assert.deepEqual(
         evaluated.matches.map((match) => match.id),
-        ["modulator-build"],
+        ["style-guide"],
       );
       const result = await dispatch(
         makeMessageDispatchHookContext({
@@ -83,7 +83,7 @@ test("plain directive metadata clears when a later message no longer matches", a
       assert.deepEqual(result, { action: "proceed" });
     });
     assert.deepEqual(harness.sdk.callsTo("threads.updatePluginMetadata")[0][0].set, {
-      executionDirectiveIds: ["modulator-build"],
+      executionDirectiveIds: ["style-guide"],
     });
 
     await withDecisionAnswer("skip", async () => {
@@ -107,6 +107,61 @@ test("plain directive metadata clears when a later message no longer matches", a
     const calls = harness.sdk.callsTo("threads.updatePluginMetadata");
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[1][0].set, { executionDirectiveIds: [] });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("alternative env directive applies at plain launch and skips Orchestrate and gate stages", async () => {
+  const harness = await boot();
+  try {
+    harness.sdk.stub("threads.getPluginMetadata", async (args) => ({
+      orchestrateStage:
+        args.threadId === "thr_worker"
+          ? "worker"
+          : args.threadId === "thr_plan"
+            ? "plan"
+            : undefined,
+    }));
+    const current = (await harness.behavior.callRpc("config_get", null)).values;
+    await harness.behavior.callRpc("config_save", {
+      values: {
+        ...current,
+        executionDirectives: [
+          {
+            id: "modulator-build",
+            label: "Modulator build",
+            enabled: true,
+            when: "",
+            action: { kind: "env", providerId: "pi", env: [{ name: "MODULATOR_ROLE", value: "build" }] },
+            mode: "alternative",
+            threshold: null,
+          },
+        ],
+      },
+    });
+    const plain = await harness.resolveProviderEnv("pi", {
+      providerId: "pi",
+      threadId: "thr_plain",
+    });
+    assert.deepEqual(
+      plain.map((entry) => [entry.name, entry.value]),
+      [["MODULATOR_ROLE", "build"]],
+    );
+    assert.deepEqual(
+      await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_worker" }),
+      [],
+    );
+    assert.deepEqual(
+      await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_plan" }),
+      [],
+    );
+    const evaluated = await harness.behavior.callRpc("execution_directives_evaluate", {
+      text: "implement the feature",
+      threadId: "thr_plain",
+    });
+    assert.equal(evaluated.status, "skipped");
+    assert.equal(evaluated.reason, "no-directives");
   } finally {
     await harness.lifecycle.dispose();
   }

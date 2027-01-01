@@ -52,6 +52,8 @@ import {
   MAX_DIRECTIVE_ENV_VARS,
   MAX_EXECUTION_DIRECTIVES,
   applyExecutionDirectivesToPrompt,
+  directiveAppliesToOrchestrateExecution,
+  directiveAppliesToPlainThread,
   directiveDecisionCriteria,
   directiveDecisionQuestionName,
   executionDirectiveEnv,
@@ -1465,7 +1467,7 @@ const executionDirectiveConfigSchema = z.object({
   enabled: z.boolean(),
   when: z.string().max(500),
   action: executionDirectiveSchema,
-  scopes: z.object({ plainThread: z.boolean(), orchestrateExecution: z.boolean() }),
+  mode: z.enum(["complement", "alternative", "always"]),
   threshold: z.number().min(0).max(1).nullable(),
 });
 const executionDirectivesSchema = z.array(executionDirectiveConfigSchema).max(MAX_EXECUTION_DIRECTIVES);
@@ -1708,8 +1710,12 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       configured: z.boolean(),
       threshold: z.number(),
-      plainThread: z.array(z.object({ id: z.string(), label: z.string() })),
-      orchestrateExecution: z.array(z.object({ id: z.string(), label: z.string() })),
+      plainThread: z.array(
+        z.object({ id: z.string(), label: z.string(), actionKind: z.enum(["prompt", "env", "args", "setup"]) }),
+      ),
+      orchestrateExecution: z.array(
+        z.object({ id: z.string(), label: z.string(), actionKind: z.enum(["prompt", "env", "args", "setup"]) }),
+      ),
     }),
   },
   execution_directives_evaluate: {
@@ -2905,24 +2911,17 @@ export default async function plugin(bb: BbPluginApi) {
       bb.providers.experimental_contributeEnv(providerId, async (context) => {
         const threadId = context.threadId;
         if (threadId === null || threadId === undefined) return [];
-        const plain = plainDirectiveMatches.get(threadId);
-        const plainMatchedIds = new Set(
-          plain !== undefined && Date.now() - plain.at <= PLAIN_DIRECTIVE_MATCH_TTL_MS
-            ? plain.ids
-            : [],
-        );
         let stage: string | undefined;
         try {
           const metadata = await bb.sdk.threads.getPluginMetadata({ threadId });
           const value = (metadata as Record<string, unknown> | null | undefined)?.orchestrateStage;
           if (typeof value === "string") stage = value;
         } catch {
-          // Thread metadata is optional; plain-thread matches still apply without it.
+          // Thread metadata is optional; a missing stage means a plain thread.
         }
         return executionDirectiveEnv(configCache.executionDirectives, {
           providerId,
           ...(stage === undefined ? {} : { stage }),
-          plainMatchedIds,
         }).map((entry) => ({
           name: entry.name,
           value: entry.value,
@@ -3087,7 +3086,9 @@ export default async function plugin(bb: BbPluginApi) {
       if (directive.label.trim() === "") return "Execution directive label cannot be empty.";
       const labelKey = directive.label.trim().toLowerCase();
       if (directiveLabels.has(labelKey)) return `Duplicate execution directive label "${directive.label}".`;
-      if (directive.when.trim() === "") return `Execution directive "${directive.label}": match condition cannot be empty.`;
+      if (directive.action.kind === "prompt" && directive.when.trim() === "") {
+        return `Execution directive "${directive.label}": match condition cannot be empty.`;
+      }
       directiveIds.add(directive.id);
       directiveLabels.add(labelKey);
       if (!isExecutionDirectiveKindSupported(directive.action.kind)) {
@@ -4355,7 +4356,10 @@ export default async function plugin(bb: BbPluginApi) {
     pruneDirectiveAdvice();
     const cfg = await getConfig();
     const candidates = cfg.executionDirectives.filter(
-      (directive) => directive.enabled && directive.scopes.plainThread,
+      (directive) =>
+        directive.enabled &&
+        directiveAppliesToPlainThread(directive) &&
+        directive.action.kind === "prompt",
     );
     if (candidates.length === 0) {
       storeDirectiveAdvice({
@@ -16666,11 +16670,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         configured: decisionConfigured(raw),
         threshold: raw.threshold,
         plainThread: configCache.executionDirectives
-          .filter((directive) => directive.enabled && directive.scopes.plainThread)
-          .map((directive) => ({ id: directive.id, label: directive.label })),
+          .filter((directive) => directive.enabled && directiveAppliesToPlainThread(directive))
+          .map((directive) => ({ id: directive.id, label: directive.label, actionKind: directive.action.kind })),
         orchestrateExecution: configCache.executionDirectives
-          .filter((directive) => directive.enabled && directive.scopes.orchestrateExecution)
-          .map((directive) => ({ id: directive.id, label: directive.label })),
+          .filter((directive) => directive.enabled && directiveAppliesToOrchestrateExecution(directive))
+          .map((directive) => ({ id: directive.id, label: directive.label, actionKind: directive.action.kind })),
       };
     },
     execution_directives_evaluate: async (args) => evaluateExecutionDirectives(args),
@@ -17182,7 +17186,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         return { action: "proceed" as const };
       }
       const hasPlain = configCache.executionDirectives.some(
-        (directive) => directive.enabled && directive.scopes.plainThread,
+        (directive) =>
+          directive.enabled &&
+          directiveAppliesToPlainThread(directive) &&
+          directive.action.kind === "prompt",
       );
       if (!hasPlain) {
         clearPlainDirectiveMatch(threadId);
@@ -17197,7 +17204,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const enabledIds = directiveIds.filter((id) =>
         configCache.executionDirectives.some(
           (directive) =>
-            directive.id === id && directive.enabled && directive.scopes.plainThread,
+            directive.id === id &&
+            directive.enabled &&
+            directiveAppliesToPlainThread(directive) &&
+            directive.action.kind === "prompt",
         ),
       );
       if (enabledIds.length === 0) {
