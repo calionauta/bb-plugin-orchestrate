@@ -6,6 +6,40 @@ export const meta = {
   ],
 };
 
+const questionOptionSchema = {
+  type: "object",
+  required: ["label"],
+  properties: {
+    label: { type: "string" },
+    description: { type: "string" },
+    preview: { type: "string" },
+  },
+};
+const questionSchema = {
+  type: "object",
+  required: ["id", "question", "options"],
+  properties: {
+    id: { type: "string" },
+    question: { type: "string" },
+    options: { type: "array", items: questionOptionSchema },
+    recommended: { type: "string" },
+    multiSelect: { type: "boolean" },
+  },
+};
+const grillBlock =
+  Array.isArray(args.grill?.rounds) && args.grill.rounds.length
+    ? "Settled human decisions (grill) — treat every answer below as a fixed decision; do not re-ask it:\n" +
+      args.grill.rounds
+        .flatMap((round) =>
+          (Array.isArray(round?.answers) ? round.answers : []).map(
+            (answer) =>
+              `- ${typeof answer?.id === "string" && answer.id !== "" ? `[${answer.id}] ` : ""}${answer?.question ?? ""}\n  Answer: ${answer?.answer ?? ""}`,
+          ),
+        )
+        .join("\n") +
+      "\n\n"
+    : "";
+
 const criteriaSchema = {
   type: "array",
   items: {
@@ -76,7 +110,7 @@ const shaped = await agent(
     : `You are shaping a software request before any planning or code is written. Do not edit files.
 Inspect the repository read-only at the current checkout. Return:
 - scope: what is in scope and what is explicitly out;
-- questions: ONLY decisions that truly block the plan or change scope/outcome/data/identity/architecture. When in doubt, do NOT ask: record an explicit default assumption instead. AskUserQuestion rounds are expensive; the human gets one batched question round for the whole run;
+- questions: ONLY decisions that truly block the plan or change scope/outcome/data/identity/architecture. When in doubt, do NOT ask: record an explicit default assumption instead. The human gets one batched question round; return each question as { id, question, options (2-4 concrete objects { label, description?, preview? }, distinct labels), recommended (exact label of one option, shown first and marked Recommended), multiSelect? }. Never return bare strings or fewer than 2 options; treat settled grill decisions as fixed and do not re-ask them;
 - assumptions: every non-blocking ambiguity as an explicit default assumption with the chosen default and why it is safe; the human reviews these in the plan instead of being asked;
 - criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; return a shell \`command\` when it can exit 0 to prove the criterion (required when autonomy is auto), and omit \`command\` only for judged verification; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
 - interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy). Apply the compact UI checklist (work patterns/design smells, interaction states, accessibility floor, rendered-evidence expectations) when filling the brief; consult __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md only when a specific rule is unclear; carry the applicable checklist constraints into criteria/missingEvidence, and if either file is missing, say so in missingEvidence.
@@ -88,7 +122,7 @@ Contract table and negative constraints (mandatory): when the plan adds or chang
 
 Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example node --test test/area.test.js or npm test); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
 
-Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`) + "\n\n" + "Request:\n" + args.request + "\n\n" + specBlock + dodBlock +
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.`) + "\n\n" + "Request:\n" + args.request + "\n\n" + specBlock + dodBlock + grillBlock +
   (typeof args.challenge === "string" && args.challenge.trim()
     ? "Prior challenge this pass must resolve (from plan/interface/contrast):\n" + args.challenge + "\n\n"
     : "")
@@ -104,7 +138,7 @@ Semantics rule: never invent an unstated exclusion or override (for example deny
       required: ["scope", "questions", "assumptions", "criteria", "interface", "risks"],
       properties: {
         scope: { type: "string" },
-        questions: { type: "array", items: { type: "string" } },
+        questions: { type: "array", items: questionSchema },
         assumptions: { type: "array", items: { type: "string" } },
         criteria: criteriaSchema,
         interface: interfaceSchema,

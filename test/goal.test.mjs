@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { setBbCliRunnerForTests } from "../lib/bb-cli.ts";
-import plugin from "../server.ts";
+import plugin, { setPlanningPollIntervalForTests } from "../server.ts";
 import {
   DEFAULT_DEFINITION_OF_DONE,
   DEFAULT_GOAL_PLANNER_PROMPT,
@@ -704,6 +704,7 @@ async function setup({
     bindings: [
       { stage: "plan", role: "plan" },
       { stage: "worker", role: "worker" },
+      { stage: "coordinator", role: "worker" },
       ...(extraSettings?.freshWorkerContext === true ? [{ stage: "review", role: "review" }] : []),
     ],
   });
@@ -8691,4 +8692,257 @@ test("two projects sharing one canonical checkout stay serialized and both are r
     return res.run.status === "complete" ? res.run : null;
   }, "p2 Goal completes");
   await harness.lifecycle.dispose();
+});
+
+test("grill on a board Goal waits for its question host and injects the answers into planning", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, sendCalls } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const created = await rpc("goal_create", {
+    projectId: "p1",
+    objective: "Ship grilled feature",
+    planningMode: "one-shot",
+    grill: true,
+  });
+  assert.equal(created.goal.status, "planning");
+  assert.equal(created.goal.grill?.status, "waiting");
+  const hostThread = created.goal.grill?.threadId;
+  assert.ok(hostThread);
+  assert.equal(spawnCalls.length, 1, "only the question host starts before planner");
+  assert.match(spawnCalls[0].prompt, /AskUserQuestion/);
+  assert.match(spawnCalls[0].prompt, /orchestrate_goal_grill_record/);
+  const rounds = [
+    {
+      index: 1,
+      answers: [{ id: "q1", question: "Where should the button live?", answer: "Toolbar" }],
+    },
+  ];
+  await assert.rejects(
+    () =>
+      harness.behavior.callAgentTool(
+        "orchestrate_goal_grill_record",
+        { goalId: created.goal.id, status: "answered", rounds },
+        { threadId: "th_intruder", projectId: "p1" },
+      ),
+    /question host/i,
+  );
+  const recorded = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_goal_grill_record",
+      { goalId: created.goal.id, status: "answered", rounds },
+      { threadId: hostThread, projectId: "p1" },
+    ),
+  );
+  assert.equal(recorded.goal.grill.status, "answered");
+  assert.deepEqual(recorded.goal.grill.rounds, rounds);
+  await waitFor(() => spawnCalls.length === 2, "planner spawn after grill answers");
+  assert.match(spawnCalls[1].prompt, /Settled human decisions \(grill\)/);
+  assert.match(spawnCalls[1].prompt, /Where should the button live\?/);
+  assert.match(spawnCalls[1].prompt, /Toolbar/);
+  assert.equal(sendCalls.length, 0);
+  await harness.lifecycle.dispose();
+});
+
+test("grill host failure blocks the Goal and retry re-prompts the host", async () => {
+  const env = await setup();
+  const { harness, spawnCalls, sendCalls } = env;
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const created = await rpc("goal_create", {
+    projectId: "p1",
+    objective: "Ship grilled feature",
+    planningMode: "one-shot",
+    grill: true,
+  });
+  const goalId = created.goal.id;
+  const hostThread = created.goal.grill?.threadId;
+  assert.ok(hostThread);
+  await assert.rejects(
+    () =>
+      harness.behavior.callAgentTool(
+        "orchestrate_goal_grill_record",
+        { goalId: created.goal.id, status: "failed" },
+        { threadId: hostThread, projectId: "p1" },
+      ),
+    /error reason/i,
+  );
+  const failed = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_goal_grill_record",
+      { goalId, status: "failed", error: "AskUserQuestion timed out" },
+      { threadId: hostThread, projectId: "p1" },
+    ),
+  );
+  assert.equal(failed.goal.status, "blocked");
+  assert.equal(failed.goal.blockedKind, "unreachable");
+  assert.match(failed.goal.error, /grill_failed: AskUserQuestion timed out/);
+  assert.equal(failed.goal.grill.status, "failed");
+  const retried = await rpc("goal_retry_blocked", { projectId: "p1" });
+  assert.equal(retried.goal.status, "planning");
+  assert.equal(retried.goal.grill.status, "waiting");
+  assert.ok(retried.goal.grill.threadId);
+  assert.ok(sendCalls.some((call) => /orchestrate_goal_grill_record/.test(call.input?.[0]?.text ?? "")));
+  assert.equal(spawnCalls.length, 1, "retry reuses the coordinator host instead of spawning a planner");
+  await harness.lifecycle.dispose();
+});
+
+test("structured Goal asks questions through the coordinator host, rejects other threads, blocks on host failure and rearms on retry", async (t) => {
+  const env = await setup();
+  const { harness, spawnCalls, sendCalls } = env;
+  const runs = new Map();
+  let sequence = 0;
+  setPlanningPollIntervalForTests(10);
+  setBbCliRunnerForTests(async (args) => {
+    if (args[0] === "workflows" && args[1] === "run") {
+      const runId = `wfr_goal_${++sequence}`;
+      runs.set(runId, { status: "running", result: null, error: null });
+      return { stdout: JSON.stringify({ runId, name: "test", status: "queued" }), stderr: "" };
+    }
+    if (args[0] === "workflows" && args[1] === "status") {
+      const run = runs.get(args[2]);
+      if (run === undefined) throw new Error(`unknown workflow run ${args[2]}`);
+      return { stdout: JSON.stringify({ runId: args[2], ...run }), stderr: "" };
+    }
+    if (args[0] === "workflows" && args[1] === "stop") {
+      const run = runs.get(args[2]);
+      if (run !== undefined) run.status = "cancelled";
+      return { stdout: "{}", stderr: "" };
+    }
+    throw new Error(`unexpected bb CLI call: ${args.slice(0, 2).join(" ")}`);
+  });
+  t.after(async () => {
+    setBbCliRunnerForTests(null);
+    setPlanningPollIntervalForTests(null);
+    await harness.lifecycle.dispose();
+  });
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const accept = (runId) => {
+    const run = runs.get(runId);
+    run.status = "succeeded";
+  };
+  const noInterface = {
+    required: false,
+    reason: "",
+    surfaces: [],
+    workPattern: "",
+    decisionQuestion: "",
+    comparisonRequired: false,
+    existingPattern: "",
+    constraints: [],
+    missingEvidence: [],
+    reactionPrompt: "",
+  };
+  const criteria = [{ id: "c-1", criterion: "It works", verify: "npm test", command: "npm test" }];
+  const created = await rpc("goal_create", {
+    projectId: "p1",
+    objective: "Structured goal with host questions",
+    planningMode: "structured",
+  });
+  assert.equal(created.goal.status, "planning");
+  const goalId = created.goal.id;
+  const session = await waitFor(
+    async () => (await rpc("planning_list", { projectId: "p1" })).sessions.find((item) => item.targetId === goalId),
+    "Goal planning session starts",
+  );
+  const sessionId = session.id;
+  await waitFor(
+    async () => {
+      const current = (await rpc("planning_get", { sessionId })).session;
+      return current.inFlight?.workflowRunId ? current : null;
+    },
+    "shape workflow starts",
+  );
+  const shapeSession = (await rpc("planning_get", { sessionId })).session;
+  runs.get(shapeSession.inFlight.workflowRunId).result = {
+    scope: "Do it",
+    questions: [],
+    assumptions: [],
+    criteria,
+    interface: noInterface,
+    risks: [],
+    scopeChallenge: "",
+  };
+  accept(shapeSession.inFlight.workflowRunId);
+  const planSession = await waitFor(async () => {
+    const current = (await rpc("planning_get", { sessionId })).session;
+    return current.stage === "plan" && current.inFlight?.workflowRunId ? current : null;
+  }, "plan workflow starts");
+  runs.get(planSession.inFlight.workflowRunId).result = {
+    issues: [],
+    scope: "Do it",
+    questions: [
+      {
+        id: "q1",
+        question: "Where should it live?",
+        options: [{ label: "Toolbar" }, { label: "Menu" }],
+        recommended: "Toolbar",
+      },
+    ],
+    assumptions: [],
+    criteria,
+    interface: noInterface,
+    risks: [],
+    tasks: [{ id: "T-1", title: "Do it", description: "Do it", files: [], deps: [], criteriaIds: ["c-1"] }],
+    scopeChallenge: "",
+    notes: "",
+  };
+  accept(planSession.inFlight.workflowRunId);
+  const waiting = await waitFor(async () => {
+    const current = (await rpc("planning_get", { sessionId })).session;
+    return current.status === "waiting" && current.waitingFor === "questions" && current.questionHostThreadId
+      ? current
+      : null;
+  }, "questions gate waits with a host thread");
+  assert.ok(waiting.questionHostThreadId);
+  assert.ok(spawnCalls.some((call) => /Questions JSON/.test(call.prompt ?? "")));
+  const answer = [{ id: "q1", question: "Where should it live?", answer: "Toolbar" }];
+  await assert.rejects(
+    () =>
+      harness.behavior.callAgentTool(
+        "orchestrate_planning_answer_questions",
+        { sessionId, generation: waiting.generation, version: waiting.version, answers: answer },
+        { threadId: "th_intruder", projectId: "p1" },
+      ),
+    /question.host/i,
+  );
+  const beforeRetrySend = sendCalls.length;
+  const failed = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_planning_questions_fail",
+      { sessionId, generation: waiting.generation, version: waiting.version, reason: "AskUserQuestion failed" },
+      { threadId: waiting.questionHostThreadId, projectId: "p1" },
+    ),
+  );
+  assert.equal(failed.session.status, "failed");
+  const blocked = (await rpc("goal_get", { projectId: "p1" })).goal;
+  assert.equal(blocked.status, "blocked");
+  assert.match(blocked.error, /questions_host_failed: AskUserQuestion failed/);
+  const retried = await rpc("goal_retry_blocked", { projectId: "p1" });
+  assert.equal(retried.goal.status, "planning");
+  const rearmed = await waitFor(async () => {
+    const current = (await rpc("planning_get", { sessionId })).session;
+    return current.status === "waiting" && current.waitingFor === "questions" && current.questionHostThreadId
+      ? current
+      : null;
+  }, "questions gate rearms after retry");
+  assert.ok(rearmed.version > waiting.version);
+  assert.ok(sendCalls.length > beforeRetrySend, "retry re-sends the question prompt to the host");
+  assert.equal(failed.session.receipts.length, 0);
+  const answered = JSON.parse(
+    await harness.behavior.callAgentTool(
+      "orchestrate_planning_answer_questions",
+      {
+        sessionId,
+        generation: rearmed.generation,
+        version: rearmed.version,
+        answers: [{ id: "q1", question: "Where should it live?", answer: "Toolbar" }],
+      },
+      { threadId: rearmed.questionHostThreadId, projectId: "p1" },
+    ),
+  );
+  assert.equal(answered.session.answers[0].answer, "Toolbar");
+  const ready = await waitFor(async () => {
+    const goal = (await rpc("goal_get", { projectId: "p1" })).goal;
+    return goal.status === "awaiting_approval" && goal.planMarkdown ? goal : null;
+  }, "Goal stores the plan draft after the host answers");
+  assert.equal(ready.grill ?? null, null);
 });

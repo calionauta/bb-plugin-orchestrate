@@ -40,6 +40,40 @@ const specBlock =
       "\n\n"
     : "");
 
+const questionOptionSchema = {
+  type: "object",
+  required: ["label"],
+  properties: {
+    label: { type: "string" },
+    description: { type: "string" },
+    preview: { type: "string" },
+  },
+};
+const questionSchema = {
+  type: "object",
+  required: ["id", "question", "options"],
+  properties: {
+    id: { type: "string" },
+    question: { type: "string" },
+    options: { type: "array", items: questionOptionSchema },
+    recommended: { type: "string" },
+    multiSelect: { type: "boolean" },
+  },
+};
+const grillBlock =
+  Array.isArray(args.grill?.rounds) && args.grill.rounds.length
+    ? "Settled human decisions (grill) — treat every answer below as a fixed decision; do not re-ask it:\n" +
+      args.grill.rounds
+        .flatMap((round) =>
+          (Array.isArray(round?.answers) ? round.answers : []).map(
+            (answer) =>
+              `- ${typeof answer?.id === "string" && answer.id !== "" ? `[${answer.id}] ` : ""}${answer?.question ?? ""}\n  Answer: ${answer?.answer ?? ""}`,
+          ),
+        )
+        .join("\n") +
+      "\n\n"
+    : "";
+
 const criteriaSchema = {
   type: "array",
   items: {
@@ -119,12 +153,13 @@ Shaping checks: look for ambiguity, criteria that cannot be verified or miss beh
 Interface brief checks: required=false while the request changes anything a user sees or interacts with is an issue; required=true with no concrete surfaces is an issue; comparisonRequired=true with no decisionQuestion or no reactionPrompt is an issue; comparisonRequired=false without a named existingPattern is an issue; a user-facing criterion without an observable verify is an issue; interface work missing an observable accessibility criterion where it reaches it is an issue; a reactionPrompt that names or implies generated options is an issue (reaction comes first). User-visible text surfaces — thread messages, feed entries, CLI or tool output, notifications and status lines — count as things a user sees: an interface brief that says required=false while the request or plan creates any of them is an issue.
 Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, wrong assumptions, missing doc/test/fixture updates, missing coverage of the shared Definition of Done baseline, unique task ids, ui=true exactly when the task changes what a user sees or interacts with. A separate task whose main purpose is adding tests for another task is an issue — combine it with the implementation task (split only disjoint/independent work, work too large for one worker, or an ordered update for a shared test file). A task listing any protected path in files — its own or another task's, since protectedPaths merge plan-wide — is an issue; keep the protected check untouched, add new tests in another file, and protect only existing checks no task edits (normalized relative paths, no trailing slash or glob). Criteria proven by the same test file/suite with separate inline or --test-name-pattern commands are an issue — assign them one shared table-driven test command with a distinct named assertion or table row for every criterion it covers, and require each criterion's verify to name its case. Criteria that share a command without a distinct named assertion for each criterion are also an issue. Every repository API, helper, config key, schema field, status value or route the plan names must carry a path:line citation that exists in the checkout and matches the code; an invented or uncited integration point is an issue — replace it with the real one or remove it. Contract table checks: when the plan adds or changes persistent state, a schema/table/row, an RPC/HTTP request or response field, an exported contract, a config setting, an event, or a marker/annotation that another surface reads, require a contract table mapping producer -> transport/read path -> consumer/UI -> persistence/writer with exact files/functions (or none) verified against the cited code; a missing or wrong hop, or a load-bearing assumption contradicted by the code, is an issue. For any negative constraint ("X is never written/stored"), require the plan to name every existing writer/persistence path for X (including PUT/read-modify-write round-trips and plugin stores) and why the change cannot reach them; an unproved negative constraint is an issue. Include the verified contract table in the corrected plan
 Do not add tasks or widen scope silently. Return the corrected shaping (scope, questions, assumptions, criteria, interface, risks) and the corrected plan; every criterion stays verifiable by a stranger and covered by at least one task. If a criterion cannot be met inside the approved scope, say what is missing in scopeChallenge.
-Return the issues, the corrected shaping and the corrected plan (scopeChallenge stays an empty string unless a criterion cannot be met inside the request — say what is missing there, put non-blocking notes in notes, and never widen the scope silently).`;
+Return the issues, the corrected shaping and the corrected plan (scopeChallenge stays an empty string unless a criterion cannot be met inside the request — say what is missing there, put non-blocking notes in notes, and never widen the scope silently). Return each question as { id, question, options (2-4 concrete options with distinct labels, optional description/preview), recommended (exact label of one option, shown first), multiSelect? }; never bare strings; do not re-ask settled grill decisions.`;
 
 const plan = await agent(
   "You are the technical planner for a shaped request. Do not edit files.\n\n" +
   "Request:\n" + (args.request || "") + "\n\n" +
   specBlock +
+  grillBlock +
   "Approved scope:\n" + args.scope + "\n\n" +
   "Acceptance criteria:\n" + JSON.stringify(args.criteria) + "\n\n" +
   dodBlock +
@@ -167,6 +202,7 @@ const critique = await agent(
   "Request:\n" + (args.request || "") + "\n\n" +
   specBlock +
   dodBlock +
+  grillBlock +
   "Shaping draft to review/correct:\n" +
   JSON.stringify({
     scope: args.scope,
@@ -196,7 +232,7 @@ const critique = await agent(
       properties: {
         issues: { type: "array", items: { type: "string" } },
         scope: { type: "string" },
-        questions: { type: "array", items: { type: "string" } },
+        questions: { type: "array", items: questionSchema },
         assumptions: { type: "array", items: { type: "string" } },
         criteria: criteriaSchema,
         interface: interfaceSchema,

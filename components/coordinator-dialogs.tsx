@@ -70,8 +70,11 @@ export type CoordinatorStateView = {
     message: string;
     createdAt: number;
     autoCreateGoals: boolean;
+    autoCreateCards: boolean;
+    autoStartCards: boolean;
     autoApprovePlan: boolean;
     autonomy: CoordinatorRunAutonomy;
+    freshThread: boolean;
   }[];
   setup: {
     coordinatorBound: boolean;
@@ -91,8 +94,11 @@ type CheckinDraft = {
   cron: string;
   timezone: string;
   autoCreateGoals: boolean;
+  autoCreateCards: boolean;
+  autoStartCards: boolean;
   autoApprovePlan: boolean;
   autonomy: CoordinatorRunAutonomy;
+  freshThread: boolean;
 };
 
 const COORDINATOR_HINTS = [
@@ -128,18 +134,25 @@ const errorMessage = (cause: unknown): string =>
 function checkinScript(
   projectId: string,
   message: string,
-  policy: { autoCreateGoals: boolean; autoApprovePlan: boolean; autonomy: CoordinatorRunAutonomy },
+  policy: {
+    autoCreateGoals: boolean;
+    autoCreateCards: boolean;
+    autoStartCards: boolean;
+    autoApprovePlan: boolean;
+    autonomy: CoordinatorRunAutonomy;
+    freshThread: boolean;
+  },
 ): string {
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   const base = `bb orchestrate coordinator --project ${quote(projectId)} --message ${quote(message)}`;
-  if (!policy.autoCreateGoals) return base;
-  const flags = [
-    "--autoCreateGoals",
-    ...(policy.autoApprovePlan ? ["--autoApprovePlan"] : []),
-    "--autonomy",
-    policy.autonomy,
-  ];
-  return `${base} ${flags.join(" ")}`;
+  const flags: string[] = [];
+  if (policy.autoCreateGoals) flags.push("--autoCreateGoals");
+  if (policy.autoCreateCards) flags.push("--autoCreateCards");
+  if (policy.autoStartCards) flags.push("--autoStartCards");
+  if (policy.autoApprovePlan) flags.push("--autoApprovePlan");
+  if (policy.autoCreateGoals) flags.push("--autonomy", policy.autonomy);
+  if (policy.freshThread) flags.push("--freshThread");
+  return flags.length === 0 ? base : `${base} ${flags.join(" ")}`;
 }
 
 function browserTimezone(): string {
@@ -196,15 +209,27 @@ function timezoneIsValid(value: string): boolean {
 
 function checkinPolicySummary(policy: {
   autoCreateGoals: boolean;
+  autoCreateCards: boolean;
+  autoStartCards: boolean;
   autoApprovePlan: boolean;
   autonomy: CoordinatorRunAutonomy;
+  freshThread: boolean;
 }): string {
-  if (!policy.autoCreateGoals) return "Proposals wait for your review · cards always wait.";
-  return `Auto-creates Goals · ${
-    policy.autoApprovePlan ? "first plan auto-approved" : "plan waits for you"
-  } · ${
-    policy.autonomy === "auto" ? "verified cards auto-accepted" : "cards wait for you"
-  } · proposed cards always wait.`;
+  const parts: string[] = [];
+  if (policy.autoCreateGoals) parts.push("auto-creates Goals");
+  if (policy.autoCreateCards) {
+    parts.push(policy.autoStartCards ? "auto-creates and starts cards" : "auto-creates cards");
+  }
+  if (policy.autoCreateGoals) {
+    parts.push(
+      policy.autoApprovePlan ? "first plan auto-approved" : "plan waits for you",
+      policy.autonomy === "auto" ? "verified cards auto-accepted" : "cards wait for you",
+    );
+  }
+  if (policy.freshThread) parts.push("fresh thread per run");
+  if (parts.length === 0) return "Proposals wait for your review · cards always wait.";
+  if (!policy.autoCreateGoals && !policy.autoCreateCards) return parts.join(" · ");
+  return parts.join(" · ") + (policy.autoCreateCards ? "" : " · proposed cards always wait.");
 }
 
 function proposalMarkdown(proposal: CoordinatorProposalView): string {
@@ -455,8 +480,11 @@ export function CoordinatorDialogs({
       cron: CHECKIN_DAILY_CRON,
       timezone,
       autoCreateGoals: false,
+      autoCreateCards: false,
+      autoStartCards: false,
       autoApprovePlan: false,
       autonomy: "auto",
+      freshThread: false,
     });
     setCheckinMessage(CHECKIN_DEFAULT_MESSAGE);
     setCheckinScheduleMode(null);
@@ -475,8 +503,11 @@ export function CoordinatorDialogs({
       cron: checkin.cron,
       timezone: checkin.timezone,
       autoCreateGoals: checkin.autoCreateGoals,
+      autoCreateCards: checkin.autoCreateCards,
+      autoStartCards: checkin.autoStartCards,
       autoApprovePlan: checkin.autoApprovePlan,
       autonomy: checkin.autonomy,
+      freshThread: checkin.freshThread,
     });
     setCheckinMessage(checkin.message);
     setAdvancedOpen(true);
@@ -522,8 +553,11 @@ export function CoordinatorDialogs({
         timezone: draft.timezone,
         message: checkinMessage.trim(),
         autoCreateGoals: draft.autoCreateGoals,
+        autoCreateCards: draft.autoCreateCards,
+        autoStartCards: draft.autoStartCards,
         autoApprovePlan: draft.autoApprovePlan,
         autonomy: draft.autonomy,
+        freshThread: draft.freshThread,
       };
       if (draft.automationId !== null) {
         await rpc.call("coordinator_checkin_update", {
@@ -1112,7 +1146,60 @@ export function CoordinatorDialogs({
                                 </span>
                                 <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
                                   Creates the Goal and starts its planner instead of waiting for
-                                  review. Proposed cards always wait for you.
+                                  review.
+                                </span>
+                              </span>
+                            </label>
+                            <label className="flex items-start gap-2.5">
+                              <input
+                                type="checkbox"
+                                className="mt-0.5 size-4 shrink-0 accent-foreground"
+                                checked={checkinDraft.autoCreateCards}
+                                disabled={checkinBusy}
+                                onChange={(event) => {
+                                  const checked = event.target.checked;
+                                  setCheckinDraft({
+                                    ...checkinDraft,
+                                    autoCreateCards: checked,
+                                    autoStartCards: checked ? checkinDraft.autoStartCards : false,
+                                  });
+                                }}
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium text-foreground">
+                                  Auto-create proposed cards
+                                </span>
+                                <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                                  Creates cards the coordinator proposes without waiting for
+                                  review. Off = proposed cards still wait for you.
+                                </span>
+                              </span>
+                            </label>
+                            <label
+                              className={cn(
+                                "flex items-start gap-2.5",
+                                !checkinDraft.autoCreateCards && "opacity-55",
+                              )}
+                            >
+                              <input
+                                type="checkbox"
+                                className="mt-0.5 size-4 shrink-0 accent-foreground"
+                                checked={checkinDraft.autoStartCards}
+                                disabled={checkinBusy || !checkinDraft.autoCreateCards}
+                                onChange={(event) =>
+                                  setCheckinDraft({
+                                    ...checkinDraft,
+                                    autoStartCards: event.target.checked,
+                                  })
+                                }
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium text-foreground">
+                                  Auto-start auto-created cards
+                                </span>
+                                <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                                  Approves the card and spawns its worker right away, so work starts
+                                  without waiting for you.
                                 </span>
                               </span>
                             </label>
@@ -1179,6 +1266,30 @@ export function CoordinatorDialogs({
                                   you. Off = every card waits for your acceptance. Auto mode needs a
                                   verification command for every criterion; judged criteria block
                                   the card instead.
+                                </span>
+                              </span>
+                            </label>
+                            <label className="flex items-start gap-2.5">
+                              <input
+                                type="checkbox"
+                                className="mt-0.5 size-4 shrink-0 accent-foreground"
+                                checked={checkinDraft.freshThread}
+                                disabled={checkinBusy}
+                                onChange={(event) =>
+                                  setCheckinDraft({
+                                    ...checkinDraft,
+                                    freshThread: event.target.checked,
+                                  })
+                                }
+                              />
+                              <span className="min-w-0">
+                                <span className="block text-xs font-medium text-foreground">
+                                  Fresh thread per check-in
+                                </span>
+                                <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
+                                  Each run messages a new hidden coordinator thread instead of reusing
+                                  the stored thread with its accumulated history. Off = reuse the
+                                  stored coordinator thread.
                                 </span>
                               </span>
                             </label>

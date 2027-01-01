@@ -37,7 +37,7 @@ const POLL_MS = 1500;
 
 /**
  * Waiting-gate labels for every planning run in the project, so the stack can
- * say "Answer 2 planning questions" or "Pick an interface direction" without
+ * point to the question-host thread (or the interface direction to pick) without
  * selecting that run first.
  */
 export function usePlanningGateLabels(projectId: string, runs: GoalView[]): Record<string, string> {
