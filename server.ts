@@ -7020,7 +7020,7 @@ export default async function plugin(bb: BbPluginApi) {
   function threadHasActiveOrchestrateWork(threadId: string): boolean {
     return Object.values(goals).some(
       (run) =>
-        !goalIsFinished(run.status) &&
+        !goalIsTerminal(run.status) &&
         (run.originThreadId === threadId ||
           originThreadOf(run) === threadId ||
           run.plannerThreadId === threadId),

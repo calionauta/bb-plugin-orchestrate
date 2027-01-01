@@ -3,11 +3,37 @@ import assert from "node:assert/strict";
 import { createFakePluginHost, makeMessageDispatchHookContext } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server.ts";
 
-async function boot() {
+function seededGoal(id, status, originThreadId) {
+  const now = Date.now();
+  return {
+    id,
+    projectId: "p1",
+    location: { hostId: "h1", rootPath: "/repo", path: "/repo/kanvas.json" },
+    objective: "Seeded goal",
+    doneWhen: "check-done",
+    limits: "",
+    status,
+    error: null,
+    createdAt: now,
+    updatedAt: now,
+    originThreadId,
+    plannerThreadId: null,
+    plannerFeedback: null,
+    planMarkdown: null,
+    cards: [],
+    protectedFiles: [],
+    finalChecks: [],
+    currentWorkerThreadId: null,
+    origin: { kind: "thread", threadId: originThreadId },
+  };
+}
+
+async function boot({ seedRuns } = {}) {
   const { bb, harness } = createFakePluginHost({ pluginId: "orchestrate" });
   harness.sdk.stub("threads.updatePluginMetadata", async (args) => ({
     metadata: args.set ?? {},
   }));
+  if (seedRuns !== undefined) await bb.storage.kv.set("runs", seedRuns);
   await plugin(bb);
   const current = (await harness.behavior.callRpc("config_get", null)).values;
   await harness.behavior.callRpc("config_save", {
@@ -176,6 +202,49 @@ test("alternative env directive applies at plain launch and skips Orchestrate an
     });
     assert.equal(evaluated.status, "skipped");
     assert.equal(evaluated.reason, "no-directives");
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("alternative env skips origin threads with active Goals including awaiting acceptance, but not terminal Goals", async () => {
+  const harness = await boot({
+    seedRuns: {
+      "goal-awaiting": seededGoal("goal-awaiting", "awaiting_acceptance", "thr_origin_active"),
+      "goal-done": seededGoal("goal-done", "complete", "thr_origin_done"),
+    },
+  });
+  try {
+    harness.sdk.stub("threads.getPluginMetadata", async () => ({}));
+    const current = (await harness.behavior.callRpc("config_get", null)).values;
+    await harness.behavior.callRpc("config_save", {
+      values: {
+        ...current,
+        executionDirectives: [
+          {
+            id: "modulator-build",
+            label: "Modulator build",
+            enabled: true,
+            when: "",
+            action: { kind: "env", providerId: "pi", env: [{ name: "MODULATOR_ROLE", value: "build" }] },
+            mode: "alternative",
+            threshold: null,
+          },
+        ],
+      },
+    });
+    assert.deepEqual(
+      await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_origin_active" }),
+      [],
+      "awaiting acceptance is still an active Goal",
+    );
+    assert.deepEqual(
+      (await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_origin_done" })).map(
+        (entry) => [entry.name, entry.value],
+      ),
+      [["MODULATOR_ROLE", "build"]],
+      "terminal Goal origin behaves like a plain thread",
+    );
   } finally {
     await harness.lifecycle.dispose();
   }
