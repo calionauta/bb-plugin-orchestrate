@@ -236,6 +236,11 @@ test("env directives choose plain vs Orchestrate stages by mode, per provider", 
     [],
     "alternative never runs on Orchestrate workers",
   );
+  assert.deepEqual(
+    executionDirectiveEnv(directives, { providerId: "pi", orchestrateManaged: true }),
+    [],
+    "Orchestrate-managed threads without an execution stage never get plain-thread env",
+  );
   const multi = {
     ...envDirective({ id: "multi" }),
     action: {

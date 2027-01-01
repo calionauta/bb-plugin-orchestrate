@@ -243,6 +243,8 @@ export type DirectiveApplicationContext = {
   providerId?: string;
   /** Worker stage, when this thread belongs to Orchestrate execution. */
   stage?: string;
+  /** True for any Orchestrate-managed thread without an execution stage (role threads, active Run origins). */
+  orchestrateManaged?: boolean;
 };
 
 /**
@@ -260,6 +262,7 @@ export function directiveAppliesToContext(
   if (isOrchestrateExecutionStage(stage)) {
     return directiveAppliesToOrchestrateExecution(directive);
   }
+  if (context.orchestrateManaged === true) return false;
   return directiveAppliesToPlainThread(directive);
 }
 

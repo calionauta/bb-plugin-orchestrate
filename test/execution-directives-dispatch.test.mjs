@@ -115,14 +115,18 @@ test("plain directive metadata clears when a later message no longer matches", a
 test("alternative env directive applies at plain launch and skips Orchestrate and gate stages", async () => {
   const harness = await boot();
   try {
-    harness.sdk.stub("threads.getPluginMetadata", async (args) => ({
-      orchestrateStage:
-        args.threadId === "thr_worker"
-          ? "worker"
-          : args.threadId === "thr_plan"
-            ? "plan"
-            : undefined,
-    }));
+    harness.sdk.stub("threads.getPluginMetadata", async (args) => {
+      if (args.threadId === "thr_error") throw new Error("metadata unavailable");
+      return {
+        orchestrateStage:
+          args.threadId === "thr_worker"
+            ? "worker"
+            : args.threadId === "thr_plan"
+              ? "plan"
+              : undefined,
+        orchestrateRole: args.threadId === "thr_coord" ? "coordinator" : undefined,
+      };
+    });
     const current = (await harness.behavior.callRpc("config_get", null)).values;
     await harness.behavior.callRpc("config_save", {
       values: {
@@ -155,6 +159,16 @@ test("alternative env directive applies at plain launch and skips Orchestrate an
     assert.deepEqual(
       await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_plan" }),
       [],
+    );
+    assert.deepEqual(
+      await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_coord" }),
+      [],
+      "role-only Orchestrate threads are not plain threads",
+    );
+    assert.deepEqual(
+      await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_error" }),
+      [],
+      "metadata failures fail closed",
     );
     const evaluated = await harness.behavior.callRpc("execution_directives_evaluate", {
       text: "implement the feature",
