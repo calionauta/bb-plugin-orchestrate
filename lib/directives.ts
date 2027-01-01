@@ -10,21 +10,24 @@ export type ExecutionDirectiveAction =
   | { kind: "args"; providerId: string; args: string[] }
   | { kind: "setup"; command: string };
 
-export type ExecutionDirectiveScopes = {
-  /** Ordinary thread messages: the decision model decides per message. */
-  plainThread: boolean;
-  /** Orchestrate Run/Goal/board workers: always applied, no decision model call. */
-  orchestrateExecution: boolean;
-};
+/** Where a directive runs relative to Orchestrate. */
+export type ExecutionDirectiveMode = "complement" | "alternative" | "always";
+
+export const EXECUTION_DIRECTIVE_MODES: readonly ExecutionDirectiveMode[] = [
+  "complement",
+  "alternative",
+  "always",
+];
 
 export type ExecutionDirective = {
   id: string;
   label: string;
   enabled: boolean;
-  /** Natural-language match criterion shown to the decision model for plain threads. */
+  /** Prompt match criterion for the decision model on plain threads; unused by env actions. */
   when: string;
+  /** Complement = Orchestrate execution workers, alternative = plain threads, always = both. */
+  mode: ExecutionDirectiveMode;
   action: ExecutionDirectiveAction;
-  scopes: ExecutionDirectiveScopes;
   /** Per-directive confidence override; null inherits decisionThreshold. */
   threshold: number | null;
 };
@@ -121,16 +124,19 @@ export function normalizeExecutionDirectives(raw: unknown): ExecutionDirective[]
     const label = trimmedString(item.label, 80);
     const when = trimmedString(item.when, 500);
     if (!EXECUTION_DIRECTIVE_ID.test(id) || seenIds.has(id)) continue;
-    if (label === "" || when === "") continue;
+    if (label === "") continue;
 
     const rawAction = item.action;
     if (typeof rawAction !== "object" || rawAction === null) continue;
     const action = normalizeAction(rawAction as Record<string, unknown>);
     if (action === null) continue;
+    if (action.kind === "prompt" && when === "") continue;
 
-    const rawScopes = item.scopes;
-    const scopesObj =
-      typeof rawScopes === "object" && rawScopes !== null ? (rawScopes as Record<string, unknown>) : {};
+    const rawMode = item.mode;
+    if (typeof rawMode !== "string" || !(EXECUTION_DIRECTIVE_MODES as readonly string[]).includes(rawMode)) {
+      continue;
+    }
+    const mode = rawMode as ExecutionDirectiveMode;
     const thresholdRaw = item.threshold;
     const threshold =
       typeof thresholdRaw === "number" && Number.isFinite(thresholdRaw)
@@ -143,11 +149,8 @@ export function normalizeExecutionDirectives(raw: unknown): ExecutionDirective[]
       label,
       enabled: item.enabled === true,
       when,
+      mode,
       action,
-      scopes: {
-        plainThread: scopesObj.plainThread === true,
-        orchestrateExecution: scopesObj.orchestrateExecution === true,
-      },
       threshold,
     });
   }
@@ -169,13 +172,20 @@ export function cloneExecutionDirectives(directives: readonly ExecutionDirective
   return directives.map((directive) => ({
     ...directive,
     action: cloneAction(directive.action),
-    scopes: { ...directive.scopes },
   }));
 }
 
 export function isOrchestrateExecutionStage(stage: string | undefined): boolean {
   const value = (stage ?? "").trim();
   return value !== "" && !NON_EXECUTION_STAGES.has(value);
+}
+
+export function directiveAppliesToOrchestrateExecution(directive: ExecutionDirective): boolean {
+  return directive.mode === "complement" || directive.mode === "always";
+}
+
+export function directiveAppliesToPlainThread(directive: ExecutionDirective): boolean {
+  return directive.mode === "alternative" || directive.mode === "always";
 }
 
 export function executionDirectiveThreshold(
@@ -203,7 +213,12 @@ export function applyExecutionDirectivesToPrompt(
 ): string {
   if (!isOrchestrateExecutionStage(stage)) return prompt;
   const block = executionPrependBlock(
-    directives.filter((directive) => directive.enabled && directive.scopes.orchestrateExecution),
+    directives.filter(
+      (directive) =>
+        directive.enabled &&
+        directive.action.kind === "prompt" &&
+        directiveAppliesToOrchestrateExecution(directive),
+    ),
   );
   return block === null ? prompt : `${block}\n\n${prompt}`;
 }
@@ -216,7 +231,8 @@ export function plainThreadPrependBlock(
     directives.filter(
       (directive) =>
         directive.enabled &&
-        directive.scopes.plainThread &&
+        directive.action.kind === "prompt" &&
+        directiveAppliesToPlainThread(directive) &&
         matchedIds.has(directive.id),
     ),
   );
@@ -227,26 +243,24 @@ export type DirectiveApplicationContext = {
   providerId?: string;
   /** Worker stage, when this thread belongs to Orchestrate execution. */
   stage?: string;
-  /** Directive ids matched by the decision model for this plain-thread message. */
-  plainMatchedIds?: ReadonlySet<string>;
 };
 
+/**
+ * Environment directives are chosen at session launch from the directive mode,
+ * not from the per-message decision model. Planning/review/gate stages never
+ * receive them.
+ */
 export function directiveAppliesToContext(
   directive: ExecutionDirective,
   context: DirectiveApplicationContext,
 ): boolean {
   if (!directive.enabled) return false;
-  if (
-    directive.scopes.orchestrateExecution &&
-    isOrchestrateExecutionStage(context.stage)
-  ) {
-    return true;
+  const stage = (context.stage ?? "").trim();
+  if (stage !== "" && NON_EXECUTION_STAGES.has(stage)) return false;
+  if (isOrchestrateExecutionStage(stage)) {
+    return directiveAppliesToOrchestrateExecution(directive);
   }
-  return (
-    directive.scopes.plainThread === true &&
-    context.plainMatchedIds !== undefined &&
-    context.plainMatchedIds.has(directive.id)
-  );
+  return directiveAppliesToPlainThread(directive);
 }
 
 export type DirectiveEnvEntry = {

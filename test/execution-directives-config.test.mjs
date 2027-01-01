@@ -17,7 +17,7 @@ async function saveDirectiveAction(harness, action) {
     enabled: true,
     when: "build tasks",
     action: { kind: "prompt", text: "start" },
-    scopes: { plainThread: false, orchestrateExecution: true },
+    mode: "complement",
     threshold: null,
   };
   return harness.behavior.callRpc("config_save", {
@@ -78,6 +78,56 @@ test("config_save accepts multiple env vars and rejects invalid or unsupported d
     );
     const after = (await harness.behavior.callRpc("config_get", null)).values;
     assert.deepEqual(after.executionDirectives[0].action, action);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+test("mode is required and env actions can omit the prompt match condition", async () => {
+  const harness = await boot();
+  try {
+    const current = (await harness.behavior.callRpc("config_get", null)).values;
+    const base = {
+      id: "plain-env",
+      label: "Plain env",
+      enabled: true,
+      when: "",
+      action: { kind: "env", providerId: "pi", env: [{ name: "MODE", value: "build" }] },
+      threshold: null,
+    };
+    const saved = await harness.behavior.callRpc("config_save", {
+      values: {
+        ...current,
+        executionDirectives: [{ ...base, mode: "alternative" }],
+      },
+    });
+    assert.equal(saved.values.executionDirectives[0].mode, "alternative");
+    assert.equal(saved.values.executionDirectives[0].when, "");
+    await assert.rejects(
+      harness.behavior.callRpc("config_save", {
+        values: { ...current, executionDirectives: [{ ...base, mode: "bogus" }] },
+      }),
+      /rpc input validation failed/i,
+    );
+    await assert.rejects(
+      harness.behavior.callRpc("config_save", {
+        values: {
+          ...current,
+          executionDirectives: [
+            {
+              id: "prompt",
+              label: "Prompt",
+              enabled: true,
+              when: " ",
+              action: { kind: "prompt", text: "Do it." },
+              mode: "always",
+              threshold: null,
+            },
+          ],
+        },
+      }),
+      /match condition cannot be empty/,
+    );
   } finally {
     await harness.lifecycle.dispose();
   }

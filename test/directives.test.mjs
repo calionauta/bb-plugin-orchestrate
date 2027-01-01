@@ -20,7 +20,7 @@ function prependDirective(overrides = {}) {
     enabled: true,
     when: "Any task that edits code",
     action: { kind: "prompt", text: "Follow the repo style guide." },
-    scopes: { plainThread: true, orchestrateExecution: true },
+    mode: "always",
     threshold: null,
     ...overrides,
   };
@@ -33,7 +33,7 @@ function envDirective(overrides = {}) {
     enabled: true,
     when: "Any task that edits code",
     action: { kind: "env", providerId: "pi", env: [{ name: "MODE", value: "build" }] },
-    scopes: { plainThread: true, orchestrateExecution: true },
+    mode: "always",
     threshold: null,
     ...overrides,
   };
@@ -55,7 +55,7 @@ test("configWithDefaults preserves explicit empty and normalizes directives", ()
         enabled: true,
         when: " code changes ",
         action: { kind: "prepend-text", text: " Write a failing test first. " },
-        scopes: { plainThread: true, orchestrateExecution: false },
+        mode: "alternative",
         threshold: 2,
       },
       { id: "bad id!", label: "x", enabled: true, when: "x", action: { kind: "prompt", text: "x" } },
@@ -65,7 +65,7 @@ test("configWithDefaults preserves explicit empty and normalizes directives", ()
         enabled: false,
         when: "build",
         action: { kind: "session-action", providerId: "Pi", env: [{ name: "MODULATOR_ROLE", value: "build" }] },
-        scopes: { plainThread: true, orchestrateExecution: true },
+        mode: "always",
         threshold: null,
       },
     ],
@@ -77,7 +77,7 @@ test("configWithDefaults preserves explicit empty and normalizes directives", ()
     enabled: true,
     when: "code changes",
     action: { kind: "prompt", text: "Write a failing test first." },
-    scopes: { plainThread: true, orchestrateExecution: false },
+    mode: "alternative",
     threshold: 1,
   });
   assert.deepEqual(config.executionDirectives[1].action, {
@@ -103,7 +103,7 @@ test("new kinds normalize and unsupported launch kinds stay gated", () => {
           { name: "TRACE", value: "1" },
         ],
       },
-      scopes: { plainThread: true, orchestrateExecution: true },
+      mode: "always",
       threshold: null,
     },
     {
@@ -112,7 +112,7 @@ test("new kinds normalize and unsupported launch kinds stay gated", () => {
       enabled: true,
       when: "arg task",
       action: { kind: "args", providerId: "pi", args: ["--foo", "bar"] },
-      scopes: { plainThread: true, orchestrateExecution: false },
+      mode: "alternative",
       threshold: null,
     },
     {
@@ -121,7 +121,7 @@ test("new kinds normalize and unsupported launch kinds stay gated", () => {
       enabled: true,
       when: "setup task",
       action: { kind: "setup", command: "source .venv/bin/activate" },
-      scopes: { plainThread: false, orchestrateExecution: true },
+      mode: "complement",
       threshold: null,
     },
   ]);
@@ -178,7 +178,7 @@ test("prompt directives are injected deterministically into worker prompts only"
   assert.equal(
     applyExecutionDirectivesToPrompt(
       prompt,
-      [prependDirective({ scopes: { plainThread: true, orchestrateExecution: false } })],
+      [prependDirective({ mode: "alternative" })],
       "worker",
     ),
     prompt,
@@ -199,62 +199,94 @@ test("plain thread prompt block requires a matched directive and the plain scope
   assert.equal(plainThreadPrependBlock([directive], new Set()), null);
   assert.equal(
     plainThreadPrependBlock(
-      [prependDirective({ scopes: { plainThread: false, orchestrateExecution: true } })],
+      [prependDirective({ mode: "complement" })],
       new Set(["style"]),
     ),
     null,
   );
 });
 
-test("env directives apply all variables to execution workers and matched plain threads, per provider", () => {
-  const env = envDirective();
-  const directives = [
-    env,
-    {
-      id: "multi",
-      label: "Multi",
-      enabled: true,
-      when: "tasks needing two vars",
-      action: {
-        kind: "env",
-        providerId: "pi",
-        env: [
-          { name: "STRICT", value: "1" },
-          { name: "TRACE", value: "1" },
-        ],
-      },
-      scopes: { plainThread: true, orchestrateExecution: true },
-      threshold: null,
-    },
-  ];
+test("env directives choose plain vs Orchestrate stages by mode, per provider", () => {
+  const always = envDirective();
+  const complement = envDirective({ id: "worker-env", mode: "complement" });
+  const alternative = envDirective({ id: "plain-env", mode: "alternative" });
+  const directives = [always, complement, alternative];
   assert.deepEqual(executionDirectiveProviderIds(directives), ["pi"]);
   assert.deepEqual(
-    executionDirectiveEnv([env], { providerId: "pi", stage: "worker" }).map(
-      (entry) => [entry.name, entry.value],
+    executionDirectiveEnv(directives, { providerId: "pi", stage: "worker" }).map(
+      (entry) => entry.directiveId,
     ),
-    [["MODE", "build"]],
+    ["build-env", "worker-env"],
   );
   assert.deepEqual(
-    executionDirectiveEnv(directives, { providerId: "pi", stage: "worker" }).map((entry) => entry.name),
-    ["MODE", "STRICT", "TRACE"],
+    executionDirectiveEnv(directives, { providerId: "pi" }).map((entry) => entry.directiveId),
+    ["build-env", "plain-env"],
   );
   assert.deepEqual(executionDirectiveEnv(directives, { providerId: "pi", stage: "plan" }), []);
   assert.deepEqual(executionDirectiveEnv(directives, { providerId: "pi", stage: "review" }), []);
+  assert.deepEqual(executionDirectiveEnv(directives, { providerId: "pi", stage: "coordinator" }), []);
   assert.deepEqual(executionDirectiveEnv(directives, { providerId: "claude-code", stage: "worker" }), []);
   assert.deepEqual(
-    executionDirectiveEnv([env], {
-      providerId: "pi",
-      plainMatchedIds: new Set(["build-env"]),
-    }).map((entry) => entry.name),
-    ["MODE"],
+    executionDirectiveEnv([complement], { providerId: "pi" }),
+    [],
+    "complement never runs on plain threads",
   );
   assert.deepEqual(
-    executionDirectiveEnv([env], {
-      providerId: "pi",
-      plainMatchedIds: new Set(["other"]),
-      stage: "coordinator",
-    }),
+    executionDirectiveEnv([alternative], { providerId: "pi", stage: "worker" }),
     [],
+    "alternative never runs on Orchestrate workers",
+  );
+  const multi = {
+    ...envDirective({ id: "multi" }),
+    action: {
+      kind: "env",
+      providerId: "pi",
+      env: [
+        { name: "STRICT", value: "1" },
+        { name: "TRACE", value: "1" },
+      ],
+    },
+  };
+  assert.deepEqual(
+    executionDirectiveEnv([multi], { providerId: "pi", stage: "worker" }).map((entry) => entry.name),
+    ["STRICT", "TRACE"],
+  );
+});
+
+test("env directives do not need a match condition and ignore when at launch", () => {
+  const out = normalizeExecutionDirectives([
+    {
+      id: "plain-env",
+      label: "Plain env",
+      enabled: true,
+      when: "",
+      action: { kind: "env", providerId: "pi", env: [{ name: "MODE", value: "build" }] },
+      mode: "alternative",
+      threshold: null,
+    },
+    {
+      id: "no-mode",
+      label: "No mode",
+      enabled: true,
+      when: "code edits",
+      action: { kind: "prompt", text: "x" },
+      threshold: null,
+    },
+    {
+      id: "bad-mode",
+      label: "Bad mode",
+      enabled: true,
+      when: "code edits",
+      action: { kind: "prompt", text: "x" },
+      mode: "plainThread",
+      threshold: null,
+    },
+  ]);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].mode, "alternative");
+  assert.equal(
+    executionDirectiveEnv(out, { providerId: "pi" }).map((entry) => entry.name).join(","),
+    "MODE",
   );
 });
 

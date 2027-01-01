@@ -37,7 +37,7 @@ export function ExecutionDirectivesBanner() {
     supported &&
     config !== null &&
     config.configured &&
-    config.plainThread.length > 0 &&
+    config.plainThread.some((rule) => rule.actionKind === "prompt") &&
     trimmed !== "" &&
     !isOrchestrateInvocation(trimmed);
 

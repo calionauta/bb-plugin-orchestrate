@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRealtime, useRpc, useSettings } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server";
+import type { ExecutionDirectiveKind } from "@/lib/directives";
 
-export type DirectiveRuleRef = { id: string; label: string };
+export type DirectiveRuleRef = { id: string; label: string; actionKind: ExecutionDirectiveKind };
 
 export type ExecutionDirectivesConfigView = {
   configured: boolean;

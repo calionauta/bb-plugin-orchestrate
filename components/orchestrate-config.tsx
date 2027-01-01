@@ -26,6 +26,7 @@ import {
   type ExecutionDirective,
   type ExecutionDirectiveAction,
   type ExecutionDirectiveKind,
+  type ExecutionDirectiveMode,
 } from "@/lib/directives";
 import type { PlanningMode } from "@/lib/config";
 import { DecisionStatus } from "@/components/decision-status";
@@ -2071,7 +2072,7 @@ export function OrchestrateConfig() {
           <SettingsSection
             icon="Play"
             title="Execution directives"
-            description="User-authored instructions that apply automatically. Plain conversations use the decision model (per message, above its threshold) even when the composer advisor is off; Orchestrate workers get them deterministically at execution, never in planning, plan-review or reviews."
+            description="User-authored instructions chosen by mode: complement runs only with Orchestrate execution workers, alternative runs only on plain threads, and always runs on both. Planning, review, verification, acceptance and coordination stages never receive directives. Plain prompt preludes use the decision model; environment vars are applied at session launch independently of it."
             action={
               <Button
                 type="button"
@@ -2084,9 +2085,9 @@ export function OrchestrateConfig() {
                     id: `directive-${Date.now().toString(36)}`,
                     label: "New directive",
                     enabled: true,
-                    when: "Tasks that implement or change repository files (not questions or planning without edits).",
+                    when: "",
                     action: { kind: "env", providerId: "pi", env: [{ name: "", value: "" }] },
-                    scopes: { plainThread: true, orchestrateExecution: true },
+                    mode: "always",
                     threshold: null,
                   };
                   update("executionDirectives", [...draft.executionDirectives, next]);
@@ -2119,25 +2120,6 @@ export function OrchestrateConfig() {
                             onChange={(event) => updateDirective({ label: event.target.value })}
                           />
                         </Field>
-                        <Field label="Threshold" description={`Blank inherits ${draft.decisionThreshold}.`}>
-                          <Input
-                            type="number"
-                            min={0}
-                            max={1}
-                            step={0.05}
-                            className="w-28"
-                            placeholder={`${draft.decisionThreshold}`}
-                            value={directive.threshold ?? ""}
-                            onChange={(event) =>
-                              updateDirective({
-                                threshold:
-                                  event.target.value.trim() === ""
-                                    ? null
-                                    : Number(event.target.value),
-                              })
-                            }
-                          />
-                        </Field>
                         <span className="mb-1 flex items-center gap-2 text-[13px]">
                           <Checkbox
                             aria-label={`Enable ${directive.label}`}
@@ -2165,15 +2147,64 @@ export function OrchestrateConfig() {
                       </div>
                       <div className="mt-3 grid gap-3">
                         <Field
-                          label="Match condition"
-                          description="Natural-language criterion the decision model uses only for ordinary thread messages (plain conversations)."
+                          label="Mode"
+                          description="Complement = Orchestrate workers only; alternative = plain threads only; always = both. Gate stages never receive directives."
                         >
-                          <Textarea
-                            rows={2}
-                            value={directive.when}
-                            onChange={(event) => updateDirective({ when: event.target.value })}
-                          />
+                          <Select
+                            value={directive.mode}
+                            onValueChange={(value) =>
+                              updateDirective({ mode: value as ExecutionDirectiveMode })
+                            }
+                          >
+                            <SelectTrigger className="h-9 text-[13px]">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="complement" className="text-[13px]">
+                                Complement — Orchestrate workers only
+                              </SelectItem>
+                              <SelectItem value="alternative" className="text-[13px]">
+                                Alternative — plain threads only
+                              </SelectItem>
+                              <SelectItem value="always" className="text-[13px]">
+                                Always — plain threads + Orchestrate workers
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
                         </Field>
+                        {directive.action.kind === "prompt" ? (
+                          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+                            <Field
+                              label="Match condition"
+                              description="Natural-language criterion the decision model uses for plain threads; ignored by Orchestrate workers and by env actions."
+                            >
+                              <Textarea
+                                rows={2}
+                                value={directive.when}
+                                onChange={(event) => updateDirective({ when: event.target.value })}
+                              />
+                            </Field>
+                            <Field label="Threshold" description={`Blank inherits ${draft.decisionThreshold}.`}>
+                              <Input
+                                type="number"
+                                min={0}
+                                max={1}
+                                step={0.05}
+                                className="w-28"
+                                placeholder={`${draft.decisionThreshold}`}
+                                value={directive.threshold ?? ""}
+                                onChange={(event) =>
+                                  updateDirective({
+                                    threshold:
+                                      event.target.value.trim() === ""
+                                        ? null
+                                        : Number(event.target.value),
+                                  })
+                                }
+                              />
+                            </Field>
+                          </div>
+                        ) : null}
                         <div className="grid gap-3">
                           <Field
                             label="Action"
@@ -2364,32 +2395,6 @@ export function OrchestrateConfig() {
                               {DIRECTIVE_ACTION_HINTS[directive.action.kind]} This kind cannot be saved yet.
                             </InfoCallout>
                           )}
-                        </div>
-                        <div className="flex flex-wrap gap-4">
-                          <span className="flex items-center gap-2 text-[13px]">
-                            <Checkbox
-                              aria-label={`Apply ${directive.label} in plain conversations`}
-                              checked={directive.scopes.plainThread}
-                              onCheckedChange={(value) =>
-                                updateDirective({
-                                  scopes: { ...directive.scopes, plainThread: value === true },
-                                })
-                              }
-                            />
-                            Plain conversations (decision model decides)
-                          </span>
-                          <span className="flex items-center gap-2 text-[13px]">
-                            <Checkbox
-                              aria-label={`Apply ${directive.label} in Orchestrate execution`}
-                              checked={directive.scopes.orchestrateExecution}
-                              onCheckedChange={(value) =>
-                                updateDirective({
-                                  scopes: { ...directive.scopes, orchestrateExecution: value === true },
-                                })
-                              }
-                            />
-                            Orchestrate execution (always; workers only; planning/review never)
-                          </span>
                         </div>
                       </div>
                     </section>
