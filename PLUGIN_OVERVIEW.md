@@ -37,6 +37,6 @@ Both normalize to one linted RunPlan; origin defaults live in Settings and overr
 
 ## Settings and integrations
 - Settings: Definition of Done, prompts, roles, planning defaults, decision model, watchdog, coordination, Git, archive.
-- Execution directives: user-authored prompt preludes or env vars per provider, with complement / alternative / always modes (empty on fresh install); CLI args/setup gated until bb launch hooks.
+- Execution directives: user-authored prompt preludes or env vars per provider, with complement / alternative / always modes (empty on fresh install); env rules can require isolated git worktrees and overlapping env assignments are rejected; CLI args/setup gated until bb launch hooks.
 - Optional decision model: composer gates, lane/autonomy inference, Goal fit/plan hints and advisory decision endpoints.
 - CLI/tools: `bb orchestrate ...`, `orchestrate_*`; Kanvas, Mermaid, BB Workflows, host routes.

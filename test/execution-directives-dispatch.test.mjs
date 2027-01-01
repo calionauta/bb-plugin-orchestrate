@@ -138,6 +138,54 @@ test("plain directive metadata clears when a later message no longer matches", a
   }
 });
 
+test("isolatedWorkspaceOnly env directive waits for a worktree environment", async () => {
+  const harness = await boot();
+  try {
+    let threadState = "shared";
+    harness.sdk.stub("threads.getPluginMetadata", async () => ({}));
+    harness.sdk.stub("threads.list", async (args) => {
+      if (threadState === "error") throw new Error("thread unavailable");
+      return [{ id: args.threadIds[0], environmentIsWorktree: threadState === "worktree" }];
+    });
+    const current = (await harness.behavior.callRpc("config_get", null)).values;
+    await harness.behavior.callRpc("config_save", {
+      values: {
+        ...current,
+        executionDirectives: [
+          {
+            id: "isolated-env",
+            label: "Isolated env",
+            enabled: true,
+            when: "",
+            action: { kind: "env", providerId: "pi", env: [{ name: "MODE", value: "build" }] },
+            mode: "alternative",
+            threshold: null,
+            isolatedWorkspaceOnly: true,
+          },
+        ],
+      },
+    });
+    assert.deepEqual(
+      await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_shared" }),
+      [],
+    );
+    threadState = "worktree";
+    assert.deepEqual(
+      (await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_worktree" })).map(
+        (entry) => [entry.name, entry.value],
+      ),
+      [["MODE", "build"]],
+    );
+    threadState = "error";
+    assert.deepEqual(
+      await harness.resolveProviderEnv("pi", { providerId: "pi", threadId: "thr_error" }),
+      [],
+    );
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
 test("alternative env directive applies at plain launch and skips Orchestrate and gate stages", async () => {
   const harness = await boot();
   try {

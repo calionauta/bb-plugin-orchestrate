@@ -9,6 +9,18 @@ const rules = {
   orchestrateExecution: [{ id: "modulator-build", label: "Modulator build", actionKind: "env" }],
 };
 
+test("execution rules status reports isolated workspace launch rules separately", () => {
+  const status = executionRulesStatus(decision, {
+    configured: true,
+    plainThread: [{ id: "isolated-env", label: "Isolated env", actionKind: "env", isolatedWorkspaceOnly: true }],
+    orchestrateExecution: [],
+  });
+  assert.equal(status.state, "On");
+  assert.match(status.summary, /Isolated env/);
+  assert.match(status.summary, /isolated worktrees only/);
+  assert.doesNotMatch(status.summary, /plain threads at session launch/);
+});
+
 test("execution rules status reports On independently of detector state", () => {
   const status = executionRulesStatus(decision, rules);
   assert.equal(status.state, "On");

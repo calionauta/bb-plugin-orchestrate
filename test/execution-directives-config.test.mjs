@@ -133,6 +133,92 @@ test("mode is required and env actions can omit the prompt match condition", asy
   }
 });
 
+test("env directives reject overlapping duplicates and non-env isolated restrictions", async () => {
+  const harness = await boot();
+  try {
+    const current = (await harness.behavior.callRpc("config_get", null)).values;
+    const env = (id, mode, isolatedWorkspaceOnly = false) => ({
+      id,
+      label: `Env ${id}`,
+      enabled: true,
+      when: "",
+      action: { kind: "env", providerId: "pi", env: [{ name: "MODE", value: "build" }] },
+      mode,
+      threshold: null,
+      isolatedWorkspaceOnly,
+    });
+    const split = await harness.behavior.callRpc("config_save", {
+      values: { ...current, executionDirectives: [env("plain", "alternative"), env("worker", "complement")] },
+    });
+    assert.equal(split.values.executionDirectives.length, 2);
+    await assert.rejects(
+      harness.behavior.callRpc("config_save", {
+        values: { ...current, executionDirectives: [env("both", "always"), env("plain", "alternative")] },
+      }),
+      /overlapping modes/,
+    );
+    await assert.rejects(
+      harness.behavior.callRpc("config_save", {
+        values: {
+          ...current,
+          executionDirectives: [
+            {
+              id: "prompt",
+              label: "Prompt",
+              enabled: true,
+              when: "edits",
+              action: { kind: "prompt", text: "Do it." },
+              mode: "always",
+              threshold: null,
+              isolatedWorkspaceOnly: true,
+            },
+          ],
+        },
+      }),
+      /applies only to environment directives/,
+    );
+    const switched = await harness.behavior.callRpc("config_save", {
+      values: {
+        ...current,
+        executionDirectives: [
+          {
+            id: "prompt",
+            label: "Prompt",
+            enabled: true,
+            when: "edits",
+            action: { kind: "prompt", text: "Do it." },
+            mode: "always",
+            threshold: null,
+            isolatedWorkspaceOnly: false,
+          },
+        ],
+      },
+    });
+    assert.equal(switched.values.executionDirectives[0].isolatedWorkspaceOnly, undefined);
+    await harness.behavior.callRpc("config_save", {
+      values: {
+        ...current,
+        executionDirectives: [
+          {
+            id: "isolated-env",
+            label: "Isolated env",
+            enabled: true,
+            when: "",
+            action: { kind: "env", providerId: "pi", env: [{ name: "MODE", value: "build" }] },
+            mode: "alternative",
+            threshold: null,
+            isolatedWorkspaceOnly: true,
+          },
+        ],
+      },
+    });
+    const view = await harness.behavior.callRpc("execution_directives_config", null);
+    assert.equal(view.plainThread[0].isolatedWorkspaceOnly, true);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
 test("prompt prelude action saves and normalizes legacy text", async () => {
   const harness = await boot();
   try {

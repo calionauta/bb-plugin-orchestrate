@@ -2089,6 +2089,7 @@ export function OrchestrateConfig() {
                     action: { kind: "env", providerId: "pi", env: [{ name: "", value: "" }] },
                     mode: "always",
                     threshold: null,
+                    isolatedWorkspaceOnly: false,
                   };
                   update("executionDirectives", [...draft.executionDirectives, next]);
                 }}
@@ -2223,6 +2224,7 @@ export function OrchestrateConfig() {
                                   }
                                   updateDirective({
                                     action: directiveActionForKind(nextKind, directive.action),
+                                    ...(nextKind === "env" ? {} : { isolatedWorkspaceOnly: false }),
                                   });
                                 }}
                               >
@@ -2384,6 +2386,24 @@ export function OrchestrateConfig() {
                                     </Button>
                                   </div>
                                 ))}
+                                <label className="flex items-start gap-2 text-[13px]">
+                                  <Checkbox
+                                    aria-label={`Restrict ${directive.label} to isolated workspaces`}
+                                    checked={directive.isolatedWorkspaceOnly === true}
+                                    onCheckedChange={(value) =>
+                                      updateDirective({ isolatedWorkspaceOnly: value === true })
+                                    }
+                                  />
+                                  <span>
+                                    <span className="block font-medium text-foreground">
+                                      Only in isolated workspaces
+                                    </span>
+                                    <span className="block text-[12px] leading-5 text-muted-foreground">
+                                      Skip on shared project checkouts. Applies only when the thread runs in a git
+                                      worktree.
+                                    </span>
+                                  </span>
+                                </label>
                                 <p className="text-[12px] leading-5 text-muted-foreground">
                                   Do not put credentials here: settings are plain text and values are omitted
                                   from the timeline.

@@ -6,6 +6,7 @@ import {
   directiveDecisionCriteria,
   directiveDecisionQuestionName,
   executionDirectiveEnv,
+  executionDirectiveEnvConflict,
   executionDirectiveProviderIds,
   isExecutionDirectiveKindSupported,
   isOrchestrateExecutionStage,
@@ -222,6 +223,29 @@ test("env directives choose plain vs Orchestrate stages by mode, per provider", 
     executionDirectiveEnv(directives, { providerId: "pi" }).map((entry) => entry.directiveId),
     ["build-env", "plain-env"],
   );
+  const isolatedOnly = envDirective({ id: "isolated-env", isolatedWorkspaceOnly: true });
+  assert.deepEqual(executionDirectiveEnv([isolatedOnly], { providerId: "pi" }), []);
+  assert.deepEqual(
+    executionDirectiveEnv([isolatedOnly], { providerId: "pi", isolatedWorkspace: true }).map(
+      (entry) => entry.name,
+    ),
+    ["MODE"],
+  );
+  const first = envDirective({ id: "first", mode: "alternative" });
+  const second = envDirective({ id: "second", mode: "alternative" });
+  assert.deepEqual(executionDirectiveEnvConflict([first, second]), {
+    firstLabel: "Build env",
+    secondLabel: "Build env",
+    providerId: "pi",
+    name: "MODE",
+  });
+  assert.equal(
+    executionDirectiveEnvConflict([
+      envDirective({ id: "plain", mode: "alternative" }),
+      envDirective({ id: "worker", mode: "complement" }),
+    ]),
+    null,
+  );
   assert.deepEqual(executionDirectiveEnv(directives, { providerId: "pi", stage: "plan" }), []);
   assert.deepEqual(executionDirectiveEnv(directives, { providerId: "pi", stage: "review" }), []);
   assert.deepEqual(executionDirectiveEnv(directives, { providerId: "pi", stage: "coordinator" }), []);
@@ -301,4 +325,12 @@ test("decision question helpers stay stable for batched System One questions", (
   const criteria = directiveDecisionCriteria(directive);
   assert.match(criteria.apply, /Any task that edits code/);
   assert.match(criteria.skip, /questions|planning/);
+});
+
+test("isolated workspace restriction normalizes only on env directives", () => {
+  const [out] = normalizeExecutionDirectives([
+    prependDirective({ id: "prompt", isolatedWorkspaceOnly: true }),
+  ]);
+  assert.equal(out.action.kind, "prompt");
+  assert.equal(out.isolatedWorkspaceOnly, undefined);
 });

@@ -57,6 +57,7 @@ import {
   directiveDecisionCriteria,
   directiveDecisionQuestionName,
   executionDirectiveEnv,
+  executionDirectiveEnvConflict,
   executionDirectiveProviderIds,
   executionDirectiveThreshold,
   isExecutionDirectiveKindSupported,
@@ -1507,6 +1508,7 @@ const executionDirectiveConfigSchema = z.object({
   action: executionDirectiveSchema,
   mode: z.enum(["complement", "alternative", "always"]),
   threshold: z.number().min(0).max(1).nullable(),
+  isolatedWorkspaceOnly: z.boolean().optional(),
 });
 const executionDirectivesSchema = z.array(executionDirectiveConfigSchema).max(MAX_EXECUTION_DIRECTIVES);
 
@@ -1749,10 +1751,20 @@ export const rpcContract = defineRpcContract({
       configured: z.boolean(),
       threshold: z.number(),
       plainThread: z.array(
-        z.object({ id: z.string(), label: z.string(), actionKind: z.enum(["prompt", "env", "args", "setup"]) }),
+        z.object({
+          id: z.string(),
+          label: z.string(),
+          actionKind: z.enum(["prompt", "env", "args", "setup"]),
+          isolatedWorkspaceOnly: z.boolean().optional(),
+        }),
       ),
       orchestrateExecution: z.array(
-        z.object({ id: z.string(), label: z.string(), actionKind: z.enum(["prompt", "env", "args", "setup"]) }),
+        z.object({
+          id: z.string(),
+          label: z.string(),
+          actionKind: z.enum(["prompt", "env", "args", "setup"]),
+          isolatedWorkspaceOnly: z.boolean().optional(),
+        }),
       ),
     }),
   },
@@ -2997,10 +3009,39 @@ export default async function plugin(bb: BbPluginApi) {
           threadId in watched ||
           threadId in orchestrators ||
           threadHasActiveOrchestrateWork(threadId);
+        let isolatedWorkspace = false;
+        if (
+          configCache.executionDirectives.some(
+            (directive) =>
+              directive.enabled &&
+              directive.isolatedWorkspaceOnly === true &&
+              directive.action.kind === "env" &&
+              directive.action.providerId === providerId,
+          )
+        ) {
+          try {
+            const listed = await bb.sdk.threads.list({
+              includeHidden: true,
+              limit: 1,
+              threadIds: [threadId],
+            });
+            const thread = (Array.isArray(listed) ? listed : []).find((row) => row.id === threadId);
+            const displayKind = (thread as { environmentWorkspaceDisplayKind?: unknown } | undefined)
+              ?.environmentWorkspaceDisplayKind;
+            isolatedWorkspace =
+              thread?.environmentIsWorktree === true ||
+              displayKind === "managed-worktree" ||
+              displayKind === "unmanaged-worktree";
+          } catch {
+            // Fail closed: an unknown environment is not an isolated workspace.
+            isolatedWorkspace = false;
+          }
+        }
         return executionDirectiveEnv(configCache.executionDirectives, {
           providerId,
           ...(stage === undefined ? {} : { stage }),
           orchestrateManaged,
+          isolatedWorkspace,
         }).map((entry) => ({
           name: entry.name,
           value: entry.value,
@@ -3201,6 +3242,13 @@ export default async function plugin(bb: BbPluginApi) {
           envNames.add(entry.name);
         }
       }
+      if (directive.isolatedWorkspaceOnly === true && directive.action.kind !== "env") {
+        return `Execution directive "${directive.label}": isolated-workspace restriction applies only to environment directives.`;
+      }
+    }
+    const envConflict = executionDirectiveEnvConflict(directives);
+    if (envConflict !== null) {
+      return `Execution directives "${envConflict.firstLabel}" and "${envConflict.secondLabel}" both set ${envConflict.name} for provider "${envConflict.providerId}" in overlapping modes.`;
     }
     return null;
   }
@@ -17359,10 +17407,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         threshold: raw.threshold,
         plainThread: configCache.executionDirectives
           .filter((directive) => directive.enabled && directiveAppliesToPlainThread(directive))
-          .map((directive) => ({ id: directive.id, label: directive.label, actionKind: directive.action.kind })),
+          .map((directive) => ({
+            id: directive.id,
+            label: directive.label,
+            actionKind: directive.action.kind,
+            ...(directive.isolatedWorkspaceOnly === true ? { isolatedWorkspaceOnly: true } : {}),
+          })),
         orchestrateExecution: configCache.executionDirectives
           .filter((directive) => directive.enabled && directiveAppliesToOrchestrateExecution(directive))
-          .map((directive) => ({ id: directive.id, label: directive.label, actionKind: directive.action.kind })),
+          .map((directive) => ({
+            id: directive.id,
+            label: directive.label,
+            actionKind: directive.action.kind,
+            ...(directive.isolatedWorkspaceOnly === true ? { isolatedWorkspaceOnly: true } : {}),
+          })),
       };
     },
     execution_directives_evaluate: async (args) => evaluateExecutionDirectives(args),

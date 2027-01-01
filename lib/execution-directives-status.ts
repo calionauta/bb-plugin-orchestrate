@@ -1,6 +1,11 @@
 import type { ExecutionDirectiveKind } from "./directives.ts";
 
-export type ExecutionRuleRef = { id: string; label: string; actionKind: ExecutionDirectiveKind };
+export type ExecutionRuleRef = {
+  id: string;
+  label: string;
+  actionKind: ExecutionDirectiveKind;
+  isolatedWorkspaceOnly?: boolean;
+};
 
 export type ExecutionRulesState =
   | "Loading"
@@ -56,8 +61,13 @@ export function executionRulesStatus(
   }
   const promptRules = plain.filter((rule) => rule.actionKind === "prompt");
   const launchRules = plain.filter((rule) => rule.actionKind !== "prompt");
+  const isolatedLaunchRules = launchRules.filter((rule) => rule.isolatedWorkspaceOnly === true);
+  const sharedLaunchRules = launchRules.filter((rule) => rule.isolatedWorkspaceOnly !== true);
   const otherParts = [
-    launchRules.length > 0 ? `${ruleNames(launchRules)} applied at session launch` : null,
+    sharedLaunchRules.length > 0 ? `${ruleNames(sharedLaunchRules)} applied at session launch` : null,
+    isolatedLaunchRules.length > 0
+      ? `${ruleNames(isolatedLaunchRules)} applied only in isolated worktrees`
+      : null,
     workers.length > 0 ? `${ruleNames(workers)} still applies to Orchestrate workers` : null,
   ].filter((part): part is string => part !== null);
   if (promptRules.length > 0 && !directives.configured) {
@@ -80,7 +90,8 @@ export function executionRulesStatus(
   }
   const parts = [
     promptRules.length > 0 ? "plain-thread prompts via decision model" : null,
-    launchRules.length > 0 ? "plain threads at session launch" : null,
+    sharedLaunchRules.length > 0 ? "plain threads at session launch" : null,
+    isolatedLaunchRules.length > 0 ? "isolated worktrees only" : null,
     workers.length > 0 ? "Orchestrate workers" : null,
   ].filter((part): part is string => part !== null);
   return {

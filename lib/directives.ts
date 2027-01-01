@@ -30,6 +30,8 @@ export type ExecutionDirective = {
   action: ExecutionDirectiveAction;
   /** Per-directive confidence override; null inherits decisionThreshold. */
   threshold: number | null;
+  /** Skip this env directive unless the thread runs in an isolated worktree. */
+  isolatedWorkspaceOnly?: boolean;
 };
 
 export const MAX_EXECUTION_DIRECTIVES = 8;
@@ -144,7 +146,7 @@ export function normalizeExecutionDirectives(raw: unknown): ExecutionDirective[]
         : null;
 
     seenIds.add(id);
-    out.push({
+    const directive: ExecutionDirective = {
       id,
       label,
       enabled: item.enabled === true,
@@ -152,7 +154,11 @@ export function normalizeExecutionDirectives(raw: unknown): ExecutionDirective[]
       mode,
       action,
       threshold,
-    });
+    };
+    if (item.isolatedWorkspaceOnly === true && action.kind === "env") {
+      directive.isolatedWorkspaceOnly = true;
+    }
+    out.push(directive);
   }
   return out;
 }
@@ -245,6 +251,8 @@ export type DirectiveApplicationContext = {
   stage?: string;
   /** True for any Orchestrate-managed thread without an execution stage (role threads, active Run origins). */
   orchestrateManaged?: boolean;
+  /** True only when the thread's environment is a git worktree. */
+  isolatedWorkspace?: boolean;
 };
 
 /**
@@ -257,6 +265,7 @@ export function directiveAppliesToContext(
   context: DirectiveApplicationContext,
 ): boolean {
   if (!directive.enabled) return false;
+  if (directive.isolatedWorkspaceOnly === true && context.isolatedWorkspace !== true) return false;
   const stage = (context.stage ?? "").trim();
   if (stage !== "" && NON_EXECUTION_STAGES.has(stage)) return false;
   if (isOrchestrateExecutionStage(stage)) {
@@ -292,6 +301,36 @@ export function executionDirectiveEnv(
     }
   }
   return out;
+}
+
+function directiveModesOverlap(a: ExecutionDirectiveMode, b: ExecutionDirectiveMode): boolean {
+  return a === "always" || b === "always" || a === b;
+}
+
+/** First conflicting env assignment between enabled directives whose modes overlap. */
+export function executionDirectiveEnvConflict(
+  directives: readonly ExecutionDirective[],
+): { firstLabel: string; secondLabel: string; providerId: string; name: string } | null {
+  const seen = new Map<string, Array<{ label: string; mode: ExecutionDirectiveMode }>>();
+  for (const directive of directives) {
+    if (!directive.enabled || directive.action.kind !== "env") continue;
+    for (const entry of directive.action.env) {
+      const key = `${directive.action.providerId}\u0000${entry.name}`;
+      const prior = seen.get(key) ?? [];
+      const conflict = prior.find((item) => directiveModesOverlap(item.mode, directive.mode));
+      if (conflict !== undefined) {
+        return {
+          firstLabel: conflict.label,
+          secondLabel: directive.label,
+          providerId: directive.action.providerId,
+          name: entry.name,
+        };
+      }
+      prior.push({ label: directive.label, mode: directive.mode });
+      seen.set(key, prior);
+    }
+  }
+  return null;
 }
 
 export function executionDirectiveProviderIds(directives: readonly ExecutionDirective[]): string[] {
