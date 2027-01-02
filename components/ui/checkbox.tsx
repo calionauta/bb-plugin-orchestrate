@@ -18,9 +18,12 @@ const Checkbox = React.forwardRef<
     {...props}
   >
     <CheckboxPrimitive.Indicator
-      className={cn("flex items-center justify-center text-current")}
+      className={cn("group flex items-center justify-center text-current")}
     >
-      <Icon name="Check" className="size-3.5" />
+      <Icon name="Check" className="size-3.5 group-data-[state=indeterminate]:hidden" />
+      <span className="hidden text-xs font-bold leading-none group-data-[state=indeterminate]:block" aria-hidden>
+        −
+      </span>
     </CheckboxPrimitive.Indicator>
   </CheckboxPrimitive.Root>
 ));
