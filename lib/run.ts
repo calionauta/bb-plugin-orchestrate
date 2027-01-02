@@ -380,6 +380,15 @@ function pathCoveredBy(path: string, files: Iterable<string>): boolean {
   return false;
 }
 
+// Planners sometimes cite a file by a unique suffix ("coordinator-dialogs.tsx" for
+// "components/coordinator-dialogs.tsx"); accept it when exactly one indexed file matches.
+function resolveKnownFile(citedPath: string, known: ReadonlyMap<string, number>): string | undefined {
+  if (known.has(citedPath)) return citedPath;
+  const suffix = `/${citedPath}`;
+  const matches = [...known.keys()].filter((file) => file.endsWith(suffix));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 function isConfigOrDataScopePath(path: string): boolean {
   return /\.(json|ya?ml|toml|ini|cfg|conf|lock|txt|md|markdown|env|csv|tsv|xml|log)$/i.test(path);
 }
@@ -394,6 +403,8 @@ export function lintRunPlan(
   };
   if (plan.tasks.length === 0) add("tasks_empty", "the plan needs at least one task");
   if (plan.criteria.length === 0) add("criteria_empty", "the plan needs at least one criterion");
+  const longRunningCommand =
+    /\b(?:python(?:3(?:\.\d+)?)?\s+-m\s+http\.server|http-server\b|npx\s+serve\b|npm\s+(?:run\s+)?(?:dev|serve)\b|pnpm\s+(?:run\s+)?(?:dev|serve)\b|yarn\s+(?:run\s+)?(?:dev|serve)\b|vite\b|webpack\s+serve\b|php\s+-S\b|ruby\s+-run\s+-e\s+httpd\b|uvicorn\b|gunicorn\b|flask\s+run\b|rails\s+s(?:erver)?\b|ng\s+serve\b|--watch\b)/i;
 
   const taskIds = new Set<string>();
   for (const task of plan.tasks) {
@@ -415,6 +426,12 @@ export function lintRunPlan(
       if (/^(true|:|exit\s+0|echo(\s+[^|&;<>]*)?)$/i.test(command)) {
         add("trivial_verify_command", `criterion ${criterion.id} command \`${command}\` cannot fail; use a real verification command`);
       }
+      if (longRunningCommand.test(command)) {
+        add(
+          "verify_command_long_running",
+          `criterion ${criterion.id} command \`${command}\` starts a long-running server or watch process and would time out; keep manual server/browser steps in verify and make the command a bounded check`,
+        );
+      }
     }
   }
   const protectedBy = new Map<string, string[]>();
@@ -426,6 +443,19 @@ export function lintRunPlan(
   }
   const protectedPaths = new Set(plan.protectedPaths);
   const allTaskFiles = new Set(plan.tasks.flatMap((task) => task.files));
+  const taskById = new Map(plan.tasks.map((task) => [task.id, task]));
+  const dependencyClosure = new Map<string, Set<string>>();
+  for (const task of plan.tasks) {
+    const closure = new Set<string>([task.id]);
+    const queue = [...task.deps];
+    while (queue.length > 0) {
+      const id = queue.pop()!;
+      if (closure.has(id)) continue;
+      closure.add(id);
+      for (const dep of taskById.get(id)?.deps ?? []) queue.push(dep);
+    }
+    dependencyClosure.set(task.id, closure);
+  }
   const declaredFileDirs = Array.from(
     new Set(
       plan.tasks.flatMap((task) =>
@@ -441,6 +471,12 @@ export function lintRunPlan(
     if (command === "") continue;
     if (/^(true|:|exit\s+0|echo(\s+[^|&;<>]*)?)$/i.test(command)) {
       add("trivial_verify_command", `final check \`${command}\` cannot fail; use a real verification command`);
+    }
+    if (longRunningCommand.test(command)) {
+      add(
+        "verify_command_long_running",
+        `final check \`${command}\` starts a long-running server or watch process and would time out; keep manual server/browser steps out of the command and use a bounded check`,
+      );
     }
     for (const path of protectedPaths) {
       if (!commandUsesProtectedArtifact(command, path)) continue;
@@ -493,6 +529,22 @@ export function lintRunPlan(
         );
       }
       for (const referenced of commandFilePathTokens(criterion.command)) {
+        const owners = plan.tasks.filter(
+          (other) =>
+            other.id !== task.id &&
+            !pathCoveredBy(referenced, task.files) &&
+            pathCoveredBy(referenced, other.files),
+        );
+        if (
+          owners.length > 0 &&
+          !pathCoveredBy(referenced, protectedPaths) &&
+          !owners.some((owner) => dependencyClosure.get(task.id)?.has(owner.id))
+        ) {
+          add(
+            "criterion_command_unavailable",
+            `task ${task.id} criterion ${criterion.id} command references "${referenced}" created by task ${owners.map((owner) => owner.id).join(", ")}, which is not a dependency of ${task.id}; move the criterion to a task after that file exists or add the dependency`,
+          );
+        }
         if (pathCoveredBy(referenced, allTaskFiles) || pathCoveredBy(referenced, protectedPaths)) continue;
         if (isArtifactPath(referenced) || isTestScopePath(referenced) || referenced.startsWith("node_modules/")) continue;
         if (isConfigOrDataScopePath(referenced)) continue;
@@ -505,7 +557,7 @@ export function lintRunPlan(
     }
   }
   const uiFile = /^(?:components|assets)(?:\/|$)|\.[jt]sx$/;
-  const uiTextSurface = /\b(?:thread message|chat message|feed entr(?:y|ies)|feed_entries|coordinator (?:wake|event)|CLI (?:command|output|subcommand)|command-line output|tool output|registerTool|notification|status line|user-visible|visible to the user)\b/i;
+  const uiTextSurface = /\b(?:thread message|chat message|feed entr(?:y|ies)|coordinator (?:wake|event)|CLI (?:command|output|subcommand)|command-line output|tool output|registerTool|notification|status line|user-visible|visible to the user)\b/i;
   for (const task of plan.tasks) {
     if (task.ui === true) continue;
     const editsUi = task.files.some((rawFile) => uiFile.test(normalizeRepoPath(rawFile)));
@@ -535,13 +587,14 @@ export function lintRunPlan(
         for (const match of text.matchAll(citation)) {
           const citedPath = normalizeRepoPath(match[1]);
           const lineNumber = Number(match[2]);
-          const key = `${citedPath}:${lineNumber}`;
+          const resolvedPath = resolveKnownFile(citedPath, known);
+          const key = `${resolvedPath ?? citedPath}:${lineNumber}`;
           if (seenCitations.has(key)) continue;
           seenCitations.add(key);
-          const lineCount = known.get(citedPath);
+          const lineCount = resolvedPath === undefined ? undefined : known.get(resolvedPath);
           if (lineCount === undefined) {
             add("criterion_citation_missing", `criterion ${criterion.id} cites ${citedPath}:${lineNumber} but ${citedPath} does not exist in the checkout`);
-          } else if (lineNumber < 1 || lineNumber > lineCount) {
+          } else if (lineCount >= 0 && (lineNumber < 1 || lineNumber > lineCount)) {
             add("criterion_citation_line", `criterion ${criterion.id} cites ${citedPath}:${lineNumber} but the file has ${lineCount} lines`);
           }
         }

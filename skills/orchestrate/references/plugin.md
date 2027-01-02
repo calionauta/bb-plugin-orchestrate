@@ -59,7 +59,7 @@ level (plus optional extra instructions) selected through BB's own picker in the
 | `bb orchestrate rules-export [--project <id>] [--file <path>]` | Export this project's typed policy rules as JSON (stdout by default) for a versioned repo view. |
 | `bb orchestrate rules-import --file <path> [--project <id>] [--json]` | Replace this project's rules from a JSON file exported by `rules-export` (validated; max 30). |
 
-Agent tools (preferred inside a thread — they get the thread/project from context):
+Agent tools (preferred inside a thread — they get the thread/project from context; an explicit `projectId` accepts a project id `proj_…` or a unique project name, and an unknown/ambiguous one is rejected with the known projects):
 `orchestrate_roles`, `orchestrate_spawn({role|stage, prompt, title?, projectId?})`,
 `orchestrate_stage({stage})`, `orchestrate_watch`, `orchestrate_dod`,
 `orchestrate_topology({lane})`, `orchestrate_plan_review({plan, title?})`,

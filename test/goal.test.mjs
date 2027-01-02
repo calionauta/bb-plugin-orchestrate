@@ -753,6 +753,28 @@ async function openGoalWithPacket(env, { objective = "Goal", doneWhen, cards, pr
   return { goalId, planner, created, submitted: JSON.parse(res) };
 }
 
+test("orchestrate_run resolves a project name to the project id and rejects unknown projects with the known list", async () => {
+  const { harness } = await setup();
+  const ctx = { threadId: "thr_name", projectId: "p1", signal: new AbortController().signal };
+  const raw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Resolve project by name", lane: "lite", autonomy: "supervised", projectId: "Repo" },
+    ctx,
+  );
+  const created = JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw));
+  assert.equal(created.run.projectId, "p1");
+
+  await assert.rejects(
+    harness.behavior.callAgentTool(
+      "orchestrate_run",
+      { objective: "Unknown project", lane: "lite", autonomy: "supervised", projectId: "no-such-project" },
+      ctx,
+    ),
+    /Project no-such-project was not found\. Known projects: Repo \(p1\)/,
+  );
+  await harness.lifecycle.dispose();
+});
+
 test("goal happy path: plan, approve, sequential verified cards, regression check, final check", async () => {
   const env = await setup({ files: { "/repo/tests/test_a.py": "baseline a\n" } });
   const { harness, spawnCalls, commands, queueCommand, settle, boardTasks, boardGroups } = env;

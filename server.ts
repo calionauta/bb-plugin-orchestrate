@@ -18125,7 +18125,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         stage,
         prompt,
         title,
-        projectId: projectId ?? context.projectId,
+        projectId: await resolveProjectIdArg(projectId, context.projectId),
         parentThreadId: context.threadId,
       });
       return JSON.stringify(result);
@@ -18149,7 +18149,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const result = await startCoordinator({
         message,
         ...(title === undefined ? {} : { title }),
-        projectId: projectId ?? requireProjectId(context.projectId),
+        projectId: await resolveProjectIdArg(projectId, context.projectId),
         parentThreadId: context.threadId ?? null,
       });
       return JSON.stringify(result);
@@ -18177,7 +18177,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         ...(title === undefined ? {} : { title }),
         ...(kind === undefined ? {} : { kind }),
         ...(deps === undefined ? {} : { deps, strictDeps: true }),
-        projectId: projectId ?? requireProjectId(context.projectId),
+        projectId: await resolveProjectIdArg(projectId, context.projectId),
       });
       return JSON.stringify(result);
     },
@@ -18208,7 +18208,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       context,
     ) {
       const result = await proposeCoordinatorWork({
-        projectId: projectId ?? requireProjectId(context.projectId),
+        projectId: await resolveProjectIdArg(projectId, context.projectId),
         threadId: context.threadId ?? null,
         kind,
         ...(title === undefined ? {} : { title }),
@@ -18261,7 +18261,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     },
     parameters: z.object({ projectId: z.string().optional() }),
     async execute({ projectId }, context) {
-      return JSON.stringify(digestView(projectId ?? requireProjectId(context.projectId)));
+      return JSON.stringify(digestView(await resolveProjectIdArg(projectId, context.projectId)));
     },
   });
 
@@ -18281,7 +18281,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }),
     async execute({ cardKey, kind, target, text, projectId }, context) {
       const result = await escalateCard({
-        projectId: projectId ?? requireProjectId(context.projectId),
+        projectId: await resolveProjectIdArg(projectId, context.projectId),
         threadId: context.threadId ?? null,
         ...(cardKey === undefined ? {} : { cardKey }),
         kind,
@@ -18319,7 +18319,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     async execute({ objective, doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, gitCommit, gitBranch, gitPush, grill, grillRounds, projectId }, context) {
       rejectCoordinatorDirectStart(context.threadId, "orchestrate_goal");
       const goal = await createGoal({
-        projectId: projectId ?? context.projectId,
+        projectId: await resolveProjectIdArg(projectId, context.projectId),
         objective,
         ...(doneWhen === undefined ? {} : { doneWhen }),
         ...(limits === undefined ? {} : { limits }),
@@ -18367,7 +18367,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       }
       rejectCoordinatorDirectStart(context.threadId, "orchestrate_run");
       const run = await createThreadRun({
-        projectId: projectId ?? context.projectId,
+        projectId: await resolveProjectIdArg(projectId, context.projectId),
         objective,
         ...(doneWhen === undefined ? {} : { doneWhen }),
         ...(limits === undefined ? {} : { limits }),
@@ -18447,7 +18447,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         throw new Error("orchestrate_manual_override must run inside a thread.");
       }
       const result = await runManualOverride({
-        projectId,
+        projectId: await resolveProjectIdArg(projectId, undefined),
         ...(goalId === undefined ? {} : { goalId }),
         reason,
         ...(paths === undefined ? {} : { paths }),
@@ -18685,10 +18685,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       grill: planningGrillSchema,
     }),
     async execute(input, context) {
-      const projectId = input.projectId ?? context.projectId;
-      if (projectId === undefined || projectId === "") {
-        throw new Error("orchestrate_planning_start needs a projectId or a project context.");
-      }
+      const projectId = await resolveProjectIdArg(input.projectId, context.projectId);
       const originThreadId = input.originThreadId ?? context.threadId ?? null;
       const session = await startPlanningSession({
         projectId,
@@ -21716,10 +21713,34 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     if (projectId === undefined || projectId.trim() === "") {
       throw new PluginCliError("No project id available", {
         code: "project_required",
-        hint: "Run from a project thread or pass --project <id>.",
+        hint: "Run from a project thread or pass a project id (projectId or --project <id>).",
       });
     }
     return projectId;
+  }
+
+  // Agent tools receive a free-form projectId: accept a real id or a unique project name,
+  // and reject anything else with the known projects instead of an opaque SDK 404.
+  async function resolveProjectIdArg(projectId: string | undefined, fallback: string | undefined): Promise<string> {
+    const explicit = (projectId ?? "").trim();
+    if (explicit === "") return requireProjectId(fallback);
+    const projects = await bb.sdk.projects.list({ includePersonal: true });
+    if (projects.some((project) => project.id === explicit)) return explicit;
+    const wanted = explicit.toLowerCase();
+    const byName = projects.filter((project) => project.name.trim().toLowerCase() === wanted);
+    if (byName.length === 1) return byName[0].id;
+    const listed = projects.map((project) => `${project.name} (${project.id})`).join(", ");
+    const reason =
+      byName.length > 1
+        ? `matches ${byName.length} projects (${byName.map((project) => project.id).join(", ")}); pass the project id`
+        : "was not found";
+    throw new PluginCliError(
+      `Project ${explicit} ${reason}.` + (listed === "" ? "" : ` Known projects: ${listed}.`),
+      {
+        code: "project_not_found",
+        hint: "Pass a project id (proj_…) or omit projectId to use this thread's project.",
+      },
+    );
   }
 
   function digestView(projectId: string) {

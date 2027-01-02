@@ -620,6 +620,56 @@ test("lint allows new task files, validates cited lines and protected paths when
   assert.ok(!issues.some((issue) => issue.message.includes('"tests"')), "an existing protected directory passes");
 });
 
+test("plan lint rejects long-running server commands and criteria that need a later task's file", () => {
+  const plan = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "Page", description: "Build the page", files: ["docs/index.html"], ui: true, criteriaIds: ["C1", "C2"], deps: [] },
+      { id: "T2", title: "Checker", description: "Write the checker", files: ["docs/site-check.mjs"], ui: false, criteriaIds: ["C3"], deps: ["T1"] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Demos work", verify: "Serve docs and click the demos", command: "python3 -m http.server 4173 --directory docs" },
+      { id: "C2", criterion: "Checker passes", verify: "node docs/site-check.mjs --case=static exits 0", command: "node docs/site-check.mjs --case=static" },
+      { id: "C3", criterion: "Checker runs", verify: "node docs/site-check.mjs --case=all exits 0", command: "node docs/site-check.mjs --case=all" },
+    ],
+    protectedPaths: [],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const issues = lintRunPlan(plan, { autonomy: "supervised" });
+  assert.ok(issues.some((issue) => issue.code === "verify_command_long_running" && issue.message.includes("C1")), JSON.stringify(issues));
+  assert.ok(
+    issues.some((issue) => issue.code === "criterion_command_unavailable" && issue.message.includes("C2") && issue.message.includes("T2")),
+    JSON.stringify(issues),
+  );
+  assert.ok(!issues.some((issue) => issue.code === "criterion_command_unavailable" && issue.message.includes("C3")));
+});
+test("lint accepts unique citation suffixes, binary protected paths and internal table names", () => {
+  const knownFiles = new Map([
+    ["components/coordinator-dialogs.tsx", 20],
+    ["screenshots/board.jpg", -1],
+    ["server.ts", 40],
+  ]);
+  const plan = normalizeRunPlan({
+    planGeneration: 1,
+    tasks: [
+      { id: "T1", title: "Docs checker", description: "Write site-check verifying feed_entries coverage", files: ["docs/site-check.mjs"], ui: false, criteriaIds: ["C1"], deps: [] },
+    ],
+    criteria: [
+      { id: "C1", criterion: "Tabs match", verify: "The Coordinator dialog has 2 tabs (coordinator-dialogs.tsx:3)", command: "node docs/site-check.mjs --case=tabs" },
+    ],
+    protectedPaths: ["screenshots"],
+    notes: "",
+    verifyDone: [],
+    finalChecks: [],
+  });
+  const issues = lintRunPlan(plan, { autonomy: "supervised", knownFiles });
+  assert.ok(!issues.some((issue) => issue.code === "criterion_citation_missing"), JSON.stringify(issues));
+  assert.ok(!issues.some((issue) => issue.code === "criterion_citation_line"), JSON.stringify(issues));
+  assert.ok(!issues.some((issue) => issue.code === "protected_path_missing"), JSON.stringify(issues));
+  assert.ok(!issues.some((issue) => issue.code === "task_ui_flag"), JSON.stringify(issues));
+});
 test("lint flags ui=false on normalized UI directories and user-visible text surfaces", () => {
   const make = ({ files, title, description }) => normalizeRunPlan({
     planGeneration: 1,

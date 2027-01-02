@@ -207,10 +207,12 @@ test("repo file index counts lines without a phantom trailing line and fails whe
     await writeFile(join(root, "lib", "empty.ts"), "");
     await writeFile(join(root, "lib", "one.ts"), "a\n");
     await writeFile(join(root, "lib", "two.ts"), "a\nb");
+    await writeFile(join(root, "lib", "pixels.bin"), Buffer.from([0, 1, 2, 3]));
     const files = await listRepoFiles(root);
     assert.equal(files.get("lib/empty.ts"), 0);
     assert.equal(files.get("lib/one.ts"), 1);
     assert.equal(files.get("lib/two.ts"), 2);
+    assert.equal(files.get("lib/pixels.bin"), -1);
     await assert.rejects(listRepoFiles(join(root, "absent")), /ENOENT/);
   } finally {
     await rm(root, { recursive: true, force: true });

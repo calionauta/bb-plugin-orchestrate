@@ -297,7 +297,7 @@ export async function buildContractDigest(
   );
 }
 
-/** Relative path -> line count for text files in the checkout, used by deterministic lint. */
+/** Relative path -> line count (or -1 for binary files) for files in the checkout, used by deterministic lint. */
 export async function listRepoFiles(root: string): Promise<Map<string, number>> {
   // Callers skip checks unless the index is complete: unreadable/capped scans throw.
   await readdir(root);
@@ -316,7 +316,11 @@ export async function listRepoFiles(root: string): Promise<Map<string, number>> 
         await walk(join(dir, entry.name), relative);
       } else if (entry.isFile()) {
         const content = await readFile(join(dir, entry.name), "utf8").catch(incomplete);
-        if (content.includes("\u0000")) continue;
+        if (content.includes("\u0000")) {
+          // Binary files still exist for protected-path checks; -1 marks "not citable by line".
+          files.set(relative, -1);
+          continue;
+        }
         const lineCount =
           content.length === 0
             ? 0
