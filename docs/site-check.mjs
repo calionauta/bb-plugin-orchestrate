@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..");
 const SELF = fileURLToPath(import.meta.url);
-const BASELINE_COMMIT = "a80da7a";
+const BASELINE_COMMIT = "8439281";
 const STALE_VERSION_RE = /\b0\.(?:40\.0|41\.x|41\.\d+)\b|bd8c965|e835db5/g;
 const PAGES = [
   "index.html",
