@@ -1,0 +1,1788 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Exhaustive reference for the Orchestrate CLI Ops commands (coordinator proposals, check-ins, Kanvas cards, archives, Goal lifecycle controls and auto-follow) from the 64 defineCli keys in server.ts:19179-21655.">
+  <title>CLI Ops commands: proposals, cards, archives and Goal control — Orchestrate reference</title>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li><a href="settings.html">Settings</a></li>
+          <li><a href="workflow.html">Workflow</a></li>
+          <li><a href="cli.html">CLI</a></li>
+          <li><a href="cli-ops.html" aria-current="page">CLI Ops</a></li>
+          <li><a href="tools.html">Agent Tools</a></li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html">Dashboard</a></li>
+          <li><a href="lifecycle.html">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li aria-current="page">CLI Ops</li>
+        </ol>
+      </nav>
+
+      <section class="reveal" aria-labelledby="cli-title">
+        <p class="eyebrow">Reference · CLI Ops commands</p>
+        <h1 id="cli-title">CLI Ops commands: proposals, cards, archives and Goal control</h1>
+        <p>This page documents the 32 operational Orchestrate CLI commands registered through <code>defineCli</code> under <code>bb orchestrate</code> (<code>server.ts:19179-21655</code>): coordinator proposals and state, intake and escalation, recurring check-ins, Kanvas card actions, chain adoption, Goal history and archives, Goal lifecycle controls and the bounded auto-follow policy. The 32 core commands for roles, routes, prompts, rules, Goals and Runs live on <a href="cli.html">CLI commands</a>.</p>
+        <p>Each entry carries the source summary from <code>server.ts</code>, a usage line, a flags table (including the shared <code>--json</code> option when the command accepts it) and at least one copyable example. Human-decision commands are blocked inside a coordinator thread; those restrictions are noted on the affected entries.</p>
+      </section>
+
+      <section aria-labelledby="usage-title">
+        <h2 id="usage-title">Usage and flags</h2>
+        <p>Invoke every command as <code>bb orchestrate &lt;command&gt; [positionals...] [--flags...]</code>. Positional arguments are shown as &lt;name&gt; and optional positionals in square brackets; required flags appear without brackets and optional flags in brackets. Commands that declare the shared <code>jsonOption</code> accept <code>--json</code> to emit machine-readable JSON. Many commands accept <code>--project &lt;id&gt;</code> and default to the invoker&rsquo;s project.</p>
+        <p class="notice">These 32 commands are part of the 64 <code>defineCli</code> command keys registered under the <code>orchestrate</code> CLI in <code>server.ts:19179-21655</code>. Continue to <a href="cli.html">CLI commands</a> for the remaining commands, or return to the <a href="reference.html">reference hub</a>.</p>
+      </section>
+
+      <section aria-labelledby="filter-title">
+        <h2 id="filter-title">Filter the commands</h2>
+        <div class="filter-bar" role="search" aria-label="Filter CLI commands">
+          <div class="field search-field">
+            <label for="cli-filter">Filter commands by name, summary or flag</label>
+            <input id="cli-filter" type="search" name="q" placeholder="e.g. goal-approve, --project, cards" autocomplete="off" aria-describedby="cli-count">
+          </div>
+          <button class="button button-ghost" type="button" id="cli-filter-clear" disabled>Clear filter</button>
+        </div>
+        <p class="result-count" id="cli-count" role="status" aria-live="polite" data-base-text="Showing all 32 CLI Ops commands (64 total across CLI and CLI Ops).">Showing all 32 CLI Ops commands (64 total across CLI and CLI Ops).</p>
+        <p class="state-empty" id="cli-empty" hidden>No commands match this filter. Clear the filter to show all 32 commands on this page.</p>
+      </section>
+
+      <section aria-labelledby="group-proposals-title">
+        <h2 id="group-proposals-title">Coordinator proposals and state</h2>
+        <p>Pending coordinator proposals, their edits and human decisions, plus coordinator state and spawning.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-proposals" data-filter-item data-command="proposals">
+          <h3><code>proposals</code> &mdash; List coordinator proposals waiting for the human (--all includes decided ones)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate proposals [--project &lt;string&gt;] [--all] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--all</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Include approved and dismissed proposals</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate proposals --project &lt;project-id&gt;
+bb orchestrate proposals --all --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate proposals --project &lt;project-id&gt;
+bb orchestrate proposals --all --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-proposal-update" data-filter-item data-command="proposal-update">
+          <h3><code>proposal-update</code> &mdash; Rewrite a pending coordinator proposal in place (never approves it)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate proposal-update &lt;id&gt; [--project &lt;string&gt;] [--title &lt;string&gt;] [--text &lt;string&gt;] [--textFile &lt;string&gt;] [--objective &lt;string&gt;] [--doneWhen &lt;string&gt;] [--limits &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--title &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>New title</td>
+              </tr>
+              <tr>
+                <td><code>--text &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>New proposal text</td>
+              </tr>
+              <tr>
+                <td><code>--textFile &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Read the new proposal text from a file</td>
+              </tr>
+              <tr>
+                <td><code>--objective &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>New Goal objective</td>
+              </tr>
+              <tr>
+                <td><code>--doneWhen &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>New Goal doneWhen</td>
+              </tr>
+              <tr>
+                <td><code>--limits &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>New Goal limits</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate proposal-update &lt;proposal-id&gt; --title &quot;Tighten the plan&quot; --text &quot;Updated proposal text&quot; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate proposal-update &lt;proposal-id&gt; --title &quot;Tighten the plan&quot; --text &quot;Updated proposal text&quot; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-proposal-dismiss" data-filter-item data-command="proposal-dismiss">
+          <h3><code>proposal-dismiss</code> &mdash; Dismiss a pending coordinator proposal (queue edit only; approving stays with the human)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate proposal-dismiss &lt;id&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate proposal-dismiss &lt;proposal-id&gt; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate proposal-dismiss &lt;proposal-id&gt; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-proposal-approve" data-filter-item data-command="proposal-approve">
+          <h3><code>proposal-approve</code> &mdash; Approve a pending coordinator proposal (card proposal → Kanvas card; goal proposal → Goal with planner). Human decision: blocked in the coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate proposal-approve &lt;id&gt; [--autonomy &lt;string&gt;] [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--autonomy &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Goal autonomy: auto (default) or supervised</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate proposal-approve &lt;proposal-id&gt; --autonomy auto --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate proposal-approve &lt;proposal-id&gt; --autonomy auto --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-proposal-request-changes" data-filter-item data-command="proposal-request-changes">
+          <h3><code>proposal-request-changes</code> &mdash; Dismiss a pending proposal and hand the feedback to the coordinator thread so it revises. Human decision: blocked in the coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate proposal-request-changes &lt;id&gt; [--comment &lt;string&gt;] [--commentFile &lt;string&gt;] [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--comment &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Feedback for the coordinator thread</td>
+              </tr>
+              <tr>
+                <td><code>--commentFile &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Read the feedback text from a file</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate proposal-request-changes &lt;proposal-id&gt; --comment &quot;Split the card into two&quot; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate proposal-request-changes &lt;proposal-id&gt; --comment &quot;Split the card into two&quot; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-coordinator-state" data-filter-item data-command="coordinator-state">
+          <h3><code>coordinator-state</code> &mdash; Show the project coordinator thread, pending proposals, check-ins and setup gaps</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate coordinator-state [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate coordinator-state --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate coordinator-state --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-coordinator" data-filter-item data-command="coordinator">
+          <h3><code>coordinator</code> &mdash; Spawn a project coordinator thread seeded with the project digest, current state and your direction</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate coordinator --message &lt;string&gt; [--title &lt;string&gt;] [--project &lt;string&gt;] [--autoCreateGoals] [--autoCreateCards] [--autoStartCards] [--autoApprovePlan] [--autonomy &lt;string&gt;] [--freshThread] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--message &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>Your direction or question for the coordinator</td>
+              </tr>
+              <tr>
+                <td><code>--title &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Thread title (default: Project coordinator)</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--autoCreateGoals</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Check-in policy: auto-create Goals the coordinator proposes</td>
+              </tr>
+              <tr>
+                <td><code>--autoCreateCards</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Check-in policy: auto-create cards the coordinator proposes</td>
+              </tr>
+              <tr>
+                <td><code>--autoStartCards</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Check-in policy: approve and start auto-created cards (requires autoCreateCards)</td>
+              </tr>
+              <tr>
+                <td><code>--autoApprovePlan</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Check-in policy: auto-approve the planner&#x27;s first plan of auto-created Goals (requires autoCreateGoals)</td>
+              </tr>
+              <tr>
+                <td><code>--autonomy &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Check-in policy autonomy for auto-created Goals: auto (default) or supervised</td>
+              </tr>
+              <tr>
+                <td><code>--freshThread</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Start this run on a new hidden coordinator thread instead of reusing the stored thread history</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate coordinator --message &quot;Focus on the CLI reference cards&quot; --title &quot;Docs coordinator&quot; --project &lt;project-id&gt;
+bb orchestrate coordinator --message &quot;Watch the release&quot; --freshThread --autoApprovePlan</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate coordinator --message &quot;Focus on the CLI reference cards&quot; --title &quot;Docs coordinator&quot; --project &lt;project-id&gt;
+bb orchestrate coordinator --message &quot;Watch the release&quot; --freshThread --autoApprovePlan">Copy examples</button>
+          </div>
+          <p class="notice">Recursion is rejected: a coordinator thread cannot spawn another coordinator thread.</p>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-escalation-title">
+        <h2 id="group-escalation-title">Intake, escalation and check-ins</h2>
+        <p>Record requests as proposed cards, park cards with typed escalations and schedule recurring coordinator check-ins.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-intake" data-filter-item data-command="intake">
+          <h3><code>intake</code> &mdash; Record free-form feedback or a request as a proposed Kanvas card (idempotent; never runnable until approved)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate intake --text &lt;string&gt; [--title &lt;string&gt;] [--kind &lt;string&gt;] [--deps &lt;string&gt;] [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--text &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>Feedback, request or bug report text</td>
+              </tr>
+              <tr>
+                <td><code>--title &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Card title (default: first non-empty line of the text)</td>
+              </tr>
+              <tr>
+                <td><code>--kind &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Optional task kind; must match a configured route</td>
+              </tr>
+              <tr>
+                <td><code>--deps &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Comma-separated Kanvas card ids this card waits for (e.g. DDC-08)</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate intake --text &quot;Add a CLI filter for ops commands&quot; --title &quot;Ops filter polish&quot; --kind feature --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate intake --text &quot;Add a CLI filter for ops commands&quot; --title &quot;Ops filter polish&quot; --kind feature --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Creates a proposed card only; it is never runnable until a human approves it.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-escalate" data-filter-item data-command="escalate">
+          <h3><code>escalate</code> &mdash; Park a card with a typed escalation to the human or the project coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate escalate [--card &lt;string&gt;] [--kind &lt;string&gt;] [--target &lt;string&gt;] --message &lt;string&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--card &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Kanvas card id or card key (defaults to this thread&#x27;s running card)</td>
+              </tr>
+              <tr>
+                <td><code>--kind &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>question | scope-decision | conflict (default question)</td>
+              </tr>
+              <tr>
+                <td><code>--target &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>human | coordinator (default human)</td>
+              </tr>
+              <tr>
+                <td><code>--message &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>What is blocking and the decision or answer you need</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate escalate --card &lt;card-id&gt; --kind scope-decision --target human --message &quot;Choose the docs split&quot; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate escalate --card &lt;card-id&gt; --kind scope-decision --target human --message &quot;Choose the docs split&quot; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-checkin-create" data-filter-item data-command="checkin-create">
+          <h3><code>checkin-create</code> &mdash; Schedule a recurring coordinator check-in (BB automation). Human decision: blocked in the coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate checkin-create [--name &lt;string&gt;] --cron &lt;string&gt; --timezone &lt;string&gt; [--message &lt;string&gt;] [--autoCreateGoals] [--autoCreateCards] [--autoStartCards] [--autoApprovePlan] [--autonomy &lt;string&gt;] [--freshThread] [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--name &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Check-in name</td>
+              </tr>
+              <tr>
+                <td><code>--cron &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>5-field cron expression</td>
+              </tr>
+              <tr>
+                <td><code>--timezone &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>IANA timezone</td>
+              </tr>
+              <tr>
+                <td><code>--message &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Message sent to the coordinator on every check-in run</td>
+              </tr>
+              <tr>
+                <td><code>--autoCreateGoals</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Allow check-in runs to create Goals unprompted</td>
+              </tr>
+              <tr>
+                <td><code>--autoCreateCards</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Allow check-in runs to create Cards unprompted</td>
+              </tr>
+              <tr>
+                <td><code>--autoStartCards</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Approve and start workers for auto-created Cards (requires autoCreateCards)</td>
+              </tr>
+              <tr>
+                <td><code>--autoApprovePlan</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Allow check-in runs to approve the Goal plan</td>
+              </tr>
+              <tr>
+                <td><code>--autonomy &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Run autonomy: auto (default) or supervised</td>
+              </tr>
+              <tr>
+                <td><code>--freshThread</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Run each check-in on a new hidden coordinator thread instead of reusing the stored history</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate checkin-create --name weekly-triage --cron &quot;0 9 * * 1&quot; --timezone Europe/Berlin --message &quot;Triage open cards&quot; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate checkin-create --name weekly-triage --cron &quot;0 9 * * 1&quot; --timezone Europe/Berlin --message &quot;Triage open cards&quot; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-checkin-update" data-filter-item data-command="checkin-update">
+          <h3><code>checkin-update</code> &mdash; Change an existing coordinator check-in (cron, timezone, message, policy). Human decision: blocked in the coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate checkin-update &lt;automationId&gt; [--name &lt;string&gt;] --cron &lt;string&gt; --timezone &lt;string&gt; [--message &lt;string&gt;] [--autoCreateGoals] [--autoCreateCards] [--autoStartCards] [--autoApprovePlan] [--autonomy &lt;string&gt;] [--freshThread] [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--name &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Check-in name</td>
+              </tr>
+              <tr>
+                <td><code>--cron &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>5-field cron expression</td>
+              </tr>
+              <tr>
+                <td><code>--timezone &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>IANA timezone</td>
+              </tr>
+              <tr>
+                <td><code>--message &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Message sent to the coordinator on every check-in run</td>
+              </tr>
+              <tr>
+                <td><code>--autoCreateGoals</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Allow check-in runs to create Goals unprompted</td>
+              </tr>
+              <tr>
+                <td><code>--autoCreateCards</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Allow check-in runs to create Cards unprompted</td>
+              </tr>
+              <tr>
+                <td><code>--autoStartCards</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Approve and start workers for auto-created Cards (requires autoCreateCards)</td>
+              </tr>
+              <tr>
+                <td><code>--autoApprovePlan</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Allow check-in runs to approve the Goal plan</td>
+              </tr>
+              <tr>
+                <td><code>--autonomy &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Run autonomy: auto (default) or supervised</td>
+              </tr>
+              <tr>
+                <td><code>--freshThread</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Run each check-in on a new hidden coordinator thread instead of reusing the stored history</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate checkin-update &lt;automation-id&gt; --cron &quot;0 10 * * 1&quot; --timezone Europe/Berlin --message &quot;Weekly triage&quot; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate checkin-update &lt;automation-id&gt; --cron &quot;0 10 * * 1&quot; --timezone Europe/Berlin --message &quot;Weekly triage&quot; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-checkin-delete" data-filter-item data-command="checkin-delete">
+          <h3><code>checkin-delete</code> &mdash; Delete a coordinator check-in. Human decision: blocked in the coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate checkin-delete &lt;automationId&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate checkin-delete &lt;automation-id&gt; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate checkin-delete &lt;automation-id&gt; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread.</p>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-cards-title">
+        <h2 id="group-cards-title">Kanvas cards</h2>
+        <p>Review the board, approve/complete/archive cards and start a worker for one todo card.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-cards" data-filter-item data-command="cards">
+          <h3><code>cards</code> &mdash; Show the Kanvas board overview (cards by state, blocked dependencies and what needs you)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate cards [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate cards --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate cards --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-card-approve" data-filter-item data-command="card-approve">
+          <h3><code>card-approve</code> &mdash; Approve proposed Kanvas cards (proposed → todo). Human decision: blocked in the coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate card-approve --card &lt;string&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--card &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>Kanvas card id (repeatable)</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate card-approve --card &lt;card-id&gt; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate card-approve --card &lt;card-id&gt; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-card-complete" data-filter-item data-command="card-complete">
+          <h3><code>card-complete</code> &mdash; Mark review Kanvas cards done (judged criteria still need the acceptance citation). Human decision: blocked in the coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate card-complete --card &lt;string&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--card &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>Kanvas card id (repeatable)</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate card-complete --card &lt;card-id&gt; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate card-complete --card &lt;card-id&gt; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread; judged criteria still need the acceptance citation.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-card-archive" data-filter-item data-command="card-archive">
+          <h3><code>card-archive</code> &mdash; Archive Kanvas cards off the board. Human decision: blocked in the coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate card-archive --card &lt;string&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--card &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>Kanvas card id (repeatable)</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate card-archive --card &lt;card-id&gt; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate card-archive --card &lt;card-id&gt; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-card-run" data-filter-item data-command="card-run">
+          <h3><code>card-run</code> &mdash; Spawn a worker for one todo Kanvas card. Starts work: blocked in the coordinator thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate card-run &lt;id&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate card-run &lt;card-id&gt; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate card-run &lt;card-id&gt; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Starts work: blocked when invoked inside a coordinator thread.</p>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-history-title">
+        <h2 id="group-history-title">Chains, goals history and archives</h2>
+        <p>Adopt an existing Kanvas chain as a Goal, list Goal history and manage archived Goals and cards.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-chain-adopt" data-filter-item data-command="chain-adopt">
+          <h3><code>chain-adopt</code> &mdash; Adopt an existing Kanvas chain (ready roots plus transitive dependents) as a Goal without re-planning</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate chain-adopt [--project &lt;string&gt;] [--card &lt;string&gt;] [--finalCheck &lt;string&gt;] [--limits &lt;string&gt;] [--startMode &lt;string&gt;] [--planningMode &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--card &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Ready Kanvas root card id (repeatable for multiple roots)</td>
+              </tr>
+              <tr>
+                <td><code>--finalCheck &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Optional final verification shell command for the chain</td>
+              </tr>
+              <tr>
+                <td><code>--limits &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Optional constraints / non-goals</td>
+              </tr>
+              <tr>
+                <td><code>--startMode &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>queue (default) or parallel</td>
+              </tr>
+              <tr>
+                <td><code>--planningMode &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Per-Goal planning mode override: one-shot or structured (default from settings or the auto decision)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate chain-adopt --card &lt;root-card-id&gt; --finalCheck &quot;test -s docs/cli.html&quot; --startMode queue --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate chain-adopt --card &lt;root-card-id&gt; --finalCheck &quot;test -s docs/cli.html&quot; --startMode queue --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-history" data-filter-item data-command="goal-history">
+          <h3><code>goal-history</code> &mdash; List every Run/Goal for the project (active, finished and archived) with status and evidence</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-history [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-history --project &lt;project-id&gt; --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-history --project &lt;project-id&gt; --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-archive" data-filter-item data-command="goal-archive">
+          <h3><code>goal-archive</code> &mdash; Archive a finished Goal and its done cards off the board (restorable)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-archive [--project &lt;string&gt;] [--runId &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--runId &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Goal id (defaults to the latest finished Goal)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-archive --runId &lt;run-id&gt; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-archive --runId &lt;run-id&gt; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-archive-list" data-filter-item data-command="archive-list">
+          <h3><code>archive-list</code> &mdash; List archived Goals and cards for the project</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate archive-list [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate archive-list --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate archive-list --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-archive-restore" data-filter-item data-command="archive-restore">
+          <h3><code>archive-restore</code> &mdash; Restore an archived Goal (with its cards) or an archived card to the board</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate archive-restore &lt;archivedId&gt; [--project &lt;string&gt;] [--kind &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--kind &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>card or goal</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate archive-restore &lt;archived-id&gt; --kind goal --project &lt;project-id&gt;
+bb orchestrate archive-restore &lt;archived-id&gt; --kind card --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate archive-restore &lt;archived-id&gt; --kind goal --project &lt;project-id&gt;
+bb orchestrate archive-restore &lt;archived-id&gt; --kind card --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision: blocked when invoked inside a coordinator thread; <code>--kind</code> is <code>goal</code> or <code>card</code>.</p>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-goal-control-title">
+        <h2 id="group-goal-control-title">Goal and Run lifecycle controls</h2>
+        <p>Approve plans, accept or send back results, pause/resume/stop execution, retry blocked cards and clear finished Runs.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-goal-approve" data-filter-item data-command="goal-approve">
+          <h3><code>goal-approve</code> &mdash; Approve the active Run/Goal plan, promote its proposed draft cards on the board and start the runner</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-approve [--project &lt;string&gt;] [--planVersion &lt;string&gt;] [--generation &lt;integer&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--planVersion &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Expected planVersion for approve</td>
+              </tr>
+              <tr>
+                <td><code>--generation &lt;integer&gt;</code></td>
+                <td><code>integer</code></td>
+                <td>No</td>
+                <td>planGeneration for approve</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-approve --planVersion 2 --generation 3 --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-approve --planVersion 2 --generation 3 --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision gate for the plan: promotes proposed draft cards and starts the runner.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-request-changes" data-filter-item data-command="goal-request-changes">
+          <h3><code>goal-request-changes</code> &mdash; Send the active Run/Goal plan back for changes with a comment</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-request-changes &lt;comment&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-request-changes &quot;Add acceptance criteria per card&quot; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-request-changes &quot;Add acceptance criteria per card&quot; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-accept" data-filter-item data-command="goal-accept">
+          <h3><code>goal-accept</code> &mdash; Accept a completed Run/Goal result awaiting your acceptance</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-accept [--project &lt;string&gt;] [--comment &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--comment &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Optional acceptance comment</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-accept --comment &quot;Verified on the live site&quot; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-accept --comment &quot;Verified on the live site&quot; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision gate for a completed Run/Goal awaiting acceptance.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-send-back" data-filter-item data-command="goal-send-back">
+          <h3><code>goal-send-back</code> &mdash; Send a completed Run/Goal result back for changes with required feedback</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-send-back &lt;comment&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-send-back &quot;Fix the broken filter count&quot; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-send-back &quot;Fix the broken filter count&quot; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+          <p class="notice">Human decision gate; feedback is required.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-pause" data-filter-item data-command="goal-pause">
+          <h3><code>goal-pause</code> &mdash; Pause the active Run/Goal (keeps the current card pending)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-pause [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-pause --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-pause --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-resume" data-filter-item data-command="goal-resume">
+          <h3><code>goal-resume</code> &mdash; Resume a paused Run/Goal</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-resume [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-resume --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-resume --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-stop" data-filter-item data-command="goal-stop">
+          <h3><code>goal-stop</code> &mdash; Stop and cancel the current Run/Goal</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-stop [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-stop --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-stop --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-retry-blocked" data-filter-item data-command="goal-retry-blocked">
+          <h3><code>goal-retry-blocked</code> &mdash; Retry blocked cards and resume the Run/Goal runner</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-retry-blocked [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-retry-blocked --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-retry-blocked --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-clear" data-filter-item data-command="goal-clear">
+          <h3><code>goal-clear</code> &mdash; Dismiss a finished/failed/cancelled Run/Goal, or a queued Goal with --runId</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-clear [--project &lt;string&gt;] [--runId &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--runId &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Run/Goal id to clear even while another Goal is active</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-clear --project &lt;project-id&gt;
+bb orchestrate goal-clear --runId &lt;run-id&gt; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-clear --project &lt;project-id&gt;
+bb orchestrate goal-clear --runId &lt;run-id&gt; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-followup-title">
+        <h2 id="group-followup-title">Auto-follow policy</h2>
+        <p>Bounded auto-follow policy, evidence log and metrics for follow-up Goals.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-auto-follow" data-filter-item data-command="auto-follow">
+          <h3><code>auto-follow</code> &mdash; Bounded auto-follow policy (projects, kinds, caps, attempts, time budget), evidence log and metrics; use discoverFollowUps for shadow proposals</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate auto-follow [--enable] [--disable] [--projects &lt;string&gt;] [--kinds &lt;string&gt;] [--max-cards &lt;string&gt;] [--max-per-run &lt;string&gt;] [--max-attempts &lt;string&gt;] [--max-minutes &lt;string&gt;] [--stats] [--clear-log] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--enable</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Enable auto-follow for the allowlisted projects</td>
+              </tr>
+              <tr>
+                <td><code>--disable</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Disable auto-follow</td>
+              </tr>
+              <tr>
+                <td><code>--projects &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Comma-separated allowlisted project ids</td>
+              </tr>
+              <tr>
+                <td><code>--kinds &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Comma-separated allowlisted task kinds (empty = any)</td>
+              </tr>
+              <tr>
+                <td><code>--max-cards &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Max cards per follow-up plan (1..5)</td>
+              </tr>
+              <tr>
+                <td><code>--max-per-run &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Max auto-follow goals per parent run (1..3)</td>
+              </tr>
+              <tr>
+                <td><code>--max-attempts &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Max failed verification attempts per card (1..2)</td>
+              </tr>
+              <tr>
+                <td><code>--max-minutes &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Wall-clock budget per follow-up goal in minutes</td>
+              </tr>
+              <tr>
+                <td><code>--stats</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Print only the metrics JSON</td>
+              </tr>
+              <tr>
+                <td><code>--clear-log</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Clear the auto-follow evidence log</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate auto-follow --enable --projects &lt;project-id&gt; --kinds bugfix --max-cards 2 --max-per-run 1 --max-attempts 1 --max-minutes 30
+bb orchestrate auto-follow --stats
+bb orchestrate auto-follow --clear-log</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate auto-follow --enable --projects &lt;project-id&gt; --kinds bugfix --max-cards 2 --max-per-run 1 --max-attempts 1 --max-minutes 30
+bb orchestrate auto-follow --stats
+bb orchestrate auto-follow --clear-log">Copy examples</button>
+          </div>
+          <p class="notice">Caps are bounded: <code>--max-cards</code> 1..5, <code>--max-per-run</code> 1..3, <code>--max-attempts</code> 1..2.</p>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="related-title">
+        <h2 id="related-title">Related reference</h2>
+        <ul class="cross-links">
+          <li><a href="cli.html">CLI commands</a> — roles, stage bindings, routing, prompts, policy rules, Goals, Runs and planning commands.</li>
+          <li><a href="lifecycle.html">Lifecycle</a> — Run, Goal and card states, transitions and gates operated by the commands on this page.</li>
+          <li><a href="dashboard.html">Dashboard</a> — the dashboard surfaces that present the same proposals, cards, check-ins and archive data.</li>
+          <li><a href="protocol.html">RPC and HTTP</a> — the RPC contract and HTTP routes behind the coordinator and Goal operations.</li>
+          <li><a href="tools.html">Agent tools</a> — the <code>orchestrate_*</code> tools that mirror these operations for agents.</li>
+          <li><a href="workflow.html">Workflow, stages and lanes</a> — how adopted chains and Goals run through stages and lanes.</li>
+          <li><a href="reference.html">Reference hub</a> — searchable index of every reference page.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="cli.html">CLI commands</a> · <a href="workflow.html">Workflow</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      var input = document.getElementById("cli-filter");
+      var clear = document.getElementById("cli-filter-clear");
+      var count = document.getElementById("cli-count");
+      var empty = document.getElementById("cli-empty");
+      if (!input || !clear || !count || !empty) return;
+      var items = Array.prototype.slice.call(document.querySelectorAll("[data-filter-item]"));
+      var total = items.length;
+      var baseText = count.getAttribute("data-base-text");
+      var texts = items.map(function (item) {
+        return (item.getAttribute("data-command") + " " + item.textContent).toLowerCase();
+      });
+      function applyFilter() {
+        var query = input.value.trim().toLowerCase();
+        var terms = query.split(/\s+/).filter(function (t) { return t !== ""; });
+        var shown = 0;
+        for (var i = 0; i < items.length; i += 1) {
+          var hit = terms.every(function (t) { return texts[i].indexOf(t) !== -1; });
+          items[i].hidden = !hit;
+          if (hit) shown += 1;
+        }
+        clear.disabled = query === "";
+        count.textContent = terms.length === 0
+          ? baseText
+          : "Showing " + shown + " of " + total + " commands for \"" + input.value.trim() + "\".";
+        empty.hidden = shown !== 0;
+        var groups = document.querySelectorAll("[data-group-count]");
+        for (var g = 0; g < groups.length; g += 1) {
+          var section = groups[g].parentNode;
+          var cards = section ? section.querySelectorAll("[data-filter-item]") : [];
+          var visible = 0;
+          for (var c = 0; c < cards.length; c += 1) if (!cards[c].hidden) visible += 1;
+          groups[g].textContent = visible === 0
+            ? "No matching commands in this group."
+            : visible + " of " + cards.length + " commands shown";
+          groups[g].hidden = false;
+        }
+      }
+      input.addEventListener("input", applyFilter);
+      clear.addEventListener("click", function () {
+        input.value = "";
+        applyFilter();
+        input.focus();
+      });
+      applyFilter();
+    })();
+  </script>
+</body>
+</html>

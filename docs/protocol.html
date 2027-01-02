@@ -1,0 +1,1679 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Exhaustive Orchestrate RPC and HTTP protocol reference: every rpcContract method with input/output shapes and all 9 HTTP routes with request and response details.">
+  <title>RPC &amp; HTTP protocol — Orchestrate reference</title>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/demos.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li><a href="settings.html">Settings</a></li>
+          <li><a href="workflow.html">Workflow</a></li>
+          <li><a href="cli.html">CLI</a></li>
+          <li><a href="cli-ops.html">CLI Ops</a></li>
+          <li><a href="tools.html">Agent Tools</a></li>
+          <li><a href="protocol.html" aria-current="page">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html">Dashboard</a></li>
+          <li><a href="lifecycle.html">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li aria-current="page">RPC &amp; HTTP</li>
+        </ol>
+      </nav>
+
+      <section class="reveal" aria-labelledby="protocol-title">
+        <p class="eyebrow">Reference · Protocol</p>
+        <h1 id="protocol-title">RPC and HTTP protocol</h1>
+        <p class="lede">The plugin exposes <code>rpcContract</code> from <code>server.ts:1626-2640</code> (95 methods registered via <code>bb.rpc.register(rpcContract, rpcHandlers)</code> at <code>server.ts:17993</code>) and 9 HTTP routes registered with <code>bb.http.route</code> from <code>server.ts:5020-5193</code>.</p>
+        <p>Each RPC entry lists its Zod input and output shapes as declared in the contract. Shape names that reference shared schemas (such as <code>Role</code>, <code>StageBinding</code>, <code>ConfigView</code>, <code>GoalView</code>, <code>PlanningSession</code>, <code>DecisionResult</code>, <code>TopologyLane</code> and <code>RunLane</code>) point to those named schemas in <code>server.ts</code> and <code>lib/decision.ts</code>; <code>Role</code> is <code>{ name, providerId, model, reasoningLevel, instructions, inherit? }</code>, <code>StageBinding</code> is <code>{ stage, role, reasoningLevel? }</code>, and <code>TopologyLane</code> is <code>direct | lite | full</code>.</p>
+      </section>
+
+      <section aria-labelledby="http-title">
+        <h2 id="http-title">HTTP routes</h2>
+        <p>All routes are plugin HTTP endpoints under the plugin&rsquo;s HTTP base (<code>/api/v1/plugins/orchestrate/http</code>). Unless noted, <code>projectId</code> is required as a query parameter and missing it returns <code>{ error }</code>. Board and file routes resolve the project board through <code>boardLocation(projectId)</code>.</p>
+        <div class="table-wrap">
+          <table>
+            <caption>All 9 HTTP routes: method, path, parameters and response shapes</caption>
+            <thead>
+              <tr>
+                <th scope="col">Route</th>
+                <th scope="col">Purpose</th>
+                <th scope="col">Request</th>
+                <th scope="col">Response</th>
+                <th scope="col">Errors</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th scope="row"><code>GET</code> <code>/kanvas</code></th>
+            <td>Serves the Kanvas board HTML shell.</td>
+            <td>None.</td>
+            <td>text/html; charset=utf-8, Cache-Control: no-store.</td>
+            <td>{ error } with status 500.</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>GET</code> <code>/board</code></th>
+            <td>Reads the project board file (kanvas.json) with its content hash.</td>
+            <td>Query projectId (required). Optional If-None-Match header with a prior sha256.</td>
+            <td>{ board, sha256 } JSON; 304 with empty body when If-None-Match matches sha256.</td>
+            <td>{ error } with status 404.</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>PUT</code> <code>/board</code></th>
+            <td>Writes the board text, validates it with parseBoard, reconciles done/doing cards and wakes watch waiters.</td>
+            <td>Query projectId (required). Body: raw board text. Optional If-Match header with expected sha256.</td>
+            <td>{ board, sha256 } JSON (may return re-read board if cards were reconciled); 409 { board, sha256 } on sha256 conflict.</td>
+            <td>{ error } with status 400.</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>GET</code> <code>/feed</code></th>
+            <td>Lists the project feed entries for Kanvas.</td>
+            <td>Query projectId (required).</td>
+            <td>{ entries: FeedEntryView[] } where each entry has id, projectId, at, cardId, cardTitle, runId, runLabel, sentence, type, threadId, hasScreenshot, optional kind and runTitle, and screenshotUrl ({plugin base}/feed-image?projectId=&amp;id=) or null.</td>
+            <td>{ error } with status 400.</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>GET</code> <code>/running</code></th>
+            <td>Lists running/active threads from bb.sdk.threads.list (includeHidden, limit 500), optionally filtered by project.</td>
+            <td>Query projectId (optional).</td>
+            <td>{ threads: { id, title, projectId, projectName, status, visibility, environmentName, updatedAt, role, stage, originPluginId? }[] }</td>
+            <td>{ error } with status 400.</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>GET</code> <code>/feed-image</code></th>
+            <td>Serves a feed screenshot stored for the project.</td>
+            <td>Query projectId (required) and id (screenshot id).</td>
+            <td>Image bytes with image content type and Cache-Control: private, max-age=31536000, immutable; 404 empty when absent.</td>
+            <td>{ error } with status 404.</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>GET</code> <code>/watch</code></th>
+            <td>Long-polls until the board sha256 differs from since; wakes on file change or board PUT. Holds the request up to WATCH_HOLD_MS (25 s).</td>
+            <td>Query projectId (required) and since (previous sha256, or empty).</td>
+            <td>{ changed: true } JSON when the hash differs; 304 empty body when the hold expires unchanged.</td>
+            <td>{ error } with status 404.</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>GET</code> <code>/file</code></th>
+            <td>Serves an image file referenced under kanvas-files/.</td>
+            <td>Query projectId (required) and ref matching /^kanvas-files\/[0-9a-f]{16}\.(png|jpg|gif|webp)$/.</td>
+            <td>Image bytes with content type from TYPE_BY_EXT (or application/octet-stream) and Cache-Control: private, max-age=31536000, immutable.</td>
+            <td>{ error } with status 400 ("invalid image ref") or 404.</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>POST</code> <code>/file</code></th>
+            <td>Stores a base64 image under kanvas-files/ with a content-hash ref.</td>
+            <td>Query projectId (required). JSON body { contentType, data } where contentType is image/png, image/jpeg, image/gif or image/webp and data is base64 (non-empty, max 14,000,000 chars).</td>
+            <td>{ ref: "kanvas-files/&lt;16-hex-sha256&gt;.&lt;ext&gt;" } JSON.</td>
+            <td>{ error } with status 400 (unsupported image type or missing/oversized data).</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="overflow-note">The <code>GET /file</code> ref regex accepts only hashed refs under <code>kanvas-files/</code>; <code>POST /file</code> accepts <code>image/png</code>, <code>image/jpeg</code>, <code>image/gif</code> and <code>image/webp</code> and maps them to <code>png</code>, <code>jpg</code>, <code>gif</code> and <code>webp</code> (from <code>lib/kanvas.ts</code>).</p>
+      </section>
+
+      <section aria-labelledby="rpc-title">
+        <h2 id="rpc-title">RPC contract methods (95)</h2>
+        <p>The contract is grouped below by capability. Every entry is one key of <code>rpcContract</code>: the method name is the RPC method, and its <code>input</code> and <code>output</code> Zod schemas define the payloads.</p>
+        <nav class="cluster" aria-label="Jump to RPC group">
+          <a class="button button-ghost" href="#g-roles_list">Roles and stages</a>
+          <a class="button button-ghost" href="#g-coordination_tick">Coordination, watchdog and config</a>
+          <a class="button button-ghost" href="#g-decision_config">Decision model</a>
+          <a class="button button-ghost" href="#g-execution_directives_config">Execution directives and topology</a>
+          <a class="button button-ghost" href="#g-kanvas_projects">Kanvas board and archive</a>
+          <a class="button button-ghost" href="#g-goal_get">Goals</a>
+          <a class="button button-ghost" href="#g-run_create">Runs</a>
+          <a class="button button-ghost" href="#g-capability_ledger">Ledger, followups, intake and coordinator</a>
+          <a class="button button-ghost" href="#g-digest_get">Digest, rules, prompts, auto-follow and preflight</a>
+          <a class="button button-ghost" href="#g-planning_start">Planning sessions</a>
+        </nav>
+      </section>
+
+      <section aria-labelledby="g-roles_list">
+        <h2 id="g-roles_list">Roles and stages</h2>
+        <p class="result-count">5 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-roles_list">
+            <p class="badge badge-accent">Roles and stages</p>
+            <h3><code>roles_list</code></h3>
+            <p>Input: null. Output: roles: Role[]. Lists configured orchestration roles.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for roles_list</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ roles: Role[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-roles_save">
+            <p class="badge badge-accent">Roles and stages</p>
+            <h3><code>roles_save</code></h3>
+            <p>Input: roles: Role[]. Output: roles: Role[]. Persists the configured role list.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for roles_save</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ roles: Role[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ roles: Role[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-roles_defaults">
+            <p class="badge badge-accent">Roles and stages</p>
+            <h3><code>roles_defaults</code></h3>
+            <p>Input: null. Output: defaults. Returns the default provider, model and reasoning level.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for roles_defaults</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ providerId: string, model: string, reasoningLevel: string }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-stages_list">
+            <p class="badge badge-accent">Roles and stages</p>
+            <h3><code>stages_list</code></h3>
+            <p>Input: null. Output: bindings: StageBinding[]. Lists stage-to-role bindings.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for stages_list</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ bindings: StageBinding[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-stages_save">
+            <p class="badge badge-accent">Roles and stages</p>
+            <h3><code>stages_save</code></h3>
+            <p>Input: bindings: StageBinding[]. Output: bindings: StageBinding[]. Saves stage bindings.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for stages_save</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ bindings: StageBinding[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ bindings: StageBinding[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="g-coordination_tick">
+        <h2 id="g-coordination_tick">Coordination, watchdog and config</h2>
+        <p class="result-count">7 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-coordination_tick">
+            <p class="badge badge-accent">Coordination, watchdog and config</p>
+            <h3><code>coordination_tick</code></h3>
+            <p>Optional { now } or null. Runs the stall detector and sweep.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for coordination_tick</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ now?: number } | null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ stall: { actions: { kind, key, goalId, cardId }[] }, sweep: { due: string[] } }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-watch_list">
+            <p class="badge badge-accent">Coordination, watchdog and config</p>
+            <h3><code>watch_list</code></h3>
+            <p>List watched worker threads and orchestrators.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for watch_list</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ watched: { threadId, role, parentThreadId, title, attempts, maxAttempts }[], orchestrators: { threadId, attempts, maxAttempts }[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-watch_clear">
+            <p class="badge badge-accent">Coordination, watchdog and config</p>
+            <h3><code>watch_clear</code></h3>
+            <p>Clear watch records.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for watch_clear</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ cleared: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-orchestrate_config">
+            <p class="badge badge-accent">Coordination, watchdog and config</p>
+            <h3><code>orchestrate_config</code></h3>
+            <p>Read watchdog flags.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for orchestrate_config</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ watchdogEnabled: boolean, maxResumeAttempts: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-config_get">
+            <p class="badge badge-accent">Coordination, watchdog and config</p>
+            <h3><code>config_get</code></h3>
+            <p>Read current config values, defaults and whether the decision API key is set.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for config_get</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ values: ConfigView, defaults: ConfigView, apiKeySet: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-config_save">
+            <p class="badge badge-accent">Coordination, watchdog and config</p>
+            <h3><code>config_save</code></h3>
+            <p>Save config values and optionally set the API key (max 4000 chars, nullable).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for config_save</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ values: ConfigView, apiKey?: string | null }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ values: ConfigView, apiKeySet: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-config_reset">
+            <p class="badge badge-accent">Coordination, watchdog and config</p>
+            <h3><code>config_reset</code></h3>
+            <p>Reset selected keys, all keys, or clear the API key.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for config_reset</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ keys?: string[], all?: boolean, clearApiKey?: boolean }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ values: ConfigView, apiKeySet: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="g-decision_config">
+        <h2 id="g-decision_config">Decision model</h2>
+        <p class="result-count">6 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-decision_config">
+            <p class="badge badge-accent">Decision model</p>
+            <h3><code>decision_config</code></h3>
+            <p>Read decision-model configuration, thresholds and health.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for decision_config</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ configured, apiKeySet, baseUrl, model, threshold, detectorEnabled, inferRunConfigEnabled, inferRunConfigEffective, debounceMs, throttleMs, health: { state: "unknown"|"ok"|"error", checkedAt: number|null, error } }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-decision_invocation">
+            <p class="badge badge-accent">Decision model</p>
+            <h3><code>decision_invocation</code></h3>
+            <p>Classify a user message (1..4000 chars) as invocation/no-invocation.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for decision_invocation</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ text: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>DecisionResult ({ status: "ok", decision: DecisionOutcome } | { status: "error", error })</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-decision_run_config">
+            <p class="badge badge-accent">Decision model</p>
+            <h3><code>decision_run_config</code></h3>
+            <p>Infer invocation, lane and autonomy choices from a message (1..4000 chars).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for decision_run_config</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ text: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>RunConfigResult ({ status: "ok", invocation?, lane, autonomy, model, latencyMs } | { status: "error", error })</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-decision_goal">
+            <p class="badge badge-accent">Decision model</p>
+            <h3><code>decision_goal</code></h3>
+            <p>Classify a Goal objective (1..600 chars) with optional doneWhen and limits (max 1000).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for decision_goal</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ objective: string, doneWhen?: string, limits?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>DecisionResult</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-decision_goal_plan">
+            <p class="badge badge-accent">Decision model</p>
+            <h3><code>decision_goal_plan</code></h3>
+            <p>Classify a Goal plan text (1..28000 chars).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for decision_goal_plan</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ plan: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>DecisionResult</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-decision_check">
+            <p class="badge badge-accent">Decision model</p>
+            <h3><code>decision_check</code></h3>
+            <p>Run a decision-model health check.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for decision_check</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ ok: boolean, latencyMs: number | null, error: DecisionError | null }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="g-execution_directives_config">
+        <h2 id="g-execution_directives_config">Execution directives and topology</h2>
+        <p class="result-count">5 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-execution_directives_config">
+            <p class="badge badge-accent">Execution directives and topology</p>
+            <h3><code>execution_directives_config</code></h3>
+            <p>List directive configuration for plain threads and orchestrate execution.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for execution_directives_config</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ configured: boolean, threshold: number, plainThread: Directive[], orchestrateExecution: Directive[] } where Directive = { id, label, actionKind: "prompt"|"env"|"args"|"setup", isolatedWorkspaceOnly? }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-execution_directives_evaluate">
+            <p class="badge badge-accent">Execution directives and topology</p>
+            <h3><code>execution_directives_evaluate</code></h3>
+            <p>Evaluate directive text (1..100000 chars) with optional threadId/projectId (max 128).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for execution_directives_evaluate</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ text: string, threadId?: string, projectId?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ status: "ok", matches: { id, label, confidence, threshold, actionKind }[], model, latencyMs } | { status: "skipped", reason: "no-directives"|"not-configured", matches: [] } | { status: "error", error }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-definition_of_done">
+            <p class="badge badge-accent">Execution directives and topology</p>
+            <h3><code>definition_of_done</code></h3>
+            <p>Read the shared Definition of Done.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for definition_of_done</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ text: string, isDefault: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-thread_topology_get">
+            <p class="badge badge-accent">Execution directives and topology</p>
+            <h3><code>thread_topology_get</code></h3>
+            <p>Read lane/topology state for a thread (id 1..128 chars).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for thread_topology_get</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ threadId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ lane: TopologyLane | null, updatedAt: number|null, runId?, runStatus?, locked?, planGeneration?, autonomy? }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-thread_topology_set">
+            <p class="badge badge-accent">Execution directives and topology</p>
+            <h3><code>thread_topology_set</code></h3>
+            <p>Set a thread topology lane (direct/lite/full) with optional notify.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for thread_topology_set</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ threadId: string, lane: TopologyLane, notify?: boolean }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ lane: TopologyLane, updatedAt: number, notified: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="g-kanvas_projects">
+        <h2 id="g-kanvas_projects">Kanvas board and archive</h2>
+        <p class="result-count">15 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-kanvas_projects">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_projects</code></h3>
+            <p>List projects available to Kanvas.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_projects</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ projects: { id, name }[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-needs_badge">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>needs_badge</code></h3>
+            <p>Count cards, plans and working projects needing attention. Accepts { fresh?: boolean } or null.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for needs_badge</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ fresh?: boolean } | null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ count: number, plans: number, working: boolean, runningProjects: string[], first: { projectName, label, title } | null, projects: { id, name }[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-thread_plan_badges">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>thread_plan_badges</code></h3>
+            <p>Check awaiting-approval flags for thread keys.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for thread_plan_badges</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ keys: string[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>Record&lt;string, { awaitingApproval: boolean }&gt;</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_overview">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_overview</code></h3>
+            <p>Aggregate project boards and needs list; optional projectId filter.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_overview</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId?: string } | null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ projects: { id, name, initialized, boardPath, activeRun, error, tasks: { id, title, state, group?, groupName?, legacyGroup?, kind?, threadId?, ready, blocked }[] }[], needs: { key, source: "card"|"goal"|"proposal", id, projectId, projectName, title, label, taskId, waitingSince, judged, goalId, planGate }[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_todo">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_todo</code></h3>
+            <p>Read todo/proposed/done tasks for a project board.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_todo</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ initialized, boardPath, activeRun, toolingOutdated, tasks: { id, title, group? }[], proposed: { id, title }[], done: { id, title, group? }[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_chain_preview">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_chain_preview</code></h3>
+            <p>Preview a dependency chain for 1..40 task ids.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_chain_preview</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, taskIds: string[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ ok: boolean, roots: string[], cards: KanvasChainCard[], skippedDone: string[], issues: KanvasChainIssue[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_adopt_chain">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_adopt_chain</code></h3>
+            <p>Adopt 1..40 tasks as a Goal chain with optional finalCheck/limits/startMode.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_adopt_chain</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, taskIds: string[], finalCheck?: string, limits?: string, startMode?: "queue"|"parallel" }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goal: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_archive_cards">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_archive_cards</code></h3>
+            <p>Archive 1..300 board cards.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_archive_cards</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, taskIds: string[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ archived: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-goal_archive">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>goal_archive</code></h3>
+            <p>Archive the active Goal/Run cards and board; optional runId.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_archive</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, runId?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ archived: boolean, cards: number, boardMissing: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-archive_list">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>archive_list</code></h3>
+            <p>List archived Goals and cards for a project.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for archive_list</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goals: { archivedAt, goal: GoalView, cards: { archivedId, cardId, title }[] }[], cards: { archivedId, cardId, title, state, group, archivedAt, goalId, projectId }[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-archive_restore">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>archive_restore</code></h3>
+            <p>Restore an archived card or Goal by archivedId.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for archive_restore</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, kind: "card"|"goal", archivedId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ restored: boolean, cards: number, goal: GoalView | null }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_approve_tasks">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_approve_tasks</code></h3>
+            <p>Approve 1..300 pending tasks.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_approve_tasks</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, taskIds: string[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ approved: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_complete_tasks">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_complete_tasks</code></h3>
+            <p>Mark 1..300 tasks complete.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_complete_tasks</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, taskIds: string[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ completed: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_init">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_init</code></h3>
+            <p>Initialise the Kanvas board, tooling and AGENTS.md hooks in a project.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_init</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ created: boolean, boardPath: string, installed: string[], agentsCreated: boolean, agentsUpdated: boolean, agentsHint: string | null }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_run_card">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_run_card</code></h3>
+            <p>Start a thread for one board card.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_run_card</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ taskId: string, projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ threadId: string, title: string }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="g-goal_get">
+        <h2 id="g-goal_get">Goals</h2>
+        <p class="result-count">9 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-goal_get">
+            <p class="badge badge-accent">Goals</p>
+            <h3><code>goal_get</code></h3>
+            <p>Read the current Goal for a project.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_get</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goal: GoalView | null }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-goal_create">
+            <p class="badge badge-accent">Goals</p>
+            <h3><code>goal_create</code></h3>
+            <p>Create a Goal from an objective (3..600 chars) with optional doneWhen, limits, planInput, attachments, startMode, reviewPolicy, autonomy, planningMode, git commit/branch/push policies, grill and grillRounds.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_create</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, objective: string, doneWhen?, limits?, planInput?, attachments?: GoalAttachment[], startMode?: "queue"|"parallel", reviewPolicy?, autonomy?, planningMode?, gitCommit?, gitBranch?, gitPush?, grill?: boolean, grillRounds? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goal: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-goal_approve">
+            <p class="badge badge-accent">Goals</p>
+            <h3><code>goal_approve</code></h3>
+            <p>Approve a Goal plan with optional planVersion and planGeneration.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_approve</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, planVersion?: string, planGeneration?: number }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goal: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-goal_request_changes">
+            <p class="badge badge-accent">Goals</p>
+            <h3><code>goal_request_changes</code></h3>
+            <p>Request plan changes.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_request_changes</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>GoalRequestChangesInput</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goal: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-goal_pause">
+            <p class="badge badge-accent">Goals</p>
+            <h3><code>goal_pause</code></h3>
+            <p>Pause the project Goal.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_pause</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goal: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-goal_resume">
+            <p class="badge badge-accent">Goals</p>
+            <h3><code>goal_resume</code></h3>
+            <p>Resume the project Goal.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_resume</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goal: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-goal_stop">
+            <p class="badge badge-accent">Goals</p>
+            <h3><code>goal_stop</code></h3>
+            <p>Stop the project Goal.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_stop</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goal: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-goal_retry_blocked">
+            <p class="badge badge-accent">Goals</p>
+            <h3><code>goal_retry_blocked</code></h3>
+            <p>Retry a blocked Goal.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_retry_blocked</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ goal: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-goal_clear">
+            <p class="badge badge-accent">Goals</p>
+            <h3><code>goal_clear</code></h3>
+            <p>Clear the Goal, optionally for one runId.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for goal_clear</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, runId?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ cleared: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="g-run_create">
+        <h2 id="g-run_create">Runs</h2>
+        <p class="result-count">18 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-run_create">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_create</code></h3>
+            <p>Create a Run.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_create</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>RunCreateInput</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_get">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_get</code></h3>
+            <p>Read a Run by optional runId, threadId or projectId, with queued, runs and recently finished lists.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_get</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId?: string, threadId?: string, projectId?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView | null, queued: QueuedGoal[], runs: GoalView[], finished: GoalView[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_list">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_list</code></h3>
+            <p>List Runs for a project.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_list</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ runs: GoalView[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_submit_plan">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_submit_plan</code></h3>
+            <p>Submit a plan payload for a Run and thread.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_submit_plan</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>RunPlanPayload &amp; { runId: string, threadId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_approve">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_approve</code></h3>
+            <p>Approve a Run plan (runId, planVersion, planGeneration, optional source).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_approve</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId, planVersion, planGeneration, source? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_request_changes">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_request_changes</code></h3>
+            <p>Request plan changes on a Run.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_request_changes</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>RunRequestChangesInput</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_pause">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_pause</code></h3>
+            <p>Pause a Run.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_pause</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_resume">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_resume</code></h3>
+            <p>Resume a Run.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_resume</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_cancel">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_cancel</code></h3>
+            <p>Cancel a Run.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_cancel</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_retry_blocked">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_retry_blocked</code></h3>
+            <p>Retry a blocked Run.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_retry_blocked</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_request_fix">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_request_fix</code></h3>
+            <p>Request a fix turn on a Run with optional instruction (max 2000).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_request_fix</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string, instruction?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView, threadId: string }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_clear">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_clear</code></h3>
+            <p>Clear a Run.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_clear</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ cleared: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_lane_set">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_lane_set</code></h3>
+            <p>Set a Run topology lane.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_lane_set</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string, lane: TopologyLane }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_replan">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_replan</code></h3>
+            <p>Replan a Run with optional lane and reason (max 2000).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_replan</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string, lane?: RunLane, reason?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_accept">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_accept</code></h3>
+            <p>Accept a Run with optional comment (max 2000).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_accept</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string, comment?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_reject">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_reject</code></h3>
+            <p>Reject a Run with optional comment (max 2000).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_reject</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string, comment?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_accept_result">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_accept_result</code></h3>
+            <p>Accept a Run result with optional comment (max 2000).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_accept_result</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string, comment?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_send_back">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_send_back</code></h3>
+            <p>Send a Run back with a required comment (max 4000).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_send_back</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string, comment: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="g-capability_ledger">
+        <h2 id="g-capability_ledger">Ledger, followups, intake and coordinator</h2>
+        <p class="result-count">10 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-capability_ledger">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>capability_ledger</code></h3>
+            <p>List capability ledger entries.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for capability_ledger</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ entries: LedgerEntry[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-capability_ledger_clear">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>capability_ledger_clear</code></h3>
+            <p>Clear the capability ledger.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for capability_ledger_clear</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ cleared: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_followups">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>run_followups</code></h3>
+            <p>Create or assess follow-up cards/Goals for a Run.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_followups</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ created: { id, title }[], skipped: number, mode?: "goal"|"cards", goal?: { id, title }, proposal?: { id, title }, stale?: number, reason?: string }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-intake">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>intake</code></h3>
+            <p>Add a board intake card with text, optional title/kind/deps and projectId.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for intake</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ text: string, projectId: string, title?: string, kind?: string, deps?: string[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ created: boolean, card: { id, title } | null }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-coordinator">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>coordinator</code></h3>
+            <p>Start or reuse a project coordinator thread with message and optional title.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for coordinator</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ message: string, projectId: string, title?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ threadId, role, providerId, model, reasoningLevel, parentThreadId: string | null, reused: boolean, replacedStale: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-coordinator_state">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>coordinator_state</code></h3>
+            <p>Read coordinator thread, last run, proposals, checkins and setup binding status.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for coordinator_state</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ thread: { threadId, role, providerId, model, reasoningLevel, updatedAt, lastMessage, usable } | null, lastRun: { threadId, outcome, summary, updatedAt } | null, proposals: { id, kind: "goal"|"card", title, objective, doneWhen, limits, planInput, text, taskKind, deps, threadId, createdAt }[], checkins: { automationId, name, cron, timezone, message, createdAt, autoCreateGoals, autoCreateCards, autoStartCards, autoApprovePlan, autonomy, freshThread }[], setup: { coordinatorBound, planBound, taskKinds, unboundTaskKinds, unboundTaskRoutes } }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-coordinator_proposal_decide">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>coordinator_proposal_decide</code></h3>
+            <p>Approve, dismiss or request changes on a coordinator proposal with optional autonomy, comment and annotations.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for coordinator_proposal_decide</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, id: string, action: "approve"|"dismiss"|"request_changes", autonomy?: "auto"|"supervised", comment?, annotations? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ proposal: { id, kind, title, status: "approved"|"dismissed", decidedAt, resultId }, goalId: string | null, card: { id, title } | null, threadId: string | null }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-coordinator_checkin_create">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>coordinator_checkin_create</code></h3>
+            <p>Create a coordinator checkin automation (cron, timezone, auto flags, autonomy, freshThread).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for coordinator_checkin_create</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId, name?, cron, timezone, message?, autoCreateGoals, autoCreateCards?, autoStartCards?, autoApprovePlan, autonomy, freshThread? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ checkin: Checkin }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-coordinator_checkin_update">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>coordinator_checkin_update</code></h3>
+            <p>Update an existing coordinator checkin automation by automationId.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for coordinator_checkin_update</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId, automationId, name?, cron, timezone, message?, autoCreateGoals, autoCreateCards?, autoStartCards?, autoApprovePlan, autonomy, freshThread? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ checkin: Checkin }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-coordinator_checkin_delete">
+            <p class="badge badge-accent">Ledger, followups, intake and coordinator</p>
+            <h3><code>coordinator_checkin_delete</code></h3>
+            <p>Delete a coordinator checkin automation.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for coordinator_checkin_delete</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, automationId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ deleted: boolean }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="g-digest_get">
+        <h2 id="g-digest_get">Digest, rules, prompts, auto-follow and preflight</h2>
+        <p class="result-count">10 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-digest_get">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>digest_get</code></h3>
+            <p>Read the project digest text, entries count and items.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for digest_get</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ projectId, text, entries: number, chars: number, items: { runId, at, label: "Run"|"Goal", objective, status: "complete"|"blocked"|"failed", verified, total, note }[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-digest_clear">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>digest_clear</code></h3>
+            <p>Clear the project digest.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for digest_clear</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ cleared: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-rules_get">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>rules_get</code></h3>
+            <p>Read project rules.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for rules_get</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ projectId, rules: ProjectRule[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-rules_save">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>rules_save</code></h3>
+            <p>Save project rules.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for rules_save</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, rules: unknown[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ projectId, rules: ProjectRule[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-prompts_export">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>prompts_export</code></h3>
+            <p>Export prompt overrides.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for prompts_export</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ overrides: Record&lt;string, string&gt; }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-prompts_import">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>prompts_import</code></h3>
+            <p>Import prompt overrides.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for prompts_import</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ overrides: Record&lt;string, string&gt; }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ values: ConfigView, applied: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-auto_follow_get">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>auto_follow_get</code></h3>
+            <p>Read auto-follow policy, log and metrics.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for auto_follow_get</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>null</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ policy: { enabled, projects, kinds, maxCards, maxPerRun, maxAttempts, maxMinutes }, log: { at, parentRunId, projectId, outcome, reason?, timeoutKind?, detail, followUpRunId? }[], metrics: { log, goals, shadow } }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-auto_follow_set">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>auto_follow_set</code></h3>
+            <p>Update auto-follow policy fields (all optional).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for auto_follow_set</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ enabled?, projects?, kinds?, maxCards?, maxPerRun?, maxAttempts?, maxMinutes? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ policy: { enabled, projects, kinds, maxCards, maxPerRun, maxAttempts, maxMinutes } }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-preflight_advice_set">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>preflight_advice_set</code></h3>
+            <p>Set preflight advice.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for preflight_advice_set</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>PreflightAdviceSet</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ advice: PreflightAdvice }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-preflight_advice_get">
+            <p class="badge badge-accent">Digest, rules, prompts, auto-follow and preflight</p>
+            <h3><code>preflight_advice_get</code></h3>
+            <p>Read preflight advice for a thread, optional projectId, and message text (max 1000000 chars).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for preflight_advice_get</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ threadId: string, projectId?: string | null, text: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ advice: PreflightAdvice | null }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="g-planning_start">
+        <h2 id="g-planning_start">Planning sessions</h2>
+        <p class="result-count">10 rpcContract methods in this group.</p>
+        <div class="stack">
+          <article class="card detail-card" id="rpc-planning_start">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_start</code></h3>
+            <p>Start a planning session with projectId, request, optional projectRoot, origin, target, mode, lane, autonomy, doneWhen, limits, planInput, attachments, definitionOfDone and required grill.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_start</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId, request, grill, projectRoot?, originKind?, originThreadId?, targetId?, mode?, lane?, autonomy?, doneWhen?, limits?, planInput?, attachments?, definitionOfDone? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ session: PlanningSession }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-planning_get">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_get</code></h3>
+            <p>Read a planning session by sessionId.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_get</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ sessionId: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ session: PlanningSession | null }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-planning_list">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_list</code></h3>
+            <p>List planning sessions (optional projectId).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_list</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId?: string }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ sessions: PlanningSession[] }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-planning_answer_questions">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_answer_questions</code></h3>
+            <p>Answer 1..100 grill questions for a session generation/version.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_answer_questions</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ sessionId, generation, version, answers: unknown[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ session: PlanningSession }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-planning_first_reaction">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_first_reaction</code></h3>
+            <p>Record first reaction text (1..4000 chars) to a plan generation/version.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_first_reaction</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ sessionId, generation, version, text }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ session: PlanningSession }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-planning_interface_pick">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_interface_pick</code></h3>
+            <p>Pick an interface option (optionId 1..64) with optional agreement note and first-reaction agreement flag.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_interface_pick</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ sessionId, generation, version, optionId, agreementNote?, agreesWithFirstReaction? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ session: PlanningSession }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-planning_interface_resolve">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_interface_resolve</code></h3>
+            <p>Resolve an interface challenge with action answer/repair, optional answer/challenge and up to 8 repairIds.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_interface_resolve</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ sessionId, generation, version, action: "answer"|"repair", answer?, challenge?, repairIds? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ session: PlanningSession }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-planning_challenge_interface">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_challenge_interface</code></h3>
+            <p>Challenge an interface with a reason (1..4000 chars).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_challenge_interface</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ sessionId, generation, version, reason }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ session: PlanningSession }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-planning_revise">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_revise</code></h3>
+            <p>Revise a planning session generation/version with feedback (1..8000), optional challenge and stage shape/plan/lint.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_revise</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ sessionId, generation, version, feedback, challenge?, stage?: "shape"|"plan"|"lint" }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ session: PlanningSession }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-planning_cancel">
+            <p class="badge badge-accent">Planning sessions</p>
+            <h3><code>planning_cancel</code></h3>
+            <p>Cancel a planning session, optionally guarded by generation/version.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for planning_cancel</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ sessionId, generation?, version? }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ session: PlanningSession }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="related-title">
+        <h2 id="related-title">Related reference</h2>
+        <ul class="cross-links">
+          <li><a href="dashboard.html">Dashboard</a> &mdash; Kanvas board, feed, coordinator dialog and watch/poll wiring that calls these HTTP routes.</li>
+          <li><a href="lifecycle.html">Lifecycle</a> &mdash; Run, Goal, card and planning states behind the mutation RPC methods.</li>
+          <li><a href="tools.html">Agent tools</a> &mdash; the 32 <code>orchestrate_*</code> tools that front these RPC methods.</li>
+          <li><a href="workflow.html">Workflow and stages</a> &mdash; stage bindings, lanes and planning stages.</li>
+          <li><a href="settings.html">Settings and configuration</a> &mdash; config keys read by <code>config_get</code> and <code>config_save</code>.</li>
+          <li><a href="reference.html">Reference hub</a> &mdash; searchable index of every reference page.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="protocol.html">RPC &amp; HTTP</a> · <a href="dashboard.html">Dashboard</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js"></script>
+</body>
+</html>

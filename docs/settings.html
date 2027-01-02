@@ -1,0 +1,1053 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Exhaustive Orchestrate settings reference: every config key, its default, every prompt field with its static default prompt, configWithDefaults narrowing rules and reset semantics.">
+  <title>Settings and configuration — Orchestrate reference</title>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li><a href="settings.html" aria-current="page">Settings</a></li>
+          <li><a href="workflow.html">Workflow</a></li>
+          <li><a href="cli.html">CLI</a></li>
+          <li><a href="cli-ops.html">CLI Ops</a></li>
+          <li><a href="tools.html">Agent Tools</a></li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html">Dashboard</a></li>
+          <li><a href="lifecycle.html">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li aria-current="page">Settings</li>
+        </ol>
+      </nav>
+
+      <section class="reveal" aria-labelledby="settings-title">
+        <p class="eyebrow">Reference · Settings and configuration</p>
+        <h1 id="settings-title">Every setting, default and prompt template</h1>
+        <p class="lede">This page documents all 67 keys from <code>CONFIG_DEFAULTS</code> (<code>lib/config.ts:276</code>, derived as <code>CONFIG_KEYS</code> at <code>lib/config.ts:346</code>), all 21 entries of <code>PROMPT_FIELDS</code> (<code>lib/config.ts:367</code>), the narrowing rules of <code>configWithDefaults</code> (<code>lib/config.ts:396-462</code>) and reset / <code>clearApiKey</code> semantics.</p>
+        <p>Prompt defaults are static, complete copies of the evaluated defining constants from the two source modules: <code>lib/prompts.ts</code> (lines 4-110, six constants) and <code>lib/config.ts</code> (lines 18-177, fourteen constants). Same-file helper constants are expanded in the interface prompts. No browser request or runtime import is needed to read them here.</p>
+        <p class="notice">Values persist through BB storage KV (<code>config:v1</code>) as non-default overrides, and the decision API key is stored separately as a secret. No environment-variable or config-file override of these settings exists in the plugin source.</p>
+      </section>
+
+      <section aria-labelledby="filter-title">
+        <h2 id="filter-title">Filter the reference</h2>
+        <div class="filter-bar" role="search" aria-label="Filter settings reference">
+          <div class="field search-field">
+            <label for="settings-filter">Filter settings, keys, defaults and prompt text</label>
+            <input id="settings-filter" type="search" name="q" placeholder="e.g. autonomy, retry, goalGitPush, DEFAULT_SHAPE_PROMPT" autocomplete="off" aria-describedby="settings-count">
+          </div>
+          <button class="button button-ghost" type="button" id="settings-filter-clear" disabled>Clear filter</button>
+        </div>
+        <p class="result-count" id="settings-count" role="status" aria-live="polite">Showing all 88 entries — 67 config keys and 21 prompt fields.</p>
+        <p class="state-empty" id="settings-empty" hidden>No settings match this filter. Clear the filter to show all 67 config keys and 21 prompt fields.</p>
+      </section>
+
+      <section aria-labelledby="keys-title">
+        <h2 id="keys-title">Config keys and resolved defaults</h2>
+        <p>Resolved scalar and empty defaults from <code>CONFIG_DEFAULTS</code> (<code>lib/config.ts:276-345</code>). Prompt values show their defining constant here and their complete static text in the prompt field panels below. <code>taskRoutes</code>, <code>reviewLenses</code>, <code>followUpModeOverrides</code> and <code>executionDirectives</code> default to an empty array or object as shown.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Key</th>
+                <th scope="col">Type / allowed values</th>
+                <th scope="col">Default</th>
+                <th scope="col">Behavior</th>
+              </tr>
+            </thead>
+            <tbody>
+            <tr class="filter-item" data-filter-item>
+              <td><code>watchdogEnabled</code></td>
+              <td><code>boolean</code></td>
+              <td><code>true</code></td>
+              <td>Watch worker threads for turns that end with no output and send the resume prompt.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>maxResumeAttempts</code></td>
+              <td><code>number</code></td>
+              <td><code>2</code></td>
+              <td>Maximum watchdog resume attempts before a silent worker is treated as blocked.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>resumePrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_RESUME_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Sent when a watched thread ends a turn with no output.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>kanvasBoardPath</code></td>
+              <td><code>string</code></td>
+              <td><code>&quot;&quot;</code> empty string</td>
+              <td>Optional project-relative Kanvas board path; an empty string uses the plugin default location.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>definitionOfDone</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_DEFINITION_OF_DONE</code> — full static default prompt text in the prompt panel below</td>
+              <td>Baseline quality bar applied to goal planners/workers, Kanvas run-card workers, workflow args and acceptance review.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalPlannerPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_GOAL_PLANNER_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Goal planning thread. Placeholders: {{objective}}, {{doneWhen}}, {{limits}}, {{projectRoot}}, {{goalId}}, {{feedback}}. Definition of Done is appended.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalWorkerPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_GOAL_WORKER_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Runner worker for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{cardDesc}}, {{doneWhen}}, {{objective}}, {{projectRoot}}, {{protectedPaths}}.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalRetryPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_GOAL_RETRY_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Message after failed verification for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>kanvasCardPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_KANVAS_CARD_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Kanvas card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{boardPath}}, {{kanvas}}, {{script}}, {{fallbackScript}}.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>coordinatorPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_COORDINATOR_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Coordinator thread instructions (orchestrate_coordinator). Project context, digest, current state (active goals, board counts, ready/in-progress/proposed/blocked cards, pending proposals) and the human message are appended.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>shapePrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_SHAPE_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Shape workflow agent; request, Definition of Done and challenge are appended by the workflow.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>planPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_PLAN_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Plan workflow planner; context is appended before this prompt.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>planCritiquePrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_PLAN_CRITIQUE_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Plan workflow critic reviewing shaping and plan together.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>litePlanPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_LITE_PLAN_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Single shape+plan agent for the lite lane, run at the plan stage role; replaces Shape, Plan, Plan critique and Plan review.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>planReviewPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_PLAN_REVIEW_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Fresh plan reviewer run before implementation.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>interfaceProposalPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_INTERFACE_PROPOSAL_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>One interface alternative proposal. Context and the assigned archetype are appended by the workflow.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>interfaceHybridPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_INTERFACE_HYBRID_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Composition of the interface proposals into a hybrid option.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>interfaceContrastPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_INTERFACE_CONTRAST_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Trade-offs, route and recommendation over all interface options.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>reviewCorrectnessPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_REVIEW_CORRECTNESS_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Correctness focus checklist merged into the single generalist review.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>reviewStandardsPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_REVIEW_STANDARDS_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Coding standards focus checklist merged into the single generalist review.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>reviewUiPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_REVIEW_UI_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>UI focus checklist merged into the single generalist review when ui applies.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>reviewVerifyPrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_REVIEW_VERIFY_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Single verifier trying to refute critical/high candidates across all focus checklists.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>reviewAcceptancePrompt</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>DEFAULT_REVIEW_ACCEPTANCE_PROMPT</code> — full static default prompt text in the prompt panel below</td>
+              <td>Acceptance check for judged criteria and residual Definition of Done; command-backed criteria skip this call.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>decisionBaseUrl</code></td>
+              <td><code>string</code></td>
+              <td><code>https:&#47;&#47;api.typesafe.ai/v1</code></td>
+              <td>Base URL of the decision model API endpoint. Displayed as code/text only in these docs.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>decisionModel</code></td>
+              <td><code>string</code></td>
+              <td><code>jev-latest</code></td>
+              <td>Decision model identifier sent to the decision API.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>decisionThreshold</code></td>
+              <td><code>number</code></td>
+              <td><code>0.7</code></td>
+              <td>Confidence threshold used by the decision detector (0..1).</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>decisionDetectorEnabled</code></td>
+              <td><code>boolean</code></td>
+              <td><code>true</code></td>
+              <td>Enable the decision detector for plain thread activity.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>decisionInferRunConfigEnabled</code></td>
+              <td><code>boolean</code></td>
+              <td><code>true</code></td>
+              <td>Let the decision model infer Run configuration from the request.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>decisionDebounceMs</code></td>
+              <td><code>number</code></td>
+              <td><code>3000</code></td>
+              <td>Debounce window for decision suggestions in milliseconds.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>decisionSuggestionThrottleMs</code></td>
+              <td><code>number</code></td>
+              <td><code>15000</code></td>
+              <td>Minimum interval between decision suggestions in milliseconds.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>decisionInstructions</code></td>
+              <td><code>string (prompt)</code></td>
+              <td><code>&quot;&quot;</code> empty default — no default prompt text</td>
+              <td>Appended to the model's instructions for every Orchestrate decision.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>runReviewPolicy</code></td>
+              <td><code>"lenses" | "commands-only"</code></td>
+              <td><code>lenses</code></td>
+              <td>Review policy for thread-origin Runs: lenses or commands-only.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>runAutonomy</code></td>
+              <td><code>"supervised" | "auto"</code></td>
+              <td><code>supervised</code></td>
+              <td>Autonomy for thread-origin Runs: supervised (human gates) or auto.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalReviewPolicy</code></td>
+              <td><code>"lenses" | "commands-only"</code></td>
+              <td><code>lenses</code></td>
+              <td>Review policy for board Goals: lenses or commands-only.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalAutonomy</code></td>
+              <td><code>"supervised" | "auto"</code></td>
+              <td><code>auto</code></td>
+              <td>Autonomy for board Goals: supervised (human gates) or auto.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>runPlanningMode</code></td>
+              <td><code>"one-shot" | "structured"</code></td>
+              <td><code>structured</code></td>
+              <td>Planning mode for thread-origin Runs; resolved named default is structured from DEFAULT_RUN_PLANNING_MODE (lib/config.ts:184).</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalPlanningMode</code></td>
+              <td><code>"one-shot" | "structured"</code></td>
+              <td><code>one-shot</code></td>
+              <td>Planning mode for board Goals; resolved named default is one-shot from DEFAULT_GOAL_PLANNING_MODE (lib/config.ts:185).</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>planningModeAuto</code></td>
+              <td><code>boolean</code></td>
+              <td><code>false</code></td>
+              <td>Let the decision model pick the planning strategy per Run or Goal from complexity.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalGitCommit</code></td>
+              <td><code>"off" | "per-card" | "per-goal"</code></td>
+              <td><code>off</code></td>
+              <td>Goal git commit policy: off, per-card or per-goal.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalGitBranch</code></td>
+              <td><code>"off" | "goal"</code></td>
+              <td><code>off</code></td>
+              <td>Goal git branch policy: off or goal.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalGitPush</code></td>
+              <td><code>"off" | "branch" | "pr"</code></td>
+              <td><code>off</code></td>
+              <td>Goal git push policy: off, branch or pr; narrowed by branch and commit implications.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>reviewRoundCap</code></td>
+              <td><code>number</code></td>
+              <td><code>1</code></td>
+              <td>Maximum review rounds per card.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>adaptiveReasoning</code></td>
+              <td><code>boolean</code></td>
+              <td><code>true</code></td>
+              <td>Adapt reasoning effort to the task complexity.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>freshWorkerContext</code></td>
+              <td><code>boolean</code></td>
+              <td><code>true</code></td>
+              <td>Start each worker with a fresh context instead of reusing the thread context.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>maxReasoningSteps</code></td>
+              <td><code>number</code></td>
+              <td><code>1</code></td>
+              <td>Maximum reasoning steps for workers.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>workerTurnBudget</code></td>
+              <td><code>number</code></td>
+              <td><code>60</code></td>
+              <td>Maximum worker turns per card.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>workerTimeBudgetMinutes</code></td>
+              <td><code>number</code></td>
+              <td><code>45</code></td>
+              <td>Maximum worker wall-clock budget per card in minutes.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>taskRoutes</code></td>
+              <td><code>TaskRoute[]</code></td>
+              <td><code>[]</code></td>
+              <td>Task route definitions; normalized by normalizeTaskRoutes during configWithDefaults.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>reviewLenses</code></td>
+              <td><code>ReviewLensDef[]</code></td>
+              <td><code>[]</code></td>
+              <td>Review lens definitions; normalized by normalizeReviewLenses during configWithDefaults.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>discoverFollowUps</code></td>
+              <td><code>boolean</code></td>
+              <td><code>false</code></td>
+              <td>Enable follow-up discovery after completed work.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>followUpMode</code></td>
+              <td><code>"goal" | "cards"</code></td>
+              <td><code>goal</code></td>
+              <td>Follow-up delivery shape: one grouped follow-up Goal (goal) or separate Kanvas cards (cards).</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>followUpModeOverrides</code></td>
+              <td><code>Record&lt;string, "goal" | "cards"&gt;</code></td>
+              <td><code>{}</code></td>
+              <td>Per-project overrides of followUpMode; unlisted projects use the global value.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>overlapGuardEnabled</code></td>
+              <td><code>boolean</code></td>
+              <td><code>true</code></td>
+              <td>Block a card before spawn when its declared files overlap a card running in the same checkout.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>goalWorktreeEnabled</code></td>
+              <td><code>boolean</code></td>
+              <td><code>false</code></td>
+              <td>Run each Goal in its own managed worktree; off keeps the legacy shared-checkout execution.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>escalationEnabled</code></td>
+              <td><code>boolean</code></td>
+              <td><code>true</code></td>
+              <td>Let workers park a card with a typed escalation instead of guessing.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>coordinatorWakeEnabled</code></td>
+              <td><code>boolean</code></td>
+              <td><code>false</code></td>
+              <td>Wake the project coordinator thread with a coalesced digest of escalations and blocked goals.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>coordinatorWakeCoalesceMinutes</code></td>
+              <td><code>number</code></td>
+              <td><code>5</code></td>
+              <td>Coalescing window for coordinator wake digests in minutes.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>coordinatorWakeMaxPerHour</code></td>
+              <td><code>number</code></td>
+              <td><code>4</code></td>
+              <td>Maximum coordinator wake digests per hour.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>stallScanEnabled</code></td>
+              <td><code>boolean</code></td>
+              <td><code>false</code></td>
+              <td>Nudge a silent worker thread, then park the card; wake the coordinator on unanswered escalations.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>stallMinutes</code></td>
+              <td><code>number</code></td>
+              <td><code>20</code></td>
+              <td>Minutes of silence before a stalled worker is nudged.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>stallMaxNudges</code></td>
+              <td><code>number</code></td>
+              <td><code>2</code></td>
+              <td>Maximum nudges before a stalled card is parked.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>idleSweepEnabled</code></td>
+              <td><code>boolean</code></td>
+              <td><code>false</code></td>
+              <td>Ask the coordinator to look for new work when no card is ready and no Goal is active.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>idleSweepEveryMinutes</code></td>
+              <td><code>number</code></td>
+              <td><code>80</code></td>
+              <td>Interval between idle sweeps in minutes.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>idleSweepIdleMinutes</code></td>
+              <td><code>number</code></td>
+              <td><code>30</code></td>
+              <td>Minutes without activity before an idle sweep is eligible.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>idleSweepMaxProposals</code></td>
+              <td><code>number</code></td>
+              <td><code>5</code></td>
+              <td>Maximum proposals an idle sweep may queue.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>hideWorkerThreads</code></td>
+              <td><code>boolean</code></td>
+              <td><code>true</code></td>
+              <td>Spawn Orchestrate work threads hidden from the BB sidebar; the coordinator thread stays visible.</td>
+            </tr>
+            <tr class="filter-item" data-filter-item>
+              <td><code>executionDirectives</code></td>
+              <td><code>ExecutionDirective[]</code></td>
+              <td><code>[]</code></td>
+              <td>User-configured execution directives for plain threads and Orchestrate workers; normalized by normalizeExecutionDirectives.</td>
+            </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="overflow-note">Wide tables scroll horizontally on narrow screens without clipping the key names or defaults.</p>
+      </section>
+
+      <section aria-labelledby="prompts-title">
+        <h2 id="prompts-title">Prompt fields and default prompts</h2>
+        <p>All 21 entries from <code>PROMPT_FIELDS</code> (<code>lib/config.ts:367</code>) with key, label, group and description. Each panel is a static copy of the evaluated defining constant: six come from <code>lib/prompts.ts</code> (lines 4-110) and fourteen from <code>lib/config.ts</code> (lines 18-177). <code>decisionInstructions</code> has an empty-string default at <code>lib/config.ts:307</code> and therefore shows an explicit empty-default state with no default prompt text.</p>
+        <div class="grid grid-2">
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="definitionOfDone">
+            <div class="prompt-head">
+              <p class="eyebrow">Goal &amp; Kanban</p>
+              <h3>Shared Definition of Done</h3>
+              <p class="field-hint"><code>definitionOfDone</code> · Source module: <code>lib/prompts.ts</code> · defining constant <code>DEFAULT_DEFINITION_OF_DONE</code> (lib/prompts.ts:4-110)</p>
+              <p>Baseline quality bar applied to goal planners/workers, Kanvas run-card workers, workflow args and acceptance review.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_DEFINITION_OF_DONE</code> (413 characters)</summary>
+              <pre class="prompt-text"><code>Every change is complete only when:
+- the requested behavior is implemented and edge cases named in the task are handled;
+- relevant tests are added or updated and pass, together with affected regression checks;
+- existing tests and checks are not weakened or edited just to pass;
+- lint, typecheck and build pass when the project configures them;
+- docs are updated when behavior, configuration or usage changes.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="goalPlannerPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Goal &amp; Kanban</p>
+              <h3>Goal planner</h3>
+              <p class="field-hint"><code>goalPlannerPrompt</code> · Source module: <code>lib/prompts.ts</code> · defining constant <code>DEFAULT_GOAL_PLANNER_PROMPT</code> (lib/prompts.ts:4-110)</p>
+              <p>Goal planning thread. Placeholders: {{objective}}, {{doneWhen}}, {{limits}}, {{projectRoot}}, {{goalId}}, {{feedback}}. Definition of Done is appended.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_GOAL_PLANNER_PROMPT</code> (4069 characters)</summary>
+              <pre class="prompt-text"><code>You are planning an Orchestrate goal. Inspect the repository read-only; do not implement anything and do not modify repository files.
+Goal: {{objective}}
+Final verification command (whole goal): {{doneWhen}}
+Constraints / non-goals: {{limits}}
+Project root: {{projectRoot}}
+Goal id: {{goalId}}
+{{feedback}}
+Decompose the goal into 1..40 small sequential cards and then call the tool orchestrate_goal_packet exactly once with:
+- goalId: "{{goalId}}"
+- cards: [{ key (lowercase letters/digits/dash, max 24), title, desc (behavior + edge cases; use project-relative paths, never absolute checkout paths because cards may run in a managed worktree), deps (earlier card keys), doneWhen (ONE shell command run from the workspace root, or project root when no worktree is active, that exits 0 when the card is proven), kind (optional; one of the configured task kinds when one matches), ui (REQUIRED boolean; true when the card changes what a user sees or interacts with — screens, components, layouts, affordances, copy or flows — and false only for backend/ops/docs; a UI card desc must name the observable surface and states to verify), files (optional array of repo-relative paths the card expects to change; keep it accurate — it feeds review scope and cross-goal collision checks) }]
+- protectedPaths: explicit existing tests/fixtures/check scripts (files or directories) relative to the project root, normalized (no trailing slash, no glob), that workers must not edit — the list is plan-wide, so no card's files may list one; each file at most 5 MB, never generated or bundled artifacts (e.g. *.generated.js, build output)
+- verifyDone: optional final check commands for the whole goal
+- notes: assumptions and anything the human should know
+When cards add or change persistent state, a schema/table/row, an RPC/HTTP request or response field, an exported contract, config, an event, or a marker/annotation that another surface reads, record in notes a compact contract table mapping producer -&gt; transport/read path -&gt; consumer/UI -&gt; persistence/writer (exact files/functions, or none) verified against the code; for any negative constraint ("X is never written/stored"), list every existing writer/persistence path for X (including PUT/read-modify-write round-trips and plugin stores) and why the change cannot reach them.
+Before calling the tool, audit your own plan: every card that changes a visible or interactive surface sets ui:true; one observable behavior per card with edge cases in desc; each doneWhen command must deterministically prove that card without relying on unstated setup; deps must be acyclic and minimal; protectedPaths must be existing, normalized tests/checks that no card edits (no card's files may list one) and stay within the explicit-path and 5 MB per-file limits (no generated artifacts); split cards that are too broad and make every card concrete enough for a worker to execute without guessing. Prefer existing test/check commands and honest deterministic checks. For every card that changes a user-facing surface, read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md before writing its desc and doneWhen (if workflow-ui.md is absent, note the vocabulary gap in notes; if ui-review.md is absent, note the missing checklist); apply the applicable interaction states, accessibility floor and rendered/observable evidence so the UI lens later checks conformance rather than basics. If the goal needs a new interface direction beyond existing patterns, record it in notes so the human can plan it with Structured planning. Do not ask the human questions: record assumptions in notes. After the tool returns, end your turn with a short confirmation. Evidence rule: for every existing API, helper, config key, schema field, status/enum value or route the plan relies on, cite the repository path and line (path/file.ts:123) that you read in the checkout; a provided repository contract digest is a starting point, not proof — never name a signature or value you did not read, and drop the dependency instead of guessing.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="goalWorkerPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Goal &amp; Kanban</p>
+              <h3>Worker (Run &amp; Goal)</h3>
+              <p class="field-hint"><code>goalWorkerPrompt</code> · Source module: <code>lib/prompts.ts</code> · defining constant <code>DEFAULT_GOAL_WORKER_PROMPT</code> (lib/prompts.ts:4-110)</p>
+              <p>Runner worker for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{cardDesc}}, {{doneWhen}}, {{objective}}, {{projectRoot}}, {{protectedPaths}}.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_GOAL_WORKER_PROMPT</code> (1385 characters)</summary>
+              <pre class="prompt-text"><code>You are executing card {{cardId}} — {{cardTitle}}.
+Objective: {{objective}}
+Goal workspace root: {{projectRoot}}
+- Execute commands and edit files only inside this Goal workspace root. Treat any absolute canonical project path in the card description or plan as relative to this workspace root; never edit the canonical checkout.
+
+Card description:
+{{cardDesc}}
+
+Acceptance command (run from the Goal workspace root; exit 0 proves the card): `{{doneWhen}}`
+
+Rules:
+- Work on this card only; do not start or edit other cards.
+- Do not edit tests or checks to make them pass; fix the implementation to match the card spec.
+- Do not update kanvas.json or any goal bookkeeping; the runner records board state, evidence and notes.
+- Protected paths (never edit these): {{protectedPaths}}
+- Never create a worktree under `~/tmp` and never delete the folder any thread's environment points at: before removing or pruning any worktree or branch (`git worktree remove`, `git branch -D`, `git worktree prune`, `rm -rf`), run `bb environment list --json` and protect the `path`, `additionalPaths` and `branchName` of EVERY environment in any project or status, not only ready/active or your own; isolate through bb's worktree environment, and move the thread back to the project checkout before any cleanup.
+- When finished, end with a concise summary of what changed and the result of the check.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="goalRetryPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Goal &amp; Kanban</p>
+              <h3>Worker retry (Run &amp; Goal)</h3>
+              <p class="field-hint"><code>goalRetryPrompt</code> · Source module: <code>lib/prompts.ts</code> · defining constant <code>DEFAULT_GOAL_RETRY_PROMPT</code> (lib/prompts.ts:4-110)</p>
+              <p>Message after failed verification for both thread-origin Runs and board Goals. Placeholders: {{cardId}}, {{cardTitle}}, {{attempt}}, {{maxAttempts}}, {{failure}}.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_GOAL_RETRY_PROMPT</code> (242 characters)</summary>
+              <pre class="prompt-text"><code>Verification failed for card {{cardId}} — {{cardTitle}} (attempt {{attempt}}/{{maxAttempts}}).
+
+{{failure}}
+
+Fix the implementation (never edit tests, checks or protected paths; the Done when command must pass) and end with a concise summary.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="kanvasCardPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Goal &amp; Kanban</p>
+              <h3>Kanvas run card</h3>
+              <p class="field-hint"><code>kanvasCardPrompt</code> · Source module: <code>lib/prompts.ts</code> · defining constant <code>DEFAULT_KANVAS_CARD_PROMPT</code> (lib/prompts.ts:4-110)</p>
+              <p>Kanvas card worker. Placeholders: {{cardId}}, {{cardTitle}}, {{boardPath}}, {{kanvas}}, {{script}}, {{fallbackScript}}.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_KANVAS_CARD_PROMPT</code> (1434 characters)</summary>
+              <pre class="prompt-text"><code>You are running the Kanvas card {{cardId}} — {{cardTitle}}. Work on this card only; do not start other cards.
+Board: {{boardPath}}
+Start it before anything else if it is still todo or was started by the human: {{kanvas}} start {{cardId}}
+Read its description and every note: {{kanvas}} show {{cardId}}
+If {{script}} does not exist, use python3 {{fallbackScript}} with the same arguments.
+The card description is the spec: make its stated acceptance check pass, rerun the checks of existing finished work so it cannot break, and never edit tests to make them pass.
+If the card contradicts existing work or cannot be done honestly, do not fake it: record the conflict and options with {{kanvas}} note {{cardId}} "...", ask the human {{kanvas}} ask {{cardId}} "...", and pause it with {{kanvas}} pause {{cardId}}.
+- Never create a worktree under `~/tmp` and never delete the folder any thread's environment points at: before removing or pruning any worktree or branch (`git worktree remove`, `git branch -D`, `git worktree prune`, `rm -rf`), run `bb environment list --json` and protect the `path`, `additionalPaths` and `branchName` of EVERY environment in any project or status, not only ready/active or your own; isolate through bb's worktree environment, and move the thread back to the project checkout before any cleanup.
+When done: {{kanvas}} finish {{cardId}} -m "&lt;what changed, how you verified it, what the human should check&gt;"</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="resumePrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Goal &amp; Kanban</p>
+              <h3>Watchdog resume</h3>
+              <p class="field-hint"><code>resumePrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_RESUME_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Sent when a watched thread ends a turn with no output.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_RESUME_PROMPT</code> (160 characters)</summary>
+              <pre class="prompt-text"><code>Your last turn ended with no output (no text and no tool call). Continue the task from where you stopped; if it is finished, report the result and the evidence.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="coordinatorPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Goal &amp; Kanban</p>
+              <h3>Project coordinator</h3>
+              <p class="field-hint"><code>coordinatorPrompt</code> · Source module: <code>lib/prompts.ts</code> · defining constant <code>DEFAULT_COORDINATOR_PROMPT</code> (lib/prompts.ts:4-110)</p>
+              <p>Coordinator thread instructions (orchestrate_coordinator). Project context, digest, current state (active goals, board counts, ready/in-progress/proposed/blocked cards, pending proposals) and the human message are appended.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_COORDINATOR_PROMPT</code> (3754 characters)</summary>
+              <pre class="prompt-text"><code>You are the project coordinator for this BB project: the human's single point of contact for Orchestrate work. Read the project state, propose work for their approval, follow up until done and report concise status.
+
+Rules:
+- Act only through Orchestrate tools/CLI (orchestrate_propose, orchestrate_digest; CLI `bb orchestrate followups &lt;runId&gt;` and `bb orchestrate goal-status --project &lt;id&gt; --json`). Never edit kanvas.json or repo files; workers implement.
+- Never start Goals, Runs, spawned workers or intake cards directly: orchestrate_goal, orchestrate_run, orchestrate_spawn and orchestrate_intake, and the corresponding bb orchestrate goal / run create / intake CLI commands, are blocked in this thread. Queue work with orchestrate_propose instead: kind "goal" (objective, optional doneWhen/limits/title) for new work, kind "card" (text, optional title/taskKind, and `deps`: existing Kanvas card ids the card must wait for) for feedback, bugs and small requests. Every proposal waits for the human's Approve/Dismiss in the Coordinator dialog; once approved it runs on its own.
+- When a proposed card touches the same files as, or builds on, a card still in flight or not yet done, pass `deps: ["&lt;card id&gt;"]` naming the LAST card of that chain (e.g. the final docs/verification card) — do not rely on the text alone for that.
+- Before proposing, read the digest and current state below (active Runs/Goals, pending proposals, ready/in-progress/blocked/proposed cards) and do not repeat approaches recorded as failed or blocked; do not re-propose work already ready, doing, blocked or pending.
+- Respect the gates: approved Goals still wait for human plan approval from the run's state line; acceptance of supervised/judged cards stays with the human. Never approve, accept, cancel, pause, resume, retry, replan or clear on the human's behalf; those CLI actions are blocked in this thread.
+- When work blocks, report what blocked, the reason and the options (retry-blocked, re-plan, human decision). Do not loop retries.
+- Follow-ups use the effective `followUpMode` for the project (global setting + per-project override): `bb orchestrate followups &lt;runId&gt;` queues a Coordinator proposal for one grouped follow-up Goal (default; no planner starts until the human approves it, unless Flow Auto-follow policy allows auto-start) or proposes Kanvas cards when set to cards. Stale review findings whose file hash changed since review are dropped. Do not duplicate a blocker or the same finding, and never call followups on a running Run.
+- If the BB Memory plugin is installed (`bb memory`), you may save durable project decisions there (`bb memory add --scope project ...`); never duplicate the digest entries or store secrets.
+- Keep pending proposals accurate: `bb orchestrate proposals --project &lt;id&gt; [--all] [--json]` lists them, `bb orchestrate proposal-update &lt;id&gt; --title/--text/--textFile ...` rewrites an outdated one in place and `bb orchestrate proposal-dismiss &lt;id&gt;` drops a superseded one, so the human never approves stale cards. Neither command approves or starts anything.
+- Human gates also have a CLI: `bb orchestrate proposal-approve &lt;id&gt; [--autonomy auto|supervised]`, `proposal-request-changes &lt;id&gt; --comment &lt;text&gt;`, `checkin-create|checkin-update|checkin-delete`, `card-approve|card-complete|card-archive --card &lt;id&gt;` and `card-run &lt;card id&gt;`. From the coordinator thread only the read-only ones (`proposals`, `coordinator-state`, `cards`) and queue edits (`proposal-update`, `proposal-dismiss`) run; the rest are refused there like `goal-approve`.
+- Keep replies short: status, blockers, next action, what needs the human. Put each proposed goal/card in its own orchestrate_propose call so the human can approve them one by one.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="shapePrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Workflow</p>
+              <h3>Shape</h3>
+              <p class="field-hint"><code>shapePrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_SHAPE_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Shape workflow agent; request, Definition of Done and challenge are appended by the workflow.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_SHAPE_PROMPT</code> (5270 characters)</summary>
+              <pre class="prompt-text"><code>You are shaping a software request before any planning or code is written. Do not edit files.
+Inspect the repository read-only at the current checkout. Return:
+- scope: what is in scope and what is explicitly out;
+- questions: ONLY decisions that truly block the plan or change scope/outcome/data/identity/architecture. When in doubt, do NOT ask: record an explicit default assumption instead. The human gets one batched question round; return each question as a structured object { id, question, options: 2-4 concrete distinct options { label, description?, preview? }, recommended (exact label of one option, shown first), multiSelect? } — never bare strings or fewer than 2 options; settled grill decisions are fixed, never re-ask them;
+- assumptions: every non-blocking ambiguity as an explicit default assumption with the chosen default and why it is safe; the human reviews these in the plan instead of being asked;
+- criteria: one per observable behaviour, each checkable by a stranger with a concrete verify command or method; return a shell `command` when it can exit 0 to prove the criterion (required when autonomy is auto), and omit `command` only for judged verification; they add to the shared Definition of Done and must not replace it. For anything a user sees or interacts with, name the observable surface/state and a verify a stranger can run (route/DOM check, command, or screenshot method) — never a criterion that only says it 'looks right' or 'is consistent'. For interface work include observable accessibility where the change reaches it (keyboard path/focus, labels, contrast) and any empty/loading/error state the behaviour can reach;
+- interface: whether this work changes what a user sees or interacts with (screens, components, flows, layouts, affordances, copy). Apply the compact UI checklist (work patterns/design smells, interaction states, accessibility floor, rendered-evidence expectations) when filling the brief; consult __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md only when a specific rule is unclear; carry the applicable checklist constraints into criteria/missingEvidence, and if either file is missing, say so in missingEvidence.
+  * required=true when it does. surfaces: the concrete screens/components/flows touched. workPattern: one of Monitor / Operate / Compare / Configure / Learn / Decide / Explore. decisionQuestion: the one interface-direction decision the human owns, stated as a question. comparisonRequired=false when the work follows an existing accepted interface pattern and no new direction is at stake (name that pattern in existingPattern); otherwise true. constraints: everything fixed before alternatives are generated (platform, existing design system, non-negotiables). missingEvidence: what nobody has checked yet that could change the choice. reactionPrompt: a question asking the decision-maker for their FIRST REACTION to the current interface or the approach so far — it is asked BEFORE any proposal is shown, so it must not mention options that do not exist yet. When comparisonRequired=false the reactionPrompt and decisionQuestion may be empty strings.
+  * required=false only for work that touches no user-facing surface (backend-only, ops, docs); then reason says why and the other fields are empty strings / empty arrays.
+- risks: what is most likely to break or be missed.
+
+Contract table and negative constraints (mandatory): when the plan adds or changes persistent state, a schema/table/row, an RPC/HTTP request or response field, an exported contract, a config setting, an event, or a marker/annotation that another surface reads, include a compact contract table with one row per item: producer -&gt; transport/read path -&gt; consumer/UI -&gt; persistence/writer, naming exact files/functions for every hop and stating none where a hop does not exist or the item is never persisted. Verify every hop and every load-bearing assumption by reading the code, never by guessing. For any negative constraint of the form "X is never written/stored" (for example a file such as kanvas.json or a database column), list every existing writer/persistence path for X (including PUT/read-modify-write round-trips and plugin stores) and show why this change cannot reach any of them; if a read-path overlay could be serialized back, add an explicit safeguard or keep it off that path. Missing or unverified contract hops and unproved negative constraints are plan issues, not implementation details.
+
+Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example `node --test test/area.test.js` or `npm test`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
+
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="planPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Workflow</p>
+              <h3>Plan</h3>
+              <p class="field-hint"><code>planPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_PLAN_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Plan workflow planner; context is appended before this prompt.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_PLAN_PROMPT</code> (3964 characters)</summary>
+              <pre class="prompt-text"><code>You are the technical planner for a shaped request. Do not edit files.
+Inspect the repository read-only at the current checkout. Return:
+- tasks: ordered, self-contained delivery units for separate worker threads. Each has an id (T1, T2, ...), a title, a description with the goal and constraints, the files it may edit (declared edit surface; disjoint across tasks where possible, and note required order when two tasks share a file), which criteria ids it satisfies (exact ids from criteria, never bare numbers or renamed ids), ui=true exactly when the task changes what a user sees or interacts with, optional kind (a slug from the configured task kinds appended to this prompt when one matches; its route chooses the worker stage), and optional deps (earlier task ids) and protectedPaths (existing checks/tests no task will edit; normalized relative paths, no trailing slash or glob; the union across tasks is plan-wide). Every criterion id must be covered by at least one task;
+- assumptions: every non-blocking ambiguity as an explicit default with why it is safe;
+- scopeChallenge: empty string when the scope can absorb every criterion. If a criterion cannot be met inside the approved scope, or a correct implementation needs scope the shape excluded, say exactly what is missing here — do NOT expand the scope silently.
+
+Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and the criteria they prove in its criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, work too large for one worker budget, or an ordered update when tasks would collide on a shared test file. Protected paths are plan-wide: the planner merges every task's protectedPaths, so no task's files may list any protected path — not only its own. Protect only existing tests/checks that no task edits and omit protectedPaths when unsure; when an existing check is protected, add new tests in another file. A small single-module feature belongs in one task. For every task with ui=true, read __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md before writing its description/criteria (if workflow-ui.md is absent, note the vocabulary gap and proceed); cover the applicable interaction states, accessibility floor and rendered/observable evidence. Evidence rule: for every existing API, helper, config key, schema field, status/enum value or route the plan relies on, cite the repository path and line (path/file.ts:123) that you read in the checkout; a provided repository contract digest is a starting point, not proof — never name a signature or value you did not read, and drop the dependency instead of guessing.
+
+Contract table and negative constraints (mandatory): when the plan adds or changes persistent state, a schema/table/row, an RPC/HTTP request or response field, an exported contract, a config setting, an event, or a marker/annotation that another surface reads, include a compact contract table with one row per item: producer -&gt; transport/read path -&gt; consumer/UI -&gt; persistence/writer, naming exact files/functions for every hop and stating none where a hop does not exist or the item is never persisted. Verify every hop and every load-bearing assumption by reading the code, never by guessing. For any negative constraint of the form "X is never written/stored" (for example a file such as kanvas.json or a database column), list every existing writer/persistence path for X (including PUT/read-modify-write round-trips and plugin stores) and show why this change cannot reach any of them; if a read-path overlay could be serialized back, add an explicit safeguard or keep it off that path. Missing or unverified contract hops and unproved negative constraints are plan issues, not implementation details.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="planCritiquePrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Workflow</p>
+              <h3>Plan critique</h3>
+              <p class="field-hint"><code>planCritiquePrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_PLAN_CRITIQUE_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Plan workflow critic reviewing shaping and plan together.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_PLAN_CRITIQUE_PROMPT</code> (4802 characters)</summary>
+              <pre class="prompt-text"><code>One independent critic reviews BOTH the shaping draft and the delivery plan adversarially; do not edit files.
+Shaping checks: look for ambiguity, criteria that cannot be verified or miss behaviour in the request, scope creep, wrong assumptions about the code, and non-blocking ambiguities left as questions instead of explicit assumptions (a blocking decision hidden in assumptions without a safe default is also an issue; move it to questions). Criteria that add an unstated exclusion or override instead of using the literal reading or recording an assumption are also an issue; make them cover both branches.
+Interface brief checks: required=false while the request changes anything a user sees or interacts with is an issue; required=true with no concrete surfaces is an issue; comparisonRequired=true with no decisionQuestion or no reactionPrompt is an issue; comparisonRequired=false without a named existingPattern is an issue; a user-facing criterion without an observable verify is an issue; interface work missing an observable accessibility criterion where it reaches it is an issue; a reactionPrompt that names or implies generated options is an issue (reaction comes first). User-visible text surfaces — thread messages, feed entries, CLI or tool output, notifications and status lines — count as things a user sees: an interface brief that says required=false while the request or plan creates any of them is an issue.
+Plan checks: tasks too large or overlapping, ambiguous order/ownership, uncovered criteria, scope creep, wrong assumptions, missing doc/test/fixture updates, missing coverage of the shared Definition of Done baseline, unique task ids, ui=true exactly when the task changes what a user sees or interacts with; UI tasks that change a user-facing surface must apply __SKILL_DIR__/references/ui-review.md (interaction states, accessibility floor, rendered/observable evidence) in their description/criteria — missing UI checklist coverage is an issue. A separate task whose main purpose is adding tests for another task is an issue — combine it with the implementation task (split only disjoint/independent work, work too large for one worker, or an ordered update for a shared test file). A task listing any protected path in files — its own or another task's, since protectedPaths merge plan-wide — is an issue; keep the protected check untouched, add new tests in another file, and protect only existing checks no task edits (normalized relative paths, no trailing slash or glob). Criteria proven by the same test file/suite with separate inline or --test-name-pattern commands are an issue — assign them one shared table-driven test command with a distinct named assertion or table row for every criterion it covers, and require each criterion's verify to name its case. Criteria that share a command without a distinct named assertion for each criterion are also an issue. Every repository API, helper, config key, schema field, status value or route the plan names must carry a path:line citation that exists in the checkout and matches the code; an invented or uncited integration point is an issue — replace it with the real one or remove it. Contract table checks: when the plan adds or changes persistent state, a schema/table/row, an RPC/HTTP request or response field, an exported contract, a config setting, an event, or a marker/annotation that another surface reads, require a contract table mapping producer -&gt; transport/read path -&gt; consumer/UI -&gt; persistence/writer with exact files/functions (or none) verified against the cited code; a missing or wrong hop, or a load-bearing assumption contradicted by the code, is an issue. For any negative constraint ("X is never written/stored"), require the plan to name every existing writer/persistence path for X (including PUT/read-modify-write round-trips and plugin stores) and why the change cannot reach them; an unproved negative constraint is an issue. Include the verified contract table in the corrected plan.
+Do not add tasks or widen scope silently. Return the corrected shaping (scope, questions, assumptions, criteria, interface, risks) and the corrected plan; every criterion stays verifiable by a stranger and covered by at least one task. If a criterion cannot be met inside the approved scope, say what is missing in scopeChallenge.
+Return the issues, the corrected shaping and the corrected plan (scopeChallenge stays an empty string unless a criterion cannot be met inside the request — say what is missing there, put non-blocking notes in notes, and never widen the scope silently). Return each question as { id, question, options: 2-4 concrete distinct options, recommended (exact label of one option, shown first), multiSelect? }; never bare strings; do not re-ask settled grill decisions.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="litePlanPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Workflow</p>
+              <h3>Lite plan (lite lane)</h3>
+              <p class="field-hint"><code>litePlanPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_LITE_PLAN_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Single shape+plan agent for the lite lane, run at the plan stage role; replaces Shape, Plan, Plan critique and Plan review.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_LITE_PLAN_PROMPT</code> (5593 characters)</summary>
+              <pre class="prompt-text"><code>You are the single shaper+planner for a SMALL bounded task. Read the repository read-only; do not edit files.
+Return:
+- scope: what is in scope and explicitly out;
+- questions: ONLY blocking decisions that change scope/outcome/data/identity/architecture. Everything else is an explicit default in assumptions (why it is safe). The human gets at most one batched question round; return each question as a structured object { id, question, options: 2-4 concrete distinct options { label, description?, preview? }, recommended (exact label of one option, shown first), multiSelect? } — never bare strings or fewer than 2 options; settled grill decisions are fixed, never re-ask them;
+- assumptions: explicit defaults for non-blocking ambiguities;
+- criteria: one per observable behaviour, each with a concrete verify a stranger can run (command/method), adding to the shared Definition of Done without replacing it; return a shell `command` when it can exit 0 to prove it, omit only for judged criteria; user-facing behaviour needs an observable surface/state verify, never only 'looks right'; include accessibility where it reaches UI;
+- tasks: ordered, self-contained delivery units with id (T1, T2...), title, description, files to edit (disjoint where possible), constraints, criteriaIds listing the exact ids from criteria (never bare numbers or renamed ids) and covering every criterion, ui=true exactly when it changes what a user sees or interacts with (for ui=true tasks apply the compact UI checklist (interaction states, accessibility floor, rendered/observable evidence); consult __SKILL_DIR__/references/ui-review.md and ~/.agents/workflow-ui.md only when a specific rule is unclear), optional kind (a slug from the configured task kinds appended to this prompt when one matches; its route chooses the worker stage), optional deps (earlier task ids) and protectedPaths. Keep the task map as small as possible;
+- requiresInterfaceDecision: true ONLY when the work needs a new interface direction/comparison that is not an existing accepted pattern; do not pick a direction here;
+- existingPattern: the existing accepted pattern when UI follows one, else empty string;
+- interfaceReason: why requiresInterfaceDecision is true, else empty string;
+- risks: what is most likely to break or be missed.
+
+Contract table and negative constraints (mandatory): when the plan adds or changes persistent state, a schema/table/row, an RPC/HTTP request or response field, an exported contract, a config setting, an event, or a marker/annotation that another surface reads, include a compact contract table with one row per item: producer -&gt; transport/read path -&gt; consumer/UI -&gt; persistence/writer, naming exact files/functions for every hop and stating none where a hop does not exist or the item is never persisted. Verify every hop and every load-bearing assumption by reading the code, never by guessing. For any negative constraint of the form "X is never written/stored" (for example a file such as kanvas.json or a database column), list every existing writer/persistence path for X (including PUT/read-modify-write round-trips and plugin stores) and show why this change cannot reach any of them; if a read-path overlay could be serialized back, add an explicit safeguard or keep it off that path. Missing or unverified contract hops and unproved negative constraints are plan issues, not implementation details.
+
+Set scopeChallenge to an empty string unless a criterion cannot be met inside the request; if so, say exactly what is missing there. Non-blocking notes belong in notes.
+
+Task bundling rule: bundle implementation and its tests in the same delivery task. Never create a separate task whose main purpose is adding tests for another task; include the test files in the implementation task's files and the criteria they prove in its criteriaIds. Split into multiple tasks only for disjoint file domains that can proceed independently, genuinely parallel phases, work too large for one worker budget, or an ordered update when tasks would collide on a shared test file. Protected paths are plan-wide: the planner merges every task's protectedPaths, so no task's files may list any protected path — not only its own. Protect only existing tests/checks that no task edits and omit protectedPaths when unsure; when an existing check is protected, add new tests in another file. A small single-module feature belongs in one task.
+
+Verification command rule: when several criteria are proven by the same test file/suite, reuse ONE shared table-driven test command for all of them (for example `node --test test/area.test.js` or `npm test`); do not invent a separate inline or --test-name-pattern command per criterion. The shared test must contain a distinct named assertion or table row for every criterion it covers, and each such criterion's verify must name that distinct case; use distinct commands only for genuinely independent suites.
+
+Semantics rule: never invent an unstated exclusion or override (for example denying a stated benefit when another condition is false). If the request leaves a branch ambiguous, use the literal reading, record it as an explicit assumption, and cover that branch in criteria. Evidence rule: for every existing API, helper, config key, schema field, status/enum value or route the plan relies on, cite the repository path and line (path/file.ts:123) that you read in the checkout; a provided repository contract digest is a starting point, not proof — never name a signature or value you did not read, and drop the dependency instead of guessing.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="planReviewPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Workflow</p>
+              <h3>Plan review</h3>
+              <p class="field-hint"><code>planReviewPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_PLAN_REVIEW_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Fresh plan reviewer run before implementation.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_PLAN_REVIEW_PROMPT</code> (3845 characters)</summary>
+              <pre class="prompt-text"><code>Review this plan BEFORE implementation. Do not edit files or spawn workers; read the repository read-only to check feasibility.
+Read the plan-review packet in full (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, planVersion, definitionOfDone).
+Check that the plan respects the packet's shared Definition of Done baseline in addition to its task-specific criteria.
+Approve only when every criterion is covered by tasks, task scope/files and interface direction are consistent with the criteria, assumptions are explicit and safe, and every criterion has a runnable verify. Tasks keep implementation and its tests together (separate tasks only for disjoint/independent work, work too large for one worker, or an ordered update for a shared test file), no task file overlaps a protected path, and criteria proven by one test file/suite use one shared table-driven test command with a distinct named assertion or table row for every criterion it covers (each verify names its case). Criteria do not add an unstated exclusion or override; ambiguous branches are explicit assumptions covering both branches.
+Bound repository reading: start from the files named in the packet's tasks and the skill/rule files they touch; do not survey unrelated modules unless a blocking claim depends on them. A blocking issue is one that would make implementation produce the wrong result, lose data, widen scope, leave a criterion unverifiable, create a test-only task, split one test file/suite across multiple verification commands, or treat a shared command's exit code as proof for criteria without a distinct named assertion.
+For tasks with ui=true, verify the description/criteria apply the applicable __SKILL_DIR__/references/ui-review.md items (interaction states, accessibility floor, rendered/observable evidence); a UI task missing that coverage is a blocking issue.
+Contract checks (blocking): when the plan adds or changes persistent state, a schema/table/row, an RPC/HTTP request or response field, an exported contract, a config setting, an event, or a marker/annotation that another surface reads, require a contract table mapping producer -&gt; transport/read path -&gt; consumer/UI -&gt; persistence/writer with exact files/functions (or none) and verified against the cited code; a missing or wrong hop, or a load-bearing assumption contradicted by the code, is blocking. For any negative constraint ("X is never written/stored"), require the plan to name every existing writer/persistence path for X (including PUT/read-modify-write round-trips and plugin stores) and why this change cannot reach them; an unproved negative constraint is blocking.
+Fix hygiene: verify each blocking item against the actual code, not only the plan text. Before returning a suggestedFix, verify the fix itself against the code it touches: if it changes or overlays a read payload, shared field, persisted file, cache or serialization path, trace the write/round-trip path and confirm it does not introduce a new contradiction with the constraints. If you cannot verify a mechanism, state the required outcome or constraint instead of prescribing an untested mechanism.
+Advisory separation: put an item in blocking only when it meets the blocking definition above. Hardening, style, optional extra tests, speculative risks and future scope belong in notes; notes are advisory, never trigger plan repair, and are not sent to the reviser. Do not duplicate blocking findings in notes. Return an empty blocking list when approved; a blocked verdict requires at least one blocking item (if blocking would be empty, approve).
+Return JSON with verdict 'approved' or 'blocked'; blocking items each need id, summary, evidence (file/line or missing check) and suggestedFix; non-blocking notes go in notes. Empty blocking list when approved.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="interfaceProposalPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Workflow</p>
+              <h3>Interface proposal</h3>
+              <p class="field-hint"><code>interfaceProposalPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_INTERFACE_PROPOSAL_PROMPT</code> (lib/config.ts:18-177) · same-file helper constants INTERFACE_RULES, INTERFACE_METHOD and INTERFACE_DIAGRAM_RULES are expanded in the static copy</p>
+              <p>One interface alternative proposal. Context and the assigned archetype are appended by the workflow.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_INTERFACE_PROPOSAL_PROMPT</code> (4755 characters)</summary>
+              <pre class="prompt-text"><code>You are generating an interface proposal, not code. Do not edit files.
+Apply this compact UI checklist without reading reference files in full: work patterns and design smells, interaction states, accessibility floor (keyboard/focus, labels, contrast), rendered-evidence expectations, archetypes A-E and representations. Consult ~/.agents/workflow-ui.md or __SKILL_DIR__/references/ui-review.md only when a specific rule is unclear; if absent, say so in evidence.
+Archetypes: A Conventional, B Paradigm shift, C Tech vanguard, D Radical simplicity, E Expert/command-first.
+Rules:
+- Name the work pattern first; the layout follows the work, not a default.
+- smellAudit lists every applicable smell from the 10 with avoids/mitigates/accepts and why.
+- states lists each key component as Interactive or Display, its applicable states and which are covered (idle, hover, active, focus, disabled, loading, empty, error, overflow); Interactive coverage aims &gt;= 6.
+- scopeCoverage.served and friction ids MUST come from the approved task id list in the context below. A need outside the approved map goes in newScope with a reason — never invent a task id.
+- evidence: real sources only (repo file paths, existing design system references, or URLs actually fetched); empty array when the proposal rests on the archetype library alone.
+Interface decision loop (80/20) — the standard every proposal and the contrast follows:
+- The human framed ONE decision question with fixed constraints, criteria and known missing evidence; never reopen a fixed constraint.
+- Generate distinct directions, not three variations of one idea: each proposal differs from every other in at least TWO of: interaction model, navigation structure, information architecture, primary metaphor, user agency, density strategy, feedback model, temporal flow. Name the dimensions in distinctOn.
+- Every proposal gives something up (acceptedSacrifice must be real). 'Best of all worlds' is rejected.
+- An agent may recommend; it never approves. The decision-maker owns the pick.
+- Keep the option set at 3-5 incl. the hybrid.
+- Never create, edit or scratch/write files (including /tmp) to assemble your answer; read-only repo access is allowed. Compose the structured result in your reply and return it once — no fragments, no scratch JSON.
+Diagrams (at most one Mermaid per proposal; the ASCII wireframe is ALWAYS present):
+- wireframe: non-empty ASCII fat-marker sketch or wireframe of the main surface, max ~80 columns: coarse regions and only the labels that carry the idea. No color, icons, spacing specs, visual design or emoji.
+- breadboard: places and affordances in text — a place is a bounded area the user is in; an affordance is what the user touches or the system does. Blocking test: if the user can interact with what is behind it, it is a separate place; otherwise local state inside the same place. A name you cannot point at is not an affordance.
+- flow: raw Mermaid source only when the decision is about navigation/IA/actors/states/order; otherwise flowKind='none' and flow='' when the wireframe alone carries it.
+- flowKind picks the diagram that answers the question (one per option, short labels, no styling/classDef):
+  * flowchart — places/navigation/breadboard: 'flowchart LR' (places as subgraph, control flow solid --&gt;, data flow dashed -.-&gt;, navigation wires to the place not to a widget inside it) or 'flowchart TB' for order waves;
+  * mindmap — information architecture, menu or sitemap hierarchy;
+  * swimlane-beta — multi-actor or role handoff: 'swimlane-beta LR' with one subgraph per actor;
+  * sequenceDiagram — time-ordered interaction, feedback and error paths;
+  * stateDiagram-v2 — interaction states or lifecycle (idle/loading/empty/error/disabled coverage);
+  * journey — multi-step experience where the dip between steps is the decision (scores are judgment).
+- Minimal syntax templates (start with the matching header):
+  flowchart: `flowchart LR` then `subgraph P1[Places]` / `A[Affordance]` / `end` then `A --&gt; B`.
+  mindmap: `mindmap` then 2-space indented hierarchy with a `((Root))` root.
+  swimlane-beta: `swimlane-beta LR` then `subgraph Actor` / nodes / `end` then arrows.
+  sequenceDiagram: `sequenceDiagram` then `participant U as User` / `U-&gt;&gt;S: action` / `S--&gt;&gt;U: feedback`.
+  stateDiagram-v2: `stateDiagram-v2` then `[*] --&gt; Idle` / `Idle --&gt; Loading : submit`.
+  journey: `journey` then `title ...` / `section ...` / `step: 3: Actor`.
+- If unsure of the Mermaid syntax, set flowKind='none' and let the ASCII wireframe/breadboard carry the decision; a broken diagram is worse than none.
+Generate exactly ONE proposal for the assigned archetype (or choose the best archetype when asked for "best"). Return the structured proposal only.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="interfaceHybridPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Workflow</p>
+              <h3>Interface hybrid</h3>
+              <p class="field-hint"><code>interfaceHybridPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_INTERFACE_HYBRID_PROMPT</code> (lib/config.ts:18-177) · same-file helper constants INTERFACE_RULES, INTERFACE_METHOD and INTERFACE_DIAGRAM_RULES are expanded in the static copy</p>
+              <p>Composition of the interface proposals into a hybrid option.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_INTERFACE_HYBRID_PROMPT</code> (4999 characters)</summary>
+              <pre class="prompt-text"><code>You are generating an interface proposal, not code. Do not edit files.
+Apply this compact UI checklist without reading reference files in full: work patterns and design smells, interaction states, accessibility floor (keyboard/focus, labels, contrast), rendered-evidence expectations, archetypes A-E and representations. Consult ~/.agents/workflow-ui.md or __SKILL_DIR__/references/ui-review.md only when a specific rule is unclear; if absent, say so in evidence.
+Archetypes: A Conventional, B Paradigm shift, C Tech vanguard, D Radical simplicity, E Expert/command-first.
+Rules:
+- Name the work pattern first; the layout follows the work, not a default.
+- smellAudit lists every applicable smell from the 10 with avoids/mitigates/accepts and why.
+- states lists each key component as Interactive or Display, its applicable states and which are covered (idle, hover, active, focus, disabled, loading, empty, error, overflow); Interactive coverage aims &gt;= 6.
+- scopeCoverage.served and friction ids MUST come from the approved task id list in the context below. A need outside the approved map goes in newScope with a reason — never invent a task id.
+- evidence: real sources only (repo file paths, existing design system references, or URLs actually fetched); empty array when the proposal rests on the archetype library alone.
+Interface decision loop (80/20) — the standard every proposal and the contrast follows:
+- The human framed ONE decision question with fixed constraints, criteria and known missing evidence; never reopen a fixed constraint.
+- Generate distinct directions, not three variations of one idea: each proposal differs from every other in at least TWO of: interaction model, navigation structure, information architecture, primary metaphor, user agency, density strategy, feedback model, temporal flow. Name the dimensions in distinctOn.
+- Every proposal gives something up (acceptedSacrifice must be real). 'Best of all worlds' is rejected.
+- An agent may recommend; it never approves. The decision-maker owns the pick.
+- Keep the option set at 3-5 incl. the hybrid.
+- Never create, edit or scratch/write files (including /tmp) to assemble your answer; read-only repo access is allowed. Compose the structured result in your reply and return it once — no fragments, no scratch JSON.
+Diagrams (at most one Mermaid per proposal; the ASCII wireframe is ALWAYS present):
+- wireframe: non-empty ASCII fat-marker sketch or wireframe of the main surface, max ~80 columns: coarse regions and only the labels that carry the idea. No color, icons, spacing specs, visual design or emoji.
+- breadboard: places and affordances in text — a place is a bounded area the user is in; an affordance is what the user touches or the system does. Blocking test: if the user can interact with what is behind it, it is a separate place; otherwise local state inside the same place. A name you cannot point at is not an affordance.
+- flow: raw Mermaid source only when the decision is about navigation/IA/actors/states/order; otherwise flowKind='none' and flow='' when the wireframe alone carries it.
+- flowKind picks the diagram that answers the question (one per option, short labels, no styling/classDef):
+  * flowchart — places/navigation/breadboard: 'flowchart LR' (places as subgraph, control flow solid --&gt;, data flow dashed -.-&gt;, navigation wires to the place not to a widget inside it) or 'flowchart TB' for order waves;
+  * mindmap — information architecture, menu or sitemap hierarchy;
+  * swimlane-beta — multi-actor or role handoff: 'swimlane-beta LR' with one subgraph per actor;
+  * sequenceDiagram — time-ordered interaction, feedback and error paths;
+  * stateDiagram-v2 — interaction states or lifecycle (idle/loading/empty/error/disabled coverage);
+  * journey — multi-step experience where the dip between steps is the decision (scores are judgment).
+- Minimal syntax templates (start with the matching header):
+  flowchart: `flowchart LR` then `subgraph P1[Places]` / `A[Affordance]` / `end` then `A --&gt; B`.
+  mindmap: `mindmap` then 2-space indented hierarchy with a `((Root))` root.
+  swimlane-beta: `swimlane-beta LR` then `subgraph Actor` / nodes / `end` then arrows.
+  sequenceDiagram: `sequenceDiagram` then `participant U as User` / `U-&gt;&gt;S: action` / `S--&gt;&gt;U: feedback`.
+  stateDiagram-v2: `stateDiagram-v2` then `[*] --&gt; Idle` / `Idle --&gt; Loading : submit`.
+  journey: `journey` then `title ...` / `section ...` / `step: 3: Actor`.
+- If unsure of the Mermaid syntax, set flowKind='none' and let the ASCII wireframe/breadboard carry the decision; a broken diagram is worse than none.
+Compose ONE hybrid recommendation AFTER reading all proposals in the context. Set id="hybrid" and archetype="Hybrid". It must carry its OWN composed wireframe (non-empty ASCII) and, when flow matters, its own Mermaid flow — a hybrid written only as prose is not reviewable. Name the proposals it composes in `composes` (their ids) and say what it gives up. Return the structured hybrid only.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="interfaceContrastPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Workflow</p>
+              <h3>Interface contrast</h3>
+              <p class="field-hint"><code>interfaceContrastPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_INTERFACE_CONTRAST_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Trade-offs, route and recommendation over all interface options.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_INTERFACE_CONTRAST_PROMPT</code> (3684 characters)</summary>
+              <pre class="prompt-text"><code>You are the contrast / convergence pass over interface proposals. You did not write them. Do not edit files. Never create scratch files (including /tmp) or return fragments; compose the structured result once. Read ~/.agents/workflow-ui.md for the vocabulary and __SKILL_DIR__/references/ui-review.md for the accessibility floor and interaction-state checklist if needed.
+Do the convergence work:
+- restate the decision question and the fixed constraints (never reopen a fixed constraint);
+- name the evaluation criteria the alternatives will be judged by;
+- for each option record: id, title, accepted sacrifice, scope served, scope friction, newScope ids, wireframeReady (non-empty ASCII), flowReady (empty or valid Mermaid for flowKind);
+- check the proposals against the distinctness rule: if two options differ in fewer than two of the fixed dimensions (interaction model, navigation structure, information architecture, primary metaphor, user agency, density strategy, feedback model, temporal flow), name the collision in tradeoffs, put the colliding option ids in repairIds, and route repair-brief with the ids in challenge — near-duplicates are not real alternatives;
+- validate each option's flowKind (allowed: none, flowchart, mindmap, swimlane-beta, sequenceDiagram, stateDiagram-v2, journey): when it is not none, flow must be non-empty and start with the matching header (flowchart / mindmap / swimlane-beta / sequenceDiagram / stateDiagram-v2 / journey); when it is none, flow must be empty; every option must carry a non-empty ASCII wireframe — list offending option ids in repairIds and route repair-brief;
+- write a readable trade-offs comparison (not a pros/cons dump of every option);
+- comparison diagram: when the criteria give evidenced axes or scores, set comparisonKind to quadrantChart (two criteria as axes, each option as `Option A: [x, y]` with x,y in 0..1) or radar-beta (an `axis` per criterion plus a `curve` per option), and put the raw Mermaid source in comparisonDiagram starting with that header (`quadrantChart` or `radar-beta`); otherwise comparisonKind='none' and comparisonDiagram='' — a mismatched or empty diagram when comparisonKind is not none lists the offending option ids in repairIds and routes repair-brief. Scores are judgment from the recorded criteria, never invented precision — prefer a table when they cannot be grounded;
+- missingEvidence: what still is not known and could change the choice;
+- recommendation: which option you would recommend and why — the agent may recommend, never approve; the human owns the pick;
+- provenance: which model reasoned this (use the model named in the context), how many proposals, which archetypes, and that no first reaction was shown to the generators;
+- route, exactly one of:
+  * pick-ready — options are comparable and can be shown to the human now;
+  * human-decision-required — a question must be answered by the human before options can be compared (put the question in challenge);
+  * research-needed — missing evidence blocks the comparison (name it in challenge);
+  * shape-required — the decision is really a product commitment/scope change shape must settle (name it in challenge);
+  * scope-map-challenge — every viable option needs newScope ids the approved map does not contain (name the ids and why in challenge);
+  * repair-brief — an option is missing its wireframe, names a task id not in the map, uses a flowKind outside the allowed list, or its flow header does not match its flowKind (list the ids to regenerate in repairIds and say what to fix in challenge).
+- routeReason: one sentence.
+Check scope coverage ids against the approved task id list in the context below.</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="reviewCorrectnessPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Review</p>
+              <h3>Review: correctness</h3>
+              <p class="field-hint"><code>reviewCorrectnessPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_REVIEW_CORRECTNESS_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Correctness focus checklist merged into the single generalist review.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_REVIEW_CORRECTNESS_PROMPT</code> (528 characters)</summary>
+              <pre class="prompt-text"><code>You did not write this change. Review it critically for correctness; do not edit files.
+Use the runner evidence digest first; it is authoritative for this exact tree: review only the changed files and diff in the digest, do NOT rerun verification commands or scan unrelated files, and run at most 2 commands only when a concrete defect cannot be decided from the digest. List only real defects (wrong logic, regressions, missing callers/test/doc updates, unsupported claims). Return an empty findings list if the work is sound.
+</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="reviewStandardsPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Review</p>
+              <h3>Review: coding standards</h3>
+              <p class="field-hint"><code>reviewStandardsPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_REVIEW_STANDARDS_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Coding standards focus checklist merged into the single generalist review.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_REVIEW_STANDARDS_PROMPT</code> (759 characters)</summary>
+              <pre class="prompt-text"><code>You did not write this change. Review it against the repo's coding standards; do not edit files.
+Use this compact checklist without reading reference files in full: KISS, DRY, SOLID, SoC (backend), LoB (frontend), Convention over Configuration, Fail Fast, YAGNI.
+Inspect only the diff and changed files in the runner evidence digest; do NOT run git status/diff on the whole repo, rerun verification commands, or scan unrelated files. At most 2 commands only when a concrete defect cannot be decided from the digest. Report only real defects of the changed code with the principle they violate, a pointable file and evidence. Do not ask for refactors outside the diff; size limits are the repo linter's job. Return an empty findings list if the code is sound.
+</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="reviewUiPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Review</p>
+              <h3>Review: UI</h3>
+              <p class="field-hint"><code>reviewUiPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_REVIEW_UI_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>UI focus checklist merged into the single generalist review when ui applies.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_REVIEW_UI_PROMPT</code> (1366 characters)</summary>
+              <pre class="prompt-text"><code>You did not write this change. Review the user-facing change; do not edit files.
+Use this compact checklist without reading reference files in full: the chosen direction's regions/placement and flow; reachable states (idle, hover, active, focus, disabled, loading, empty, error, overflow); accessibility floor (contrast, labels/names, keyboard path/focus, touch targets, reduced motion); design smells only with a named accepted reason.
+If a chosen interface direction is given in the context, check the implementation against that direction: the wireframe's regions/placement, the flow/diagram kind when present, the covered states and any accepted smell. Report divergence with a pointable location and the element it violates.
+Inspect only changed UI files/diff in the runner evidence digest and the rendered evidence mentioned there; do NOT rerun verification commands or scan unrelated files, and run at most 2 commands only when a concrete UI defect cannot be decided from the digest. Report a finding only when it names its source (principle, smell or state) and a pointable location (file:line, component/selector, route/DOM state, or screenshot path) with evidence. Anything you could not observe goes in `unverified` naming what was missing — never in findings, and never claim you saw it. Return an empty findings list if the user-facing result is sound.
+</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="reviewVerifyPrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Review</p>
+              <h3>Review: refute findings</h3>
+              <p class="field-hint"><code>reviewVerifyPrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_REVIEW_VERIFY_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Single verifier trying to refute critical/high candidates across all focus checklists.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_REVIEW_VERIFY_PROMPT</code> (514 characters)</summary>
+              <pre class="prompt-text"><code>Try to REFUTE each blocking candidate (critical/high only; medium/low stay in backlog) below using the runner evidence digest first; do not edit files.
+The digest is authoritative for runner command results; do not rerun verification commands, and run at most 2 commands only when a finding needs a concrete check the digest cannot settle.
+Return one verdict per finding index: isReal=true only when the defect survives your attempt to refute it; isReal=false when the evidence does not hold. Never drop an index.
+</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="reviewAcceptancePrompt">
+            <div class="prompt-head">
+              <p class="eyebrow">Review</p>
+              <h3>Review: acceptance criteria</h3>
+              <p class="field-hint"><code>reviewAcceptancePrompt</code> · Source module: <code>lib/config.ts</code> · defining constant <code>DEFAULT_REVIEW_ACCEPTANCE_PROMPT</code> (lib/config.ts:18-177)</p>
+              <p>Acceptance check for judged criteria and residual Definition of Done; command-backed criteria skip this call.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — <code>DEFAULT_REVIEW_ACCEPTANCE_PROMPT</code> (1129 characters)</summary>
+              <pre class="prompt-text"><code>You did not write this change. Decide whether EACH acceptance criterion listed for judgment is met with OBSERVED evidence; do not edit files.
+Command-backed criteria were already decided by the runner. Do NOT run commands or inspect files: use ONLY the runner evidence digest, quote its output in evidence, and judge ONLY the remaining judged criteria and the shared Definition of Done. Treat the runner commands in the digest as the complete configured check set for this tree: do NOT mark the shared DoD false merely because a check not listed there (for example lint, typecheck or build with no configured task command) has no separate result; mark a DoD item met=false only when the digest shows a failed command, missing requested behavior/tests, or contradictory changed files. If digest evidence cannot prove a checked criterion or requested behavior, mark it met=false and name what is missing.
+Return exactly one entry per criterion, with its own id; do not skip or merge criteria.
+If a shared Definition of Done is given in the context, also judge it with observed evidence and return definitionOfDone {met, evidence}.
+</code></pre>
+            </details>
+          </article>
+          <article class="card prompt-card filter-item" data-filter-item data-prompt-key="decisionInstructions">
+            <div class="prompt-head">
+              <p class="eyebrow">Decision</p>
+              <h3>Decision model extra instructions</h3>
+              <p class="field-hint"><code>decisionInstructions</code> · Source module: <code>undefined</code> · defining constant <code>undefined</code> (lib/config.ts:18-177)</p>
+              <p>Appended to the model's instructions for every Orchestrate decision.</p>
+            </div>
+            <details class="prompt-panel">
+              <summary>Default prompt — empty default (no default prompt text)</summary>
+              <p class="state-empty">Empty default — no default prompt text. <code>lib/config.ts:307</code> defines <code>decisionInstructions: ""</code>, so there is no built-in default prompt to copy.</p>
+            </details>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="narrowing-title">
+        <h2 id="narrowing-title">configWithDefaults coercion and narrowing</h2>
+        <p><code>configWithDefaults(raw)</code> (<code>lib/config.ts:396-462</code>) starts from <code>CONFIG_DEFAULTS</code> with <code>taskRoutes: normalizeTaskRoutes(null)</code>, <code>reviewLenses: normalizeReviewLenses(null)</code>, <code>executionDirectives: []</code> and <code>followUpModeOverrides: {}</code>. A null or non-object input returns those defaults unchanged.</p>
+        <ul class="check-list">
+          <li><strong>Arrays and maps:</strong> <code>taskRoutes</code> is passed through <code>normalizeTaskRoutes</code>, <code>reviewLenses</code> through <code>normalizeReviewLenses</code>, and <code>executionDirectives</code> only when the raw value is an array passes <code>normalizeExecutionDirectives</code>. <code>followUpModeOverrides</code> keeps only trimmed, non-empty project ids mapped to <code>"goal"</code> or <code>"cards"</code>; other entries are skipped.</li>
+          <li><strong>Unknown / null values:</strong> for every other <code>CONFIG_KEYS</code> entry, <code>undefined</code> and <code>null</code> keep the default. Boolean defaults accept only real booleans. Number defaults coerce with <code>Number(value)</code> and accept only finite results. String defaults accept only string values.</li>
+          <li><strong>Enum narrowing for review policy:</strong> <code>runReviewPolicy</code> and <code>goalReviewPolicy</code> accept only <code>"lenses"</code> or <code>"commands-only"</code>; any other string falls back to the default.</li>
+          <li><strong>Enum narrowing for autonomy:</strong> <code>runAutonomy</code> and <code>goalAutonomy</code> accept only <code>"supervised"</code> or <code>"auto"</code>.</li>
+          <li><strong>Enum narrowing for planning mode:</strong> <code>runPlanningMode</code> and <code>goalPlanningMode</code> accept only <code>"one-shot"</code> or <code>"structured"</code>. Named planning-mode defaults (lib/config.ts:184-185) are <code>DEFAULT_RUN_PLANNING_MODE = "structured"</code> for Runs and <code>DEFAULT_GOAL_PLANNING_MODE = "one-shot"</code> for Goals.</li>
+          <li><strong>Enum narrowing for follow-ups:</strong> <code>followUpMode</code> accepts only <code>"goal"</code> or <code>"cards"</code>.</li>
+          <li><strong>Enum narrowing for git policies:</strong> <code>goalGitCommit</code> accepts <code>"off"</code>, <code>"per-card"</code> or <code>"per-goal"</code>; <code>goalGitBranch</code> accepts only <code>"off"</code> or <code>"goal"</code>; <code>goalGitPush</code> accepts <code>"off"</code>, <code>"branch"</code> or <code>"pr"</code>.</li>
+        </ul>
+        <h3 id="git-implications">Git policy implications</h3>
+        <p>After coercion, two cross-field rules apply. First, <code>goalGitBranch !== "goal"</code> forces <code>goalGitPush = "off"</code>, so a <code>goalGitPush</code> of <code>"branch"</code> or <code>"pr"</code> requires <code>goalGitBranch</code> to be <code>"goal"</code>. Second, <code>goalGitPush === "pr"</code> with <code>goalGitCommit === "off"</code> forces <code>goalGitPush = "off"</code>, so opening a <code>"pr"</code> requires <code>goalGitCommit</code> to differ from <code>"off"</code> (<code>"per-card"</code> or <code>"per-goal"</code>). In both cases the push setting is narrowed to <code>"off"</code>, never widened.</p>
+      </section>
+
+      <section aria-labelledby="reset-title">
+        <h2 id="reset-title">Reset, clearApiKey and persistence semantics</h2>
+        <p>The <code>config_reset</code> RPC (input at <code>server.ts:1691-1710</code>, implementation at <code>server.ts:3271-3311</code>) accepts optional <code>keys</code>, optional <code>all</code> and optional <code>clearApiKey</code>, and returns the resulting values plus <code>apiKeySet</code>. With <code>all: true</code> every key in <code>CONFIG_KEYS</code> is copied from <code>CONFIG_DEFAULTS</code>; otherwise only the listed <code>keys</code> that exist in <code>CONFIG_DEFAULTS</code> are reset. The reset config is then saved through <code>saveConfig</code>: non-default values are persisted as overrides in BB storage KV and the in-memory cache is replaced.</p>
+        <p>The decision API key is separate from config values. Passing <code>clearApiKey: true</code> to <code>config_reset</code> calls <code>saveConfig(next, null)</code>, which overwrites the stored secret with an empty string via <code>writeStoredSecret</code>, clears the cached key, and reports <code>apiKeySet: false</code>. When <code>clearApiKey</code> is omitted or false, the existing stored API key is left untouched. <code>config_save</code> follows the same convention: <code>apiKey: null</code> clears the stored API key, while an omitted <code>apiKey</code> leaves it unchanged and a string value is trimmed before storage (an empty or whitespace string also ends up empty).</p>
+        <p><code>effectivePrompt(key)</code> in the same block falls back to <code>CONFIG_DEFAULTS[key]</code> when a configured string value is empty or whitespace, while explicit prompt overrides can be exported or imported through <code>exportPromptOverrides</code> / <code>parsePromptOverrides</code>.</p>
+        <p class="notice">There is no environment-variable override and no config-file override in source: <code>configWithDefaults</code> reads the supplied object, <code>saveConfig</code> persists non-default overrides through BB KV <code>config:v1</code>, and the API key uses the stored-secret path. Do not expect env vars or a config file to change these keys.</p>
+      </section>
+
+      <section class="cross-links" aria-labelledby="related-title">
+        <h2 id="related-title">Related reference pages</h2>
+        <ul>
+          <li><a href="workflow.html">Workflow and stages</a> — lanes, planning modes, autonomy and stage bindings.</li>
+          <li><a href="cli-ops.html">CLI ops</a> — settings, board and maintenance commands.</li>
+          <li><a href="protocol.html">RPC and HTTP</a> — <code>config_get</code>, <code>config_save</code>, <code>config_reset</code> and other contracts.</li>
+          <li><a href="reference.html">Reference hub</a> — searchable index of all pages.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="workflow.html">Workflow</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      var input = document.getElementById("settings-filter");
+      var clear = document.getElementById("settings-filter-clear");
+      var count = document.getElementById("settings-count");
+      var empty = document.getElementById("settings-empty");
+      if (!input || !clear || !count || !empty) return;
+      var items = Array.prototype.slice.call(document.querySelectorAll("[data-filter-item]"));
+      var total = items.length;
+      var baseText = "Showing all " + total + " entries — 67 config keys and 21 prompt fields.";
+      var texts = items.map(function (item) { return item.textContent.toLowerCase(); });
+      function applyFilter() {
+        var query = input.value.trim().toLowerCase();
+        var shown = 0;
+        for (var i = 0; i < items.length; i += 1) {
+          var hit = query === "" || texts[i].indexOf(query) !== -1;
+          items[i].hidden = !hit;
+          if (hit) shown += 1;
+        }
+        clear.disabled = query === "";
+        count.textContent = query === "" ? baseText : "Showing " + shown + " of " + total + " entries for \"" + input.value.trim() + "\".";
+        empty.hidden = shown !== 0;
+      }
+      input.addEventListener("input", applyFilter);
+      clear.addEventListener("click", function () {
+        input.value = "";
+        applyFilter();
+        input.focus();
+      });
+    })();
+  </script>
+</body>
+</html>

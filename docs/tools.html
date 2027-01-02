@@ -1,0 +1,865 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Exhaustive Orchestrate agent tools reference: all 32 orchestrate_* tools registered by the BB plugin, with purpose, key input fields, output shapes and deferred tool activation guidance.">
+  <title>Agent tools — Orchestrate reference</title>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/demos.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li><a href="settings.html">Settings</a></li>
+          <li><a href="workflow.html">Workflow</a></li>
+          <li><a href="cli.html">CLI</a></li>
+          <li><a href="cli-ops.html">CLI Ops</a></li>
+          <li><a href="tools.html" aria-current="page">Agent Tools</a></li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html">Dashboard</a></li>
+          <li><a href="lifecycle.html">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li aria-current="page">Agent Tools</li>
+        </ol>
+      </nav>
+
+      <section class="reveal" aria-labelledby="tools-title">
+        <p class="eyebrow">Reference · Agent tools</p>
+        <h1 id="tools-title">The 32 <code>orchestrate_*</code> agent tools</h1>
+        <p class="lede">The plugin registers 32 agent tools through <code>bb.agents.registerTool</code> in <code>server.ts:18065-19102</code>. Each registration supplies a name, a description, a Zod parameter schema and an execute handler; the entries below document its purpose, key input fields and observable outputs.</p>
+        <p>Tools are grouped by the part of the orchestrator they serve: discovery and policy, Runs and Goals, board intake and escalation, review and sync, and the plugin-owned planning session lifecycle. Every input table reflects the source schema or the named Zod input schema; optional fields are marked as such.</p>
+      </section>
+
+      <section aria-labelledby="activation-title">
+        <h2 id="activation-title">Deferred tool activation with <code>bb_search_tools</code></h2>
+        <p>Orchestrate agent tools are exposed through bb&rsquo;s deferred tool loading. When the <code>orchestrate_*</code> tools are not already loaded in the current model call, call <code>bb_search_tools</code> with the task or tool keywords (for example <code>orchestrate planning</code>, <code>orchestrate goal</code>, <code>orchestrate review</code> or a full tool name such as <code>orchestrate_escalate</code>). The matching deferred tools are activated for the next model call, then you call them directly with the arguments documented below. On surfaces that expose <code>tool_search</code> instead of <code>bb_search_tools</code>, the same rule applies: search first, then call the activated tool. Never guess the arguments of a tool that has not been activated; if activation does not return a tool you expected, search again with a more specific name. This page is a static reference only and performs no network or tool calls.</p>
+        <div class="table-wrap">
+          <table>
+            <caption>Deferred activation path for the 32 registered tools</caption>
+            <thead>
+              <tr>
+                <th scope="col">Step</th>
+                <th scope="col">Action</th>
+                <th scope="col">Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>1</td>
+                <td>Call <code>bb_search_tools</code> with a task keyword or exact tool name.</td>
+                <td>Matching deferred <code>orchestrate_*</code> tools become available to the next model call.</td>
+              </tr>
+              <tr>
+                <td>2</td>
+                <td>Call the activated tool with the schema fields listed in its card.</td>
+                <td>The execute handler runs under the current thread and project context.</td>
+              </tr>
+              <tr>
+                <td>3</td>
+                <td>Read the returned JSON or text, including <code>saved</code>, <code>message</code> and record views.</td>
+                <td>Use IDs and state from the result for follow-up calls such as <code>orchestrate_planning_get</code> or <code>orchestrate_run_review</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="filter-title">
+        <h2 id="filter-title">Filter the agent tools</h2>
+        <div class="filter-bar" role="search" aria-label="Filter agent tools">
+          <div class="field search-field">
+            <label for="tools-filter">Filter agent tools by name, purpose, input or output</label>
+            <input id="tools-filter" type="search" name="q" placeholder="e.g. orchestrate_planning, findings, escalate" autocomplete="off" aria-describedby="tools-count">
+          </div>
+          <button class="button button-ghost" type="button" id="tools-filter-clear" disabled>Clear filter</button>
+        </div>
+        <div class="cluster" role="group" aria-label="Filter by category">
+          <button class="button button-primary" type="button" data-tool-category="all" aria-pressed="true">All (32)</button>
+          <button class="button button-ghost" type="button" data-tool-category="discovery" aria-pressed="false">Discovery &amp; policy (8)</button>
+          <button class="button button-ghost" type="button" data-tool-category="orchestration" aria-pressed="false">Runs &amp; Goals (8)</button>
+          <button class="button button-ghost" type="button" data-tool-category="board" aria-pressed="false">Board &amp; escalation (3)</button>
+          <button class="button button-ghost" type="button" data-tool-category="review" aria-pressed="false">Review &amp; sync (3)</button>
+          <button class="button button-ghost" type="button" data-tool-category="planning" aria-pressed="false">Planning (10)</button>
+        </div>
+        <p class="result-count" id="tools-count" role="status" aria-live="polite" data-base-text="Showing all 32 agent tools.">Showing all 32 agent tools.</p>
+        <p class="state-empty" id="tools-empty" hidden>No agent tools match this filter. Clear the filter or choose All to show all 32 tools.</p>
+      </section>
+
+      <section aria-labelledby="group-discovery-title">
+        <h2 id="group-discovery-title">Discovery and policy</h2>
+        <p>Inspect configured roles, stage bindings, digests, the shared Definition of Done, watchdog state and advisory decision-model input.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+
+          <article class="card detail-card" id="tool-orchestrate-roles" data-filter-item data-tool="orchestrate_roles" data-category="discovery">
+            <p class="badge badge-accent">Discovery &amp; policy</p>
+            <h3><code>orchestrate_roles</code></h3>
+            <p>List the roles configured in the Orchestrate plugin (name, provider, model, reasoning level, instructions).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody><tr><td colspan="4">None — the parameter schema is an empty object.</td></tr></tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: plain-text role lines formatted by <code>formatRole</code> (name, provider/model or inherit, reasoning level, instructions excerpt), or <code>No orchestration roles configured.</code> when the role store is empty.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-stage" data-filter-item data-tool="orchestrate_stage" data-category="discovery">
+            <p class="badge badge-accent">Discovery &amp; policy</p>
+            <h3><code>orchestrate_stage</code></h3>
+            <p>Resolve the role bound to an orchestration stage (shape, plan, plan-review, interface, worker, review, verify or custom) and return its provider/model/reasoning/instructions. Use the tuple for workflow scripts, or pass the stage name to orchestrate_spawn.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>stage</code></td><td>string, min 1 (shape, plan, plan-review, interface, worker, review, verify or custom)</td><td>Yes</td><td>Stage name whose bound role is resolved.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON with <code>stage</code>, <code>role</code>, <code>inherit</code>, <code>providerId</code>, <code>model</code>, <code>reasoningLevel</code> and <code>instructions</code>. A stage-specific reasoning override is applied before returning.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-digest" data-filter-item data-tool="orchestrate_digest" data-category="discovery">
+            <p class="badge badge-accent">Discovery &amp; policy</p>
+            <h3><code>orchestrate_digest</code></h3>
+            <p>Read the plugin-owned project digest: compact outcomes of past terminal Runs/Goals (objective, status, verified cards, blocker note). It is already injected into planners and the coordinator.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>projectId</code></td><td>string, optional</td><td>No</td><td>Project to read; defaults to the calling thread&rsquo;s project.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON project digest view with compact terminal Run/Goal outcomes: objective, status, verified cards and blocker notes.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-dod" data-filter-item data-tool="orchestrate_dod" data-category="discovery">
+            <p class="badge badge-accent">Discovery &amp; policy</p>
+            <h3><code>orchestrate_dod</code></h3>
+            <p>Return the shared Definition of Done configured in Orchestrate settings. Use it as the baseline for every /orchestrate task alongside the task-specific acceptance criteria; do not replace it.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody><tr><td colspan="4">None — the parameter schema is an empty object.</td></tr></tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: plain text of the shared Definition of Done returned by <code>sharedDefinitionOfDone()</code>.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-watch" data-filter-item data-tool="orchestrate_watch" data-category="discovery">
+            <p class="badge badge-accent">Discovery &amp; policy</p>
+            <h3><code>orchestrate_watch</code></h3>
+            <p>List the threads currently tracked by the Orchestrate watchdog (children and orchestrators) with their resume attempt counts.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody><tr><td colspan="4">None — the parameter schema is an empty object.</td></tr></tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: plain-text lines describing watched child and orchestrator threads with resume attempt counts, or <code>No watched threads.</code></p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-decide" data-filter-item data-tool="orchestrate_decide" data-category="discovery">
+            <p class="badge badge-accent">Discovery &amp; policy</p>
+            <h3><code>orchestrate_decide</code></h3>
+            <p>Ask the optional configured System One decision model for an advisory classification. Kinds: invocation (orchestrate vs direct for a user request), preflight (direct vs lite vs full orchestrate), plan-review (whether a fresh independent plan review is warranted beyond deterministic lint), goal (goal vs orchestrate vs direct), goal-plan (looks_ready vs needs_attention for a goal card plan), planning-mode (one-shot vs structured planning strategy for a Run/Goal from its complexity), run-config (lane lite/full and autonomy supervised/auto for a Run). Advisory only: deterministic rules, hard triggers and human choices always win. If status is error (including setup), continue without the decision model and follow the deterministic rules.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>kind</code></td><td>invocation | preflight | plan-review | goal | goal-plan | planning-mode | run-config</td><td>Yes</td><td>Classification kind requested from the decision model.</td></tr>
+                  <tr><td><code>subject</code></td><td>string, 1&ndash;6000 chars</td><td>Yes</td><td>Request, plan or task text to classify.</td></tr>
+                  <tr><td><code>context</code></td><td>string, max 4000 chars, optional</td><td>No</td><td>Extra context for the classification.</td></tr>
+                  <tr><td><code>withInvocation</code></td><td>boolean, optional</td><td>No</td><td>Include invocation advice alongside the requested kind.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON decision result spread with <code>advisory: true</code> and a note that deterministic rules, hard triggers and human choices still win; on error it returns a hint and callers continue without the model.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-preflight-advice" data-filter-item data-tool="orchestrate_preflight_advice" data-category="discovery">
+            <p class="badge badge-accent">Discovery &amp; policy</p>
+            <h3><code>orchestrate_preflight_advice</code></h3>
+            <p>Read the pending preflight decision-model advice (lane and autonomy) recorded by the composer for this thread and the given request text. Returns {advice: null} when absent, expired or for a different request text.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>text</code></td><td>string, max 1,000,000 chars</td><td>Yes</td><td>Request text the pending advice must match.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ advice: null }</code> when absent, expired or mismatched, otherwise <code>{ advice }</code> with the recorded lane and autonomy recommendation.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-topology" data-filter-item data-tool="orchestrate_topology" data-category="discovery">
+            <p class="badge badge-accent">Discovery &amp; policy</p>
+            <h3><code>orchestrate_topology</code></h3>
+            <p>Set this thread's Orchestrate topology badge so the human sees which lane is running (direct, lite or full) in the thread header. Advisory to the human; changing it from the UI notifies the orchestrator.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>lane</code></td><td>direct | lite | full (<code>topologyLaneSchema</code>)</td><td>Yes</td><td>Topology lane shown and stored for this thread.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON result of <code>setThreadTopology(threadId, lane, false)</code> with the updated thread topology state.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-orchestration-title">
+        <h2 id="group-orchestration-title">Runs, Goals and coordinator</h2>
+        <p>Start child threads, Goals, thread-origin Runs, coordinator threads, submit plans and packets, record grill outcomes and ask for plan review.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+
+          <article class="card detail-card" id="tool-orchestrate-spawn" data-filter-item data-tool="orchestrate_spawn" data-category="orchestration">
+            <p class="badge badge-accent">Runs &amp; Goals</p>
+            <h3><code>orchestrate_spawn</code></h3>
+            <p>Spawn a child thread from a configured orchestration role (or the role bound to an orchestration stage), using that role's provider/model/reasoning level, and register it with the silent-turn watchdog.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>role</code></td><td>string, min 1, optional</td><td>Conditional</td><td>Configured role name; provide this or <code>stage</code>.</td></tr>
+                  <tr><td><code>stage</code></td><td>string, min 1, optional</td><td>Conditional</td><td>Stage whose bound role is used; provide this or <code>role</code>.</td></tr>
+                  <tr><td><code>prompt</code></td><td>string, min 1</td><td>Yes</td><td>Initial instruction for the child thread.</td></tr>
+                  <tr><td><code>title</code></td><td>string, optional</td><td>No</td><td>Optional child thread title.</td></tr>
+                  <tr><td><code>projectId</code></td><td>string, optional</td><td>No</td><td>Project context; defaults to the caller&rsquo;s project.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON spawn result with the child thread record and role/provider/model/reasoning tuple; the child is registered with the silent-turn watchdog.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-coordinator" data-filter-item data-tool="orchestrate_coordinator" data-category="orchestration">
+            <p class="badge badge-accent">Runs &amp; Goals</p>
+            <h3><code>orchestrate_coordinator</code></h3>
+            <p>Start or resume the project's coordinator thread: a persistent agent bound to the `coordinator` stage that proposes Goals and cards for human approval via orchestrate_propose, reports status and follows up. Resends fresh project digest, current state and the message to the existing coordinator thread unless it is gone/archived; nothing starts before approval in the Coordinator dialog, and plans still need human approval from the run's state line.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>message</code></td><td>string, trimmed, 1&ndash;4000 chars</td><td>Yes</td><td>Message sent to the coordinator thread.</td></tr>
+                  <tr><td><code>title</code></td><td>string, max 140 chars, optional</td><td>No</td><td>Optional title when starting the coordinator thread.</td></tr>
+                  <tr><td><code>projectId</code></td><td>string, optional</td><td>No</td><td>Project coordinator to start or resume.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON result from <code>startCoordinator</code> with the coordinator thread reference and delivery state after resending the digest, current state and message.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-goal" data-filter-item data-tool="orchestrate_goal" data-category="orchestration">
+            <p class="badge badge-accent">Runs &amp; Goals</p>
+            <h3><code>orchestrate_goal</code></h3>
+            <p>Start an Orchestrate Goal for the project (board-origin, autonomous command-verified): spawns a planner thread that decomposes the objective into verified Kanvas cards. The plan awaits human approval before the goal runner executes cards. startMode "queue" (default) waits for Goals still in setup to get their plan approved; "parallel" starts planning now while approved Goals run their cards (one worker at a time on the shared repo). grill: true gates planning on the question-host grill interview; pass grillRounds when those answers are already settled (for example from /orchestrate-grill-me) so planning uses them without re-asking. For a thread-owned task where this thread shapes, plans, asks the human and reviews, use orchestrate_run instead.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>objective</code></td><td>string, trimmed, 3&ndash;600 chars</td><td>Yes</td><td>Goal objective decomposed by the planner.</td></tr>
+                  <tr><td><code>doneWhen</code></td><td>string, max 1000 chars, optional</td><td>No</td><td>Completion statement for the Goal.</td></tr>
+                  <tr><td><code>limits</code></td><td>string, max 1000 chars, optional</td><td>No</td><td>Scope limits or constraints.</td></tr>
+                  <tr><td><code>planInput</code></td><td>string, max <code>GOAL_PLAN_INPUT_MAX</code>, optional</td><td>No</td><td>Extra input passed into planning.</td></tr>
+                  <tr><td><code>attachments</code></td><td>array of <code>{ name, content }</code>, optional</td><td>No</td><td>Supporting files supplied to the planner.</td></tr>
+                  <tr><td><code>startMode</code></td><td>queue (default) | parallel</td><td>No</td><td>Whether planning queues behind setup Goals or starts immediately.</td></tr>
+                  <tr><td><code>autonomy</code></td><td>supervised | auto, optional</td><td>No</td><td>Run autonomy for the Goal.</td></tr>
+                  <tr><td><code>planningMode</code></td><td>one-shot | structured, optional</td><td>No</td><td>Planning strategy.</td></tr>
+                  <tr><td><code>reviewPolicy</code></td><td>lenses | commands-only, optional</td><td>No</td><td>Review evidence policy.</td></tr>
+                  <tr><td><code>gitCommit</code>, <code>gitBranch</code>, <code>gitPush</code></td><td>off | per-card | per-goal; off | goal; off | branch | pr</td><td>No</td><td>Git policy overrides for the Goal.</td></tr>
+                  <tr><td><code>grill</code>, <code>grillRounds</code></td><td>boolean optional; pre-answered rounds array (max 2), optional</td><td>No</td><td>Gate planning on the grill interview or reuse settled answers.</td></tr>
+                  <tr><td><code>projectId</code></td><td>string, optional</td><td>No</td><td>Target project; defaults to the caller&rsquo;s project.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ goal }</code> containing the Goal view with its sync summary, planner thread, state and plan awaiting human approval.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-run" data-filter-item data-tool="orchestrate_run" data-category="orchestration">
+            <p class="badge badge-accent">Runs &amp; Goals</p>
+            <h3><code>orchestrate_run</code></h3>
+            <p>Start a thread-origin Orchestrate Run owned by this thread. It does not spawn a planner: shape, plan, questions and plan review stay in this thread's gates, then submit the plan with orchestrate_run_plan. After human approval the runner spawns workers, guards protected paths, runs verification commands and moves Kanvas cards. Lane (lite/full) and autonomy (supervised/auto) are fixed for the run. grill: true gates planning on the origin-thread AskUserQuestion interview; pass grillRounds when those decisions are already settled (for example from /orchestrate-grill-me) so planning uses them without re-asking.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>objective</code></td><td>string, trimmed, 3&ndash;600 chars</td><td>Yes</td><td>Objective owned by this thread&rsquo;s Run.</td></tr>
+                  <tr><td><code>doneWhen</code></td><td>string, max 1000 chars, optional</td><td>No</td><td>Completion statement.</td></tr>
+                  <tr><td><code>limits</code></td><td>string, max 1000 chars, optional</td><td>No</td><td>Scope limits or constraints.</td></tr>
+                  <tr><td><code>planInput</code></td><td>string, max <code>GOAL_PLAN_INPUT_MAX</code>, optional</td><td>No</td><td>Extra input passed into planning.</td></tr>
+                  <tr><td><code>attachments</code></td><td>array of <code>{ name, content }</code>, optional</td><td>No</td><td>Supporting files supplied to the planner.</td></tr>
+                  <tr><td><code>lane</code></td><td>lite | full, default full</td><td>No</td><td>Fixed Run lane for planning and review gates.</td></tr>
+                  <tr><td><code>autonomy</code></td><td>supervised | auto, optional</td><td>No</td><td>Fixed Run autonomy mode.</td></tr>
+                  <tr><td><code>planningMode</code></td><td>one-shot | structured, optional</td><td>No</td><td>Planning strategy for this thread&rsquo;s gates.</td></tr>
+                  <tr><td><code>provenance</code></td><td>run config advice schema, optional</td><td>No</td><td>Records the advice source that informed the config.</td></tr>
+                  <tr><td><code>grill</code>, <code>grillRounds</code></td><td>boolean optional; pre-answered rounds array (max 2), optional</td><td>No</td><td>Gate planning on the origin-thread interview or reuse settled answers.</td></tr>
+                  <tr><td><code>projectId</code></td><td>string, optional</td><td>No</td><td>Target project; defaults to the caller&rsquo;s project.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ run }</code> containing the Run view with its sync summary, lane, autonomy, planning state and origin thread ownership.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-run-plan" data-filter-item data-tool="orchestrate_run_plan" data-category="orchestration">
+            <p class="badge badge-accent">Runs &amp; Goals</p>
+            <h3><code>orchestrate_run_plan</code></h3>
+            <p>Submit the plan for a thread-origin Run in planning. Validates the plan contract and deterministic lint (stale planGeneration and lane mismatch are rejected; an auto Run whose plan has judged criteria is downgraded to supervised with the reason recorded), then moves the Run to awaiting_approval. Only the Run's origin thread may call this.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>runId</code></td><td>string, min 1</td><td>Yes</td><td>Thread-origin Run receiving the plan.</td></tr>
+                  <tr><td><code>planGeneration</code></td><td>integer, min 1</td><td>Yes</td><td>Generation this plan was written against; stale values are rejected.</td></tr>
+                  <tr><td><code>tasks</code></td><td>array, 1&ndash;40 tasks (title, description, files, constraints, criteriaIds, ui, kind, deps, protectedPaths)</td><td>Yes</td><td>Work items the runner delegates to workers.</td></tr>
+                  <tr><td><code>criteria</code></td><td>array, 1&ndash;80 criteria (id, criterion, verify, command)</td><td>Yes</td><td>Acceptance criteria verified by the runner.</td></tr>
+                  <tr><td><code>protectedPaths</code></td><td>array of strings, max 60, default []</td><td>No</td><td>Paths workers must not touch.</td></tr>
+                  <tr><td><code>interface</code>, <code>assumptions</code>, <code>risks</code>, <code>answers</code></td><td>interface nullable optional; string arrays and answers, max 60/60/100</td><td>No</td><td>Interface decision and planning context carried into approval.</td></tr>
+                  <tr><td><code>notes</code>, <code>verifyDone</code>, <code>finalChecks</code></td><td>string max 8000; arrays max 20 and 40</td><td>No</td><td>Plan notes, completion checks and final verification commands.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ saved: true, message, run }</code> with the Run moved to <code>awaiting_approval</code> and <code>planGeneration</code>/<code>planVersion</code> recorded; contract or lint failures reject the call with an error.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-goal-packet" data-filter-item data-tool="orchestrate_goal_packet" data-category="orchestration">
+            <p class="badge badge-accent">Runs &amp; Goals</p>
+            <h3><code>orchestrate_goal_packet</code></h3>
+            <p>Submit the plan packet for an Orchestrate Goal you are planning. The packet becomes the plan shown to the human for approval and then the Kanvas cards executed by the goal runner. Only the goal's current planner thread may call this.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>goalId</code></td><td>string, min 1</td><td>Yes</td><td>Goal being planned.</td></tr>
+                  <tr><td><code>cards</code></td><td>array, 1&ndash;40 <code>goalCardSpecSchema</code> entries: key (lowercase slug, max 24), title (max 160), desc (max 4000), deps (max 40), doneWhen (max 2000), kind, optional ui/files</td><td>Yes</td><td>Kanvas cards the goal runner will execute.</td></tr>
+                  <tr><td><code>notes</code></td><td>string, max 4000 chars, optional</td><td>No</td><td>Planner notes for the human approval view.</td></tr>
+                  <tr><td><code>protectedPaths</code></td><td>array of strings, max 60, optional</td><td>No</td><td>Paths workers must not touch.</td></tr>
+                  <tr><td><code>verifyDone</code></td><td>array of strings, max 20, optional</td><td>No</td><td>Completion verification checks.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ saved: true, message, goal }</code> with the Goal view and sync summary; the packet is stored as the plan awaiting human approval.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-goal-grill-record" data-filter-item data-tool="orchestrate_goal_grill_record" data-category="orchestration">
+            <p class="badge badge-accent">Runs &amp; Goals</p>
+            <h3><code>orchestrate_goal_grill_record</code></h3>
+            <p>Record the grill interview result for an Orchestrate Goal from its question-host thread, or report that the grill failed. On answered, the plugin persists the settled decisions and starts planning; on failed the Goal becomes blocked with the reason. Only the Goal's current question-host thread may call this.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>goalId</code></td><td>string, 1&ndash;128 chars</td><td>Yes</td><td>Goal whose grill interview finished.</td></tr>
+                  <tr><td><code>status</code></td><td>answered | failed</td><td>Yes</td><td>Outcome of the grill interview.</td></tr>
+                  <tr><td><code>rounds</code></td><td>array, max 2 objects: optional index 1&ndash;2, answers array 1&ndash;20 (<code>grillAnswerSchema</code>), optional</td><td>No</td><td>Settled answers when status is <code>answered</code>.</td></tr>
+                  <tr><td><code>error</code></td><td>string, max 4000 chars, optional</td><td>No</td><td>Failure reason when status is <code>failed</code>.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ goal }</code> with the updated Goal view and sync summary (or null when no Goal is present); answered starts planning, failed stores the blocked reason.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-plan-review" data-filter-item data-tool="orchestrate_plan_review" data-category="orchestration">
+            <p class="badge badge-accent">Runs &amp; Goals</p>
+            <h3><code>orchestrate_plan_review</code></h3>
+            <p>Ask the human to review a plan (Markdown, Mermaid allowed) before implementing it. Present the final plan, then wait for the verdict: approved, or changes_requested with inline annotations. After addressing feedback, call orchestrate_plan_review again with the revised plan.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>plan</code></td><td>string, trimmed, 1&ndash;28000 chars</td><td>Yes</td><td>Markdown plan shown for human review (Mermaid allowed).</td></tr>
+                  <tr><td><code>title</code></td><td>string, 1&ndash;120 chars, optional</td><td>No</td><td>Optional plan review title.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: text verdict from the human: approval message <code>Plan approved by the human. Proceed with implementation.</code> plus any recorded notes, or an error/text result when review ends without a verdict; <code>changes_requested</code> returns inline annotations to address before calling again.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-board-title">
+        <h2 id="group-board-title">Board intake, proposals and escalation</h2>
+        <p>Turn feedback into proposed Kanvas cards, queue Goal or card proposals for approval, and park cards with typed escalations.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+
+          <article class="card detail-card" id="tool-orchestrate-intake" data-filter-item data-tool="orchestrate_intake" data-category="board">
+            <p class="badge badge-accent">Board &amp; escalation</p>
+            <h3><code>orchestrate_intake</code></h3>
+            <p>Turn free-form feedback or a request into a proposed Kanvas card on this project's board — never runnable until the human approves it. Idempotent per source text; an optional kind must match a configured task route, and optional deps lists existing Kanvas card ids the card waits for.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>text</code></td><td>string, trimmed, 1..<code>INTAKE_MAX_TEXT</code></td><td>Yes</td><td>Source feedback or request; intake is idempotent per source text.</td></tr>
+                  <tr><td><code>title</code></td><td>string, trimmed, max 140 chars, optional</td><td>No</td><td>Optional card title.</td></tr>
+                  <tr><td><code>kind</code></td><td>string, trimmed, max 32 chars, optional</td><td>No</td><td>Task kind; must match a configured task route.</td></tr>
+                  <tr><td><code>deps</code></td><td>array of existing Kanvas card ids, max <code>COORDINATOR_CARD_DEPS_MAX</code>, optional</td><td>No</td><td>Cards this proposed card waits for.</td></tr>
+                  <tr><td><code>projectId</code></td><td>string, optional</td><td>No</td><td>Board project; defaults to the caller&rsquo;s project.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON intake result with the proposed Kanvas card record, duplicate/reuse information when the source text was already recorded, and awaiting-approval state.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-propose" data-filter-item data-tool="orchestrate_propose" data-category="board">
+            <p class="badge badge-accent">Board &amp; escalation</p>
+            <h3><code>orchestrate_propose</code></h3>
+            <p>Queue a Goal or Kanvas card proposal for the human to approve in the Coordinator dialog. Nothing starts until they approve it, unless a check-in policy passes its policyToken: with autoCreateGoals enabled kind "goal" auto-creates that Goal; with autoCreateCards enabled kind "card" auto-creates that card (and autoStartCards approves and starts its worker). kind "goal" takes objective (plus optional title/doneWhen/limits/planInput); kind "card" takes text (plus optional title/taskKind matching a configured route, and deps: existing Kanvas card ids this card must wait for, applied as the card's dependencies on approval). Pending duplicates are reused instead of adding a second proposal; proposals matching an open Kanvas card or unfinished Goal return created:false with duplicateOf.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>kind</code></td><td>goal | card</td><td>Yes</td><td>Proposal type queued in the Coordinator dialog.</td></tr>
+                  <tr><td><code>title</code></td><td>string, trimmed, max 140 chars, optional</td><td>No</td><td>Proposal title.</td></tr>
+                  <tr><td><code>objective</code></td><td>string, max <code>COORDINATOR_GOAL_OBJECTIVE_MAX</code>, optional</td><td>For goal</td><td>Goal objective.</td></tr>
+                  <tr><td><code>doneWhen</code>, <code>limits</code>, <code>planInput</code></td><td>strings (max <code>COORDINATOR_GOAL_TEXT_MAX</code> / <code>GOAL_PLAN_INPUT_MAX</code>), optional</td><td>No</td><td>Goal completion, limits and planning input.</td></tr>
+                  <tr><td><code>text</code></td><td>string, max <code>INTAKE_MAX_TEXT</code>, optional</td><td>For card</td><td>Card request text.</td></tr>
+                  <tr><td><code>taskKind</code></td><td>string, max 32 chars, optional</td><td>No</td><td>Card task kind matching a configured route.</td></tr>
+                  <tr><td><code>deps</code></td><td>array of existing Kanvas card ids, max <code>COORDINATOR_CARD_DEPS_MAX</code>, optional</td><td>No</td><td>Dependencies applied to the card on approval.</td></tr>
+                  <tr><td><code>policyToken</code></td><td>string, max 128 chars, optional</td><td>No</td><td>Check-in policy token that may auto-create the Goal or card.</td></tr>
+                  <tr><td><code>projectId</code></td><td>string, optional</td><td>No</td><td>Target project.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON proposal result spread with <code>awaitingApproval</code> (boolean), <code>note</code> (queued, auto-created or duplicate explanation) and <code>duplicateOf</code> when an open card or unfinished Goal matches; auto-created results carry <code>goalId</code> or <code>cardId</code> and card approval/start flags.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-escalate" data-filter-item data-tool="orchestrate_escalate" data-category="board">
+            <p class="badge badge-accent">Board &amp; escalation</p>
+            <h3><code>orchestrate_escalate</code></h3>
+            <p>Park a card with a typed escalation when a blocking decision, scope question or conflict needs an answer you cannot settle alone. target "human" waits for the human; target "coordinator" queues a wake for the project coordinator thread. The card blocks for Retry blocked; call it and end your turn instead of guessing or continuing. Omit cardKey when this thread is the card worker.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>text</code></td><td>string, trimmed, 1..<code>ESCALATION_TEXT_MAX</code></td><td>Yes</td><td>Escalation question or blocker statement.</td></tr>
+                  <tr><td><code>kind</code></td><td>question (default) | scope-decision | conflict</td><td>No</td><td>Typed escalation category.</td></tr>
+                  <tr><td><code>target</code></td><td>human (default) | coordinator</td><td>No</td><td>Who must answer; coordinator queues a wake for the project coordinator thread.</td></tr>
+                  <tr><td><code>cardKey</code></td><td>string, trimmed, 1&ndash;40 chars, optional</td><td>No</td><td>Card to park; omit when this thread is the card worker.</td></tr>
+                  <tr><td><code>projectId</code></td><td>string, optional</td><td>No</td><td>Target project.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON result from <code>escalateCard</code> confirming the card is parked and blocked for Retry blocked with the escalation kind, target and text recorded.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-review-title">
+        <h2 id="group-review-title">Review evidence, feed entries and sync overrides</h2>
+        <p>Record fresh-review findings for a worker task, write the product feed entry and handle audited Goal Sync Guard overrides.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+
+          <article class="card detail-card" id="tool-orchestrate-run-review" data-filter-item data-tool="orchestrate_run_review" data-category="review">
+            <p class="badge badge-accent">Review &amp; sync</p>
+            <h3><code>orchestrate_run_review</code></h3>
+            <p>Record the active Run or Goal task's final fresh-review evidence (reviewPolicy=lenses). Only the task's current worker thread may call it while the task is running. It requires correctness+standards lenses plus ui per the task kind's route uiLens policy (auto: planner ui flag; always/never override), unique lens entries, non-empty citations, findings=0 for verdict passed or findings&gt;0 for verdict fixed. The runner will not accept the task without this evidence.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs (<code>runReviewInputSchema</code>)</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>runId</code></td><td>string, 1&ndash;128 chars</td><td>Yes</td><td>Run owning the task.</td></tr>
+                  <tr><td><code>taskKey</code></td><td>string, 1&ndash;64 chars</td><td>Yes</td><td>Task receiving review evidence.</td></tr>
+                  <tr><td><code>verdict</code></td><td>passed | fixed | failed</td><td>Yes</td><td>Review outcome; passed needs findings 0, fixed needs findings &gt; 0.</td></tr>
+                  <tr><td><code>summary</code></td><td>string, 1&ndash;4000 chars</td><td>Yes</td><td>Fresh-review summary.</td></tr>
+                  <tr><td><code>citations</code></td><td>array of strings, 1&ndash;60 entries</td><td>Yes</td><td>Non-empty evidence citations.</td></tr>
+                  <tr><td><code>lenses</code></td><td>array, 1&ndash;10 entries: lens, findings, optional blocking, optional unverified array</td><td>Yes</td><td>Unique lens entries covering required lenses.</td></tr>
+                  <tr><td><code>treeHash</code>, <code>round</code>, <code>confirm</code>, <code>acceptanceFailed</code></td><td>optional string max 128; round 1&ndash;10; booleans</td><td>No</td><td>Review binding and confirmation metadata.</td></tr>
+                  <tr><td><code>telemetry</code>, <code>backlog</code></td><td>optional telemetry counts; backlog array max 30 of lens/severity/file/summary/evidence</td><td>No</td><td>Reviewer/verifier counts and non-blocking follow-up backlog.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ saved: true, message, run }</code> confirming review evidence saved for the task and returning the updated Run view with the review recorded.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-feed-entry" data-filter-item data-tool="orchestrate_feed_entry" data-category="review">
+            <p class="badge badge-accent">Review &amp; sync</p>
+            <h3><code>orchestrate_feed_entry</code></h3>
+            <p>Record the product feed entry for the active Run/Goal task or individually run Kanvas card you are finishing. Only the task's current worker thread may call it while the task is running. For a Run/Goal task pass runId and taskKey; for a Kanvas card run individually pass taskKey (the card id) and omit runId. Give a plain one-line sentence telling the user what changed (not the code), the change type you choose (new = new or changed, fix = fixes a bug, routine = maintenance), and an optional repo-relative screenshot path when the card changed something visible. The runner writes the feed entry when the card finishes; entries stay readable after the card, Goal and Run are archived.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs (<code>runFeedInputSchema</code>)</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>runId</code></td><td>string, 1&ndash;128 chars, optional</td><td>No</td><td>Pass for a Run/Goal task; omit for an individually run Kanvas card.</td></tr>
+                  <tr><td><code>taskKey</code></td><td>string, 1&ndash;64 chars</td><td>Yes</td><td>Run task key or Kanvas card id.</td></tr>
+                  <tr><td><code>sentence</code></td><td>string, trimmed, 1..<code>FEED_SENTENCE_MAX</code></td><td>Yes</td><td>Plain one-line user-facing sentence describing what changed, not the code.</td></tr>
+                  <tr><td><code>type</code></td><td>new | fix | routine</td><td>Yes</td><td>Change type: new or changed, bug fix, or maintenance.</td></tr>
+                  <tr><td><code>screenshot</code></td><td>string, max 300 chars, optional</td><td>No</td><td>Repo-relative screenshot path for visible changes.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ saved: true, message }</code>, or <code>{ saved: true, message, run }</code> for a Run/Goal task, confirming the feed entry stored; the entry remains readable after archiving.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-manual-override" data-filter-item data-tool="orchestrate_manual_override" data-category="review">
+            <p class="badge badge-accent">Review &amp; sync</p>
+            <h3><code>orchestrate_manual_override</code></h3>
+            <p>Record an audited manual override for Goal Sync Guard drift with a required reason. mode ack acknowledges only the current probed drift fingerprint; mode cancel_goal_and_cards stops (when active, requires stop:true) then clears the Goal through the existing primitives and marks its cards superseded. Writes a bounded audit record, one feed entry and one coordinator event.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>projectId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Project receiving the override.</td></tr>
+                  <tr><td><code>reason</code></td><td>string, trimmed, 1..<code>SYNC_MAX_REASON_LEN</code></td><td>Yes</td><td>Audited reason for overriding Goal Sync Guard drift.</td></tr>
+                  <tr><td><code>goalId</code></td><td>string, trimmed, 1&ndash;128 chars, optional</td><td>No</td><td>Goal whose drift is acknowledged or cancelled.</td></tr>
+                  <tr><td><code>paths</code></td><td>array of strings, max <code>SYNC_MAX_PATHS</code>, optional</td><td>No</td><td>Drift paths covered by the override.</td></tr>
+                  <tr><td><code>mode</code></td><td>ack (default) | cancel_goal_and_cards</td><td>No</td><td>Acknowledge only the current drift fingerprint or stop and clear the Goal and cards.</td></tr>
+                  <tr><td><code>stop</code></td><td>boolean, optional</td><td>Conditional</td><td>Required true when cancelling an active Goal.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON override result from <code>runManualOverride</code> with the bounded audit record, one feed entry and one coordinator event; cancellation marks the Goal cards superseded.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-planning-title">
+        <h2 id="group-planning-title">Planning session lifecycle</h2>
+        <p>Start plugin-owned planning sessions, read persisted state, record batched answers, first reactions, interface decisions and revisions, or cancel the session.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+
+          <article class="card detail-card" id="tool-orchestrate-planning-start" data-filter-item data-tool="orchestrate_planning_start" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_start</code></h3>
+            <p>Start a plugin-owned planning session. mode structured runs shape → plan+critic → batched questions → interface when required → deterministic lint → conditional plan review; mode one-shot runs the single-pass planner with self-audit. State, stage outputs, receipts and errors persist in SQLite and survive plugin restarts.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>request</code></td><td>string, trimmed, 1&ndash;60000 chars</td><td>Yes</td><td>Planning request text.</td></tr>
+                  <tr><td><code>projectId</code></td><td>string, 1&ndash;128 chars, optional</td><td>No</td><td>Target project.</td></tr>
+                  <tr><td><code>originKind</code>, <code>originThreadId</code>, <code>targetId</code></td><td>board | thread (default thread); nullable optional thread id (max 128); nullable optional target id (max 128)</td><td>No</td><td>Origin and target linked to the planning session.</td></tr>
+                  <tr><td><code>mode</code>, <code>lane</code>, <code>autonomy</code></td><td>one-shot | structured; lite | full; supervised | auto, optional</td><td>No</td><td>Planning strategy, Run lane and autonomy.</td></tr>
+                  <tr><td><code>doneWhen</code>, <code>limits</code>, <code>planInput</code></td><td>strings, max 4000 / 4000 / <code>GOAL_PLAN_INPUT_MAX</code>, optional</td><td>No</td><td>Completion, limits and extra planning input.</td></tr>
+                  <tr><td><code>attachments</code>, <code>definitionOfDone</code></td><td>attachment array; string max 60000, optional</td><td>No</td><td>Supporting files and Definition of Done override.</td></tr>
+                  <tr><td><code>grill</code></td><td><code>planningGrillSchema</code>: rounds array 1&ndash;2, optional answeredAt/threadId</td><td>No</td><td>Grill interview context carried into planning.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session }</code> with the persisted planning session: id, status, mode, stage, generation, version, outputs, receipts and errors.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-planning-get" data-filter-item data-tool="orchestrate_planning_get" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_get</code></h3>
+            <p>Read one persisted planning session (stage, generation, version, outputs, receipts, errors, in-flight workflow).</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>sessionId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Persisted planning session to read.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session, interaction, receipts }</code>; when no session exists returns <code>{ session: null, interaction: null, receipts: [] }</code>. Session carries stage, generation, version, outputs, errors and in-flight workflow.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-planning-answer-questions" data-filter-item data-tool="orchestrate_planning_answer_questions" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_answer_questions</code></h3>
+            <p>Record the batched answer round for a planning session waiting at the questions gate, then continue to the interface or lint stage.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>sessionId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Session waiting at the questions gate.</td></tr>
+                  <tr><td><code>generation</code>, <code>version</code></td><td>integers, min 1</td><td>Yes</td><td>Optimistic concurrency tokens; stale values are rejected.</td></tr>
+                  <tr><td><code>answers</code></td><td>array of values, 1&ndash;100 entries</td><td>Yes</td><td>Batched answer round recorded for the session.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session }</code> reflecting the questions action recorded and continued workflow toward interface or deterministic lint.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-planning-questions-fail" data-filter-item data-tool="orchestrate_planning_questions_fail" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_questions_fail</code></h3>
+            <p>Report that the planning question-host could not get answers (AskUserQuestion unavailable, failed or timed out). Only this session's question-host thread may call it while the questions gate is waiting.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>sessionId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Session at the questions gate.</td></tr>
+                  <tr><td><code>generation</code>, <code>version</code></td><td>integers, min 1</td><td>Yes</td><td>Optimistic concurrency tokens.</td></tr>
+                  <tr><td><code>reason</code></td><td>string, trimmed, 1&ndash;4000 chars</td><td>Yes</td><td>Why the question-host could not obtain answers.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session: failed }</code> with the failed planning session state persisted.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-planning-first-reaction" data-filter-item data-tool="orchestrate_planning_first_reaction" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_first_reaction</code></h3>
+            <p>Record the decision-maker's first reaction verbatim before any interface proposals are shown.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>sessionId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Session before interface proposals.</td></tr>
+                  <tr><td><code>generation</code>, <code>version</code></td><td>integers, min 1</td><td>Yes</td><td>Optimistic concurrency tokens.</td></tr>
+                  <tr><td><code>text</code></td><td>string, trimmed, 1&ndash;4000 chars</td><td>Yes</td><td>Verbatim first reaction recorded before proposals.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session }</code> with the first-reaction action recorded in the planning session.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-planning-interface-pick" data-filter-item data-tool="orchestrate_planning_interface_pick" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_interface_pick</code></h3>
+            <p>Record the human interface option pick as a selection receipt, then continue to deterministic plan lint.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>sessionId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Session with an interface decision gate.</td></tr>
+                  <tr><td><code>generation</code>, <code>version</code></td><td>integers, min 1</td><td>Yes</td><td>Optimistic concurrency tokens.</td></tr>
+                  <tr><td><code>optionId</code></td><td>string, trimmed, 1&ndash;64 chars</td><td>Yes</td><td>Chosen interface option identifier.</td></tr>
+                  <tr><td><code>agreementNote</code></td><td>string, max 2000 chars, optional</td><td>No</td><td>Optional note accompanying the pick.</td></tr>
+                  <tr><td><code>agreesWithFirstReaction</code></td><td>boolean, optional</td><td>No</td><td>Whether the pick agrees with the recorded first reaction.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session }</code> with the selection receipt recorded and deterministic plan lint next.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-planning-interface-resolve" data-filter-item data-tool="orchestrate_planning_interface_resolve" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_interface_resolve</code></h3>
+            <p>Resolve an interface decision gate by answering a human-decision-required/research-needed route or requesting one bounded repair-brief loop.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>sessionId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Session with an interface decision gate.</td></tr>
+                  <tr><td><code>generation</code>, <code>version</code></td><td>integers, min 1</td><td>Yes</td><td>Optimistic concurrency tokens.</td></tr>
+                  <tr><td><code>action</code></td><td>answer | repair</td><td>Yes</td><td>Answer the decision route or request one bounded repair loop.</td></tr>
+                  <tr><td><code>answer</code>, <code>challenge</code></td><td>strings, max 4000 chars, optional</td><td>No</td><td>Answer text or challenge explanation.</td></tr>
+                  <tr><td><code>repairIds</code></td><td>array of strings, max 8 entries of 1&ndash;64 chars, optional</td><td>No</td><td>Proposal ids covered by the repair request.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session }</code> with the interface decision or bounded repair request recorded.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-planning-challenge-interface" data-filter-item data-tool="orchestrate_planning_challenge_interface" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_challenge_interface</code></h3>
+            <p>Overturn a settled interface pick with a written challenge; re-grounds proposals in a new plan generation.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>sessionId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Session with a settled interface pick.</td></tr>
+                  <tr><td><code>generation</code>, <code>version</code></td><td>integers, min 1</td><td>Yes</td><td>Optimistic concurrency tokens.</td></tr>
+                  <tr><td><code>reason</code></td><td>string, trimmed, 1&ndash;4000 chars</td><td>Yes</td><td>Written challenge overturning the settled pick.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session }</code> with a new plan generation that re-grounds interface proposals.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-planning-revise" data-filter-item data-tool="orchestrate_planning_revise" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_revise</code></h3>
+            <p>Revise a planning session (human plan changes or a blocked review): increments generation, invalidates stale workflow output and re-runs from shape or plan.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>sessionId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Planning session to revise.</td></tr>
+                  <tr><td><code>generation</code>, <code>version</code></td><td>integers, min 1</td><td>Yes</td><td>Optimistic concurrency tokens.</td></tr>
+                  <tr><td><code>feedback</code></td><td>string, trimmed, 1&ndash;8000 chars</td><td>Yes</td><td>Human plan changes or blocked-review feedback.</td></tr>
+                  <tr><td><code>challenge</code></td><td>string, max 8000 chars, optional</td><td>No</td><td>Optional challenge accompanying the revision.</td></tr>
+                  <tr><td><code>stage</code></td><td>shape | plan | lint, optional</td><td>No</td><td>Explicit re-run starting stage; defaults to the normal plan flow.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session }</code> with generation incremented, stale workflow output invalidated and the workflow re-run.</p>
+          </article>
+
+          <article class="card detail-card" id="tool-orchestrate-planning-cancel" data-filter-item data-tool="orchestrate_planning_cancel" data-category="planning">
+            <p class="badge badge-accent">Planning</p>
+            <h3><code>orchestrate_planning_cancel</code></h3>
+            <p>Cancel a planning session: invalidates any in-flight workflow output, stops the workflow run and persists the cancelled state.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Inputs</caption>
+                <thead><tr><th scope="col">Field</th><th scope="col">Type / values</th><th scope="col">Required</th><th scope="col">Purpose</th></tr></thead>
+                <tbody>
+                  <tr><td><code>sessionId</code></td><td>string, trimmed, 1&ndash;128 chars</td><td>Yes</td><td>Planning session to cancel.</td></tr>
+                  <tr><td><code>generation</code></td><td>integer, min 1, optional</td><td>No</td><td>Expected generation guard.</td></tr>
+                  <tr><td><code>version</code></td><td>integer, min 1, optional</td><td>No</td><td>Expected version guard.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <p><strong>Outputs</strong>: JSON <code>{ session }</code> with the cancelled planning session persisted after its in-flight workflow output is invalidated and stopped.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="related-title">
+        <h2 id="related-title">Related reference</h2>
+        <ul class="cross-links">
+          <li><a href="workflow.html">Workflow, stages and lanes</a> &mdash; stage bindings, topology lanes and planning stages behind <code>orchestrate_stage</code>, <code>orchestrate_run_plan</code> and the planning tools.</li>
+          <li><a href="lifecycle.html">Lifecycle</a> &mdash; Run, Goal, card and planning session states, transitions and gates.</li>
+          <li><a href="protocol.html">RPC and HTTP</a> &mdash; the engine surface behind these agent tools.</li>
+          <li><a href="dashboard.html">Dashboard</a> &mdash; coordinator dialog, Kanvas board and feed surfaces that receive tool results.</li>
+          <li><a href="cli.html">CLI commands</a> and <a href="cli-ops.html">CLI Ops</a> &mdash; command equivalents for operators.</li>
+          <li><a href="settings.html">Settings and configuration</a> &mdash; config keys, prompts and policy defaults read by these tools.</li>
+          <li><a href="reference.html">Reference hub</a> &mdash; searchable index of every reference page.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="tools.html">Agent tools</a> · <a href="workflow.html">Workflow</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      var input = document.getElementById("tools-filter");
+      var clear = document.getElementById("tools-filter-clear");
+      var count = document.getElementById("tools-count");
+      var empty = document.getElementById("tools-empty");
+      if (!input || !clear || !count || !empty) return;
+      var categoryButtons = Array.prototype.slice.call(document.querySelectorAll("[data-tool-category]"));
+      var items = Array.prototype.slice.call(document.querySelectorAll("[data-filter-item]"));
+      var total = items.length;
+      var baseText = count.getAttribute("data-base-text");
+      var activeCategory = "all";
+      var texts = items.map(function (item) {
+        return ((item.getAttribute("data-tool") || "") + " " + item.textContent).toLowerCase();
+      });
+      function applyFilter() {
+        var query = input.value.trim().toLowerCase();
+        var terms = query.split(/\s+/).filter(function (t) { return t !== ""; });
+        var shown = 0;
+        for (var i = 0; i < items.length; i += 1) {
+          var categoryOk = activeCategory === "all" || items[i].getAttribute("data-category") === activeCategory;
+          var hit = categoryOk && terms.every(function (t) { return texts[i].indexOf(t) !== -1; });
+          items[i].hidden = !hit;
+          if (hit) shown += 1;
+        }
+        clear.disabled = query === "" && activeCategory === "all";
+        if (terms.length === 0 && activeCategory === "all") {
+          count.textContent = baseText;
+        } else {
+          count.textContent = "Showing " + shown + " of " + total + " agent tools" +
+            (activeCategory === "all" ? "" : " in " + activeCategory) +
+            (query === "" ? "." : " for \"" + input.value.trim() + "\".");
+        }
+        empty.hidden = shown !== 0;
+        var groups = document.querySelectorAll("[data-group-count]");
+        for (var g = 0; g < groups.length; g += 1) {
+          var section = groups[g].parentNode;
+          var cards = section ? section.querySelectorAll("[data-filter-item]") : [];
+          var visible = 0;
+          for (var c = 0; c < cards.length; c += 1) if (!cards[c].hidden) visible += 1;
+          groups[g].textContent = visible === 0
+            ? "No matching agent tools in this group."
+            : visible + " of " + cards.length + " tools shown";
+          groups[g].hidden = false;
+        }
+      }
+      for (var b = 0; b < categoryButtons.length; b += 1) {
+        (function (button) {
+          button.addEventListener("click", function () {
+            activeCategory = button.getAttribute("data-tool-category") || "all";
+            for (var c = 0; c < categoryButtons.length; c += 1) {
+              var on = categoryButtons[c] === button;
+              categoryButtons[c].setAttribute("aria-pressed", on ? "true" : "false");
+              categoryButtons[c].classList.toggle("button-primary", on);
+              categoryButtons[c].classList.toggle("button-ghost", !on);
+            }
+            applyFilter();
+          });
+        })(categoryButtons[b]);
+      }
+      input.addEventListener("input", applyFilter);
+      clear.addEventListener("click", function () {
+        input.value = "";
+        activeCategory = "all";
+        for (var c = 0; c < categoryButtons.length; c += 1) {
+          var isAll = categoryButtons[c].getAttribute("data-tool-category") === "all";
+          categoryButtons[c].setAttribute("aria-pressed", isAll ? "true" : "false");
+          categoryButtons[c].classList.toggle("button-primary", isAll);
+          categoryButtons[c].classList.toggle("button-ghost", !isAll);
+        }
+        applyFilter();
+        input.focus();
+      });
+      applyFilter();
+    })();
+  </script>
+</body>
+</html>

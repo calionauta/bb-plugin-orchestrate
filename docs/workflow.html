@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Exhaustive Orchestrate workflow reference: default stages, stage bindings, topology lanes direct/lite/full, RunLane, RunAutonomy, planning stages and statuses, plan-lint, plan-review gates and Kanvas board behavior.">
+  <title>Workflow, stages and lanes — Orchestrate reference</title>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/demos.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li><a href="settings.html">Settings</a></li>
+          <li><a href="workflow.html" aria-current="page">Workflow</a></li>
+          <li><a href="cli.html">CLI</a></li>
+          <li><a href="cli-ops.html">CLI Ops</a></li>
+          <li><a href="tools.html">Agent Tools</a></li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html">Dashboard</a></li>
+          <li><a href="lifecycle.html">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li aria-current="page">Workflow</li>
+        </ol>
+      </nav>
+
+      <section class="reveal" aria-labelledby="workflow-title">
+        <p class="eyebrow">Reference · Workflow, stages and lanes</p>
+        <h1 id="workflow-title">Stages, lanes, planning and Kanvas</h1>
+        <p class="lede">Orchestrate runs implementation work through ten default stages from <code>DEFAULT_STAGES</code> (<code>server.ts:480-491</code>), selected and bounded by a thread topology lane (<code>direct</code>, <code>lite</code>, <code>full</code> from <code>topologyLaneSchema</code>, <code>server.ts:1492</code>), a Run lane (<code>RunLane</code> <code>lite</code> / <code>full</code>, <code>lib/run.ts:8</code>) and a Run autonomy mode (<code>RunAutonomy</code> <code>supervised</code> / <code>auto</code>, <code>lib/run.ts:9</code>).</p>
+        <p>This page documents each stage binding field, configurable extra stages, task-kind routing from <code>lib/team.ts</code>, the planning runner stages and statuses, the deterministic plan-lint and conditional plan-review gates, and how the Kanvas board behaves in <code>assets/kanvas.py</code> and <code>assets/kanvas.html</code>.</p>
+        <p class="notice">Source module boundaries matter here: <code>lib/team.ts</code> is referenced only for <code>TaskRoute</code> (<code>lib/team.ts:5</code>), <code>UiLensPolicy</code> (<code>lib/team.ts:3</code>), <code>ReviewLensDef</code> (<code>lib/team.ts:20</code>) and stage routing (<code>lib/team.ts:162-202</code>). It defines no lifecycle statuses and is never a source for Run, Goal, planning or card statuses.</p>
+      </section>
+
+      <section aria-labelledby="lanes-title">
+        <h2 id="lanes-title">Topology lanes, RunLane and autonomy</h2>
+        <p>Topology is chosen per thread with <code>topologyLaneSchema = z.enum(["direct", "lite", "full"])</code> at <code>server.ts:1492</code>. The corresponding labels at <code>server.ts:1494-1498</code> define what each topology lane does:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">TopologyLane</th>
+                <th scope="col">Label / behavior</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>direct</code></td>
+                <td>Implement directly in this thread, without planning or review workflows.</td>
+              </tr>
+              <tr>
+                <td><code>lite</code></td>
+                <td>Use the lite lane: one shape+plan workflow, deterministic lint, one worker and generalist review.</td>
+              </tr>
+              <tr>
+                <td><code>full</code></td>
+                <td>Use the full lane: shape, plan and critic, human approval, interface when needed, conditional plan review, workers, generalist review and verification.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Thread topology is read and written through <code>thread_topology_get</code> / <code>thread_topology_set</code> (<code>server.ts:1818-1838</code>). When an active Run exists, <code>setThreadTopology</code> applies the lane change to that Run (<code>server.ts:4106-4132</code>); otherwise the lane is stored under the thread&rsquo;s <code>topology</code> record with <code>lane</code> and <code>updatedAt</code>.</p>
+
+        <div class="grid grid-2">
+          <article class="card">
+            <h3>RunLane — <code>lite</code> | <code>full</code></h3>
+            <p><code>lib/run.ts:8</code> defines <code>RunLane = "lite" | "full"</code>. A Run stores its lane as <code>runLaneSchema</code> (default <code>full</code> in Run creation schemas, <code>server.ts:1033</code> and <code>:1235</code>). It controls whether the planning session starts with <code>lite-plan</code> or <code>shape</code> and whether the conditional <code>plan-review</code> stage can run: review triggers are evaluated only when <code>session.mode === "structured" &amp;&amp; session.lane === "full"</code> (<code>lib/planning.ts:1885-1890</code>).</p>
+          </article>
+          <article class="card">
+            <h3>RunAutonomy — <code>supervised</code> | <code>auto</code></h3>
+            <p><code>lib/run.ts:9</code> defines <code>RunAutonomy = "supervised" | "auto"</code>. Autonomy is carried on Run records (<code>server.ts:833</code>, <code>:946</code>, <code>:957</code>, <code>:1034</code>, default <code>supervised</code> at <code>server.ts:1046</code>). It drives the plan-lint downgrade behavior below and the autonomy gate settings.</p>
+          </article>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Config key</th>
+                <th scope="col">Allowed values</th>
+                <th scope="col">Default</th>
+                <th scope="col">Gate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>runAutonomy</code></td>
+                <td><code>supervised</code> | <code>auto</code></td>
+                <td><code>supervised</code></td>
+                <td>Autonomy gate for thread-origin Runs (<code>lib/config.ts:276</code>).</td>
+              </tr>
+              <tr>
+                <td><code>goalAutonomy</code></td>
+                <td><code>supervised</code> | <code>auto</code></td>
+                <td><code>auto</code></td>
+                <td>Autonomy gate for board-origin Goals (<code>lib/config.ts:276</code>).</td>
+              </tr>
+              <tr>
+                <td><code>runReviewPolicy</code></td>
+                <td><code>lenses</code> | <code>commands-only</code></td>
+                <td><code>lenses</code></td>
+                <td>Review policy for Runs (<code>lib/config.ts:276</code>).</td>
+              </tr>
+              <tr>
+                <td><code>goalReviewPolicy</code></td>
+                <td><code>lenses</code> | <code>commands-only</code></td>
+                <td><code>lenses</code></td>
+                <td>Review policy for Goals (<code>lib/config.ts:276</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Both review-policy keys are validated as <code>"lenses" | "commands-only"</code> (<code>lib/config.ts:224-227</code>, narrowed at <code>:437</code>) and both autonomy keys are narrowed to <code>"supervised" | "auto"</code> (<code>lib/config.ts:443</code>).</p>
+
+        <div class="demo-panel" data-lane-explorer aria-busy="false">
+          <p><span class="badge badge-accent local-simulation">Local simulation — no live BB connection</span></p>
+          <h3 id="lane-explorer-title">Lane walk</h3>
+          <p id="lane-explorer-help">Choose a topology lane to preview the stages it keeps in play. The comparison is a local UI aid; the table above is authoritative.</p>
+          <div class="filter-bar" role="group" aria-labelledby="lane-explorer-title">
+            <button class="button" type="button" data-lane-choice="direct" aria-pressed="false">direct</button>
+            <button class="button" type="button" data-lane-choice="lite" aria-pressed="false">lite</button>
+            <button class="button button-primary" type="button" data-lane-choice="full" aria-pressed="true">full</button>
+            <button class="button button-ghost" type="button" data-lane-reset disabled>Reset to full</button>
+          </div>
+          <div id="lane-panel" role="region" aria-live="polite" aria-label="Selected lane summary">
+            <p><strong>full lane:</strong> shape, plan and critic, human approval, interface when needed, conditional plan review, workers, generalist review and verification.</p>
+            <ol class="demo-pipeline" aria-label="Full lane planning stages preview">
+              <li class="demo-stage" data-lane-stage="shape" data-state="active">shape</li>
+              <li class="demo-stage" data-lane-stage="plan" data-state="active">plan</li>
+              <li class="demo-stage" data-lane-stage="critique" data-state="active">critique</li>
+              <li class="demo-stage" data-lane-stage="questions" data-state="active">questions</li>
+              <li class="demo-stage" data-lane-stage="interface" data-state="active">interface</li>
+              <li class="demo-stage" data-lane-stage="lint" data-state="active">lint</li>
+              <li class="demo-stage" data-lane-stage="plan-review" data-state="active">plan-review</li>
+            </ol>
+          </div>
+          <p class="demo-status" data-lane-status aria-live="polite">Showing the full lane.</p>
+        </div>
+      </section>
+
+      <section aria-labelledby="stages-title">
+        <h2 id="stages-title">Default stages — <code>DEFAULT_STAGES</code></h2>
+        <p><code>DEFAULT_STAGES</code> at <code>server.ts:480-491</code> is the fixed inventory every project starts with. <code>listStageBindings</code> (<code>server.ts:5354-5367</code>) always returns these ten stages first, then appends any configurable extra stages present in the <code>stages</code> map.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">#</th>
+                <th scope="col">Stage</th>
+                <th scope="col">Workflow role</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>1</td><td><code>shape</code></td><td>Structured planning: scope, criteria, assumptions and questions.</td></tr>
+              <tr><td>2</td><td><code>plan</code></td><td>Planning: turn the shape into tasks, dependencies and verification criteria; also used by <code>lite-plan</code>, <code>one-shot</code> and the critic.</td></tr>
+              <tr><td>3</td><td><code>plan-review</code></td><td>Conditional fresh plan reviewer, run before implementation when the full-lane plan hits a trigger.</td></tr>
+              <tr><td>4</td><td><code>interface</code></td><td>UI direction workflow when the interface brief is required.</td></tr>
+              <tr><td>5</td><td><code>worker</code></td><td>Implementation worker for a card; alternate stage via task route, with optional escalation.</td></tr>
+              <tr><td>6</td><td><code>review</code></td><td>Generalist fresh review lens stage; alternate via task route.</td></tr>
+              <tr><td>7</td><td><code>review-delta</code></td><td>Follow-up review of changes made after a review round.</td></tr>
+              <tr><td>8</td><td><code>verify</code></td><td>Verification stage running the task&rsquo;s checks; alternate via task route.</td></tr>
+              <tr><td>9</td><td><code>acceptance</code></td><td>Human acceptance gate; alternate via task route.</td></tr>
+              <tr><td>10</td><td><code>coordinator</code></td><td>Coordinator role for plan-review dialogue and orchestration handoffs.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="bindings-title">
+        <h2 id="bindings-title">Stage bindings and configurable extra stages</h2>
+        <p>Each stage binding is a <code>StageBinding</code> (<code>stageBindingSchema</code>, <code>server.ts:493-497</code>) with three fields:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Field</th>
+                <th scope="col">Type / limit</th>
+                <th scope="col">Meaning</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>stage</code></td>
+                <td>string, trimmed, 1–48 chars</td>
+                <td>Name of the stage being bound. Default stages come from <code>DEFAULT_STAGES</code>; additional names are configurable extra stages.</td>
+              </tr>
+              <tr>
+                <td><code>role</code></td>
+                <td>string, trimmed, max 48 chars</td>
+                <td>Role bound to the stage; provider, model and instructions come from the named role. Empty means unbound.</td>
+              </tr>
+              <tr>
+                <td><code>reasoningLevel</code></td>
+                <td>optional string, trimmed, max 32 chars</td>
+                <td>Optional per-stage reasoning override; omitted from stored output when empty.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p><code>listStageBindings</code> computes <code>extra</code> as the keys of the persisted <code>stages</code> map that are not members of <code>DEFAULT_STAGES</code>, then maps <code>[...DEFAULT_STAGES, ...extra]</code> to <code>{ stage, role, reasoningLevel? }</code> (<code>server.ts:5354-5367</code>). This is how configurable extra or custom stages appear after the ten defaults without changing <code>DEFAULT_STAGES</code>. <code>stageReasoningOverride</code> (<code>server.ts:5368-5378</code>) prefers the direct stage override and falls back to an optional fallback stage.</p>
+        <pre id="binding-example"><code>{
+  "stage": "worker",
+  "role": "implementation-worker",
+  "reasoningLevel": "high"
+}</code></pre>
+        <p><button class="copy-button" type="button" data-copy-target="#binding-example">Copy binding example</button></p>
+      </section>
+
+      <section aria-labelledby="routing-title">
+        <h2 id="routing-title">Task-kind routes and stage routing</h2>
+        <p><code>lib/team.ts</code> supplies task-kind routing types only: <code>TaskRoute</code> (<code>lib/team.ts:5</code>), <code>UiLensPolicy</code> (<code>lib/team.ts:3</code>) and <code>ReviewLensDef</code> (<code>lib/team.ts:20</code>). Routing helpers at <code>lib/team.ts:162-202</code> choose stages and fall back to the default bindings. This module is not a lifecycle status source.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Type / field</th>
+                <th scope="col">Shape</th>
+                <th scope="col">Behavior</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>UiLensPolicy</code></td>
+                <td><code>"auto" | "always" | "never"</code></td>
+                <td>When the built-in <code>ui</code> review lens runs: <code>auto</code> follows the task&rsquo;s <code>ui</code> flag; <code>always</code> and <code>never</code> override it.</td>
+              </tr>
+              <tr>
+                <td><code>ReviewLensDef</code></td>
+                <td><code>{ name: string; prompt: string }</code></td>
+                <td>Custom review lens definition alongside built-in lenses <code>correctness</code>, <code>standards</code> and <code>ui</code>.</td>
+              </tr>
+              <tr>
+                <td><code>TaskRoute</code></td>
+                <td><code>kind</code>, <code>description</code>, <code>stage</code>, <code>lenses</code>, <code>uiLens</code>, <code>escalateStage</code>, <code>reviewStage</code>, <code>verifyStage</code>, <code>acceptanceStage</code></td>
+                <td>Maps a task kind to a worker stage, extra lenses, UI lens policy and optional alternate review, verify, acceptance and escalation stages.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Routing helper</th>
+                <th scope="col">Resolution</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>resolveWorkerStage</code></td>
+                <td>Uses <code>route.stage</code> when bound, else <code>worker</code>. After a failed verification (<code>escalated</code>), uses <code>route.escalateStage</code> when non-empty, different from the base stage and bound; otherwise keeps the base stage.</td>
+              </tr>
+              <tr>
+                <td><code>resolveReviewStage</code></td>
+                <td>Uses <code>route.reviewStage</code> when non-empty and bound; else <code>review</code>.</td>
+              </tr>
+              <tr>
+                <td><code>resolveVerifyStage</code></td>
+                <td>Uses <code>route.verifyStage</code> when non-empty and bound; else <code>verify</code>.</td>
+              </tr>
+              <tr>
+                <td><code>resolveAcceptanceStage</code></td>
+                <td>Uses <code>route.acceptanceStage</code> when non-empty and bound; else <code>acceptance</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Limits in <code>lib/team.ts</code> constrain routes and lenses: <code>MAX_TASK_ROUTES = 20</code>, <code>MAX_ROUTE_LENSES = 12</code>, <code>MAX_CUSTOM_LENSES = 8</code>; route kinds match <code>^[a-z0-9][a-z0-9-]{0,31}$</code> and lens names match <code>^[a-z][a-z0-9-]{0,31}$</code>.</p>
+      </section>
+
+      <section aria-labelledby="planning-title">
+        <h2 id="planning-title">Planning stages, statuses and transitions</h2>
+        <p>The planning runner in <code>lib/planning.ts</code> is the single owner of planning session transitions (<code>lib/planning.ts:1027</code>). Its stage type <code>PlanningStageName</code> (<code>lib/planning.ts:17-27</code>) and status type <code>PlanningSessionStatus</code> (<code>lib/planning.ts:28</code>) are:</p>
+        <div class="grid grid-2">
+          <article class="card">
+            <h3><code>PlanningStageName</code></h3>
+            <p><code>one-shot</code>, <code>shape</code>, <code>plan</code>, <code>critique</code>, <code>lite-plan</code>, <code>questions</code>, <code>interface</code>, <code>lint</code>, <code>plan-review</code>, <code>done</code>.</p>
+          </article>
+          <article class="card">
+            <h3><code>PlanningSessionStatus</code></h3>
+            <p><code>running</code>, <code>waiting</code>, <code>complete</code>, <code>failed</code>, <code>cancelled</code>. <code>planningSessionIsWorking</code> is true only for <code>running</code>; <code>waiting</code> is a human input pause.</p>
+          </article>
+        </div>
+        <p>Waiting states are typed by <code>PlanningWaitingFor</code> (<code>lib/planning.ts:30-36</code>): <code>questions</code>, <code>first-reaction</code>, <code>interface-pick</code>, <code>interface-decision</code>, <code>plan-approval</code>, or <code>null</code>.</p>
+        <h3>Entry stage</h3>
+        <p><code>initialPlanningStage</code> (<code>lib/planning.ts:539-542</code>) chooses the first stage from mode and lane:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Planning mode</th>
+                <th scope="col">RunLane</th>
+                <th scope="col">Initial stage</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>one-shot</code></td><td>any</td><td><code>one-shot</code></td></tr>
+              <tr><td><code>structured</code></td><td><code>lite</code></td><td><code>lite-plan</code></td></tr>
+              <tr><td><code>structured</code></td><td><code>full</code></td><td><code>shape</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Structured planning flows <code>shape</code> &rarr; <code>plan</code> + <code>critique</code> &rarr; <code>questions</code> &rarr; <code>interface</code> &rarr; <code>lint</code> &rarr; conditional <code>plan-review</code> &rarr; <code>done</code>; <code>lite</code> and <code>one-shot</code> use their own single planning workflows (<code>WORKFLOW_STAGE_SCRIPTS</code>, <code>lib/planning.ts:546-557</code>). Planning modes are configured by <code>runPlanningMode</code> / <code>goalPlanningMode</code> and may be auto-selected when <code>planningModeAuto</code> is on; planning mode never changes lane, review policy or autonomy.</p>
+        <p>A <code>shape</code> stage result is normalized into scope, questions, assumptions, criteria, interface brief, risks and scope challenge (<code>lib/planning.ts</code>). Human answers settle questions and can trigger the plan-review <code>scope-challenge-resolved</code> rule. Replanning or a plan revision starts a new generation and routes back to <code>shape</code> or <code>plan</code> (<code>lib/planning.ts:2388-2412</code>).</p>
+
+        <h3 id="lint-title">Deterministic plan-lint gate</h3>
+        <p>Every structured planning run passes through the <code>lint</code> stage. <code>lintRunPlan</code> (<code>lib/run.ts</code>) performs the deterministic lint; <code>lintPlanWithDowngrade</code> (<code>lib/planning.ts:1031-1041</code>) adds the autonomy downgrade gate:</p>
+        <ul>
+          <li>It lints with the session autonomy (<code>supervised</code> or <code>auto</code>).</li>
+          <li>If autonomy is <code>auto</code> and the only issues are <code>auto_without_command</code>, it re-lints under <code>supervised</code> and returns <code>downgraded: true</code> with the downgraded autonomy.</li>
+          <li>Any remaining issue fails the lint stage: the session status becomes <code>failed</code> with error <code>plan_lint_failed: ...</code> and a <code>lint</code> receipt is recorded (<code>lib/planning.ts:1845-1884</code>).</li>
+        </ul>
+
+        <h3 id="plan-review-title">Conditional plan-review gate</h3>
+        <p>After lint passes, <code>needsReview</code> is true only for structured full-lane sessions with at least one trigger from <code>planReviewTriggers</code> (<code>lib/planning.ts:769-795</code>). The gate moves the session to <code>plan-review</code> with status <code>running</code>; otherwise a structured full-lane plan gets an approved review receipt directly. The trigger names are:</p>
+        <ul>
+          <li><code>irreversible-or-hard-trigger</code> — migration, delete/drop, auth, security, payment/billing or public/API contract language.</li>
+          <li><code>more-than-two-tasks</code> — the plan has more than two tasks.</li>
+          <li><code>more-than-eight-criteria</code> — the plan has more than eight criteria.</li>
+          <li><code>interface-decision</code> — a human interface selection exists.</li>
+          <li><code>scope-changed-after-answers-or-replan</code> — the session was replanned.</li>
+          <li><code>scope-challenge-resolved</code> — a scope challenge was resolved after answers.</li>
+        </ul>
+        <p>The fresh reviewer reads the plan-review packet (request, scope, criteria, tasks/scope map, assumptions, human answers, interface direction, <code>planVersion</code> and definition of done) and returns a verdict before implementation starts.</p>
+      </section>
+
+      <section aria-labelledby="kanvas-title">
+        <h2 id="kanvas-title">Kanvas workflow behavior</h2>
+        <p>Kanvas is the task board shared by humans and agents. <code>assets/kanvas.py</code> is a Python 3.8+ standard-library CLI/server whose board is a single JSON file (<code>kanvas.json</code>); <code>assets/kanvas.html</code> is the single-file board UI. Agents change the board only through the Kanvas tooling, which keeps canonical key order, validates input and writes atomically under a lock (<code>assets/kanvas.py:234-360</code>).</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">State</th>
+                <th scope="col">Meaning in Kanvas</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>proposed</code></td><td>Draft task, typically suggested by a coordinator or agent before it enters the work queue. Default state for <code>add_task</code> (<code>assets/kanvas.py:647</code>).</td></tr>
+              <tr><td><code>todo</code></td><td>Ready for work; any missing or unfinished dependency makes the computed view state <code>blocked</code> (<code>view_state</code>, <code>assets/kanvas.py:568-574</code>).</td></tr>
+              <tr><td><code>doing</code></td><td>In progress; records a <code>started</code> marker with the acting thread or human.</td></tr>
+              <tr><td><code>review</code></td><td>Work ready for review; YOLO coverage stops at <code>review</code> and does not auto-complete it.</td></tr>
+              <tr><td><code>done</code></td><td>Completed task; unmet dependency checks count only <code>done</code> dependencies as satisfied (<code>assets/kanvas.py:498-506</code>).</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><code>STATES</code> is the stored state tuple <code>("proposed", "todo", "doing", "review", "done")</code> (<code>assets/kanvas.py:47</code>), while the UI view states add derived <code>blocked</code> (<code>assets/kanvas.html:871</code>). State moves append an audit history entry with <code>at</code>, <code>by</code>, <code>from</code> and <code>to</code> (<code>record_move</code>, <code>assets/kanvas.py:681-692</code>). <code>yolo_active</code> stops on <code>review</code> and <code>done</code>; <code>yolo_cover</code> computes which upstream tasks run under a YOLO card (<code>assets/kanvas.py:508-550</code>). Dependencies pointing at missing tasks count as unmet, so a <code>todo</code> card waiting on one is shown blocked rather than ready. The CLI validates unknown states, warns when a doing/review/done card depends on unfinished work, and reports image-reference problems (<code>assets/kanvas.py:445-465</code>, <code>:794-817</code>).</p>
+        <p>On the board UI, cards can be viewed by state columns or grouped views; board filters and state marks are shape-coded so states read without color alone (<code>assets/kanvas.html:61</code>, <code>:870-871</code>). Moving cards, running or chaining work, and adding tasks all operate on the local board snapshot; the page is a static shell around <code>kanvas.json</code> or the embedded snapshot script tag (<code>assets/kanvas.html</code>, <code>assets/kanvas.py:44-45</code>).</p>
+      </section>
+
+      <section aria-labelledby="related-title">
+        <h2 id="related-title">Related reference</h2>
+        <ul>
+          <li><a href="settings.html">Settings and configuration</a> — every key, default and prompt field behind lanes, autonomy, review policy and planning mode.</li>
+          <li><a href="lifecycle.html">Lifecycle</a> — Run, Goal and card states, transitions and gates.</li>
+          <li><a href="protocol.html">RPC and HTTP</a> — <code>thread_topology_get</code>, <code>thread_topology_set</code>, <code>run_lane_set</code> and planning RPC contracts.</li>
+          <li><a href="tools.html">Agent tools</a> — <code>orchestrate_run</code>, <code>orchestrate_planning_get</code> and stage tooling.</li>
+          <li><a href="reference.html">Reference hub</a> — searchable index of all pages.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="workflow.html">Workflow</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      var root = document.querySelector("[data-lane-explorer]");
+      if (!root) return;
+      var choices = Array.prototype.slice.call(root.querySelectorAll("[data-lane-choice]"));
+      var reset = root.querySelector("[data-lane-reset]");
+      var panel = root.querySelector("#lane-panel");
+      var status = root.querySelector("[data-lane-status]");
+      var stages = Array.prototype.slice.call(root.querySelectorAll("[data-lane-stage]"));
+      var lanes = {
+        direct: {
+          summary: "Implement directly in this thread, without planning or review workflows.",
+          active: []
+        },
+        lite: {
+          summary: "One shape+plan workflow, deterministic lint, one worker and generalist review.",
+          active: ["shape", "plan", "lint"]
+        },
+        full: {
+          summary: "Shape, plan and critic, human approval, interface when needed, conditional plan review, workers, generalist review and verification.",
+          active: ["shape", "plan", "critique", "questions", "interface", "lint", "plan-review"]
+        }
+      };
+      var current = "full";
+      function render(lane) {
+        if (!lanes[lane]) return;
+        current = lane;
+        choices.forEach(function (button) {
+          var on = button.getAttribute("data-lane-choice") === lane;
+          button.setAttribute("aria-pressed", on ? "true" : "false");
+          button.classList.toggle("button-primary", on);
+        });
+        if (reset) reset.disabled = lane === "full";
+        var active = lanes[lane].active;
+        stages.forEach(function (item) {
+          var name = item.getAttribute("data-lane-stage");
+          var isActive = active.indexOf(name) !== -1;
+          item.hidden = lane !== "full" && !isActive;
+          item.setAttribute("data-state", isActive ? "active" : "pending");
+        });
+        if (panel) {
+          var text = panel.querySelector("p");
+          if (text) text.textContent = lane + " lane: " + lanes[lane].summary;
+        }
+        if (status) {
+          status.textContent = lane === "direct"
+            ? "Showing the direct lane: no planning workflow stages."
+            : lane === "lite"
+              ? "Showing the lite lane: shape, plan and lint, then one worker and generalist review."
+              : "Showing the full lane.";
+        }
+      }
+      choices.forEach(function (button) {
+        button.addEventListener("click", function () {
+          render(button.getAttribute("data-lane-choice"));
+        });
+      });
+      if (reset) {
+        reset.addEventListener("click", function () {
+          render("full");
+          var fullButton = choices.find(function (b) { return b.getAttribute("data-lane-choice") === "full"; });
+          if (fullButton) fullButton.focus();
+        });
+      }
+      render("full");
+    })();
+  </script>
+</body>
+</html>
