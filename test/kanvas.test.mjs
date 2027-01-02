@@ -94,6 +94,7 @@ test("kanvasTaskWorkerThread reads the worker recorded on a started card", () =>
 
 async function setup(board, extraFiles = {}, projectDefs) {
   const spawnCalls = [];
+  const stopCalls = [];
   const files = new Map(Object.entries(extraFiles));
   if (board !== null) files.set("/repo/kanvas.json", JSON.stringify(board));
   const defs = projectDefs ?? [{ id: "p1", name: "Repo", path: "/repo" }];
@@ -138,6 +139,10 @@ async function setup(board, extraFiles = {}, projectDefs) {
           return makeThreadResponse({ id: "th_child" });
         },
         get: async ({ threadId }) => makeThreadResponse({ id: threadId, providerId: "pi" }),
+        stop: async (args) => {
+          stopCalls.push(args);
+          return makeThreadResponse({ id: args.threadId, providerId: "pi" });
+        },
       },
       providers: {
         list: async () => [{ id: "pi" }],
@@ -168,7 +173,7 @@ async function setup(board, extraFiles = {}, projectDefs) {
       thread: makeThreadResponse({ id: threadId }),
       ...extra,
     });
-  return { harness, spawnCalls, files, settle };
+  return { harness, spawnCalls, stopCalls, files, settle };
 }
 
 test("kanvas_todo reads the project's default source board", async () => {
@@ -563,7 +568,10 @@ test("kanvas_overview aggregates active tasks across projects without failing on
     ["A-07", "blocked", false, true],
   ]);
   assert.equal(byId.p1.tasks.find((task) => task.id === "A-03").threadId, "th_worker_a03");
+  assert.equal(byId.p1.tasks.find((task) => task.id === "A-03").workerActive, true);
   assert.equal(byId.p1.tasks.find((task) => task.id === "A-01").threadId, undefined);
+  assert.equal(byId.p1.tasks.find((task) => task.id === "A-01").workerActive, false);
+  assert.equal(byId.p1.tasks.find((task) => task.id === "A-01").judged, false);
   assert.equal(byId.p2.initialized, true);
   assert.equal(byId.p2.tasks[0].kind, "bug");
   assert.equal(byId.p3.initialized, false);
@@ -644,6 +652,51 @@ test("kanvas_complete_tasks marks review cards done and refuses other states ato
     harness.behavior.callRpc("kanvas_complete_tasks", { projectId: "p1", taskIds: ["G-02"] }),
     /not in review — cannot mark done/,
   );
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_delete_cards deletes unprotected cards, strips deps and protects active workers", async () => {
+  const { harness, files } = await setup({
+    groups: [{ id: "G", name: "Group" }],
+    tasks: [
+      { id: "G-01", title: "Proposal", state: "proposed", group: "G", deps: [] },
+      { id: "G-02", title: "Ready", state: "todo", group: "G", deps: ["G-01"] },
+      { id: "G-03", title: "Review", state: "review", group: "G", deps: [] },
+      { id: "G-04", title: "Blocked", state: "blocked", group: "G", deps: [] },
+      { id: "G-05", title: "Doing", state: "doing", group: "G", deps: [] },
+    ],
+  });
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  await assert.rejects(rpc("kanvas_delete_cards", { projectId: "p1", taskIds: ["G-01", "G-05"] }), /only proposed/);
+  assert.equal(JSON.parse(files.get("/repo/kanvas.json")).tasks.length, 5, "atomic failure");
+  const deleted = await rpc("kanvas_delete_cards", { projectId: "p1", taskIds: ["G-01", "G-03", "G-04"] });
+  assert.equal(deleted.deleted, 3);
+  const board = JSON.parse(files.get("/repo/kanvas.json"));
+  assert.deepEqual(board.groups, [{ id: "G", name: "Group" }]);
+  assert.deepEqual(board.tasks.map((task) => task.id), ["G-02", "G-05"]);
+  assert.deepEqual(board.tasks[0].deps ?? [], []);
+  assert.match(board.tasks[0].notes.at(-1).text, /Removed deleted dependency G-01/);
+  await assert.rejects(rpc("kanvas_delete_cards", { projectId: "p1", taskIds: ["MISSING"] }), /was not found/);
+  await rpc("kanvas_run_card", { projectId: "p1", taskId: "G-02" });
+  await assert.rejects(rpc("kanvas_delete_cards", { projectId: "p1", taskIds: ["G-02"] }), /active worker claim/);
+  await harness.lifecycle.dispose();
+});
+
+test("kanvas_pause_cards pauses standalone doing cards, stops their worker and rejects other states", async () => {
+  const { harness, files, stopCalls } = await setup({
+    tasks: [{ id: "P-01", title: "Doing standalone", state: "doing", started: { at: "2026-01-01T00:00:00.000Z", by: "orchestrate", threadId: "th_worker" } }],
+    groups: [],
+  });
+  const rpc = (name, input) => harness.behavior.callRpc(name, input);
+  const paused = await rpc("kanvas_pause_cards", { projectId: "p1", taskIds: ["P-01"] });
+  assert.equal(paused.paused, 1);
+  assert.ok(stopCalls.some((call) => call.threadId === "th_worker"));
+  const task = JSON.parse(files.get("/repo/kanvas.json")).tasks[0];
+  assert.equal(task.state, "todo");
+  assert.equal(task.started, undefined);
+  assert.match(task.notes.at(-1).text, /Paused by the human/);
+  await assert.rejects(rpc("kanvas_pause_cards", { projectId: "p1", taskIds: ["P-01"] }), /not doing/);
+  await assert.rejects(rpc("kanvas_pause_cards", { projectId: "p1", taskIds: ["MISSING"] }), /was not found/);
   await harness.lifecycle.dispose();
 });
 
@@ -903,6 +956,12 @@ test("UI wiring exposes chain adoption, Goals history, archive and cited Mark do
     "Accept with citation",
     'rpc.call("run_accept"',
     "need.judged === true",
+    "BatchConfirmDialog",
+    "kanvas_delete_cards",
+    "kanvas_pause_cards",
+    "Select all visible",
+    'aria-label="Batch actions"',
+    "batchCardKey",
   ]) {
     assert.ok(kanvasPage.includes(needle), `kanvas-page.tsx is missing ${needle}`);
   }

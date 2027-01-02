@@ -1881,6 +1881,11 @@ export const rpcContract = defineRpcContract({
               threadId: z.string().optional(),
               ready: z.boolean(),
               blocked: z.boolean(),
+              judged: z.boolean().optional(),
+              ownerRunId: z.string().optional(),
+              ownerRunStatus: z.string().optional(),
+              ownerRunObjective: z.string().optional(),
+              workerActive: z.boolean().optional(),
             }),
           ),
         }),
@@ -1899,6 +1904,11 @@ export const rpcContract = defineRpcContract({
           judged: z.boolean().default(false),
           goalId: z.string().nullable().default(null),
           planGate: z.boolean().default(false),
+          state: z.string().optional(),
+          ownerRunId: z.string().optional(),
+          ownerRunStatus: z.string().optional(),
+          ownerRunObjective: z.string().optional(),
+          workerActive: z.boolean().optional(),
         }),
       ),
     }),
@@ -2003,6 +2013,20 @@ export const rpcContract = defineRpcContract({
       taskIds: z.array(z.string().trim().min(1).max(64)).min(1).max(300),
     }),
     output: z.object({ completed: z.number() }),
+  },
+  kanvas_pause_cards: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      taskIds: z.array(z.string().trim().min(1).max(64)).min(1).max(300),
+    }),
+    output: z.object({ paused: z.number() }),
+  },
+  kanvas_delete_cards: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(128),
+      taskIds: z.array(z.string().trim().min(1).max(64)).min(1).max(300),
+    }),
+    output: z.object({ deleted: z.number() }),
   },
   kanvas_init: {
     input: z.object({ projectId: z.string().trim().min(1).max(128) }),
@@ -8612,9 +8636,13 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return tasks.find((task) => String(task.id ?? "").toUpperCase() === id.toUpperCase());
   }
 
-  function addBoardTaskNote(task: Record<string, unknown>, text: string): void {
+  function addBoardTaskNote(
+    task: Record<string, unknown>,
+    text: string,
+    by: "agent" | "human" = "agent",
+  ): void {
     const notes = Array.isArray(task.notes) ? (task.notes as Array<Record<string, unknown>>) : [];
-    notes.push({ at: TRAILING_ISO(new Date()), by: "agent", text });
+    notes.push({ at: TRAILING_ISO(new Date()), by, text });
     task.notes = notes;
   }
 
@@ -15283,6 +15311,44 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     });
   }
 
+  function activeGoalCardOwner(
+    projectId: string,
+    cardId: string,
+  ): { goal: GoalRecord; card: GoalCardState } | null {
+    const wanted = cardId.trim().toUpperCase();
+    for (const goal of projectActiveGoals(projectId)) {
+      const card = goal.cards.find((item) => item.id.toUpperCase() === wanted);
+      if (card !== undefined) return { goal, card };
+    }
+    return null;
+  }
+
+  function cardDeleteBlockReason(
+    projectId: string,
+    location: BoardLocation,
+    board: Record<string, unknown>,
+    task: Record<string, unknown>,
+  ): string | null {
+    const id = String(task.id ?? "");
+    const state = String(task.state ?? "unknown");
+    if (!["proposed", "todo", "review", "blocked"].includes(state)) {
+      return `Kanvas card ${id} is ${state}; only proposed, todo, review or blocked cards can be deleted.`;
+    }
+    const owner = activeGoalCardOwner(projectId, id);
+    if (owner !== null) {
+      return `Kanvas card ${id} is owned by active ${runLabel(owner.goal)} ${owner.goal.id} (${owner.goal.status}); stop or finish it first.`;
+    }
+    const claimKey = cardClaimKey(location, id);
+    if (
+      spawnedCards.has(claimKey) ||
+      startingCardWorkers.has(claimKey) ||
+      kanvasTaskWorkerThread(board, id) !== null
+    ) {
+      return `Kanvas card ${id} has an active worker claim; pause it first.`;
+    }
+    return null;
+  }
+
   /** The non-terminal Goal card awaiting review for this board card, if any. */
   function awaitingReviewOwner(
     projectId: string,
@@ -15803,6 +15869,84 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
     const location = await boardLocation(projectId);
     return archiveCardsAt(projectId, location, taskIds, null);
+  }
+
+  async function deleteKanvasCards(projectId: string, taskIds: string[]): Promise<number> {
+    const location = await boardLocation(projectId);
+    let deleted = 0;
+    await mutateGoalBoard(location, (board) => {
+      const ids = new Set<string>();
+      const tasks = Array.isArray(board.tasks) ? (board.tasks as Array<Record<string, unknown>>) : [];
+      for (const raw of taskIds) {
+        const task = boardTaskObject(board, raw);
+        if (task === undefined) throw new PluginCliError(`Kanvas card ${raw} was not found in ${location.path}.`, { code: "card_not_found" });
+        const id = String(task.id ?? raw);
+        if (ids.has(id.toUpperCase())) continue;
+        const blocked = cardDeleteBlockReason(projectId, location, board, task);
+        if (blocked !== null) throw new PluginCliError(blocked, { code: "card_not_deletable" });
+        ids.add(id.toUpperCase());
+      }
+      if (ids.size === 0) throw new PluginCliError("No cards to delete.", { code: "no_cards" });
+      for (const task of tasks) {
+        if (ids.has(String(task.id ?? "").toUpperCase()) || !Array.isArray(task.deps)) continue;
+        const deps = task.deps as unknown[];
+        const removed = deps.map(String).filter((dep) => ids.has(dep.toUpperCase()));
+        if (removed.length === 0) continue;
+        task.deps = deps.filter((dep) => !ids.has(String(dep).toUpperCase()));
+        addBoardTaskNote(task, `Removed deleted dependency ${removed.join(", ")}.`, "human");
+      }
+      board.tasks = tasks.filter((task) => !ids.has(String(task.id ?? "").toUpperCase()));
+      deleted = ids.size;
+    }, "human");
+    return deleted;
+  }
+
+  async function pauseKanvasCards(projectId: string, taskIds: string[]): Promise<number> {
+    const location = await boardLocation(projectId);
+    let paused = 0;
+    const threads = new Set<string>();
+    const claims: string[] = [];
+    await mutateGoalBoard(location, (board) => {
+      const ids = new Set<string>();
+      for (const raw of taskIds) {
+        const task = boardTaskObject(board, raw);
+        if (task === undefined) throw new PluginCliError(`Kanvas card ${raw} was not found in ${location.path}.`, { code: "card_not_found" });
+        const id = String(task.id ?? raw);
+        if (ids.has(id.toUpperCase())) continue;
+        if (task.state !== "doing") {
+          throw new PluginCliError(`Kanvas card ${id} is ${String(task.state ?? "unknown")}, not doing — only doing cards can be paused.`, { code: "card_not_doing" });
+        }
+        const owner = activeGoalCardOwner(projectId, id);
+        if (owner !== null) {
+          throw new PluginCliError(`Kanvas card ${id} belongs to active ${runLabel(owner.goal)} ${owner.goal.id} (${owner.goal.status}) — pause the ${runLabel(owner.goal)} instead.`, { code: "card_active_goal" });
+        }
+        const claimKey = cardClaimKey(location, id);
+        if (startingCardWorkers.has(claimKey)) {
+          throw new PluginCliError(`Kanvas card ${id} has a worker starting — try again in a moment.`, { code: "card_worker_starting" });
+        }
+        const threadId = spawnedCards.get(claimKey)?.threadId ?? kanvasTaskWorkerThread(board, id);
+        if (threadId !== null && threadId !== undefined) threads.add(threadId);
+        if (spawnedCards.has(claimKey)) claims.push(claimKey);
+        task.state = "todo";
+        delete task.started;
+        addBoardTaskNote(task, "Paused by the human from the Overview; returned to todo.", "human");
+        ids.add(id.toUpperCase());
+      }
+      if (ids.size === 0) throw new PluginCliError("No cards to pause.", { code: "no_cards" });
+      paused = ids.size;
+    }, "human");
+    for (const key of claims) spawnedCards.delete(key);
+    if (claims.length > 0) await persistSpawnedCards();
+    await Promise.allSettled(
+      [...threads].map(async (threadId) => {
+        try {
+          await bb.sdk.threads.stop({ threadId });
+        } catch (error) {
+          bb.log.warn(`card pause stop failed: ${errorText(error)}`);
+        }
+      }),
+    );
+    return paused;
   }
 
   function archiveList(projectId: string) {
@@ -17055,6 +17199,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       waitingSince: number | null;
       judged: boolean;
       goalId: string | null;
+      state: string;
+      ownerRunId?: string;
+      ownerRunStatus?: string;
+      ownerRunObjective?: string;
+      workerActive: boolean;
     }> = [];
     const rows = await Promise.all(
       projects.map(async ({ id, name }) => {
@@ -17070,6 +17219,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           const goalManagedCards = new Map<string, "approval" | "review">();
           const reviewOwners = new Map<string, { goalId: string; judged: boolean }>();
           const cardWorkers = new Map<string, string>();
+          const cardOwners = new Map<
+            string,
+            { goalId: string; status: string; objective: string }
+          >();
           for (const goal of Object.values(goals)) {
             if (goal.projectId !== id || goalIsTerminal(goal.status)) continue;
             const currentWorker =
@@ -17079,6 +17232,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 ? goal.currentWorkerThreadId
                 : null;
             for (const card of goal.cards) {
+              cardOwners.set(card.id.toUpperCase(), {
+                goalId: goal.id,
+                status: goal.status,
+                objective: goal.objective,
+              });
               if (card.status === "running") {
                 const worker =
                   card.workerThreadId ??
@@ -17127,10 +17285,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               const unmet = kanvasUnmetDeps(board, task);
               const blocked =
                 task.state === "blocked" || (task.state === "todo" && unmet.length > 0);
+              const cardKey = task.id.toUpperCase();
+              const claimKey = cardClaimKey(location, task.id);
+              const ownerRun = cardOwners.get(cardKey);
               const threadId =
-                cardWorkers.get(task.id.toUpperCase()) ??
-                spawnedCards.get(cardClaimKey(location, task.id))?.threadId ??
+                cardWorkers.get(cardKey) ??
+                spawnedCards.get(claimKey)?.threadId ??
                 kanvasTaskWorkerThread(board, task.id);
+              const workerActive =
+                threadId !== null || startingCardWorkers.has(claimKey);
               if (task.state === "proposed" || task.state === "review") {
                 const owner = reviewOwners.get(task.id.toUpperCase());
                 cardNeeds.push({
@@ -17142,6 +17305,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                   waitingSince: kanvasTaskWaitingSince(board, task.id),
                   judged: owner?.judged ?? false,
                   goalId: owner?.goalId ?? null,
+                  state: task.state,
+                  ...(ownerRun === undefined
+                    ? {}
+                    : {
+                        ownerRunId: ownerRun.goalId,
+                        ownerRunStatus: ownerRun.status,
+                        ownerRunObjective: ownerRun.objective,
+                      }),
+                  workerActive,
                 });
               }
               const groupName =
@@ -17160,6 +17332,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                   ...(threadId === null ? {} : { threadId }),
                   ready: task.state === "todo" && unmet.length === 0,
                   blocked,
+                  judged: reviewOwners.get(cardKey)?.judged ?? false,
+                  ...(ownerRun === undefined
+                    ? {}
+                    : {
+                        ownerRunId: ownerRun.goalId,
+                        ownerRunStatus: ownerRun.status,
+                        ownerRunObjective: ownerRun.objective,
+                      }),
+                  workerActive,
                 },
               ];
             });
@@ -17202,6 +17383,11 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       judged?: boolean;
       goalId?: string | null;
       planGate?: boolean;
+      state?: string;
+      ownerRunId?: string;
+      ownerRunStatus?: string;
+      ownerRunObjective?: string;
+      workerActive?: boolean;
     };
     const needs: OverviewNeed[] = cardNeeds.map((need) => ({
       key: `card:${need.projectId}:${need.taskId}`,
@@ -17215,6 +17401,15 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       waitingSince: need.waitingSince,
       judged: need.judged,
       goalId: need.goalId,
+      state: need.state,
+      ...(need.ownerRunId === undefined
+        ? {}
+        : {
+            ownerRunId: need.ownerRunId,
+            ownerRunStatus: need.ownerRunStatus,
+            ownerRunObjective: need.ownerRunObjective,
+          }),
+      workerActive: need.workerActive,
     }));
     const planningSessions = planningRunner.list();
     for (const goal of Object.values(goals)) {
@@ -17681,6 +17876,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       if (settledBoard !== null) await reconcileBoardDoneCards(projectId, location, settledBoard);
       return { completed };
     },
+    kanvas_pause_cards: async ({ projectId, taskIds }) => ({
+      paused: await pauseKanvasCards(projectId, taskIds),
+    }),
+    kanvas_delete_cards: async ({ projectId, taskIds }) => ({
+      deleted: await deleteKanvasCards(projectId, taskIds),
+    }),
     kanvas_chain_preview: async ({ projectId, taskIds }) => {
       const location = await boardLocation(projectId);
       const { board } = await readBoardAt(location);

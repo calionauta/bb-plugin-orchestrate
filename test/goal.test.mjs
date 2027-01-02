@@ -6734,6 +6734,18 @@ test("active single-card workers and active Goal ownership block duplicate chain
   assert.equal(conflictPreview.ok, false);
   assert.ok(conflictPreview.issues.some((item) => item.code === "chain_conflict"));
   assert.equal(adopted.goal.adoptedChain.cards.length, 2);
+  const ownedOverview = await rpc("kanvas_overview", { projectId: "p1" });
+  const ownedCard = ownedOverview.projects[0].tasks.find((task) => task.id === "A-02");
+  assert.equal(ownedCard.ownerRunId, adopted.goal.id);
+  assert.equal(ownedCard.ownerRunStatus, adopted.goal.status);
+  await assert.rejects(
+    rpc("kanvas_delete_cards", { projectId: "p1", taskIds: ["A-02"] }),
+    /owned by active .*A-02|owned by active/, 
+  );
+  await assert.rejects(
+    rpc("kanvas_pause_cards", { projectId: "p1", taskIds: ["A-01"] }),
+    /belongs to active|not doing/,
+  );
   await rpc("goal_stop", { projectId: "p1" });
   await harness.lifecycle.dispose();
 });

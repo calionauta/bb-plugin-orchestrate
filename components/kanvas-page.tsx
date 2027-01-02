@@ -69,6 +69,11 @@ type KanvasOverviewTask = {
   threadId?: string;
   ready: boolean;
   blocked: boolean;
+  judged?: boolean;
+  ownerRunId?: string;
+  ownerRunStatus?: string;
+  ownerRunObjective?: string;
+  workerActive?: boolean;
 };
 
 type KanvasOverviewProject = {
@@ -94,9 +99,104 @@ type KanvasOverviewNeed = {
   judged?: boolean;
   goalId?: string | null;
   planGate?: boolean;
+  state?: string;
+  ownerRunId?: string;
+  ownerRunStatus?: string;
+  ownerRunObjective?: string;
+  workerActive?: boolean;
 };
 
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
+
+const batchCardKey = (projectId: string, taskId: string): string =>
+  `${projectId}:${taskId.trim().toUpperCase()}`;
+
+type KanvasBatchCard = {
+  key: string;
+  projectId: string;
+  projectName: string;
+  taskId: string;
+  title: string;
+  state: string;
+  ready: boolean;
+  judged: boolean;
+  ownerRunId?: string;
+  ownerRunStatus?: string;
+  ownerRunObjective?: string;
+  workerActive: boolean;
+};
+
+type KanvasBatchRun = {
+  runId: string;
+  projectId: string;
+  projectName: string;
+  status: string;
+  objective: string;
+  cardKeys: string[];
+};
+
+type BatchAction = "approve" | "run" | "complete" | "pause" | "stop" | "delete";
+
+type KanvasBatchDialog =
+  | { kind: "run"; cards: KanvasBatchCard[]; skipped: number }
+  | { kind: "delete"; cards: KanvasBatchCard[]; skipped: number }
+  | { kind: "stop"; cards: KanvasBatchCard[]; runs: KanvasBatchRun[]; skipped: number };
+
+function eligibleBatchCards(cards: KanvasBatchCard[], action: BatchAction): KanvasBatchCard[] {
+  switch (action) {
+    case "approve":
+      return cards.filter((card) => card.state === "proposed");
+    case "run":
+      return cards.filter(
+        (card) => card.state === "todo" && card.ready && card.ownerRunId === undefined && !card.workerActive,
+      );
+    case "complete":
+      return cards.filter((card) => card.state === "review" && !card.judged);
+    case "pause":
+      return cards.filter(
+        (card) =>
+          card.state === "doing" &&
+          (card.ownerRunId === undefined || card.ownerRunStatus === "running"),
+      );
+    case "stop":
+      return cards.filter((card) => card.ownerRunId !== undefined);
+    case "delete":
+      return cards.filter(
+        (card) =>
+          ["proposed", "todo", "review", "blocked"].includes(card.state) &&
+          card.ownerRunId === undefined &&
+          !card.workerActive,
+      );
+  }
+}
+
+function batchRunGroups(cards: KanvasBatchCard[]): KanvasBatchRun[] {
+  const runs = new Map<string, KanvasBatchRun>();
+  for (const card of cards) {
+    if (card.ownerRunId === undefined) continue;
+    const group = runs.get(card.ownerRunId) ?? {
+      runId: card.ownerRunId,
+      projectId: card.projectId,
+      projectName: card.projectName,
+      status: card.ownerRunStatus ?? "active",
+      objective: card.ownerRunObjective ?? "",
+      cardKeys: [],
+    };
+    group.cardKeys.push(card.key);
+    runs.set(card.ownerRunId, group);
+  }
+  return [...runs.values()];
+}
+
+function batchProjects(cards: KanvasBatchCard[]): Array<{ id: string; name: string; cards: KanvasBatchCard[] }> {
+  const projects = new Map<string, { id: string; name: string; cards: KanvasBatchCard[] }>();
+  for (const card of cards) {
+    const group = projects.get(card.projectId) ?? { id: card.projectId, name: card.projectName, cards: [] };
+    group.cards.push(card);
+    projects.set(card.projectId, group);
+  }
+  return [...projects.values()];
+}
 
 export function useKanvas() {
   const rpc = useRpc<typeof rpcContract>();
@@ -2164,6 +2264,90 @@ function ApproveProposalsDialog({
   );
 }
 
+function BatchConfirmDialog({
+  dialog,
+  onOpenChange,
+  onConfirm,
+}: {
+  dialog: KanvasBatchDialog | null;
+  onOpenChange: (open: boolean) => void;
+  onConfirm: (dialog: KanvasBatchDialog) => void;
+}) {
+  if (dialog === null) return null;
+  const cardCount = dialog.cards.length;
+  const runCount = dialog.kind === "stop" ? dialog.runs.length : 0;
+  const title =
+    dialog.kind === "run"
+      ? `Run ${cardCount} selected card${cardCount === 1 ? "" : "s"}?`
+      : dialog.kind === "delete"
+        ? `Delete ${cardCount} card${cardCount === 1 ? "" : "s"}?`
+        : `Stop ${runCount} Run${runCount === 1 ? "" : "s"}?`;
+  const description =
+    dialog.kind === "run"
+      ? `This opens ${cardCount} worker${cardCount === 1 ? "" : "s"}. Cards in the same project share that project's checkout.`
+      : dialog.kind === "delete"
+        ? "This permanently removes the selected cards from the board and strips them from other cards' dependencies. Groups stay. Nothing is archived and this cannot be undone."
+        : "Each affected Run is cancelled once, its active worker is stopped, and its selected cards return to To do. This cannot be undone.";
+  const confirmLabel =
+    dialog.kind === "run"
+      ? `Run ${cardCount} card${cardCount === 1 ? "" : "s"}`
+      : dialog.kind === "delete"
+        ? `Delete ${cardCount} card${cardCount === 1 ? "" : "s"}`
+        : `Stop ${runCount} Run${runCount === 1 ? "" : "s"}`;
+  return (
+    <Dialog open onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <div className="max-h-[45vh] overflow-y-auto rounded-lg border border-border">
+          {dialog.kind === "stop"
+            ? dialog.runs.map((run) => (
+                <div key={run.runId} className="border-b border-border px-3 py-2 last:border-b-0">
+                  <div className="flex flex-wrap items-baseline gap-1.5">
+                    <code className="font-mono text-[11px] text-muted-foreground">{run.runId}</code>
+                    <span className="text-xs font-medium text-foreground">{run.objective}</span>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {run.projectName} · {run.status} · {run.cardKeys.length} selected card{run.cardKeys.length === 1 ? "" : "s"}
+                  </div>
+                </div>
+              ))
+            : dialog.cards.map((card) => (
+                <div key={card.key} className="flex items-start gap-2 border-b border-border px-3 py-2 last:border-b-0">
+                  <code className="shrink-0 font-mono text-[11px] text-muted-foreground">{card.taskId}</code>
+                  <div className="min-w-0 grid gap-0.5">
+                    <span className="text-xs font-medium text-foreground">{card.title}</span>
+                    <span className="text-[11px] text-muted-foreground">{card.projectName}</span>
+                  </div>
+                </div>
+              ))}
+        </div>
+        {dialog.skipped > 0 ? (
+          <p className="text-[11px] text-muted-foreground">
+            {dialog.skipped} selected card{dialog.skipped === 1 ? "" : "s"} {dialog.skipped === 1 ? "is" : "are"} not eligible and will be skipped.
+          </p>
+        ) : null}
+        <DialogFooter>
+          <Button type="button" size="sm" variant="outline" className="h-8 rounded-lg text-xs" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={dialog.kind === "delete" ? "destructive" : "default"}
+            className="h-8 rounded-lg text-xs"
+            onClick={() => onConfirm(dialog)}
+          >
+            {confirmLabel}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState }) {
   const navigate = useBbNavigate();
   const {
@@ -2188,10 +2372,9 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
   const [completingNeed, setCompletingNeed] = useState<string | null>(null);
   const [approvingBatch, setApprovingBatch] = useState(false);
   const [approveDialogOpen, setApproveDialogOpen] = useState(false);
-  const [chainSel, setChainSel] = useState<{ projectId: string; taskIds: string[] }>({
-    projectId: "",
-    taskIds: [],
-  });
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [batchBusy, setBatchBusy] = useState<BatchAction | null>(null);
+  const [batchDialog, setBatchDialog] = useState<KanvasBatchDialog | null>(null);
   const [chainDialog, setChainDialog] = useState<{
     projectId: string;
     projectName: string;
@@ -2204,21 +2387,79 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
   const [citationBusy, setCitationBusy] = useState(false);
   const pendingGoalId = useRef<string | null>(null);
   const pendingPlanGoalId = useRef<string | null>(null);
-  const toggleChainRoot = (forProject: string, taskId: string) => {
-    setChainSel((previous) => {
-      if (previous.projectId !== forProject && previous.taskIds.length > 0) {
-        toast.error("Select chain roots from one project at a time", {
-          description: "Clear the current selection first.",
-        });
-        return previous;
+  const cardCatalog = useMemo(() => {
+    const catalog = new Map<string, KanvasBatchCard>();
+    for (const project of overview) {
+      for (const task of project.tasks) {
+        const key = batchCardKey(project.id, task.id);
+        const card: KanvasBatchCard = {
+          key,
+          projectId: project.id,
+          projectName: project.name,
+          taskId: task.id,
+          title: task.title,
+          state: task.state,
+          ready: task.ready,
+          judged: task.judged === true,
+          workerActive: task.workerActive === true || task.threadId !== undefined,
+        };
+        if (task.ownerRunId !== undefined) card.ownerRunId = task.ownerRunId;
+        if (task.ownerRunStatus !== undefined) card.ownerRunStatus = task.ownerRunStatus;
+        if (task.ownerRunObjective !== undefined) card.ownerRunObjective = task.ownerRunObjective;
+        catalog.set(key, card);
       }
-      const ids = previous.projectId === forProject ? previous.taskIds : [];
-      const next = ids.includes(taskId)
-        ? ids.filter((id) => id !== taskId)
-        : [...ids, taskId];
-      return { projectId: next.length === 0 ? "" : forProject, taskIds: next };
+    }
+    for (const need of overviewNeeds) {
+      if (need.source !== "card" || need.taskId === null) continue;
+      const key = batchCardKey(need.projectId, need.taskId);
+      const existing = catalog.get(key);
+      const state = need.state ?? existing?.state ?? (need.label === "Needs approval" ? "proposed" : "review");
+      const card: KanvasBatchCard = {
+        key,
+        projectId: need.projectId,
+        projectName: existing?.projectName ?? need.projectName,
+        taskId: need.taskId,
+        title: existing?.title ?? need.title,
+        state,
+        ready: existing?.ready ?? false,
+        judged: existing?.judged === true || need.judged === true,
+        ownerRunId: need.ownerRunId ?? existing?.ownerRunId,
+        ownerRunStatus: need.ownerRunStatus ?? existing?.ownerRunStatus,
+        ownerRunObjective: need.ownerRunObjective ?? existing?.ownerRunObjective,
+        workerActive: need.workerActive ?? existing?.workerActive ?? false,
+      };
+      catalog.set(key, card);
+    }
+    return catalog;
+  }, [overview, overviewNeeds]);
+  const selectedCards = useMemo(() => {
+    const cards: KanvasBatchCard[] = [];
+    for (const key of selectedKeys) {
+      const card = cardCatalog.get(key);
+      if (card !== undefined) cards.push(card);
+    }
+    return cards;
+  }, [selectedKeys, cardCatalog]);
+  useEffect(() => {
+    setSelectedKeys(new Set());
+  }, [kanvas.projectId, filter]);
+  useEffect(() => {
+    setSelectedKeys((current) => {
+      if (current.size === 0) return current;
+      const next = new Set([...current].filter((key) => cardCatalog.has(key)));
+      return next.size === current.size ? current : next;
     });
-  };
+  }, [cardCatalog]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (batchDialog !== null || citationNeed !== null || chainDialog !== null || goalsProject !== null || approveDialogOpen) return;
+      setSelectedKeys((current) => (current.size === 0 ? current : new Set()));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [batchDialog, citationNeed, chainDialog, goalsProject, approveDialogOpen]);
+
   const openChainDialog = (project: KanvasOverviewProject, initialRootIds: string[]) => {
     const roots = project.tasks
       .filter((task) => task.ready)
@@ -2446,6 +2687,279 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
     }
   };
 
+  const removeSelectedKeys = (keys: string[]) => {
+    if (keys.length === 0) return;
+    setSelectedKeys((current) => {
+      const next = new Set(current);
+      for (const key of keys) next.delete(key);
+      return next;
+    });
+  };
+
+  const applyApprove = async (cards: KanvasBatchCard[], skipped: number) => {
+    if (batchBusy !== null) return;
+    setBatchBusy("approve");
+    try {
+      const applied: string[] = [];
+      let approved = 0;
+      const failures: string[] = [];
+      for (const group of batchProjects(cards)) {
+        try {
+          const result = await rpc.call("kanvas_approve_tasks", {
+            projectId: group.id,
+            taskIds: group.cards.map((card) => card.taskId),
+          });
+          approved += result.approved;
+          if (result.approved > 0) applied.push(...group.cards.map((card) => card.key));
+        } catch (cause) {
+          failures.push(`${group.name}: ${errorMessage(cause)}`);
+        }
+      }
+      removeSelectedKeys(applied);
+      await refresh(kanvas.projectId);
+      if (approved > 0) {
+        const message = `Approved ${approved} card${approved === 1 ? "" : "s"}`;
+        if (skipped > 0) {
+          toast.success(message, {
+            description: `${skipped} selected card${skipped === 1 ? "" : "s"} skipped.`,
+          });
+        } else {
+          toast.success(message);
+        }
+      }
+      if (failures.length > 0) {
+        toast.error("Some cards could not be approved", { description: failures.join(" · ") });
+      }
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const applyComplete = async (cards: KanvasBatchCard[], skipped: number) => {
+    if (batchBusy !== null) return;
+    setBatchBusy("complete");
+    try {
+      const applied: string[] = [];
+      let completed = 0;
+      const failures: string[] = [];
+      for (const group of batchProjects(cards)) {
+        try {
+          const result = await rpc.call("kanvas_complete_tasks", {
+            projectId: group.id,
+            taskIds: group.cards.map((card) => card.taskId),
+          });
+          completed += result.completed;
+          if (result.completed > 0) applied.push(...group.cards.map((card) => card.key));
+        } catch (cause) {
+          failures.push(`${group.name}: ${errorMessage(cause)}`);
+        }
+      }
+      removeSelectedKeys(applied);
+      await refresh(kanvas.projectId);
+      if (completed > 0) {
+        const message = `Marked ${completed} card${completed === 1 ? "" : "s"} done`;
+        if (skipped > 0) {
+          toast.success(message, {
+            description: `${skipped} selected card${skipped === 1 ? "" : "s"} skipped.`,
+          });
+        } else {
+          toast.success(message);
+        }
+      }
+      if (failures.length > 0) {
+        toast.error("Some cards could not be marked done", { description: failures.join(" · ") });
+      }
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const applyRun = async (cards: KanvasBatchCard[], skipped: number) => {
+    if (batchBusy !== null) return;
+    setBatchBusy("run");
+    try {
+      const applied: string[] = [];
+      const titles: string[] = [];
+      const failures: string[] = [];
+      for (const group of batchProjects(cards)) {
+        for (const card of group.cards) {
+          try {
+            const result = await rpc.call("kanvas_run_card", { projectId: group.id, taskId: card.taskId });
+            applied.push(card.key);
+            titles.push(`${card.taskId}: ${result.title}`);
+          } catch (cause) {
+            failures.push(`${group.name} ${card.taskId}: ${errorMessage(cause)}`);
+          }
+        }
+      }
+      removeSelectedKeys(applied);
+      await refresh(kanvas.projectId);
+      if (applied.length > 0) {
+        const message = `Spawned ${applied.length} card worker${applied.length === 1 ? "" : "s"}`;
+        const details = `${titles.slice(0, 4).join(" · ")}${titles.length > 4 ? " · …" : ""}`;
+        if (skipped > 0) {
+          toast.success(message, { description: `${details}. ${skipped} skipped.` });
+        } else {
+          toast.success(message, { description: details });
+        }
+      }
+      if (failures.length > 0) {
+        toast.error("Some card workers could not be started", { description: failures.join(" · ") });
+      }
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const applyPause = async (cards: KanvasBatchCard[], skipped: number) => {
+    if (batchBusy !== null) return;
+    setBatchBusy("pause");
+    try {
+      const applied: string[] = [];
+      let paused = 0;
+      const failures: string[] = [];
+      const standalone = cards.filter((card) => card.ownerRunId === undefined);
+      const owned = cards.filter((card) => card.ownerRunId !== undefined);
+      for (const group of batchProjects(standalone)) {
+        try {
+          const result = await rpc.call("kanvas_pause_cards", {
+            projectId: group.id,
+            taskIds: group.cards.map((card) => card.taskId),
+          });
+          paused += result.paused;
+          if (result.paused > 0) applied.push(...group.cards.map((card) => card.key));
+        } catch (cause) {
+          failures.push(`${group.name}: ${errorMessage(cause)}`);
+        }
+      }
+      for (const run of batchRunGroups(owned)) {
+        try {
+          await rpc.call("run_pause", { runId: run.runId });
+          paused += run.cardKeys.length;
+          applied.push(...run.cardKeys);
+        } catch (cause) {
+          failures.push(`${run.projectName} ${run.runId}: ${errorMessage(cause)}`);
+        }
+      }
+      removeSelectedKeys(applied);
+      await refresh(kanvas.projectId);
+      if (paused > 0) {
+        const message = `Paused ${paused} card${paused === 1 ? "" : "s"}`;
+        if (skipped > 0) {
+          toast.success(message, {
+            description: `${skipped} selected card${skipped === 1 ? "" : "s"} skipped.`,
+          });
+        } else {
+          toast.success(message);
+        }
+      }
+      if (failures.length > 0) {
+        toast.error("Some cards could not be paused", { description: failures.join(" · ") });
+      }
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const applyStop = async (cards: KanvasBatchCard[], skipped: number) => {
+    if (batchBusy !== null) return;
+    setBatchBusy("stop");
+    try {
+      const applied: string[] = [];
+      const stoppedIds: string[] = [];
+      const failures: string[] = [];
+      for (const run of batchRunGroups(cards)) {
+        try {
+          await rpc.call("run_cancel", { runId: run.runId });
+          stoppedIds.push(run.runId);
+          applied.push(...run.cardKeys);
+        } catch (cause) {
+          failures.push(`${run.projectName} ${run.runId}: ${errorMessage(cause)}`);
+        }
+      }
+      removeSelectedKeys(applied);
+      await refresh(kanvas.projectId);
+      if (stoppedIds.length > 0) {
+        const message = `Stopped ${stoppedIds.length} Run${stoppedIds.length === 1 ? "" : "s"}`;
+        const details = `${stoppedIds.slice(0, 4).join(" · ")}${stoppedIds.length > 4 ? " · …" : ""}${skipped > 0 ? ` · ${skipped} skipped` : ""}`;
+        toast.success(message, { description: details });
+      }
+      if (failures.length > 0) {
+        toast.error("Some Runs could not be stopped", { description: failures.join(" · ") });
+      }
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const applyDelete = async (cards: KanvasBatchCard[], skipped: number) => {
+    if (batchBusy !== null) return;
+    setBatchBusy("delete");
+    try {
+      const applied: string[] = [];
+      let deleted = 0;
+      const failures: string[] = [];
+      for (const group of batchProjects(cards)) {
+        try {
+          const result = await rpc.call("kanvas_delete_cards", {
+            projectId: group.id,
+            taskIds: group.cards.map((card) => card.taskId),
+          });
+          deleted += result.deleted;
+          if (result.deleted > 0) applied.push(...group.cards.map((card) => card.key));
+        } catch (cause) {
+          failures.push(`${group.name}: ${errorMessage(cause)}`);
+        }
+      }
+      removeSelectedKeys(applied);
+      await refresh(kanvas.projectId);
+      if (deleted > 0) {
+        const message = `Deleted ${deleted} card${deleted === 1 ? "" : "s"}`;
+        if (skipped > 0) {
+          toast.success(message, {
+            description: `${skipped} selected card${skipped === 1 ? "" : "s"} skipped.`,
+          });
+        } else {
+          toast.success(message);
+        }
+      }
+      if (failures.length > 0) {
+        toast.error("Some cards could not be deleted", { description: failures.join(" · ") });
+      }
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const confirmBatchDialog = (dialog: KanvasBatchDialog) => {
+    setBatchDialog(null);
+    if (dialog.kind === "run") void applyRun(dialog.cards, dialog.skipped);
+    else if (dialog.kind === "stop") void applyStop(dialog.cards, dialog.skipped);
+    else void applyDelete(dialog.cards, dialog.skipped);
+  };
+
+  const requestBatchAction = (action: BatchAction) => {
+    if (batchBusy !== null) return;
+    const eligible = eligibleBatchCards(selectedCards, action);
+    const skipped = selectedCards.length - eligible.length;
+    if (eligible.length === 0) return;
+    if (action === "run" && eligible.length > 1) {
+      setBatchDialog({ kind: "run", cards: eligible, skipped });
+      return;
+    }
+    if (action === "delete") {
+      setBatchDialog({ kind: "delete", cards: eligible, skipped });
+      return;
+    }
+    if (action === "stop") {
+      setBatchDialog({ kind: "stop", cards: eligible, runs: batchRunGroups(eligible), skipped });
+      return;
+    }
+    if (action === "approve") void applyApprove(eligible, skipped);
+    else if (action === "complete") void applyComplete(eligible, skipped);
+    else if (action === "pause") void applyPause(eligible, skipped);
+  };
+
   if (!overviewLoaded) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center p-6">
@@ -2529,6 +3043,70 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
       filter === "all" ? true : filter === "needs" ? false : tasks.length > 0,
     );
 
+  const visibleTaskKeysByProject = new Map<string, string[]>();
+  for (const entry of visible) {
+    visibleTaskKeysByProject.set(
+      entry.project.id,
+      entry.tasks.map((task) => batchCardKey(entry.project.id, task.id)),
+    );
+  }
+  const visibleNeedKeysByProject = new Map<string, string[]>();
+  if (filter === "all" || filter === "needs") {
+    for (const need of overviewNeeds) {
+      if (need.source !== "card" || need.taskId === null) continue;
+      const keys = visibleNeedKeysByProject.get(need.projectId) ?? [];
+      keys.push(batchCardKey(need.projectId, need.taskId));
+      visibleNeedKeysByProject.set(need.projectId, keys);
+    }
+  }
+  const visibleKeysByProject = new Map<string, string[]>();
+  const visibleKeys = new Set<string>();
+  for (const project of overview) {
+    const keys = new Set(visibleTaskKeysByProject.get(project.id) ?? []);
+    if (filter === "all") {
+      for (const key of visibleNeedKeysByProject.get(project.id) ?? []) keys.add(key);
+    }
+    visibleKeysByProject.set(project.id, [...keys]);
+    if (filter !== "needs") for (const key of keys) visibleKeys.add(key);
+  }
+  if (filter === "needs") {
+    for (const keys of visibleNeedKeysByProject.values()) for (const key of keys) visibleKeys.add(key);
+  }
+  const toggleCardSelected = (projectId: string, taskId: string, checked: boolean) => {
+    const key = batchCardKey(projectId, taskId);
+    setSelectedKeys((current) => {
+      const next = new Set(current);
+      if (checked) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
+  const toggleProjectSelected = (projectId: string, checked: boolean) => {
+    const keys = visibleKeysByProject.get(projectId) ?? [];
+    setSelectedKeys((current) => {
+      const next = new Set(current);
+      for (const key of keys) {
+        if (checked) next.add(key);
+        else next.delete(key);
+      }
+      return next;
+    });
+  };
+  const chainProjectIds = new Set(selectedCards.map((card) => card.projectId));
+  const chainReady = selectedCards.length > 0 && selectedCards.every((card) => card.state === "todo" && card.ready);
+  const chainProject =
+    chainReady && chainProjectIds.size === 1
+      ? overview.find((project) => project.id === selectedCards[0]?.projectId) ?? null
+      : null;
+  const chainDisabledReason =
+    selectedCards.length === 0
+      ? "Select ready root cards to run a chain as Goal"
+      : chainProjectIds.size > 1
+        ? "Run chain as Goal needs cards from one project at a time"
+        : !chainReady
+          ? "Run chain as Goal only accepts ready cards"
+          : null;
+
   const needsSection =
     overviewNeeds.length === 0 ? null : (
       <section
@@ -2547,7 +3125,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
               size="sm"
               variant="outline"
               className="ml-auto h-7 shrink-0 gap-1 rounded-md px-2.5 text-xs"
-              disabled={approvingBatch || approvingNeed !== null || completingNeed !== null}
+              disabled={approvingBatch || approvingNeed !== null || completingNeed !== null || batchBusy !== null}
               onClick={() => setApproveDialogOpen(true)}
             >
               <Icon name="Check" aria-hidden className="size-3.5" />
@@ -2577,6 +3155,16 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                 aria-hidden
                 className="size-3.5 shrink-0 text-muted-foreground"
               />
+              {need.source === "card" && need.taskId !== null ? (
+                <Checkbox
+                  checked={selectedKeys.has(batchCardKey(need.projectId, need.taskId))}
+                  disabled={batchBusy !== null}
+                  onCheckedChange={(checked) =>
+                    toggleCardSelected(need.projectId, need.taskId!, checked === true)
+                  }
+                  aria-label={`Select ${need.taskId}`}
+                />
+              ) : null}
               {need.source === "card" ? (
                 <code className="shrink-0 font-mono text-[11px] text-muted-foreground">
                   {need.id}
@@ -2719,8 +3307,9 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
     );
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 md:px-4">
-      <div className="mx-auto grid w-full max-w-4xl gap-3">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 md:px-4">
+        <div className="mx-auto grid w-full max-w-4xl gap-3">
         {singleProject ? null : (
           <p className="text-xs text-muted-foreground">
             Overview across {overview.length} project{overview.length === 1 ? "" : "s"} · open a
@@ -2744,34 +3333,6 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
               <span className="tabular-nums opacity-70">{item.count}</span>
             </button>
           ))}
-          {chainSel.taskIds.length > 0 ? (
-            <span className="ml-auto flex items-center gap-1.5">
-              <span className="text-xs text-muted-foreground">
-                {chainSel.taskIds.length} root{chainSel.taskIds.length === 1 ? "" : "s"} selected
-              </span>
-              <Button
-                type="button"
-                size="sm"
-                className="h-7 gap-1 rounded-md px-2.5 text-xs"
-                onClick={() => {
-                  const project = overview.find((item) => item.id === chainSel.projectId);
-                  if (project !== undefined) openChainDialog(project, chainSel.taskIds);
-                }}
-              >
-                <Icon name="ArrowRight" aria-hidden className="size-3.5" />
-                Run chain as Goal
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-7 px-2 text-xs"
-                onClick={() => setChainSel({ projectId: "", taskIds: [] })}
-              >
-                Clear
-              </Button>
-            </span>
-          ) : null}
         </div>
 
         {overview.length === 0 ? (
@@ -2814,6 +3375,14 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
             ) : (
               visible.map(({ project, tasks }) => {
             const summary: string[] = [];
+            const projectSelectionKeys = visibleKeysByProject.get(project.id) ?? [];
+            const selectedInProject = projectSelectionKeys.filter((key) => selectedKeys.has(key)).length;
+            const projectChecked =
+              projectSelectionKeys.length > 0 && selectedInProject === projectSelectionKeys.length
+                ? true
+                : selectedInProject > 0
+                  ? ("indeterminate" as const)
+                  : false;
             const needs = overviewNeeds.filter((need) => need.projectId === project.id).length;
             const ready = project.tasks.filter((task) => overviewCategory(task) === "ready").length;
             const running = project.tasks.filter((task) => overviewCategory(task) === "running").length;
@@ -2839,6 +3408,14 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
               >
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2.5">
                   <span aria-hidden className={`size-2 shrink-0 rounded-full ${dotClass}`} />
+                  {project.initialized && project.error === null ? (
+                    <Checkbox
+                      checked={projectChecked}
+                      disabled={batchBusy !== null || projectSelectionKeys.length === 0}
+                      onCheckedChange={(checked) => toggleProjectSelected(project.id, checked === true)}
+                      aria-label={`Select visible cards in ${project.name}`}
+                    />
+                  ) : null}
                   <h3 className="min-w-0 truncate text-sm font-semibold text-foreground">
                     {project.name}
                   </h3>
@@ -2921,16 +3498,14 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                             aria-hidden
                             className="size-3.5 shrink-0 text-muted-foreground"
                           />
-                          {task.ready ? (
-                            <Checkbox
-                              checked={
-                                chainSel.projectId === project.id &&
-                                chainSel.taskIds.includes(task.id)
-                              }
-                              onCheckedChange={() => toggleChainRoot(project.id, task.id)}
-                              aria-label={`Select ${task.id} as a chain root`}
-                            />
-                          ) : null}
+                          <Checkbox
+                            checked={selectedKeys.has(batchCardKey(project.id, task.id))}
+                            disabled={batchBusy !== null}
+                            onCheckedChange={(checked) =>
+                              toggleCardSelected(project.id, task.id, checked === true)
+                            }
+                            aria-label={`Select ${task.id}`}
+                          />
                           <code className="shrink-0 font-mono text-[11px] text-muted-foreground">
                             {task.id}
                           </code>
@@ -2958,7 +3533,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
                               type="button"
                               size="sm"
                               className="h-7 shrink-0 gap-1 rounded-md px-2.5 text-xs"
-                              disabled={runningOverview !== null}
+                              disabled={runningOverview !== null || batchBusy !== null}
                               onClick={() => void runCardInProject(project.id, task.id)}
                             >
                               <Icon
@@ -3005,12 +3580,108 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
           </>
         )}
       </div>
+      </div>
+      {selectedKeys.size > 0 ? (
+        <div
+          className="shrink-0 border-t border-border bg-card/95 px-3 py-2 shadow-[0_-1px_0_rgba(0,0,0,0.02)] md:px-4"
+          role="region"
+          aria-label="Batch actions"
+        >
+          <div className="mx-auto flex max-w-4xl flex-wrap items-center gap-1.5">
+            <span className="text-xs font-medium tabular-nums text-foreground">
+              {selectedKeys.size} selected
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs"
+              disabled={batchBusy !== null || visibleKeys.size === 0}
+              onClick={() => setSelectedKeys(new Set(visibleKeys))}
+            >
+              Select all visible
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs"
+              disabled={batchBusy !== null}
+              onClick={() => setSelectedKeys(new Set())}
+            >
+              Clear
+            </Button>
+            <span aria-hidden className="mx-1 hidden h-4 w-px bg-border sm:block" />
+            {([
+              { action: "approve", label: "Approve", icon: "Check", busy: "Approving…" },
+              { action: "run", label: "Run", icon: "Play", busy: "Running…" },
+              { action: "complete", label: "Mark done", icon: "Check", busy: "Marking…" },
+              { action: "pause", label: "Pause", icon: "Pause", busy: "Pausing…" },
+              { action: "stop", label: "Stop", icon: "Square", busy: "Stopping…" },
+              { action: "delete", label: "Delete", icon: "Trash2", busy: "Deleting…" },
+            ] as const).map((item) => {
+              const eligible = eligibleBatchCards(selectedCards, item.action);
+              const skipped = selectedCards.length - eligible.length;
+              const title =
+                eligible.length === 0
+                  ? `None of the ${selectedCards.length} selected card${selectedCards.length === 1 ? "" : "s"} ${selectedCards.length === 1 ? "is" : "are"} eligible for ${item.label}.`
+                  : `${eligible.length} of ${selectedCards.length} selected eligible${skipped > 0 ? `; ${skipped} skipped` : ""}.`;
+              return (
+                <span key={item.action} title={title} className="inline-flex">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className={`h-7 gap-1 rounded-md px-2.5 text-xs ${item.action === "delete" ? "text-destructive hover:bg-destructive/10 hover:text-destructive" : ""}`}
+                    disabled={batchBusy !== null || eligible.length === 0}
+                    onClick={() => requestBatchAction(item.action)}
+                  >
+                    <Icon
+                      name={batchBusy === item.action ? "Loader" : item.icon}
+                      aria-hidden
+                      className={`size-3.5 ${batchBusy === item.action ? "animate-spin" : ""}`}
+                    />
+                    {batchBusy === item.action ? item.busy : `${item.label} ${eligible.length}`}
+                  </Button>
+                </span>
+              );
+            })}
+            <span
+              title={chainDisabledReason ?? "Run the selected ready cards as a chain Goal"}
+              className="inline-flex"
+            >
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1 rounded-md px-2.5 text-xs"
+                disabled={batchBusy !== null || chainProject === null}
+                onClick={() => {
+                  if (chainProject !== null) {
+                    openChainDialog(chainProject, selectedCards.map((card) => card.taskId));
+                  }
+                }}
+              >
+                <Icon name="ArrowRight" aria-hidden className="size-3.5" />
+                Run chain as Goal
+              </Button>
+            </span>
+          </div>
+        </div>
+      ) : null}
       <ApproveProposalsDialog
         open={approveDialogOpen}
         onOpenChange={setApproveDialogOpen}
         proposals={proposalItems}
         busy={approvingBatch}
         onConfirm={(selected) => void approveProposals(selected)}
+      />
+      <BatchConfirmDialog
+        dialog={batchDialog}
+        onOpenChange={(open) => {
+          if (!open) setBatchDialog(null);
+        }}
+        onConfirm={confirmBatchDialog}
       />
       <ChainAdoptDialog
         projectId={chainDialog?.projectId ?? ""}
@@ -3022,7 +3693,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
         roots={chainDialog?.roots ?? []}
         initialRootIds={chainDialog?.initialRootIds ?? NO_CHAIN_ROOTS}
         onAdopted={() => {
-          setChainSel({ projectId: "", taskIds: [] });
+          setSelectedKeys(new Set());
           void refresh(kanvas.projectId);
         }}
       />
