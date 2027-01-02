@@ -11395,6 +11395,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
   }
 
+  async function archiveGoalWorkspaceThreads(environmentId: string): Promise<void> {
+    const listed = await bb.sdk.threads.list({
+      environmentId,
+      includeHidden: true,
+      limit: 500,
+    });
+    for (const thread of listed) {
+      if (thread.visibility !== "hidden" || thread.archivedAt != null) continue;
+      await bb.sdk.threads.archive({ threadId: thread.id }).catch((error: unknown) => {
+        bb.log.warn(`goal workspace thread archive failed: ${errorText(error)}`);
+      });
+    }
+  }
+
   async function releaseGoalWorkspace(goalId: string, reason: string): Promise<void> {
     const goal = goalById(goalId);
     const workspace = goal?.workspace ?? null;
@@ -11423,6 +11437,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         await persistGoals();
         return;
       }
+      await archiveGoalWorkspaceThreads(workspace.environmentId);
       await bb.sdk.environments.delete({ environmentId: workspace.environmentId });
       goal.workspace = null;
       goal.workspaceState = "none";

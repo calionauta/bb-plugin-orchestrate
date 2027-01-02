@@ -453,6 +453,7 @@ async function setup({
   const spawnCalls = [];
   const sendCalls = [];
   const stopCalls = [];
+  const threadArchives = [];
   const commands = [];
   const commandQueues = new Map();
   const threadMetadata = new Map();
@@ -467,6 +468,7 @@ async function setup({
     readFailures: new Map(),
     boardWriteConflicts: 0,
     removeFailures: new Set(),
+    workspaceThreads: [],
   };
   if (board !== null) files.set(`${rootPath}/kanvas.json`, JSON.stringify(board, null, 2) + "\n");
   let nextThread = 0;
@@ -548,7 +550,11 @@ async function setup({
         },
       },
       threads: {
-        list: async () => [{ id: "th_board" }],
+        list: async (args) => (args?.environmentId ? hooks.workspaceThreads : [{ id: "th_board" }]),
+        archive: async (args) => {
+          threadArchives.push(args);
+          return {};
+        },
         spawn: async (args) => {
           spawnCalls.push(args);
           const id = `th_${++nextThread}`;
@@ -730,6 +736,7 @@ async function setup({
     spawnCalls,
     sendCalls,
     stopCalls,
+    threadArchives,
     commands,
     queueCommand,
     settle,
@@ -8528,7 +8535,12 @@ test("Goal workers share one isolated workspace per Goal and clean it up on comp
     workspacePath: "/worktree",
     files: { "/worktree/src/a.ts": "a\n", "/worktree/src/b.ts": "b\n" },
   });
-  const { harness, spawnCalls, commands, environmentCalls, environmentDeletes, settle, queueCommand, boardTasks, files } = env;
+  const { harness, spawnCalls, commands, environmentCalls, environmentDeletes, settle, queueCommand, boardTasks, files, hooks, threadArchives } = env;
+  hooks.workspaceThreads = [
+    { id: "th_hidden_idle", visibility: "hidden", archivedAt: null },
+    { id: "th_hidden_done", visibility: "hidden", archivedAt: 123 },
+    { id: "th_visible", visibility: "visible", archivedAt: null },
+  ];
   queueCommand("check-a", { exitCode: 0, output: "ok" });
   queueCommand("check-b", { exitCode: 0, output: "ok" });
   await patchConfig(harness, { goalWorktreeEnabled: true });
@@ -8572,6 +8584,7 @@ test("Goal workers share one isolated workspace per Goal and clean it up on comp
   }, "Goal completes");
   assert.equal(done.workspaceState, "none");
   assert.equal(done.workspace, undefined);
+  assert.deepEqual(threadArchives, [{ threadId: "th_hidden_idle" }]);
   assert.deepEqual(environmentDeletes, [{ environmentId: "env_1" }]);
   assert.equal(boardTasks().find((task) => task.id === done.cards[0].id).state, "done");
   assert.ok(files.get("/repo/kanvas.json").includes('"state": "done"'));
