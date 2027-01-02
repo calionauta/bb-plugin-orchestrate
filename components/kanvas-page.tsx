@@ -3019,17 +3019,21 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
     }
     return oldest;
   };
-  const sorted = [...overview].sort((a, b) => {
-    const aOldest = oldestNeed(a.id);
-    const bOldest = oldestNeed(b.id);
-    const aHas = aOldest !== Number.POSITIVE_INFINITY;
-    const bHas = bOldest !== Number.POSITIVE_INFINITY;
-    if (aHas && bHas && aOldest !== bOldest) return aOldest - bOldest;
-    if (aHas !== bHas) return aHas ? -1 : 1;
-    const diff = projectUrgency(a) - projectUrgency(b);
-    return diff !== 0 ? diff : a.name.localeCompare(b.name);
-  });
-  const visible = sorted
+  const sorted = singleProject
+    ? [...overview].sort((a, b) => {
+        const aOldest = oldestNeed(a.id);
+        const bOldest = oldestNeed(b.id);
+        const aHas = aOldest !== Number.POSITIVE_INFINITY;
+        const bHas = bOldest !== Number.POSITIVE_INFINITY;
+        if (aHas && bHas && aOldest !== bOldest) return aOldest - bOldest;
+        if (aHas !== bHas) return aHas ? -1 : 1;
+        const diff = projectUrgency(a) - projectUrgency(b);
+        return diff !== 0 ? diff : a.name.localeCompare(b.name);
+      })
+    : sortProjectsByName(overview);
+  // In All projects, hide projects without any active card (error/empty boards too).
+  const projectPool = singleProject ? sorted : sorted.filter((project) => project.tasks.length > 0);
+  const visible = projectPool
     .map((project) => ({
       project,
       tasks:
@@ -3312,7 +3316,7 @@ function KanvasOverview({ kanvas, goal }: { kanvas: KanvasState; goal: GoalState
         <div className="mx-auto grid w-full max-w-4xl gap-3">
         {singleProject ? null : (
           <p className="text-xs text-muted-foreground">
-            Overview across {overview.length} project{overview.length === 1 ? "" : "s"} · open a
+            Overview across {projectPool.length} project{projectPool.length === 1 ? "" : "s"} · open a
             project to edit its board.
           </p>
         )}

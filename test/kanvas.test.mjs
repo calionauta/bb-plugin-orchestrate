@@ -962,6 +962,8 @@ test("UI wiring exposes chain adoption, Goals history, archive and cited Mark do
     "Select all visible",
     'aria-label="Batch actions"',
     "batchCardKey",
+    "sortProjectsByName(overview)",
+    "const projectPool = singleProject ? sorted : sorted.filter((project) => project.tasks.length > 0);",
   ]) {
     assert.ok(kanvasPage.includes(needle), `kanvas-page.tsx is missing ${needle}`);
   }
