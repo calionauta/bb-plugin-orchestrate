@@ -277,13 +277,13 @@ export async function guardProtectedFiles(
     if (guard.content !== null && guard.contentEncoding !== null) {
       try {
         await io.write(guard.path, guard.content, guard.contentEncoding);
-        failures.push(`Protected path ${guard.path} was modified; restored its approved baseline. Workers must not edit protected paths.`);
+        failures.push(`Protected path ${guard.path} was modified; restored its approved baseline. Workers must not edit protected paths or restore them from another commit/branch.`);
       } catch (error) {
         failures.push(`Protected path ${guard.path} was modified and could not be restored: ${errorText(error)}`);
       }
       continue;
     }
-    failures.push(`Protected path ${guard.path} was modified (too large to restore automatically). Workers must not edit protected paths.`);
+    failures.push(`Protected path ${guard.path} was modified (too large to restore automatically). Workers must not edit protected paths or restore them from another commit/branch.`);
   }
   return failures.length === 0 ? null : failures.join("\n");
 }

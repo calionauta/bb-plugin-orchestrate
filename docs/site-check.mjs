@@ -97,6 +97,22 @@ function sliceLines(relPath, start, end) {
   return rootLines(relPath).slice(start - 1, end).join("\n");
 }
 
+function sliceAroundMarker(relPath, marker, before, after) {
+  const lines = rootLines(relPath);
+  const index = lines.findIndex((line) => line.includes(marker));
+  if (index === -1) return "";
+  return lines.slice(Math.max(0, index - before), index + after).join("\n");
+}
+
+function blockBetween(relPath, startMarker, endMarker) {
+  const text = rootText(relPath);
+  const start = text.indexOf(startMarker);
+  if (start === -1) return "";
+  const from = start + startMarker.length;
+  const end = text.indexOf(endMarker, from);
+  return end === -1 ? text.slice(from) : text.slice(from, end);
+}
+
 function normalize(value) {
   return String(value).replace(/\s+/g, " ").trim();
 }
@@ -1000,12 +1016,12 @@ function caseReferenceSettings() {
   }
 
   // reset / clearApiKey semantics (server.ts:1691-1710, 3271-3311)
-  const resetContract = sliceLines("server.ts", 1691, 1710);
+  const resetContract = sliceAroundMarker("server.ts", "config_reset: {", 0, 12);
   for (const token of ["config_reset", "keys", "clearApiKey", "apiKeySet"]) {
     if (!resetContract.includes(token)) problems.push(`server.ts config_reset contract no longer contains ${token}`);
     expectIn(problems, text, token, "settings.html reset semantics");
   }
-  const resetImpl = sliceLines("server.ts", 3271, 3311);
+  const resetImpl = sliceAroundMarker("server.ts", "async function saveConfig(", 0, 50);
   if (!/CONFIG_DEFAULTS/.test(resetImpl) || !/clearApiKey/.test(resetImpl) || !/writeStoredSecret/.test(resetImpl) || !/apiKey\s*===\s*null/.test(resetImpl) || !/clearApiKey\s*===\s*true/.test(resetImpl)) {
     problems.push("server.ts resetConfig/saveConfig changed; re-check reset/clearApiKey semantics");
   }
@@ -1036,10 +1052,10 @@ function caseReferenceWorkflow() {
   const problems = [];
   if (!existsSync(join(HERE, "workflow.html"))) return ["missing docs/workflow.html"];
   const text = pageTextOrEmpty("workflow.html");
-  const stages = sourceRegionStrings("server.ts", 480, 491);
+  const stages = extractQuotedValues(blockBetween("server.ts", "export const DEFAULT_STAGES = [", "] as const;"));
   if (stages.length !== 10) problems.push(`server.ts DEFAULT_STAGES expected 10 stages, got ${stages.length}`);
   assertInventory(problems, "workflow.html", stages, "stage");
-  const laneLine = sliceLines("server.ts", 1492, 1492);
+  const laneLine = sliceAroundMarker("server.ts", "const topologyLaneSchema = z.enum(", 0, 1);
   const lanes = extractQuotedValues(laneLine);
   if (lanes.length !== 3 || lanes.join(",") !== "direct,lite,full") {
     problems.push(`server.ts:1492 topology lanes expected direct,lite,full, got ${lanes.join(",")}`);
@@ -1065,12 +1081,12 @@ function caseReferenceWorkflow() {
     problems.push("workflow.html: planning stage/status type names missing");
   }
   // stage bindings and configurable extra stages (server.ts:493-497, 5354-5367)
-  const bindingSource = sliceLines("server.ts", 493, 497);
+  const bindingSource = blockBetween("server.ts", "const stageBindingSchema = z.object({", "});");
   for (const field of ["stage", "role", "reasoningLevel"]) {
     if (!bindingSource.includes(field)) problems.push(`server.ts stageBindingSchema missing ${field}`);
     expectIn(problems, text, field, "workflow.html stage binding field");
   }
-  const stageRules = sliceLines("server.ts", 5354, 5367);
+  const stageRules = sliceAroundMarker("server.ts", "function listStageBindings()", 0, 20);
   if (!/DEFAULT_STAGES/.test(stageRules) || !/extra/.test(stageRules)) {
     problems.push("server.ts listStageBindings no longer adds configurable extra stages");
   }
@@ -1101,7 +1117,7 @@ function caseReferenceCli() {
   const cliText = normalize(cliEntry ? cliEntry.text : "");
   const opsText = normalize(opsEntry ? opsEntry.text : "");
   const text = `${cliText}\n${opsText}`;
-  const region = sliceLines("server.ts", 19179, 21655);
+  const region = rootText("server.ts");
   const keys = [];
   const re = /^\s{8,10}(?:"([a-z0-9-]+)"|([a-zA-Z0-9]+)):\s*cliCommand\(\{/gm;
   let m;
@@ -1142,7 +1158,7 @@ function significantWords(value) {
 function caseReferenceTools() {
   const problems = [];
   if (!existsSync(join(HERE, "tools.html"))) return ["missing docs/tools.html"];
-  const region = sliceLines("server.ts", 18065, 19102);
+  const region = rootText("server.ts");
   const text = pageTextOrEmpty("tools.html");
   const blocks = region.split(/bb\.agents\.registerTool\(\{/).slice(1);
   if (blocks.length !== 32) problems.push(`server.ts: expected 32 registerTool blocks, found ${blocks.length}`);
@@ -1196,15 +1212,15 @@ function caseReferenceTools() {
 function caseReferenceProtocol() {
   const problems = [];
   if (!existsSync(join(HERE, "protocol.html"))) return ["missing docs/protocol.html"];
-  const region = sliceLines("server.ts", 1626, 2640);
+  const region = blockBetween("server.ts", "export const rpcContract = defineRpcContract({", "\n});");
   const rpcKeys = [];
   const re = /^ {2}([a-z][a-z0-9_]*):\s*\{/gm;
   let m;
   while ((m = re.exec(region)) !== null) rpcKeys.push(m[1]);
   const uniqueRpc = [...new Set(rpcKeys)];
-  if (uniqueRpc.length !== 95) problems.push(`server.ts rpcContract: expected 95 keys, found ${uniqueRpc.length}`);
+  if (uniqueRpc.length !== 98) problems.push(`server.ts rpcContract: expected 98 keys, found ${uniqueRpc.length}`);
   assertInventory(problems, "protocol.html", uniqueRpc, "RPC method");
-  const routeRegion = sliceLines("server.ts", 5020, 5193);
+  const routeRegion = rootText("server.ts");
   const routes = [];
   const routeRe = /bb\.http\.route\("([A-Z]+)",\s*"([^"]+)"/g;
   while ((m = routeRe.exec(routeRegion)) !== null) routes.push({ method: m[1], path: m[2] });

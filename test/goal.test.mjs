@@ -43,15 +43,19 @@ import {
   GIT_STATUS_COMMAND,
   GIT_STATUS_MARKER,
   gitBranchAheadCommand,
+  gitBranchChangedPathsCommand,
   gitBranchCommand,
   gitBranchName,
   gitCheckoutCommand,
   gitCommitCommand,
   gitCommitMessage,
   gitDeleteBranchCommand,
+  gitPathsMatchRefCommand,
   gitPushCommand,
+  gitRemoteDefaultBranchCommand,
   shellQuote,
 } from "../lib/git-policy.ts";
+import { worktreeNodeModulesLinkCommand } from "../lib/goal-workspace.ts";
 
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -954,7 +958,15 @@ test("goal protects files, retries twice, blocks, continues independent cards, a
   await settle(workerC, "completed", { lastAssistantText: "C claims done" });
   await waitFor(() => sendCalls.some((call) => call.threadId === workerC), "worker C retry");
   assert.equal(files.get("/repo/tests/guard.txt"), "guard\n");
-  assert.equal(commands.filter((entry) => !entry.command.startsWith("git ") && !entry.command.includes("@@ORCH_SNAPSHOT_BEGIN:")).length, 0);
+  assert.equal(
+    commands.filter(
+      (entry) =>
+        !entry.command.startsWith("git ") &&
+        entry.command !== worktreeNodeModulesLinkCommand("/repo") &&
+        !entry.command.includes("@@ORCH_SNAPSHOT_BEGIN:"),
+    ).length,
+    0,
+  );
   assert.match(sendCalls.find((call) => call.threadId === workerC).input[0].text, /restored its approved baseline/);
   assert.equal((await harness.behavior.callRpc("goal_get", { projectId: "p1" })).goal.cards[0].attempts, 1);
 
@@ -7439,6 +7451,54 @@ test("config git settings opt in per-card commits and Goal branch, skipping pre-
   await harness.lifecycle.dispose();
 });
 
+test("per-goal pr push skips without a duplicate PR when the changes are already on origin", async () => {
+  const env = await setup({ files: { "/repo/src/a.ts": "a\n" } });
+  const { harness, spawnCalls, commands, queueCommand, settle } = env;
+  const created = await harness.behavior.callRpc("goal_create", {
+    projectId: "p1",
+    objective: "Already published elsewhere",
+    gitCommit: "per-goal",
+    gitBranch: "goal",
+    gitPush: "pr",
+  });
+  const goalId = created.goal.id;
+  queueCommand(GIT_BASELINE_COMMAND, { exitCode: 0, output: `def5678\n${GIT_STATUS_MARKER}\n` });
+  queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: "main\n" });
+  const branch = gitBranchName(goalId);
+  queueCommand(gitBranchCommand(branch), { exitCode: 0, output: "Switched to a new branch" });
+  await harness.behavior.callAgentTool(
+    "orchestrate_goal_packet",
+    packet(goalId, [
+      { key: "a", title: "Card A", desc: "Do A", deps: [], doneWhen: "check-a", files: ["src/a.ts"] },
+    ]),
+    { threadId: created.goal.plannerThreadId, projectId: "p1", signal: new AbortController().signal },
+  );
+  await approveGoalRpc(harness, "p1");
+  queueCommand(GIT_STATUS_COMMAND, { exitCode: 0, output: " M src/a.ts\n" });
+  const commitCommand = gitCommitCommand(
+    ["src/a.ts"],
+    gitCommitMessage({ goalId, objective: "Already published elsewhere" }),
+  );
+  queueCommand(commitCommand, { exitCode: 0, output: "[goal abc1234] msg\n\nabc1234\n" });
+  queueCommand(gitBranchChangedPathsCommand("main", branch), { exitCode: 0, output: "src/a.ts\n" });
+  queueCommand(gitRemoteDefaultBranchCommand(), { exitCode: 0, output: "origin/master\n" });
+  queueCommand(gitPathsMatchRefCommand("origin/master", branch, ["src/a.ts"]), { exitCode: 0, output: "" });
+  queueCommand(GIT_CURRENT_BRANCH_COMMAND, { exitCode: 0, output: `${branch}\n` });
+  queueCommand(gitCheckoutCommand("main"), { exitCode: 0, output: "Switched to branch main" });
+  queueCommand(gitBranchAheadCommand("main", branch), { exitCode: 0, output: "1\n" });
+  await waitFor(() => spawnCalls.length === 2, "worker spawn");
+  await settle("th_2", "completed", { lastAssistantText: "A done" });
+  const done = await waitFor(async () => {
+    const res = await harness.behavior.callRpc("goal_get", { projectId: "p1" });
+    return res.goal.status === "complete" ? res.goal : null;
+  }, "goal complete");
+  assert.equal(done.git.pushed, null);
+  assert.ok(done.git.notes.includes("git: skipped push and PR — changes already present on origin/master"));
+  assert.ok(!commands.some((entry) => entry.command === gitPushCommand(branch, "pr")));
+  assert.ok(done.git.notes.some((note) => note.includes(`git: kept branch ${branch}`)));
+  await harness.lifecycle.dispose();
+});
+
 test("per-goal git override commits once at finish and pushes the Goal branch; failures are recorded and do not block", async () => {
   const env = await setup({ files: { "/repo/src/a.ts": "a\n", "/repo/src/b.ts": "b\n" } });
   const { harness, spawnCalls, commands, queueCommand, settle } = env;
@@ -8485,6 +8545,9 @@ test("Goal workers share one isolated workspace per Goal and clean it up on comp
   await waitFor(() => spawnCalls.length === 2, "first worker spawn");
   assert.equal(environmentCalls.length, 1);
   assert.equal(environmentCalls[0].provider.id, "git-worktree");
+  const linkCommand = commands.find((entry) => entry.command === worktreeNodeModulesLinkCommand("/repo"));
+  assert.equal(linkCommand?.cwd, "/worktree");
+  assert.match(spawnCalls[1].prompt, /Do not rewrite git history/);
   assert.equal(environmentCalls[0].hold, "user");
   assert.equal(environmentCalls[0].wait, true);
   assert.deepEqual(spawnCalls[1].environment, { type: "reuse", environmentId: "env_1" });

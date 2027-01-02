@@ -302,6 +302,7 @@ test("verify helpers snapshot, restore and remove protected baselines through in
   files.set("tests/missing.py", "created");
   const failure = await guardProtectedFiles(io, snapshots);
   assert.match(failure, /restored its approved baseline/);
+  assert.match(failure, /another commit\/branch/);
   assert.equal(files.get("tests/keep.py"), "original");
   assert.equal(files.has("tests/missing.py"), false);
   const dirFiles = new Map([["tests/fixtures/a.html", "original"]]);

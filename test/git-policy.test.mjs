@@ -6,6 +6,7 @@ import {
   GIT_CURRENT_BRANCH_COMMAND,
   GIT_STATUS_MARKER,
   gitBranchAheadCommand,
+  gitBranchChangedPathsCommand,
   gitBranchCommand,
   gitBranchName,
   gitCheckoutCommand,
@@ -14,8 +15,10 @@ import {
   gitCommitPaths,
   gitDeleteBranchCommand,
   gitPathDirty,
+  gitPathsMatchRefCommand,
   gitPolicyError,
   gitPushCommand,
+  gitRemoteDefaultBranchCommand,
   inheritedWorktreeNote,
   isNothingToCommit,
   lastOutputLine,
@@ -23,9 +26,12 @@ import {
   GIT_STATUS_COMMAND,
   parseGitBaseline,
   parseGitBranchName,
+  parseGitPathLines,
+  parseGitRemoteDefaultBranch,
   parseGitStatusPaths,
   shellQuote,
 } from "../lib/git-policy.ts";
+import { worktreeNodeModulesLinkCommand } from "../lib/goal-workspace.ts";
 
 test("git policy rejects push without a branch per Goal/Run", () => {
   assert.equal(gitPolicyError({ commit: "off", branch: "off", push: "off" }), null);
@@ -68,7 +74,24 @@ test("git commands quote user text and sanitize branch names", () => {
   );
   assert.equal(
     gitPushCommand("orchestrate/goal-g1", "pr"),
-    "git push -u origin 'orchestrate/goal-g1' && gh pr create --fill --head 'orchestrate/goal-g1'",
+    "git push -u origin 'orchestrate/goal-g1' && (gh pr list --head 'orchestrate/goal-g1' --state open --limit 1 --json url --jq '.[0].url' | grep . || gh pr create --fill --head 'orchestrate/goal-g1')",
+  );
+  assert.equal(
+    gitBranchChangedPathsCommand("main", "orchestrate/goal-g1"),
+    "git --literal-pathspecs -c core.quotePath=false diff --no-renames --name-only 'main...orchestrate/goal-g1'",
+  );
+  assert.match(gitRemoteDefaultBranchCommand(), /refs\/remotes\/origin\/HEAD/);
+  assert.match(gitRemoteDefaultBranchCommand(), /refs\/remotes\/origin\/master/);
+  assert.equal(
+    gitPathsMatchRefCommand("origin/master", "orchestrate/goal-g1", ["docs/index.html", "docs/assets/site.css"]),
+    "git --literal-pathspecs diff --quiet 'origin/master' 'orchestrate/goal-g1' -- 'docs/index.html' 'docs/assets/site.css'",
+  );
+  assert.equal(parseGitRemoteDefaultBranch("origin/master\n"), "origin/master");
+  assert.equal(parseGitRemoteDefaultBranch("ok\n"), null);
+  assert.deepEqual(parseGitPathLines("./docs/index.html\n\ndocs/index.html\ndocs/a.css\n"), ["docs/index.html", "docs/a.css"]);
+  assert.equal(
+    worktreeNodeModulesLinkCommand("/repo/"),
+    "if [ ! -e node_modules ] && [ ! -L node_modules ] && [ -d '/repo/node_modules' ] && git check-ignore -q node_modules; then ln -s '/repo/node_modules' node_modules; fi",
   );
 });
 

@@ -71,6 +71,7 @@ import {
   GIT_CURRENT_BRANCH_COMMAND,
   GIT_STATUS_COMMAND,
   gitBranchAheadCommand,
+  gitBranchChangedPathsCommand,
   gitBranchCommand,
   gitBranchName,
   gitCheckoutCommand,
@@ -79,14 +80,18 @@ import {
   gitCommitPaths,
   gitDeleteBranchCommand,
   gitPathDirty,
+  gitPathsMatchRefCommand,
   gitPolicyError,
   gitPushCommand,
+  gitRemoteDefaultBranchCommand,
   inheritedWorktreeNote,
   isNothingToCommit,
   lastOutputLine,
   normalizeRepoPath,
   parseGitBaseline,
   parseGitBranchName,
+  parseGitPathLines,
+  parseGitRemoteDefaultBranch,
   parseGitStatusPaths,
   shellQuote,
   type GoalGitPolicy,
@@ -256,7 +261,7 @@ import {
   type GoalStatus,
   type ReviewPolicy,
 } from "./lib/goal.ts";
-import { workspaceKey } from "./lib/goal-workspace.ts";
+import { workspaceKey, worktreeNodeModulesLinkCommand } from "./lib/goal-workspace.ts";
 import {
   BUILTIN_REVIEW_LENSES,
   MAX_CUSTOM_LENSES,
@@ -8910,6 +8915,8 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       cfg.escalationEnabled
         ? '- When a blocking decision, missing scope or conflict with other work needs an answer you cannot settle from the card, call orchestrate_escalate ({kind, target, text}; target "human" or "coordinator") and end your turn; the card parks for Retry blocked. Do not guess and do not keep working past it.'
         : "- When blocked on a decision you cannot make from the card, stop and report exactly what you need from the human.",
+      "- Do not rewrite git history (rebase/reset/amend/force-push) or restore protected paths from another commit or branch; if the runner restored a protected path, keep it at that baseline.",
+      "- Leave commits, pushes and PRs to the runner unless this card's acceptance command explicitly requires one; never push to a base branch just to make a check pass.",
       "- Do not run review or acceptance workflows unless the runner's handoff message asks you to; implementation output is verified by the runner.",
       feedEntryPromptLine(prepared.runId, prepared.card.key),
     ];
@@ -11333,6 +11340,20 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         rootPath: env.path,
         path: goal.location.path,
       };
+      if (goal.location.rootPath.replace(/\/+$/, "") !== env.path.replace(/\/+$/, "")) {
+        try {
+          const linked = await runHostCommand(
+            location,
+            worktreeNodeModulesLinkCommand(goal.location.rootPath),
+            15000,
+          );
+          if (linked.exitCode !== 0) {
+            bb.log.warn(`goal worktree node_modules link failed: ${linked.output.trim().slice(-200)}`);
+          }
+        } catch (error) {
+          bb.log.warn(`goal worktree node_modules link failed: ${errorText(error)}`);
+        }
+      }
       const rawBaseHead = goal.protectedBaseHead ?? null;
       const baseHead =
         rawBaseHead !== null && /^[0-9a-f]{4,64}$/i.test(rawBaseHead) ? rawBaseHead : null;
@@ -11681,6 +11702,32 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     }
   }
 
+  async function goalPushSkipReason(goal: GoalRecord, git: GoalGitState): Promise<string | null> {
+    const branch = git.branch;
+    const base = git.baseBranch ?? git.baseline?.head ?? null;
+    if (branch === null || base === null || base === branch) return null;
+    const location = workspaceLocationOfGoal(goal);
+    try {
+      const changedResult = await runHostCommand(
+        location,
+        gitBranchChangedPathsCommand(base, branch),
+        15000,
+      );
+      if (changedResult.exitCode !== 0) return null;
+      const changed = parseGitPathLines(changedResult.output);
+      if (changed.length === 0) return "no file changes relative to the Goal base";
+      const headResult = await runHostCommand(location, gitRemoteDefaultBranchCommand(), 15000);
+      const remoteRef =
+        headResult.exitCode === 0 ? parseGitRemoteDefaultBranch(headResult.output) : null;
+      if (remoteRef === null) return null;
+      const same = await runHostCommand(location, gitPathsMatchRefCommand(remoteRef, branch, changed), 15000);
+      return same.exitCode === 0 ? `changes already present on ${remoteRef}` : null;
+    } catch (error) {
+      bb.log.warn(`goal git push precheck failed: ${errorText(error)}`);
+      return null;
+    }
+  }
+
   async function finalizeGoalGit(goalId: string): Promise<void> {
     await quiesceGoal(goalId);
     const target = goalSyncTarget(goalId);
@@ -11701,22 +11748,28 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
           if (git.branch === null) {
             git.notes.push(`git: push (${git.policy.push}) skipped: no Goal branch`);
           } else {
-            try {
-              const result = await runHostCommand(
-                workspaceLocationOfGoal(goal),
-                gitPushCommand(git.branch, git.policy.push),
-                60000,
-              );
-              if (result.exitCode === 0) {
-                git.pushed = git.policy.push;
-                git.notes.push(
-                  `git: pushed ${git.branch}${git.policy.push === "pr" ? " and opened a PR" : ""}`,
+            const skipReason =
+              git.policy.push === "pr" ? await goalPushSkipReason(goal, git) : null;
+            if (skipReason !== null) {
+              git.notes.push(`git: skipped push and PR — ${skipReason}`);
+            } else {
+              try {
+                const result = await runHostCommand(
+                  workspaceLocationOfGoal(goal),
+                  gitPushCommand(git.branch, git.policy.push),
+                  60000,
                 );
-              } else {
-                git.notes.push(`git: push failed (exit ${result.exitCode}): ${result.output.trim().slice(-300)}`);
+                if (result.exitCode === 0) {
+                  git.pushed = git.policy.push;
+                  git.notes.push(
+                    `git: pushed ${git.branch}${git.policy.push === "pr" ? " with a PR" : ""}`,
+                  );
+                } else {
+                  git.notes.push(`git: push failed (exit ${result.exitCode}): ${result.output.trim().slice(-300)}`);
+                }
+              } catch (error) {
+                git.notes.push(`git: push failed: ${errorText(error)}`);
               }
-            } catch (error) {
-              git.notes.push(`git: push failed: ${errorText(error)}`);
             }
           }
         }

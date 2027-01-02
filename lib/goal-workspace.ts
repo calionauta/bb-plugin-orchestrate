@@ -1,5 +1,7 @@
 // Pure helpers for Goal execution workspaces (board stays in the canonical checkout).
 
+import { shellQuote } from "./git-policy.ts";
+
 export type WorkspaceLocation = { hostId: string | undefined; rootPath: string };
 
 export function workspaceKey(location: { hostId?: string | null; rootPath: string }): string {
@@ -16,4 +18,10 @@ export function workspaceLocationForGoal(goal: {
 
 export function workspaceSnapshotKey(goalId: string): string {
   return `${goalId}#workspace`;
+}
+
+/** Link the canonical checkout's node_modules into a fresh Goal worktree so local tooling resolves. */
+export function worktreeNodeModulesLinkCommand(canonicalRoot: string): string {
+  const target = `${canonicalRoot.replace(/\/+$/, "")}/node_modules`;
+  return `if [ ! -e node_modules ] && [ ! -L node_modules ] && [ -d ${shellQuote(target)} ] && git check-ignore -q node_modules; then ln -s ${shellQuote(target)} node_modules; fi`;
 }

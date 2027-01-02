@@ -196,9 +196,35 @@ export function gitCommitCommand(paths: string[], message: string): string {
 export function gitPushCommand(branch: string, push: GitPushPolicy): string {
   const quoted = shellQuote(branch);
   if (push === "pr") {
-    return `git push -u origin ${quoted} && gh pr create --fill --head ${quoted}`;
+    return `git push -u origin ${quoted} && (gh pr list --head ${quoted} --state open --limit 1 --json url --jq '.[0].url' | grep . || gh pr create --fill --head ${quoted})`;
   }
   return `git push -u origin ${quoted}`;
+}
+
+export function parseGitPathLines(output: string): string[] {
+  const paths: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const path = normalizeRepoPath(line.trim());
+    if (path !== "" && !paths.includes(path)) paths.push(path);
+  }
+  return paths;
+}
+
+export function gitBranchChangedPathsCommand(base: string, branch: string): string {
+  return `git --literal-pathspecs -c core.quotePath=false diff --no-renames --name-only ${shellQuote(`${base}...${branch}`)}`;
+}
+
+export function gitRemoteDefaultBranchCommand(): string {
+  return `if branch=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null); then printf '%s\\n' "$branch"; elif git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then printf '%s\\n' origin/main; elif git rev-parse --verify --quiet refs/remotes/origin/master >/dev/null; then printf '%s\\n' origin/master; fi`;
+}
+
+export function parseGitRemoteDefaultBranch(output: string): string | null {
+  const ref = output.trim().split(/\r?\n/)[0]?.trim() ?? "";
+  return /^origin\/[^\s]+$/.test(ref) ? ref : null;
+}
+
+export function gitPathsMatchRefCommand(ref: string, branch: string, paths: string[]): string {
+  return `git --literal-pathspecs diff --quiet ${shellQuote(ref)} ${shellQuote(branch)} -- ${paths.map(shellQuote).join(" ")}`;
 }
 
 export function isNothingToCommit(output: string): boolean {

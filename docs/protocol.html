@@ -625,6 +625,36 @@
               </table>
             </div>
           </article>
+          <article class="card detail-card" id="rpc-kanvas_pause_cards">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_pause_cards</code></h3>
+            <p>Pause 1..300 board cards.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_pause_cards</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, taskIds: string[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ paused: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-kanvas_delete_cards">
+            <p class="badge badge-accent">Kanvas board and archive</p>
+            <h3><code>kanvas_delete_cards</code></h3>
+            <p>Delete 1..300 board cards.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for kanvas_delete_cards</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ projectId: string, taskIds: string[] }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ deleted: number }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
           <article class="card detail-card" id="rpc-kanvas_adopt_chain">
             <p class="badge badge-accent">Kanvas board and archive</p>
             <h3><code>kanvas_adopt_chain</code></h3>
@@ -1099,6 +1129,21 @@
                 <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
                 <tbody>
                   <tr><th scope="row">Input</th><td><code>{ runId: string, lane: TopologyLane }</code></td></tr>
+                  <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+          <article class="card detail-card" id="rpc-run_autonomy_set">
+            <p class="badge badge-accent">Runs</p>
+            <h3><code>run_autonomy_set</code></h3>
+            <p>Set a Run's autonomy gate.</p>
+            <div class="table-wrap">
+              <table>
+                <caption>Payload contract for run_autonomy_set</caption>
+                <thead><tr><th scope="col">Direction</th><th scope="col">Shape</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Input</th><td><code>{ runId: string, autonomy: "supervised" | "auto" }</code></td></tr>
                   <tr><th scope="row">Output</th><td><code>{ run: GoalView }</code></td></tr>
                 </tbody>
               </table>
