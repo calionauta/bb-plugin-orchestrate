@@ -1043,7 +1043,7 @@ const preflightAdviceSetSchema = z.object({
   projectId: z.string().trim().max(128).nullable().optional(),
   text: z.string().max(1000000),
   lane: z.enum(["lite", "full", "direct"]).nullable().optional(),
-  autonomy: runAutonomySchema.default("supervised"),
+  autonomy: runAutonomySchema.default("auto"),
   source: z.enum(["model-advised", "human-chosen"]).default("model-advised"),
   invocationOverridden: z.boolean().optional(),
   overriddenBy: z.string().nullable().optional(),
@@ -2154,6 +2154,13 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       runId: z.string().trim().min(1).max(128),
       lane: topologyLaneSchema,
+    }),
+    output: z.object({ run: goalViewSchema }),
+  },
+  run_autonomy_set: {
+    input: z.object({
+      runId: z.string().trim().min(1).max(128),
+      autonomy: runAutonomySchema,
     }),
     output: z.object({ run: goalViewSchema }),
   },
@@ -7213,11 +7220,11 @@ export default async function plugin(bb: BbPluginApi) {
         (await resolvePlanningModeFor(
           input.origin.kind,
           input.request,
-          planningModeSignals(input.origin.kind, input.lane ?? "full", input.autonomy ?? "supervised", input.planInput, input.attachments),
+          planningModeSignals(input.origin.kind, input.lane ?? "full", input.autonomy ?? "auto", input.planInput, input.attachments),
           input.projectId,
         )),
       lane: input.lane ?? "full",
-      autonomy: input.autonomy ?? "supervised",
+      autonomy: input.autonomy ?? "auto",
       request: input.request,
       doneWhen: input.doneWhen ?? "",
       limits: input.limits ?? "",
@@ -16168,6 +16175,33 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
     return result;
   }
 
+  async function applyRunAutonomyChange(runId: string, autonomy: RunAutonomy): Promise<GoalRecord> {
+    return enqueue(async () => {
+      const current = requireRunById(runId);
+      if (laneLockedReason(current.status) === "run_terminal") {
+        throw new PluginCliError(`Run ${current.id} is ${current.status}; terminal runs are read-only.`, {
+          code: "run_terminal",
+        });
+      }
+      if (current.autonomy === autonomy) return current;
+      if (autonomy === "auto" && current.plan !== null) {
+        const judgedIds = current.plan.criteria
+          .filter((criterion) => criterion.command === undefined || criterion.command.trim() === "")
+          .map((criterion) => criterion.id);
+        if (judgedIds.length > 0) {
+          throw new PluginCliError(
+            `Cannot switch this Run to auto: criteria ${judgedIds.join(", ")} are judged; auto requires a shell command for every criterion.`,
+            { code: "auto_without_command" },
+          );
+        }
+      }
+      current.autonomy = autonomy;
+      current.updatedAt = Date.now();
+      await persistGoals();
+      return current;
+    });
+  }
+
   async function resetRunPlanning(
     runId: string,
     opts: { lane?: RunLane; reason?: string },
@@ -17855,6 +17889,9 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
       const result = await applyRunLaneChange(runId, lane, true);
       return { run: goalViewWithSync(result.run) };
     },
+    run_autonomy_set: async ({ runId, autonomy }) => ({
+      run: goalViewWithSync(await applyRunAutonomyChange(runId, autonomy)),
+    }),
     run_replan: async ({ runId, lane, reason }) => ({
       run: goalViewWithSync(
         await resetRunPlanning(runId, {
@@ -18343,7 +18380,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
   bb.agents.registerTool({
     name: "orchestrate_run",
     description:
-      "Start a thread-origin Orchestrate Run owned by this thread. It does not spawn a planner: shape, plan, questions and plan review stay in this thread's gates, then submit the plan with orchestrate_run_plan. After human approval the runner spawns workers, guards protected paths, runs verification commands and moves Kanvas cards. Lane (lite/full) and autonomy (supervised/auto) are fixed for the run. grill: true gates planning on the origin-thread AskUserQuestion interview; pass grillRounds when those decisions are already settled (for example from /orchestrate-grill-me) so planning uses them without re-asking.",
+      "Start a thread-origin Orchestrate Run owned by this thread. It does not spawn a planner: shape, plan, questions and plan review stay in this thread's gates, then submit the plan with orchestrate_run_plan. After human approval the runner spawns workers, guards protected paths, runs verification commands and moves Kanvas cards. Lane (lite/full) is fixed for the run. Autonomy defaults to auto (verified cards continue without per-card acceptance; plans with judged criteria are downgraded to supervised); pass supervised to accept each card. bb orchestrate run autonomy can switch an active Run's autonomy. grill: true gates planning on the origin-thread AskUserQuestion interview; pass grillRounds when those decisions are already settled (for example from /orchestrate-grill-me) so planning uses them without re-asking.",
     presentation: {
       label: { pending: "Starting orchestration run", completed: "Started orchestration run" },
     },
@@ -21175,12 +21212,12 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
         }),
         run: cliCommand({
           summary:
-            "Operate a thread-origin Run (create, get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept, reject)",
+            "Operate a thread-origin Run (create, get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, autonomy, replan, accept, reject)",
           positionals: [
             {
               name: "action",
               description:
-                "create | get | list | submit | approve | request-changes | pause | resume | cancel | retry-blocked | clear | lane | replan | accept | reject",
+                "create | get | list | submit | approve | request-changes | pause | resume | cancel | retry-blocked | clear | lane | autonomy | replan | accept | reject",
               required: true,
             },
             { name: "target", description: "Run id (project id for list, objective for create)", required: false },
@@ -21190,7 +21227,10 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
             project: { type: "string", description: "Project id" },
             thread: { type: "string", description: "Origin thread id (get, create)" },
             lane: { type: "string", description: "lite or full (create/submit/replan); lite, full or direct (lane)" },
-            autonomy: { type: "string", description: "supervised or auto for create (default supervised)" },
+            autonomy: {
+              type: "string",
+              description: "supervised or auto for create (default from settings) or autonomy change",
+            },
             planningMode: {
               type: "string",
               description: "one-shot or structured for create (default from settings)",
@@ -21262,7 +21302,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                   hint: "Use lite or full.",
                 });
               }
-              const autonomyInput = String(input.options.autonomy ?? "supervised").trim();
+              const autonomyInput = String(input.options.autonomy ?? configCache.runAutonomy).trim();
               const parsedAutonomy = runAutonomySchema.safeParse(autonomyInput);
               if (!parsedAutonomy.success) {
                 throw new PluginCliError(`Unknown autonomy "${autonomyInput}"`, {
@@ -21452,6 +21492,19 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
                 run = (await applyRunLaneChange(runId, parsed.data, true)).run;
                 break;
               }
+              case "autonomy": {
+                rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run autonomy");
+                const autonomyText = String(input.options.autonomy ?? extra).trim();
+                const parsed = runAutonomySchema.safeParse(autonomyText);
+                if (!parsed.success) {
+                  throw new PluginCliError(`Unknown autonomy "${autonomyText}"`, {
+                    code: "invalid_autonomy",
+                    hint: "Use supervised or auto.",
+                  });
+                }
+                run = await applyRunAutonomyChange(runId, parsed.data);
+                break;
+              }
               case "replan": {
                 rejectCoordinatorHumanControl(context.threadId, "bb orchestrate run replan");
                 const laneText = String(input.options.lane ?? "").trim();
@@ -21478,7 +21531,7 @@ const REVIEW_DELTA_DIGEST_MAX_CHARS = 6000;
               default:
                 throw new PluginCliError(`Unknown run action "${action}"`, {
                   code: "invalid_run_action",
-                  hint: "Use create, get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept or reject.",
+                  hint: "Use create, get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, autonomy, replan, accept or reject.",
                 });
             }
             return emit({ run: goalViewWithSync(run) }, goalSummary(run));

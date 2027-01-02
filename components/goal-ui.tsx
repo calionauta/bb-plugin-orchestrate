@@ -522,6 +522,9 @@ export function useGoal(projectId: string) {
 
 export type GoalState = ReturnType<typeof useGoal>;
 
+const autonomyBadgeLabel = (value: string): string =>
+  value === "auto" ? "auto · accept final result" : "supervised · accept each card";
+
 const statusLabel = (status: string): string => {
   switch (status) {
     case "queued":
@@ -1910,7 +1913,7 @@ export function GoalCreateDialog({ goal }: { goal: GoalState }) {
                 <div className="flex flex-wrap gap-1.5">
                   {([
                     ["", defaults === null ? "Default (settings)" : `Default (${defaults.autonomy})`],
-                    ["auto", "Auto"],
+                    ["auto", "Auto (accept final result)"],
                     ["supervised", "Supervised (accept each card)"],
                   ] as const).map(([value, label]) => (
                     <button
@@ -2311,8 +2314,16 @@ function GoalPlanDialog({
                 </Badge>
               ) : null}
               {g?.autonomy ? (
-                <Badge variant="outline" className="font-normal">
-                  {g.autonomy}
+                <Badge
+                  variant="outline"
+                  className="font-normal"
+                  title={
+                    g.autonomy === "auto"
+                      ? "Verified cards continue automatically; you accept the final result."
+                      : "The runner pauses after every card for your acceptance."
+                  }
+                >
+                  {autonomyBadgeLabel(g.autonomy)}
                 </Badge>
               ) : null}
               {g?.planningMode ? (

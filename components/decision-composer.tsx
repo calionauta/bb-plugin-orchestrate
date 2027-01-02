@@ -277,9 +277,9 @@ export function OrchestrateDecisionBanner() {
                 outcome: raw as DecisionResult,
                 runConfig: null,
                 lane: null,
-                autonomy: "supervised",
+                autonomy: "auto",
                 advisedLane: null,
-                advisedAutonomy: "supervised",
+                advisedAutonomy: "auto",
               });
               return;
             }
@@ -291,9 +291,9 @@ export function OrchestrateDecisionBanner() {
                 outcome: { status: "error", error: runConfig.error },
                 runConfig,
                 lane: null,
-                autonomy: "supervised",
+                autonomy: "auto",
                 advisedLane: null,
-                advisedAutonomy: "supervised",
+                advisedAutonomy: "auto",
               });
               return;
             }
@@ -325,7 +325,7 @@ export function OrchestrateDecisionBanner() {
               runConfig.autonomy?.confident === true &&
               (runConfig.autonomy.choice === "auto" || runConfig.autonomy.choice === "supervised")
                 ? runConfig.autonomy.choice
-                : "supervised";
+                : "auto";
             setResult({
               text,
               mode,
@@ -349,9 +349,9 @@ export function OrchestrateDecisionBanner() {
               },
               runConfig: null,
               lane: null,
-              autonomy: "supervised",
+              autonomy: "auto",
               advisedLane: null,
-              advisedAutonomy: "supervised",
+              advisedAutonomy: "auto",
             });
           },
         )

@@ -3037,6 +3037,15 @@ test("run CLI create starts a thread-origin Run for the invoking thread", async 
   assert.equal(run.doneWhen, "check-final");
   assert.equal(run.provenance.config.source, "default");
   assert.equal(spawnCalls.length, 0, "thread-origin Run must not spawn a planner");
+  await harness.behavior.callRpc("run_cancel", { runId: run.id });
+  await harness.behavior.callRpc("run_clear", { runId: run.id });
+
+  const defaulted = await cli(["run", "create", "Default autonomy run", "--lane", "lite", "--json"], {
+    projectId: "p1",
+    threadId: "thr_cli_default",
+  });
+  assert.equal(defaulted.exitCode, 0, defaulted.stderr);
+  assert.equal(JSON.parse(defaulted.stdout).run.autonomy, "auto", "thread Runs default to auto");
 
   const missingObjective = await cli(["run", "create", "--json"], {
     projectId: "p1",
@@ -3044,6 +3053,43 @@ test("run CLI create starts a thread-origin Run for the invoking thread", async 
   });
   assert.notEqual(missingObjective.exitCode, 0);
   assert.match(missingObjective.stderr, /objective/i);
+  await harness.lifecycle.dispose();
+});
+
+test("run_autonomy_set switches an active Run and rejects auto with judged criteria", async () => {
+  const env = await setup();
+  const { harness } = env;
+  const ctx = { threadId: "thr_autonomy", projectId: "p1", signal: new AbortController().signal };
+  const raw = await harness.behavior.callAgentTool(
+    "orchestrate_run",
+    { objective: "Autonomy switch", lane: "full", autonomy: "supervised" },
+    ctx,
+  );
+  const runId = JSON.parse(typeof raw === "string" ? raw : JSON.stringify(raw)).run.id;
+  const switched = await harness.behavior.callRpc("run_autonomy_set", { runId, autonomy: "auto" });
+  assert.equal(switched.run.autonomy, "auto");
+  const reversed = await harness.behavior.callRpc("run_autonomy_set", { runId, autonomy: "supervised" });
+  assert.equal(reversed.run.autonomy, "supervised");
+
+  await harness.behavior.callAgentTool(
+    "orchestrate_run_plan",
+    {
+      runId,
+      planGeneration: 1,
+      lane: "full",
+      tasks: [{ id: "T1", title: "Judge me", description: "Prose only", files: [], criteriaIds: ["C1"], deps: [] }],
+      criteria: [{ id: "C1", criterion: "Looks right", verify: "human review" }],
+      protectedPaths: [],
+      verifyDone: [],
+    },
+    ctx,
+  );
+  await assert.rejects(
+    harness.behavior.callRpc("run_autonomy_set", { runId, autonomy: "auto" }),
+    /auto requires a shell command for every criterion/,
+  );
+  await harness.behavior.callRpc("run_cancel", { runId });
+  await harness.behavior.callRpc("run_clear", { runId });
   await harness.lifecycle.dispose();
 });
 

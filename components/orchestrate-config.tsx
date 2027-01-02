@@ -343,7 +343,7 @@ let focusSeq = 0;
 const REVIEW_POLICY_HELP =
   "lenses runs one fresh generalist review per card; commands-only relies on the verified checks.";
 const AUTONOMY_HELP =
-  "supervised pauses each card for human acceptance; auto requires a deterministic check for every criterion.";
+  "auto accepts every verified card and asks you only for the final result (plans with judged criteria downgrade to supervised); supervised pauses each card for human acceptance.";
 
 const PLANNING_MODES: PlanningMode[] = ["structured", "one-shot"];
 
@@ -1075,7 +1075,7 @@ export function OrchestrateConfig() {
                 </h4>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
                   Plans interactively in this thread. Shipped defaults: structured, fresh review
-                  per card, supervised.
+                  per card, auto (accept the final result).
                 </p>
               </div>
               <div className="grid gap-4 md:grid-cols-3">
@@ -1116,8 +1116,8 @@ export function OrchestrateConfig() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="supervised" className="text-[13px]">Supervised</SelectItem>
-                      <SelectItem value="auto" className="text-[13px]">Auto</SelectItem>
+                      <SelectItem value="supervised" className="text-[13px]">Supervised (accept each card)</SelectItem>
+                      <SelectItem value="auto" className="text-[13px]">Auto (accept final result)</SelectItem>
                     </SelectContent>
                   </Select>
                 </Field>
@@ -1171,8 +1171,8 @@ export function OrchestrateConfig() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="auto" className="text-[13px]">Auto</SelectItem>
-                      <SelectItem value="supervised" className="text-[13px]">Supervised</SelectItem>
+                      <SelectItem value="auto" className="text-[13px]">Auto (accept final result)</SelectItem>
+                      <SelectItem value="supervised" className="text-[13px]">Supervised (accept each card)</SelectItem>
                     </SelectContent>
                   </Select>
                 </Field>

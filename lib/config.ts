@@ -306,7 +306,7 @@ export const CONFIG_DEFAULTS: OrchestrateConfig = {
   decisionSuggestionThrottleMs: 15000,
   decisionInstructions: "",
   runReviewPolicy: "lenses",
-  runAutonomy: "supervised",
+  runAutonomy: "auto",
   goalReviewPolicy: "lenses",
   goalAutonomy: "auto",
   runPlanningMode: DEFAULT_RUN_PLANNING_MODE,

@@ -13,7 +13,7 @@ Both normalize to one linted RunPlan; origin defaults live in Settings and overr
 
 ## Delivery and runner
 - Thread Runs and board Goals share record, lifecycle and proof model. Board Goals default to `queue` (FIFO) or `--start parallel`; approved ones share one worker slot.
-- When `goalWorktreeEnabled` is on (default off), each approved Goal executes in its own managed worktree (board and planning stay in the canonical checkout); the runner restores protected files from the workspace baseline, runs `doneWhen`, rechecks green cards, retries once, blocks while others continue, then final checks; supervised/judged pauses for Accept/Reject with citations. Chain adoption runs `todo` cards in order; without `--finalCheck` no shell check runs.
+- When `goalWorktreeEnabled` is on (default off), each approved Goal executes in its own managed worktree (board and planning stay in the canonical checkout); the runner restores protected files from the workspace baseline, runs `doneWhen`, rechecks green cards, retries once, blocks while others continue, then final checks; auto continues past command-verified cards (plans with judged criteria downgrade to supervised); supervised/judged pauses for Accept/Reject with citations. Chain adoption runs `todo` cards in order; without `--finalCheck` no shell check runs.
 - History archives in SQLite and restores with dependencies; Runs/Goals keep evidence.
 - Feed `GET /feed?projectId=<id>`: Goal/Run summaries + individual cards; day-grouped tab with "Since you last looked".
 

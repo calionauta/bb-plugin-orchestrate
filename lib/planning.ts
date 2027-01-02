@@ -831,7 +831,7 @@ export function createPlanningSession(input: PlanningStartInput, now = Date.now(
     targetId: input.targetId ?? null,
     mode: input.mode,
     lane,
-    autonomy: input.autonomy ?? "supervised",
+    autonomy: input.autonomy ?? "auto",
     status: "running",
     stage,
     waitingFor: null,
