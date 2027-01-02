@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Offline reference hub for the Orchestrate BB plugin: searchable and filterable index of every reference page — settings, workflow, CLI, CLI ops, agent tools, protocol, dashboard and lifecycle.">
+  <title>Reference hub — Orchestrate reference</title>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html" aria-current="page">Reference</a></li>
+          <li><a href="settings.html">Settings</a></li>
+          <li><a href="workflow.html">Workflow</a></li>
+          <li><a href="cli.html">CLI</a></li>
+          <li><a href="cli-ops.html">CLI Ops</a></li>
+          <li><a href="tools.html">Agent Tools</a></li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html">Dashboard</a></li>
+          <li><a href="lifecycle.html">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html">Overview</a></li>
+          <li aria-current="page">Reference</li>
+        </ol>
+      </nav>
+
+      <section class="reveal" aria-labelledby="reference-title">
+        <p class="eyebrow">Reference · Offline index</p>
+        <h1 id="reference-title">Searchable reference hub</h1>
+        <p class="lede">This hub indexes every Orchestrate reference page in one static, offline document. Search and filter run entirely in memory in your browser — no network request, no storage and no cookie is used, so the index works from disk and under any static path.</p>
+        <p class="notice">The index covers eight reference pages plus the overview: Settings, Workflow, CLI, CLI ops, Agent tools, Protocol (RPC and HTTP), Dashboard and Lifecycle. Each entry links straight to its page; the page itself owns the exhaustive detail.</p>
+      </section>
+
+      <section aria-labelledby="hub-search-title">
+        <h2 id="hub-search-title">Search and filter the reference</h2>
+        <div class="filter-bar" role="search" aria-label="Search the reference hub">
+          <div class="field search-field">
+            <label for="reference-search">Search reference entries by title, topic or summary</label>
+            <input id="reference-search" type="search" name="q" placeholder="e.g. autonomy, config_save, RPC, plan review" autocomplete="off" spellcheck="false" aria-describedby="reference-help reference-count">
+          </div>
+          <div class="field">
+            <label for="reference-topic">Filter by page</label>
+            <select id="reference-topic" name="topic">
+              <option value="all">All pages</option>
+              <option value="settings">Settings</option>
+              <option value="workflow">Workflow</option>
+              <option value="cli">CLI</option>
+              <option value="cli-ops">CLI ops</option>
+              <option value="tools">Agent tools</option>
+              <option value="protocol">RPC &amp; HTTP</option>
+              <option value="dashboard">Dashboard</option>
+              <option value="lifecycle">Lifecycle</option>
+            </select>
+          </div>
+          <button class="button button-ghost" type="button" id="reference-clear" disabled>Clear search</button>
+        </div>
+        <p class="field-hint" id="reference-help">Type to match words in the index; press <kbd>Escape</kbd> to clear the search and return to all entries.</p>
+        <p class="result-count" id="reference-count" role="status" aria-live="polite">Showing all reference entries.</p>
+        <p class="state-empty" id="reference-empty" role="status" aria-live="polite" hidden>No reference entries match this search. Clear the search or pick “All pages” to show the full index.</p>
+        <div id="reference-list" class="grid grid-2" aria-label="Reference entries"></div>
+        <noscript>
+          <p class="notice">JavaScript is disabled, so the search box is inactive. Every reference page is still linked below and from the navigation.</p>
+        </noscript>
+      </section>
+
+      <section aria-labelledby="browse-title">
+        <h2 id="browse-title">Browse all reference pages</h2>
+        <div class="grid grid-2">
+          <article class="card">
+            <h3><a href="settings.html">Settings and configuration</a></h3>
+            <p>Every config key, its default, all prompt fields with collapsible default prompts, narrowing rules and reset semantics. Topics: <code>CONFIG_DEFAULTS</code>, <code>PROMPT_FIELDS</code>, <code>config_save</code>, API key.</p>
+          </article>
+          <article class="card">
+            <h3><a href="workflow.html">Workflow, stages and lanes</a></h3>
+            <p>Topology lanes (<code>direct</code>, <code>lite</code>, <code>full</code>), the ten default stages, task routing, planning stages, plan lint, plan review and the Kanvas board.</p>
+          </article>
+          <article class="card">
+            <h3><a href="cli.html">CLI commands</a></h3>
+            <p>Interactive and automation commands for threads, environments, providers and plugin workflows, with examples and cross-links to RPC contracts.</p>
+          </article>
+          <article class="card">
+            <h3><a href="cli-ops.html">CLI ops and maintenance</a></h3>
+            <p>Settings, board and maintenance commands, environment and provider management, and operational recipes.</p>
+          </article>
+          <article class="card">
+            <h3><a href="tools.html">Agent tools</a></h3>
+            <p>All 32 <code>orchestrate_*</code> agent tools with their inputs and roles, plus deferred tool activation guidance via <code>bb_search_tools</code>.</p>
+          </article>
+          <article class="card">
+            <h3><a href="protocol.html">RPC and HTTP protocol</a></h3>
+            <p>The RPC contract — inputs, outputs and error shapes — and the HTTP routes served by the plugin, including thread topology, config, run, goal and planning endpoints.</p>
+          </article>
+          <article class="card">
+            <h3><a href="dashboard.html">Dashboard surface</a></h3>
+            <p>Dashboard cards, controls and actions: run and goal status, Kanvas board actions, plan review gates and configuration entry points.</p>
+          </article>
+          <article class="card">
+            <h3><a href="lifecycle.html">Run, Goal and card lifecycle</a></h3>
+            <p>Lifecycle statuses, allowed transitions and gates for Runs, Goals and Kanvas cards, from planning through worker execution to verified review.</p>
+          </article>
+          <article class="card">
+            <h3><a href="index.html">Overview</a></h3>
+            <p>The product landing page: feature tour, screenshots, offline local-simulation demos and install steps.</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="cross-links" aria-labelledby="related-title">
+        <h2 id="related-title">Related reference pages</h2>
+        <ul>
+          <li><a href="workflow.html">Workflow and stages</a> — lanes, planning modes, autonomy and stage bindings.</li>
+          <li><a href="lifecycle.html">Lifecycle</a> — Run, Goal and card states, transitions and gates.</li>
+          <li><a href="protocol.html">RPC and HTTP</a> — request and response contracts for every method and route.</li>
+          <li><a href="tools.html">Agent tools</a> — the 32 <code>orchestrate_*</code> tools and deferred activation.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="workflow.html">Workflow</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js"></script>
+  <script src="assets/reference.js"></script>
+</body>
+</html>

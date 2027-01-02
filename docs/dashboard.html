@@ -1,0 +1,552 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Exhaustive Orchestrate dashboard reference: Run bar, Run room, Kanvas board, coordinator dialog, planning panel, review/accept/reject, retry, lanes, pause/resume/cancel and configuration surfaces, with every label mapped to its source file, state and condition.">
+  <title>Dashboard surfaces and actions — Orchestrate reference</title>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/demos.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li><a href="settings.html">Settings</a></li>
+          <li><a href="workflow.html">Workflow</a></li>
+          <li><a href="cli.html">CLI</a></li>
+          <li><a href="cli-ops.html">CLI Ops</a></li>
+          <li><a href="tools.html">Agent Tools</a></li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html" aria-current="page">Dashboard</a></li>
+          <li><a href="lifecycle.html">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li aria-current="page">Dashboard</li>
+        </ol>
+      </nav>
+
+      <section class="reveal" aria-labelledby="dashboard-title">
+        <p class="eyebrow">Reference · Dashboard surfaces and actions</p>
+        <h1 id="dashboard-title">Dashboard surfaces and actions</h1>
+        <p class="lede">This page maps every Orchestrate dashboard surface and action — Run bar, Run room, Kanvas board, coordinator dialog, planning panel, review/accept/reject, retry, lane selection, pause/resume/cancel and configuration — to the source label that renders it and the state or condition where it is available.</p>
+        <p>Primary sources: <code>lib/run-surface.ts</code>, <code>components/run-surface.tsx</code>, <code>components/coordinator-dialogs.tsx</code>, <code>components/planning-panel.tsx</code>, <code>components/orchestrate-config.tsx</code>, <code>assets/kanvas.html</code> and <code>assets/kanvas.py</code>. The Kanvas board file CLI and its state vocabulary are documented against <code>assets/kanvas.py</code> (see <a href="cli-ops.html">CLI Ops</a> for command details).</p>
+        <p class="notice">Companion references: <a href="workflow.html">Workflow, stages and lanes</a> for stage bindings and topology lanes, <a href="lifecycle.html">Lifecycle</a> for status transitions, <a href="protocol.html">RPC &amp; HTTP</a> for the RPC methods behind each action, and <a href="settings.html">Settings</a> for config keys and prompt fields.</p>
+      </section>
+
+      <section aria-labelledby="routes-title" class="reveal">
+        <h2 id="routes-title">Dashboard entry points and HTTP routes</h2>
+        <p>The board plugin is served from four HTTP routes in <code>server.ts:5020-5090</code>. The static Kanvas page embeds its board payload in the <code>id="kanvas-snapshot"</code> script element (<code>assets/kanvas.html:9</code>).</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Route</th>
+                <th scope="col">Method</th>
+                <th scope="col">Surface / condition</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>/kanvas</code></td>
+                <td><code>GET</code></td>
+                <td>Serves <code>assets/kanvas.html</code> with <code>no-store</code>; the page renders the Kanvas board and reads the <code>kanvas-snapshot</code> payload.</td>
+              </tr>
+              <tr>
+                <td><code>/board</code></td>
+                <td><code>GET</code></td>
+                <td>Reads the project board (<code>projectId</code> query parameter required) with an <code>ETag</code> sha256 and returns <code>304</code> when <code>If-None-Match</code> matches.</td>
+              </tr>
+              <tr>
+                <td><code>/board</code></td>
+                <td><code>PUT</code></td>
+                <td>Validates and writes the board; <code>If-Match</code> mismatch returns <code>409</code> with the current board and sha256, then wakes the <code>/feed</code> stream and reconciles done/doing cards.</td>
+              </tr>
+              <tr>
+                <td><code>/feed</code></td>
+                <td><code>GET</code></td>
+                <td>Returns feed entries for the project, including optional <code>screenshotUrl</code> links.</td>
+              </tr>
+              <tr>
+                <td><code>/running</code></td>
+                <td><code>GET</code></td>
+                <td>Lists in-flight threads (<code>limit: 500</code>, newest activity first; see the <code>/running</code> route comment in <code>server.ts</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The in-app dashboard page is <code>OrchestrationPage</code> (<code>components/orchestration-page.tsx:10</code>), which composes <code>KanvasScope</code>, <code>KanvasActionBar</code> and <code>KanvasBoard</code> from <code>components/kanvas-page.tsx</code>. The project scope selector labels the view trigger <code>Project scope</code> and offers <code>Overview</code>, the current project, and <code>Running</code> (<code>components/kanvas-page.tsx:583-600</code>). The Running view is <code>RunningPage</code> (<code>components/running-page.tsx:113</code>) with heading <code>Running — threads in flight</code> and section <code>Running now</code>; the feed view is <code>FeedPage</code> (<code>components/feed-page.tsx:126</code>) with heading <code>Feed — what changed</code>.</p>
+      </section>
+
+      <section aria-labelledby="explorer-title" class="reveal">
+        <h2 id="explorer-title">Surface explorer</h2>
+        <p class="local-simulation">Local simulation — no live BB connection</p>
+        <p>Filter the surface cards below by dashboard area. This is a static reference aid only; it reads no board, thread or server state. The count and empty state announce through a live region.</p>
+        <div class="filter-bar" role="group" aria-label="Filter dashboard surfaces">
+          <button type="button" class="button button-primary" data-surface-filter="all" aria-pressed="true">All surfaces</button>
+          <button type="button" class="button button-ghost" data-surface-filter="runbar" aria-pressed="false">Run bar &amp; Run room</button>
+          <button type="button" class="button button-ghost" data-surface-filter="kanvas" aria-pressed="false">Kanvas</button>
+          <button type="button" class="button button-ghost" data-surface-filter="coordinator" aria-pressed="false">Coordinator</button>
+          <button type="button" class="button button-ghost" data-surface-filter="planning" aria-pressed="false">Planning</button>
+          <button type="button" class="button button-ghost" data-surface-filter="config" aria-pressed="false">Configuration</button>
+        </div>
+        <p class="result-count" id="surface-count" aria-live="polite">6 of 6 surface groups shown.</p>
+        <p class="state-empty" id="surface-empty" hidden>No surfaces match that filter. Choose <em>All surfaces</em> to see every group.</p>
+
+        <div class="grid grid-2" id="surface-grid">
+          <article class="card" data-surface-card="runbar">
+            <h3>Run bar &amp; Run room</h3>
+            <p><code>RunStack</code> and <code>RunRoom</code> (<code>components/run-surface.tsx:310</code>, <code>:1432</code>) with view-model helpers in <code>lib/run-surface.ts</code>. Groups: <code>Holding the queue</code>, <code>Needs you</code>, <code>In flight</code>, <code>Finished</code>.</p>
+            <p><a href="#runbar-section">Open Run bar details</a></p>
+          </article>
+          <article class="card" data-surface-card="kanvas">
+            <h3>Kanvas board</h3>
+            <p>Interactive board served by <code>GET /kanvas</code>, backed by <code>assets/kanvas.html</code> and the board CLI in <code>assets/kanvas.py</code>: Graph/Board views, filters, task panel actions and state sections.</p>
+            <p><a href="#kanvas-section">Open Kanvas details</a></p>
+          </article>
+          <article class="card" data-surface-card="coordinator">
+            <h3>Coordinator dialog</h3>
+            <p><code>CoordinatorDialogs</code> (<code>components/coordinator-dialogs.tsx:271</code>) with the two tabs <code>Coordinator</code> and <code>Check-ins</code>, hint chips, proposal review dialog and check-in scheduler.</p>
+            <p><a href="#coordinator-section">Open coordinator details</a></p>
+          </article>
+          <article class="card" data-surface-card="planning">
+            <h3>Planning panel</h3>
+            <p><code>StructuredPlanningPanel</code> (<code>components/planning-panel.tsx:88</code>): stage progress, first reaction gate, interface pick gate, question gate and recorded answers.</p>
+            <p><a href="#planning-section">Open planning details</a></p>
+          </article>
+          <article class="card" data-surface-card="config">
+            <h3>Configuration surfaces</h3>
+            <p><code>OrchestrateConfig</code> (<code>components/orchestrate-config.tsx:432</code>): <code>General</code>, <code>Team</code>, <code>Flow</code>, <code>Decision model</code> and <code>Prompts</code>, plus prompt groups <code>Goal &amp; Kanban</code>, <code>Workflow</code> and <code>Review</code>.</p>
+            <p><a href="#config-section">Open configuration details</a></p>
+          </article>
+          <article class="card" data-surface-card="runbar">
+            <h3>Review, retry, lane, pause/resume/cancel</h3>
+            <p>Action availability from <code>lineActions</code> (<code>lib/run-surface.ts:290</code>), dialogs in <code>components/goal-ui.tsx</code>, lane controls in <code>components/decision-composer.tsx</code> and board card actions in <code>assets/kanvas.html:3818</code>.</p>
+            <p><a href="#actions-section">Open actions reference</a></p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="labels-title" class="reveal">
+        <h2 id="labels-title">Required-label table</h2>
+        <p>Every row below lists a user-visible surface or action label exactly as it appears in the cited source file, with the state or condition where it renders. Dynamic names (objective text, card id, check-in name) are shown as placeholders.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Label</th>
+                <th scope="col">Kind</th>
+                <th scope="col">Source</th>
+                <th scope="col">State / condition when available</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>Queued</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>queued</code>; the line has no primary action and sits in the queue section.</td></tr>
+              <tr><td><code>Planning</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>planning</code>; a planning gate may supply the primary gate label.</td></tr>
+              <tr><td><code>Awaiting approval</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>awaiting_approval</code>; headline <code>Plan ready to approve</code>.</td></tr>
+              <tr><td><code>Running</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>running</code>.</td></tr>
+              <tr><td><code>Paused</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>paused</code>; primary action <code>Resume</code>.</td></tr>
+              <tr><td><code>Awaiting review</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>awaiting_review</code>; primary action <code>Accept card</code>.</td></tr>
+              <tr><td><code>Awaiting acceptance</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>awaiting_acceptance</code>; headline <code>Result ready for acceptance</code>.</td></tr>
+              <tr><td><code>Blocked</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>blocked</code>; primary retry action depends on the blocking fact kind.</td></tr>
+              <tr><td><code>Complete</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>complete</code> (terminal); offers <code>Send back…</code>, <code>Propose follow-ups…</code>, <code>Dismiss</code>.</td></tr>
+              <tr><td><code>Failed</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>failed</code> (terminal); offers <code>Propose follow-ups…</code>, <code>Dismiss</code>.</td></tr>
+              <tr><td><code>Cancelled</code></td><td>Run status</td><td><code>lib/run-surface.ts:17-44</code></td><td>Run status <code>cancelled</code> (terminal); offers <code>Dismiss</code>.</td></tr>
+              <tr><td><code>Details</code> / <code>Hide details</code></td><td>Run line disclosure</td><td><code>components/run-surface.tsx:271</code></td><td>Run row collapsed shows <code>Details</code>; while the room is open for that run it shows <code>Hide details</code>.</td></tr>
+              <tr><td><code>History</code></td><td>Run bar action</td><td><code>components/run-surface.tsx:109</code></td><td>Queue section footer button; opens the Goals history and audit dialog.</td></tr>
+              <tr><td><code>Cards</code></td><td>Run room tab</td><td><code>components/run-surface.tsx:1600-1609</code></td><td>Always shown in the Run room; count badge shows <code>run.cards.length</code>.</td></tr>
+              <tr><td><code>Findings</code></td><td>Run room tab</td><td><code>components/run-surface.tsx:1610-1616</code></td><td>Shown only when <code>reviewFindings(run)</code> is non-empty.</td></tr>
+              <tr><td><code>Final check</code></td><td>Run room tab</td><td><code>components/run-surface.tsx:1617-1635</code></td><td>Always shown; status dot appears when a latest check exists (passed/failed in sr-only text).</td></tr>
+              <tr><td><code>Delivery</code></td><td>Run room tab</td><td><code>components/run-surface.tsx:1636-1649</code></td><td>Shown only when delivery facts exist: worktree note, baseline, git delivery, git notes or board error.</td></tr>
+              <tr><td><code>Open plan</code></td><td>Run action</td><td><code>components/run-surface.tsx:1361</code>, <code>:1426</code></td><td>In Run details and in the empty-cards state.</td></tr>
+              <tr><td><code>Worker thread</code></td><td>Card action</td><td><code>components/run-surface.tsx:553</code></td><td>Shown when the selected card has a worker or thread id.</td></tr>
+              <tr><td><code>Turn feedback into cards</code></td><td>Coordinator hint</td><td><code>components/coordinator-dialogs.tsx:116</code></td><td>Coordinator tab hint chip; fills the message textarea.</td></tr>
+              <tr><td><code>Blocked work</code></td><td>Coordinator hint</td><td><code>components/coordinator-dialogs.tsx:120</code></td><td>Coordinator tab hint chip; fills the message textarea.</td></tr>
+              <tr><td><code>Status &amp; next steps</code></td><td>Coordinator hint</td><td><code>components/coordinator-dialogs.tsx:112</code></td><td>Coordinator tab hint chip; fills the message textarea.</td></tr>
+              <tr><td><code>Coordinator</code> / <code>Check-ins</code></td><td>Coordinator tabs</td><td><code>components/coordinator-dialogs.tsx:650-696</code></td><td>Two tabs inside the <code>Coordinator sections</code> <code>tablist</code>; <code>Check-ins</code> carries the check-in count badge.</td></tr>
+              <tr><td><code>Planning progress</code></td><td>Planning landmark</td><td><code>components/planning-panel.tsx:135</code></td><td>Accessible name of the ordered stage list in <code>StructuredPlanningPanel</code>.</td></tr>
+              <tr><td><code>needs you</code></td><td>Planning step badge</td><td><code>components/planning-panel.tsx:156</code></td><td>Appears on a step whose state is <code>waiting</code>.</td></tr>
+              <tr><td><code>Your first reaction</code></td><td>Planning input</td><td><code>components/planning-panel.tsx:381</code></td><td>Placeholder of the first-reaction textarea when the gate kind is first reaction.</td></tr>
+              <tr><td><code>Your answer</code></td><td>Planning input</td><td><code>components/planning-panel.tsx:648</code></td><td>Placeholder of the question gate textarea when a question waits for an answer.</td></tr>
+              <tr><td><code>Goal &amp; Kanban</code> / <code>Workflow</code> / <code>Review</code></td><td>Prompt groups</td><td><code>components/orchestrate-config.tsx:68</code></td><td>Sub-tabs under <code>Prompts</code>; group runtime, planning/review and reviewer prompts.</td></tr>
+              <tr><td><code>Kanvas</code></td><td>Board title</td><td><code>assets/kanvas.html:7</code>, <code>:5510</code></td><td>Page title and header heading of the board page.</td></tr>
+              <tr><td><code>Board</code> / <code>Graph</code></td><td>Kanvas views</td><td><code>assets/kanvas.html:810-811</code></td><td>View switch buttons (also <code>view-graph</code> / <code>view-board</code>) toggled by the <code>View</code> control.</td></tr>
+              <tr><td><code>Save</code></td><td>Kanvas action</td><td><code>assets/kanvas.html:799</code></td><td>Download button <code>id="download"</code>, hidden unless the board is being served for saving; downloads <code>kanvas.json</code>.</td></tr>
+              <tr><td><code>Doing</code></td><td>Kanvas section label</td><td><code>assets/kanvas.py:1100-1110</code></td><td>Status output section for tasks in <code>doing</code>.</td></tr>
+              <tr><td><code>Waiting for human review</code></td><td>Kanvas section label</td><td><code>assets/kanvas.py:1100-1110</code></td><td>Status output section for tasks in <code>review</code>.</td></tr>
+              <tr><td><code>Ready to start</code></td><td>Kanvas section label</td><td><code>assets/kanvas.py:1100-1110</code></td><td>Status output section for tasks in <code>todo</code> with met dependencies.</td></tr>
+              <tr><td><code>Blocked</code></td><td>Kanvas section label</td><td><code>assets/kanvas.py:1100-1110</code></td><td>Status output section for <code>todo</code> tasks with unmet dependencies.</td></tr>
+              <tr><td><code>Proposed, awaiting human approval</code></td><td>Kanvas section label</td><td><code>assets/kanvas.py:1100-1110</code></td><td>Status output section for tasks in <code>proposed</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="runbar-section" id="runbar-section" class="reveal">
+        <h2>Run bar and Run room</h2>
+        <p>The Run bar is the compact stack rendered above dashboard views. <code>RunStack</code> (<code>components/run-surface.tsx:310</code>) renders grouped lines from <code>stackModel</code>; on the Board view it is used with <code>needsOnly</code>, so only runs waiting on a human decision (plus the queue) appear (<code>components/goal-ui.tsx:1121</code>). <code>RunRoom</code> (<code>components/run-surface.tsx:1432</code>) opens as a sheet for the selected run.</p>
+        <h3>Stack groups and queue</h3>
+        <p><code>RunGroupKind</code> and <code>RUN_GROUP_LABEL</code> (<code>lib/run-surface.ts:457-462</code>) define the group headings:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Label</th><th scope="col">Condition</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>Holding the queue</code></td><td>Active runs in statuses that hold the queue while a queued run exists.</td></tr>
+              <tr><td><code>Needs you</code></td><td>Active runs in <code>awaiting_approval</code>, <code>awaiting_acceptance</code>, <code>awaiting_review</code>, <code>blocked</code>, <code>paused</code>, or <code>planning</code> with a non-empty gate label (<code>runsNeedingHuman</code>).</td></tr>
+              <tr><td><code>In flight</code></td><td>Remaining active runs that need no human decision.</td></tr>
+              <tr><td><code>Finished</code></td><td>Terminal runs; when idle and several exist, only the focused or latest one stays in the permanent line.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Queue section text: <code>Queue</code> with a tabular count, then either <code>ready to start</code> or <code>waiting on “{objective}” ({status})</code>. Each queued row has a <code>Remove</code> button with accessible name <code>Remove queued run {objective}</code> and a spinner while its cancel is acting; <code>History</code> opens the history dialog (<code>lib/run-surface.ts:543-551</code>, <code>components/run-surface.tsx:310-430</code>).</p>
+        <h3>Run line actions by status</h3>
+        <p><code>lineActions</code> (<code>lib/run-surface.ts:290-343</code>) returns one primary action and a <code>more</code> menu. <code>RunActionMenu</code> renders the menu trigger with accessible name <code>More actions for {objective}</code> and lists these labels (<code>components/run-surface.tsx:145-190</code>):</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Run status</th><th scope="col">Primary</th><th scope="col">More actions</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>queued</code></td><td>None</td><td>Queue row only: <code>Remove</code>; <code>History</code> sits in the queue footer.</td></tr>
+              <tr><td><code>planning</code></td><td>Gate label when a gate is waiting, otherwise none</td><td><code>Re-plan</code> (when <code>canReplan</code>), <code>Stop</code></td></tr>
+              <tr><td><code>awaiting_approval</code></td><td><code>Review plan</code></td><td><code>Re-plan</code> (when <code>canReplan</code>), <code>Stop</code></td></tr>
+              <tr><td><code>running</code></td><td>None</td><td><code>Pause</code>, <code>Re-plan</code> (when <code>canReplan</code>), <code>Stop</code></td></tr>
+              <tr><td><code>paused</code></td><td><code>Resume</code></td><td><code>Re-plan</code> (when <code>canReplan</code>), <code>Stop</code></td></tr>
+              <tr><td><code>awaiting_review</code></td><td><code>Accept card</code></td><td><code>Reject…</code>, <code>Stop</code></td></tr>
+              <tr><td><code>blocked</code></td><td>Retry label from <code>blockedFacts</code>: <code>Retry blocked card</code>, <code>Retry blocked goal</code>, or <code>Run final check again</code></td><td><code>Request fix…</code>, <code>Propose follow-ups…</code>, <code>Stop</code></td></tr>
+              <tr><td><code>awaiting_acceptance</code></td><td><code>Review result</code></td><td><code>Send back…</code>, <code>Re-plan</code> (when <code>canReplan</code>), <code>Propose follow-ups…</code>, <code>Dismiss</code></td></tr>
+              <tr><td><code>complete</code></td><td>None</td><td><code>Send back…</code>, <code>Re-plan</code> (when <code>canReplan</code>), <code>Propose follow-ups…</code>, <code>Dismiss</code></td></tr>
+              <tr><td><code>failed</code></td><td>None</td><td><code>Propose follow-ups…</code>, <code>Dismiss</code></td></tr>
+              <tr><td><code>cancelled</code></td><td>None</td><td><code>Dismiss</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>While an action is running, <code>BUSY_ACTION</code> (<code>components/run-surface.tsx:91-102</code>) swaps the button text to <code>Pausing…</code>, <code>Resuming…</code>, <code>Retrying…</code>, <code>Accepting…</code>, <code>Re-planning…</code>, <code>Stopping…</code> or <code>Dismissing…</code>; controls are disabled whenever <code>acting !== null</code>.</p>
+
+        <h3>Run room surfaces</h3>
+        <p><code>RunRoom</code> renders a <code>Back</code> button, the objective title, the status label, a progress line (<code>{green} of {total} cards verified</code>), the headline banner from <code>lineModel</code> (<code>lib/run-surface.ts:349-450</code>) and the primary banner action. Headlines include <code>Plan ready to approve</code>, <code>Paused</code>, <code>Result ready for acceptance</code>, <code>Complete</code>, <code>Failed</code>, <code>Cancelled</code>, <code>Protected files changed</code>, <code>Run unreachable</code>, and final-check variants <code>Final check failed — looks flaky</code>, <code>Final check timed out</code>, <code>Final check failed {n}x at the same point</code>, <code>Final check failed</code>.</p>
+        <ul class="feature-list">
+          <li><strong>Cards tab</strong> — card list with <code>Cards</code> heading, finding count badges, and editor <code>CardInspector</code>. Empty runs show <code>No cards yet</code> with an <code>Open plan</code> button (<code>components/run-surface.tsx:1398-1430</code>). The inspector has <code>Proof</code>, fallback <code>No proof recorded.</code>, <code>Review</code> verdict badges (<code>passed</code>, <code>fixed</code>, failure) and <code>acceptance failed</code>, <code>Citations</code>, <code>Findings</code> with <code>Show evidence</code>, <code>Attempts</code>, escalation notices and the judged-card note <code>Judged card: accepting it records your citation in the review trail.</code></li>
+          <li><strong>Findings tab</strong> — only when <code>reviewFindings(run)</code> has rows; heading <code>Review backlog</code>, severity filter group <code>All</code> / <code>Medium</code> / <code>Low</code>, card id buttons that select that card in the Cards tab and <code>Show evidence</code> disclosure (<code>components/run-surface.tsx:833-900</code>).</li>
+          <li><strong>Final check tab</strong> — <code>Final check passed</code> or <code>Final check failed</code> with duration, exit code, flakiness/failure labels, <code>Copy command</code>, <code>Output</code> disclosure, <code>Copy output</code>, <code>Fix thread</code>, <code>Attempts</code> list; when no attempts exist it renders <code>No final check configured</code> (<code>components/run-surface.tsx:943-1160</code>).</li>
+          <li><strong>Delivery tab</strong> — shown only when delivery facts exist; renders <code>Preparing worktree…</code> (<code>workspaceState === "preparing"</code>), <code>Workspace unavailable</code> (<code>workspaceState === "failed"</code>), <code>Workspace</code> with <code>Branch</code> and <code>Path</code> (<code>ready</code>), <code>Working tree</code> note, baseline callout, <code>Git delivery</code> with <code>Branch</code>, <code>Pushed</code>, <code>Baseline</code>, <code>Commits</code> (<code>uncommitted</code> when no sha/sha), git notes, and <code>Kanvas sync failed:</code> on board error (<code>components/run-surface.tsx:1164-1317</code>).</li>
+          <li><strong>Details tab</strong> — <code>RunDetailsSection</code> shows <code>Open plan</code>, plan version/generation text, detail rows <code>Run</code>, <code>Origin</code> (<code>Thread run</code> / <code>Board goal</code>), <code>Plan</code>, <code>Planning mode</code>, <code>Lane</code> (default <code>full</code>), <code>Autonomy</code> (default <code>auto</code>), <code>Review policy</code> (default <code>commands-only</code>), <code>Config</code>, <code>Start mode</code>, <code>Git delivery</code>, optional <code>Adopted chain</code>, <code>Auto-follow</code>, <code>Auto-follow parent</code>, <code>Acceptance</code>; prose blocks <code>Done when</code>, <code>Definition of done</code>, <code>Limits</code> and <code>Plan input</code> (<code>lib/run-surface.ts:555-597</code>).</li>
+        </ul>
+        <p>Run-bar action RPCs behind these surfaces: <code>run_pause</code>, <code>run_resume</code>, <code>run_cancel</code>, <code>run_retry_blocked</code>, <code>run_accept</code>, <code>run_reject</code>, <code>run_accept_result</code>, <code>run_send_back</code>, <code>run_request_fix</code>, <code>run_replan</code>, <code>run_clear</code>, <code>run_request_changes</code>, <code>run_approve</code>, <code>run_followups</code> and <code>run_submit_plan</code> (<code>server.ts:2106-2204</code>).</p>
+      </section>
+
+      <section aria-labelledby="actions-section" id="actions-section" class="reveal">
+        <h2>Review, accept, reject, retry, lane and lifecycle actions</h2>
+        <div class="grid grid-2">
+          <article class="card">
+            <h3>Review and accept</h3>
+            <ul class="feature-list">
+              <li><code>Review plan</code> / <code>Re-plan</code> in the Run bar; the plan review dialog title is <code>Review Run plan</code> or <code>Review goal plan</code>, or <code>Planning goal</code> while planning (<code>components/goal-ui.tsx:2294-2360</code>). Buttons: <code>Approve plan</code> (<code>components/plan-review-form.tsx:188</code>), <code>Request changes</code>, <code>Cancel</code> and <code>Close</code> with busy labels <code>Approving…</code>, <code>Sending…</code>, <code>Closing…</code> (<code>components/plan-review-response.tsx:83-106</code>), plus <code>Maximize</code> / <code>Restore</code>.</li>
+              <li><code>Accept card</code> opens <code>Accept judged criteria?</code> when the card has judged criteria (button <code>Accept card</code>, placeholder <code>Required: cite the evidence you checked</code>); otherwise accepts directly (<code>components/goal-ui.tsx:1240-1300</code>).</li>
+              <li><code>Review result</code> opens <code>Review this {label} result</code> with <code>Why this needs you</code> and <code>Done when:</code>; accepting records result evidence (<code>components/goal-ui.tsx:1306-1360</code>).</li>
+              <li>Kanvas card acceptance uses <code>Mark done</code> (state <code>review</code> or <code>doing</code>), <code>Accept with citation</code> when the review need is judged, and <code>Approve</code> / <code>Approve all N proposals</code> for proposed cards (<code>components/kanvas-page.tsx:2536-2700</code>, <code>:3113</code>).</li>
+            </ul>
+          </article>
+          <article class="card">
+            <h3>Reject and send back</h3>
+            <ul class="feature-list">
+              <li><code>Reject…</code> opens <code>Reject this card?</code> (placeholder <code>Optional: what should change?</code>, confirm <code>Reject card</code> / <code>Rejecting…</code>); the card becomes blocked for another attempt (<code>components/goal-ui.tsx:1196-1240</code>).</li>
+              <li><code>Send back…</code> opens <code>Send this {label} result back?</code> with required feedback (<code>Send back for changes</code> / <code>Sending back…</code>) (<code>components/goal-ui.tsx:1401-1445</code>).</li>
+              <li>Kanvas proposed cards offer <code>Ask for changes</code> and <code>Reject</code> (<code>assets/kanvas.html:3822</code>); <code>review</code> cards offer <code>Send back</code> (<code>assets/kanvas.html:3827</code>).</li>
+            </ul>
+          </article>
+          <article class="card">
+            <h3>Retry</h3>
+            <p><code>blockedFacts</code> (<code>lib/run-surface.ts:220-268</code>) classifies the blocking fact and sets the retry label: <code>Retry blocked card</code> for a blocked card, <code>Retry blocked goal</code> for <code>unreachable</code>, and <code>Run final check again</code> for <code>final_check</code> or <code>protected_file</code>. A blocked run also offers <code>Request fix…</code>, which opens <code>Request a fix worker?</code> with <code>Start fix worker</code> / <code>Starting…</code> (<code>components/goal-ui.tsx:1454-1520</code>). RPCs: <code>run_retry_blocked</code>, <code>goal_retry_blocked</code>, <code>run_request_fix</code>.</p>
+          </article>
+          <article class="card">
+            <h3>Lane</h3>
+            <p>Lane appears in three places:</p>
+            <ul class="feature-list">
+              <li>Run details row <code>Lane</code> showing <code>g.lane ?? "full"</code> (<code>lib/run-surface.ts:568</code>).</li>
+              <li>Run config composer: summary <code>Run: {laneLabel} · {autonomy}</code>, edit button <code>Change</code> / <code>Done</code>, lane options <code>decided at preflight</code>, <code>Full</code>, <code>Lite</code> and autonomy options <code>supervised</code>, <code>auto</code>, labelled <code>Lane</code> and <code>Autonomy</code> (<code>components/decision-composer.tsx:116-172</code>).</li>
+              <li>RPC <code>run_lane_set</code> (<code>server.ts:2153</code>) for changing a run lane; thread topology lanes are documented on <a href="workflow.html">Workflow</a>.</li>
+            </ul>
+          </article>
+          <article class="card">
+            <h3>Pause, resume and cancel</h3>
+            <ul class="feature-list">
+              <li><code>Pause</code> — primary or menu action for <code>running</code>; posts <code>run_pause</code>.</li>
+              <li><code>Resume</code> — primary action for <code>paused</code>; posts <code>run_resume</code>.</li>
+              <li><code>Stop</code> — menu action for active non-terminal statuses; cancels the run through <code>run_cancel</code> / <code>goal_stop</code>; busy label <code>Stopping…</code>.</li>
+              <li><code>Remove</code> — cancels a queued run from the queue section via <code>run_cancel</code> (accessible name <code>Remove queued run {objective}</code>).</li>
+              <li>Kanvas card <code>doing</code> state offers <code>Pause</code> to move the task back to <code>todo</code>; the card panel also has shortcut label <code>P</code> for pause (<code>assets/kanvas.html:3826</code>, <code>:4809</code>).</li>
+            </ul>
+          </article>
+          <article class="card">
+            <h3>Run creation and goal dialogs</h3>
+            <p><code>New goal</code> dialog fields: <code>Grill first</code>, <code>When should it start?</code> with <code>Start planning now</code>, <code>Review policy</code>, <code>Autonomy</code>, <code>Planning strategy</code>, <code>Git commits</code>, <code>Git branch</code>, <code>Git push</code>; footer <code>Cancel</code> and <code>Draft plan</code> / <code>Drafting plan…</code> (<code>components/goal-ui.tsx:1794-2110</code>). Kanvas action bar exposes <code>New goal</code> / <code>Add goal</code>, <code>View Goal</code> / <code>View Run</code>, <code>Chain…</code>, <code>Goals</code>, <code>Archive…</code>, <code>Digest</code>, <code>Coordinator</code> / <code>Set up coordinator</code>, ready-card select and <code>Run card</code> (<code>components/kanvas-page.tsx:1104-1460</code>).</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="kanvas-section" id="kanvas-section" class="reveal">
+        <h2>Kanvas board surfaces and actions</h2>
+        <p>The Kanvas page is <code>assets/kanvas.html</code> with board state parsed and validated by <code>assets/kanvas.py</code>. The in-app board wraps it through <code>KanvasScope</code>, <code>KanvasActionBar</code> and <code>KanvasBoard</code> (<code>components/kanvas-page.tsx:538</code>, <code>:1104</code>, <code>:3122</code>).</p>
+        <h3>Kanvas toolbar and views (<code>assets/kanvas.html</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Label</th><th scope="col">Element / shortcut</th><th scope="col">Condition</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>Kanvas</code></td><td>Page title and board heading</td><td>Always.</td></tr>
+              <tr><td><code>View</code>, <code>Graph</code>, <code>Board</code></td><td>Segmented control; keys <code>G</code> / <code>B</code></td><td>Graph shows the dependency graph and <code>id="graph"</code>; Board shows state columns.</td></tr>
+              <tr><td><code>Save</code></td><td><code>id="download"</code>, tooltip <code>Download kanvas.json</code></td><td>Hidden unless the server serves the page writable; downloads <code>kanvas.json</code>.</td></tr>
+              <tr><td><code>New task</code></td><td><code>id="new-task"</code>, key <code>N</code></td><td>Available when the board is not read-only; opens the <code>New task</code> dialog.</td></tr>
+              <tr><td><code>Filters</code>, <code>Filter tasks</code>, <code>Filter by state</code></td><td>Filter button (<code>aria-haspopup="dialog"</code>), search input, state chip group</td><td>Always; filter button accessible name changes to <code>Filters: some tasks are filtered out</code> when filters are active. Chips use the states <code>proposed</code>, <code>todo</code>, <code>doing</code>, <code>review</code>, <code>done</code>.</td></tr>
+              <tr><td><code>Display options</code></td><td><code>id="display"</code>, tooltip <code>Direction, card order, finished tasks and theme</code></td><td>Always; opens the Display menu.</td></tr>
+              <tr><td><code>Undo</code>, <code>Redo</code></td><td><code>id="undo"</code> / <code>id="redo"</code>, keys <code>Ctrl+Z</code> / <code>Ctrl+Shift+Z</code></td><td>Disabled with tooltip <code>Nothing to undo</code> / <code>Nothing to redo</code> when the history is empty.</td></tr>
+              <tr><td><code>Keyboard shortcuts</code></td><td><code>id="help"</code>, key <code>?</code></td><td>Always; opens the <code>Keyboard shortcuts</code> dialog with <code>Shortcuts</code> region.</td></tr>
+              <tr><td><code>Columns</code>, <code>Tasks</code>, <code>Task details</code></td><td>Accessible names of the board column nav, card listbox and details aside</td><td>Board view and selected task panel.</td></tr>
+              <tr><td><code>Zoom in</code>, <code>Zoom out</code>, <code>Zoom to 100%</code>, <code>Fit to screen</code>, <code>Fill the screen</code>, <code>Spacing between dependency levels</code></td><td>Graph controls; keys <code>+</code>, <code>−</code>, <code>F</code>; range input for spacing</td><td>Graph view only.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <h3>Kanvas card actions (<code>assets/kanvas.html:3818-3829</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Task state</th><th scope="col">Actions</th><th scope="col">Target state</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>proposed</code></td><td><code>Approve</code>, <code>Ask for changes</code> (hidden when changes were requested), <code>Reject</code></td><td><code>todo</code> on approve; reject removes the task with confirmation.</td></tr>
+              <tr><td><code>todo</code></td><td><code>Start</code></td><td><code>doing</code>; blocked tasks refuse start with the state hint.</td></tr>
+              <tr><td><code>doing</code></td><td><code>Send to review</code>, <code>Mark done</code>, <code>Pause</code></td><td><code>review</code>, <code>done</code>, <code>todo</code>.</td></tr>
+              <tr><td><code>review</code></td><td><code>Mark done</code>, <code>Send back</code></td><td><code>done</code> or <code>todo</code> after feedback.</td></tr>
+              <tr><td><code>done</code></td><td><code>Reopen</code></td><td><code>todo</code>.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Task panel and dialogs also expose <code>Edit</code>, <code>Add</code>, <code>Delete</code>, <code>Cancel</code>, <code>Save</code>, <code>Approve</code>, <code>Mark done</code>, <code>Pause</code>; keyboard help lists <code>A</code> <code>Approve the selected proposal</code>, <code>S</code> <code>Start the selected task</code>, <code>D</code> <code>Mark the selected task done</code>, <code>P</code> <code>Pause the selected task</code>, <code>E</code> <code>Rename the selected task</code>, <code>N</code> <code>New task</code> (<code>assets/kanvas.html:4807-4815</code>).</p>
+        <h3>Kanvas states, hints and sections (<code>assets/kanvas.py</code>)</h3>
+        <p><code>STATES = ("proposed", "todo", "doing", "review", "done")</code> (<code>assets/kanvas.py:47</code>). <code>STATE_HINTS</code> (<code>assets/kanvas.py:1001-1006</code>) maps refusal hints used when a task cannot be started:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">State / view state</th><th scope="col">Hint text</th><th scope="col">Section label in status output (<code>assets/kanvas.py:1105-1110</code>)</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>proposed</code></td><td><code>it is a proposal; a human must approve it first</code></td><td><code>Proposed, awaiting human approval</code></td></tr>
+              <tr><td><code>todo</code> (ready)</td><td>n/a (not refused unless blocked)</td><td><code>Ready to start</code></td></tr>
+              <tr><td><code>doing</code></td><td><code>it is already in progress</code></td><td><code>Doing</code></td></tr>
+              <tr><td><code>review</code></td><td><code>it is waiting for human review</code></td><td><code>Waiting for human review</code></td></tr>
+              <tr><td><code>done</code></td><td><code>it is done</code></td><td>Not listed in the open-status sections.</td></tr>
+              <tr><td><code>blocked</code> (view state)</td><td><code>it is blocked</code></td><td><code>Blocked</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The Kanvas CLI emits <code>No matching tasks.</code> when a filter matches nothing and <code>No tasks ready to start.</code> when no <code>todo</code> tasks exist, followed by counts for <code>doing</code>, <code>review</code>, <code>blocked</code> and <code>proposed</code> and guidance to ask the human to approve proposals or review finished tasks (<code>assets/kanvas.py:1140-1192</code>).</p>
+        <h3>Board-level in-app dialogs</h3>
+        <p><code>components/kanvas-page.tsx</code> adds the project dashboard dialogs: <code>Run chain as Goal</code>, <code>Archive done cards</code>, <code>Coordinator needs setup</code>, <code>Project digest — agent memory</code> with <code>Clear project digest?</code>, <code>Start a Kanvas board</code>, the <code>Needs you</code> section with legend labels <code>Needs approval</code>, <code>Ready · not started</code>, <code>Needs review</code>, <code>Goal awaiting acceptance</code>, and the citation prompt <code>Accept with citation</code> / <code>Mark done</code> (<code>components/kanvas-page.tsx:739</code>, <code>:958</code>, <code>:1487</code>, <code>:1704</code>, <code>:1883</code>, <code>:2536</code>, <code>:3254</code>).</p>
+      </section>
+
+      <section aria-labelledby="coordinator-section" id="coordinator-section" class="reveal">
+        <h2>Coordinator dialog</h2>
+        <p>The board and project dashboard open <code>CoordinatorDialogs</code> (<code>components/coordinator-dialogs.tsx:271</code>). It is a modal <code>Project coordinator</code> dialog with description <code>Proposes Goals and cards from this project&apos;s current state. Proposals open in a full review dialog; check-ins run on BB Automations.</code> The header shows a setup badge with states <code>Loading…</code>, <code>Blocked</code>, <code>Limited</code> or <code>Ready</code>.</p>
+        <h3>Tabs</h3>
+        <p>A <code>tablist</code> named <code>Coordinator sections</code> (<code>components/coordinator-dialogs.tsx:650-696</code>) exposes exactly two tabs:</p>
+        <ul class="feature-list">
+          <li><code>Coordinator</code> — default tab. Contains the waiting-for-review list (<code>Waiting for your review</code> heading with a count badge; each item shows <code>Goal</code> or <code>Card</code>, title and <code>Review</code>), the unbound warn banner <code>Plan stage is not bound.</code> with link <code>Open Plan stage</code>, and the composer labelled <code>Message to the coordinator</code> with placeholder <code>What should the coordinator do?</code>, hint chips <code>Status &amp; next steps</code>, <code>Turn feedback into cards</code>, <code>Blocked work</code>, and send button <code>Send to coordinator</code> / <code>Sending…</code>.</li>
+          <li><code>Check-ins</code> — count badge labelled <code>{n} scheduled check-ins</code>. Heading <code>Scheduled check-ins</code> with <code>({n}/{max})</code>; <code>New check-in</code> button disabled while busy or editing; editor sections <code>Editing {name}</code> / <code>New check-in</code>, fields labelled <code>Check-in repeat</code>, <code>Check-in cron expression</code>, <code>Check-in time</code>, <code>Day of month</code>, <code>Days of week</code>, <code>Check-in timezone</code>, <code>Check-in name</code>, <code>Automation</code>, disclosure <code>Check-in options</code> / <code>Hide options</code>, and buttons <code>Save check-in</code> / <code>Schedule check-in</code> / <code>Saving…</code>.</li>
+        </ul>
+        <p>The coordinator setup dialog in the board action bar renders <code>Coordinator needs setup</code> with binding rows <code>Bound</code> / <code>Required</code> / <code>Needed for Goals</code> / <code>Needs binding</code> / <code>Optional</code> / <code>Routed</code>, and a link into Team settings (<code>components/coordinator-dialogs.tsx:1487-1700</code>).</p>
+        <h3>Proposal review dialog</h3>
+        <p>A proposal opens <code>CoordinatorProposalDialog</code> (<code>components/coordinator-dialogs.tsx:1780</code>) titled <code>Review goal proposal</code> or <code>Review card proposal</code>, badged <code>Goal</code> / <code>Card</code>, with optional task-kind and <code>Waits for …</code> badges. The footer contains <code>Next proposal</code> (when the queue has more), <code>Dismiss</code> / <code>Dismissing…</code>, <code>Request changes</code> / <code>Sending…</code>, and <code>Approve &amp; plan</code> (Goals) or <code>Approve card</code> (Cards), plus <code>Close</code> and busy <code>Approving…</code>. Approval is disabled for Goals when the Plan stage is unbound; the inline notice reads <code>Plan stage is unbound.</code> (<code>components/coordinator-dialogs.tsx:1925-1985</code>).</p>
+        <p>Coordinator RPCs: <code>coordinator_state</code>, <code>coordinator</code>, <code>coordinator_proposal_decide</code>, <code>coordinator_checkin_create</code>, <code>coordinator_checkin_update</code>, <code>coordinator_checkin_delete</code> (<code>server.ts:2229-2403</code>).</p>
+      </section>
+
+      <section aria-labelledby="planning-section" id="planning-section" class="reveal">
+        <h2>Planning panel</h2>
+        <p><code>StructuredPlanningPanel</code> (<code>components/planning-panel.tsx:88</code>) renders inside the plan review dialog while a planning session is live. It always shows the planning progress header, then either the planning status line or the current gate form.</p>
+        <h3>Planning progress</h3>
+        <p>Header shows <code>{mode} planning</code> (from <code>PLANNING_STRATEGIES</code>), session id prefix with <code>gen</code> and <code>v</code>, and badge <code>{done} of {steps.length} stages</code>. The ordered list has accessible name <code>Planning progress</code> (<code>components/planning-panel.tsx:135</code>). Each step is rendered with <code>data-stage</code> and <code>data-state</code>; states are:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Step state</th><th scope="col">Visual / accessible marker</th><th scope="col">Condition</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>done</code></td><td>Check icon, emerald border</td><td>Stage finished; counts toward the badge.</td></tr>
+              <tr><td><code>current</code></td><td>Spinning loader</td><td>Stage currently running.</td></tr>
+              <tr><td><code>waiting</code></td><td>MessageSquare icon and <code>needs you</code> badge</td><td>A gate waits for the user; the panel renders the gate form.</td></tr>
+              <tr><td><code>failed</code></td><td>AlertTriangle, destructive border</td><td>Stage failed; status line announces the error with <code>role="alert"</code>.</td></tr>
+              <tr><td><code>skipped</code></td><td>Square, muted</td><td>Stage not applicable for this lane or mode.</td></tr>
+              <tr><td><code>pending</code></td><td>Play icon</td><td>Stage not started yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Status lines when no gate is active: <code>Planning finished — the plan opens for review.</code> for <code>complete</code>, <code>Running {current}… this view updates as stages finish.</code> while running, and the session error or <code>Planning {status}.</code> for <code>failed</code> / <code>cancelled</code> (<code>components/planning-panel.tsx:169-192</code>).</p>
+        <h3>Gates</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Gate surface</th><th scope="col">Labels and controls</th><th scope="col">Condition / validation</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>First reaction</td>
+                <td>Helper text <code>Record your instinct before seeing any interface options; the generator never sees it.</code>; textarea placeholder <code>Your first reaction</code>; button <code>Send first reaction</code> / <code>Sending…</code>.</td>
+                <td>First-reaction gate; empty input shows <code>Write your first reaction before sending.</code> (<code>components/planning-panel.tsx:324-405</code>).</td>
+              </tr>
+              <tr>
+                <td>Interface pick</td>
+                <td>Radio group <code>Interface options</code>; guidance <code>Pick one direction. The others are recorded as rejected and the chosen id goes into the plan.</code>; checkbox <code>My pick agrees with my first reaction</code>; note input <code>Agreement note</code> with placeholder <code>Optional note on why this pick</code>; submit <code>Pick option {n}</code> / <code>Recording…</code>; note <code>Optional note on why this pick</code>.</td>
+                <td>Interface gate; empty pick shows <code>Pick one option first.</code> (<code>components/planning-panel.tsx:446-565</code>).</td>
+              </tr>
+              <tr>
+                <td>Question gate</td>
+                <td>Prompt defaults to <code>What should the planner do next?</code> when empty; textarea placeholder <code>Your answer</code>; button <code>Send answer</code> / <code>Sending…</code>; <code>Recorded answers</code> list; host button <code>Open {host} thread</code> or status <code>Waiting for a question host thread…</code>.</td>
+                <td>Question gate; empty answer shows <code>Answer the interface question before sending.</code> (<code>components/planning-panel.tsx:600-680</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Planning RPCs: <code>planning_start</code>, <code>planning_get</code>, <code>planning_list</code>, <code>planning_answer_questions</code>, <code>planning_first_reaction</code>, <code>planning_interface_pick</code>, <code>planning_interface_resolve</code>, <code>planning_challenge_interface</code>, <code>planning_revise</code>, <code>planning_cancel</code> (<code>server.ts:2538-2635</code>).</p>
+      </section>
+
+      <section aria-labelledby="config-section" id="config-section" class="reveal">
+        <h2>Configuration surfaces</h2>
+        <p><code>OrchestrateConfig</code> (<code>components/orchestrate-config.tsx:432</code>) renders in Settings → Plugins → Orchestrate. The header action button reads <code>Save changes</code> / <code>Saving…</code> and reset confirmation reads <code>Reset all</code> (<code>components/orchestrate-config.tsx:785-796</code>). The main tab list has five tabs (<code>components/orchestrate-config.tsx:812-832</code>):</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Tab label</th><th scope="col">Section titles rendered</th><th scope="col">Notes</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>General</code></td>
+                <td><code>Threads</code>, <code>Watchdog</code>, <code>Coordination</code>, <code>Stall monitor</code>, <code>Idle sweep</code>, <code>Reviews</code>, <code>Origin defaults</code>, <code>Git delivery (opt-in)</code>, <code>Worker execution</code>, <code>Kanvas board</code></td>
+                <td>Origin defaults apply when runs/goals are created without an explicit choice; Git delivery controls <code>Commits</code>, <code>Branch per Goal/Run</code>, <code>Push</code>.</td>
+              </tr>
+              <tr>
+                <td><code>Team</code></td>
+                <td><code>Follow-ups</code>, <code>Task-kind routing</code>, <code>Review lenses</code></td>
+                <td>Follow-up mode toggles; routing rows with <code>Kind</code>, <code>Worker stage</code>, <code>Planner guidance</code>, <code>UI review lens</code>, <code>Escalation stage</code>.</td>
+              </tr>
+              <tr>
+                <td><code>Flow</code></td>
+                <td><code>Roles</code>, <code>Pipeline</code>, <code>Auto-follow</code>, <code>Watchdog</code>, <code>Capability ledger</code></td>
+                <td>Flow settings component; stage bindings link to specific stages through <code>flow-stage-{stage}</code> anchors.</td>
+              </tr>
+              <tr>
+                <td><code>Decision model</code></td>
+                <td><code>Decision model connection</code>, <code>Composer advisor</code>, <code>Execution directives</code></td>
+                <td>Includes <code>TypeSafe System One endpoint</code> callout and lane/autonomy inference options.</td>
+              </tr>
+              <tr>
+                <td><code>Prompts</code></td>
+                <td>Sub-tabs <code>Goal &amp; Kanban</code>, <code>Workflow</code>, <code>Review</code></td>
+                <td>Prompt group tabs from <code>PROMPT_TABS</code> (<code>components/orchestrate-config.tsx:68</code>); prompt field defaults and editable prompt text (<code>components/orchestrate-config.tsx:2439-2450</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Config RPCs: <code>orchestrate_config</code>, <code>config_get</code>, <code>config_save</code>, <code>config_reset</code>, <code>roles_list</code> / <code>roles_save</code> / <code>roles_defaults</code>, <code>stages_list</code> / <code>stages_save</code>, <code>decision_config</code>, <code>execution_directives_config</code>, <code>prompts_export</code> / <code>prompts_import</code> (<code>server.ts:1627-2530</code>). Full key and prompt-field tables live on <a href="settings.html">Settings</a>.</p>
+      </section>
+
+      <section aria-labelledby="states-title" class="reveal">
+        <h2>Interaction states and accessibility floor</h2>
+        <p>These dashboard surfaces share the BB plugin interaction conventions and the documented accessibility floor:</p>
+        <ul class="feature-list">
+          <li><strong>Reachable states:</strong> idle, hover, active, visible focus ring, disabled with <code>opacity</code>/<code>disabled</code>, busy labels with spinner and <code>aria-busy</code>, inline error text with <code>role="alert"</code>, empty states such as <code>No cards yet</code>, <code>No proof recorded.</code>, <code>No final check configured</code>, <code>No attempt details recorded.</code>, <code>No summary recorded.</code>, <code>No message sent to this thread yet.</code>, <code>No matching tasks.</code>, and overflow handling with scroll containers, truncation and <code>break-words</code> on long paths and messages.</li>
+          <li><strong>Accessibility:</strong> shared skip link, header and primary nav landmarks, main landmark, labeled controls, keyboard-operable buttons and tabs, visible focus rings, live toasts and <code>aria-live</code> regions, screen-reader-only labels (for example <code>Coordinator sections</code>, <code>Message to the coordinator</code>, <code>Interface options</code>, final-check passed/failed), and reduced-motion support inherited from the shared stylesheet.</li>
+          <li><strong>Responsive:</strong> 360, 768 and 1440 layouts follow the shared site shell and the components&rsquo; responsive grids (for example the Check-ins tablist, Run room sheet and Kanvas toolbar collapse).</li>
+        </ul>
+        <p class="notice">Browser rendering, keyboard walkthroughs and manual contrast checks are verification evidence only; this page makes no claim about a live server or live BB connection.</p>
+      </section>
+
+      <section class="cross-links reveal" aria-labelledby="next-title">
+        <h2 id="next-title">Related reference pages</h2>
+        <ul>
+          <li><a href="index.html">Overview</a> — product landing page and screenshots.</li>
+          <li><a href="reference.html">Reference hub</a> — searchable index of every page.</li>
+          <li><a href="workflow.html">Workflow, stages and lanes</a> — stages, topology, planning, Kanvas behavior.</li>
+          <li><a href="settings.html">Settings</a> — config keys and prompt fields.</li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a> — every method and route behind these actions.</li>
+          <li><a href="lifecycle.html">Lifecycle</a> — Run, Goal, planning, coordinator and digest state machines.</li>
+          <li><a href="cli.html">CLI</a> and <a href="cli-ops.html">CLI Ops</a> — command explorer and board operations.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="dashboard.html">Dashboard</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-surface-filter]"));
+      var cards = Array.prototype.slice.call(document.querySelectorAll("[data-surface-card]"));
+      var count = document.getElementById("surface-count");
+      var empty = document.getElementById("surface-empty");
+      if (buttons.length === 0 || cards.length === 0) return;
+      var total = cards.length;
+      var groups = ["runbar", "kanvas", "coordinator", "planning", "config"];
+      function apply(filter) {
+        var shown = 0;
+        cards.forEach(function (card) {
+          var match = filter === "all" || card.getAttribute("data-surface-card") === filter;
+          card.hidden = !match;
+          if (match) shown += 1;
+        });
+        buttons.forEach(function (button) {
+          var active = button.getAttribute("data-surface-filter") === filter;
+          button.setAttribute("aria-pressed", active ? "true" : "false");
+          button.classList.toggle("button-primary", active);
+          button.classList.toggle("button-ghost", !active);
+        });
+        if (count) {
+          var groupCount = filter === "all" ? groups.length : 1;
+          count.textContent = filter === "all"
+            ? total + " of " + total + " surface cards shown across " + groups.length + " groups."
+            : shown + " of " + total + " surface cards shown in " + groupCount + " group.";
+        }
+        if (empty) empty.hidden = shown !== 0;
+      }
+      buttons.forEach(function (button) {
+        button.addEventListener("click", function () {
+          apply(button.getAttribute("data-surface-filter"));
+        });
+      });
+      apply("all");
+    })();
+  </script>
+</body>
+</html>

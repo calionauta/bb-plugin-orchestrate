@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Orchestrate is a BB plugin that shapes goals, plans them with review gates, delegates cards to workers and delivers only with observed evidence.">
+  <title>Orchestrate — BB plugin for goal-driven delivery</title>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/demos.css">
+  <script defer src="assets/site.js"></script>
+  <script defer src="assets/demos.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html" aria-current="page">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li><a href="settings.html">Settings</a></li>
+          <li><a href="workflow.html">Workflow</a></li>
+          <li><a href="cli.html">CLI</a></li>
+          <li><a href="cli-ops.html">CLI Ops</a></li>
+          <li><a href="tools.html">Agent Tools</a></li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html">Dashboard</a></li>
+          <li><a href="lifecycle.html">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <section class="hero kanvas-grid reveal" aria-labelledby="hero-title">
+      <div class="container">
+        <p class="eyebrow">BB plugin · Orchestrate · v0.42.0</p>
+        <h1 id="hero-title">Shape the goal, review the plan, delegate the cards, prove it is done.</h1>
+        <p class="lede">Orchestrate turns one objective into a reviewed plan, runs every card in its own worker thread, and refuses to call a goal complete until each acceptance criterion has observed evidence and a fresh review came back clean.</p>
+        <div class="cluster">
+          <a class="button button-primary" href="#install">Install Orchestrate</a>
+          <a class="button" href="#demos">Try the offline demos</a>
+          <a class="button button-ghost" href="workflow.html">Workflow reference</a>
+        </div>
+        <ul class="feature-list" aria-label="Highlights">
+          <li>Direct, lite and full lanes — pick the smallest topology that owns the task end to end.</li>
+          <li>Annotated plan review with Approve, Request changes and Cancel verdicts.</li>
+          <li>Kanvas board, Goals history and an evidence-backed Done-Done gate.</li>
+        </ul>
+      </div>
+    </section>
+
+    <div class="container">
+      <section aria-labelledby="how-title">
+        <h2 id="how-title">One run, from objective to verified result</h2>
+        <div class="grid grid-3">
+          <article class="card card-interactive">
+            <h3>Shape and plan</h3>
+            <p>The planner writes a concrete plan with acceptance criteria, dependencies and protected paths. Draft cards appear on the Kanvas board only once the plan exists.</p>
+            <p><a href="workflow.html">Workflow and stages</a></p>
+          </article>
+          <article class="card card-interactive">
+            <h3>Review before work starts</h3>
+            <p>Annotate the plan, leave a general comment, or edit the objective and inputs. Approve promotes the drafts; Request changes sends the feedback to a fresh planner.</p>
+            <p><a href="lifecycle.html">Run and Goal lifecycle</a></p>
+          </article>
+          <article class="card card-interactive">
+            <h3>Delegate with fresh reviews</h3>
+            <p>Workers implement one card at a time. A reviewer that did not write the change runs correctness, standards and UI lenses, and the runner verifies every criterion itself.</p>
+            <p><a href="tools.html">Agent tools</a></p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="gallery-title">
+        <h2 id="gallery-title">Inside the plugin</h2>
+        <p class="lede">Three screenshots from the installed plugin: the Kanvas board, the flow stage bindings and the coordinator review dialog.</p>
+        <div class="gallery grid grid-3">
+          <figure class="screenshot-card">
+            <img src="assets/kanvas-board.jpg" width="2880" height="2000" alt="Kanvas board showing workflow columns with proposed, todo, doing and done cards for a project." loading="lazy">
+            <figcaption>
+              <strong>Kanvas board</strong>
+              Cards grouped by goal on the dotted Kanvas surface, with proposed drafts waiting for approval and toolbar actions to run, chain or archive cards.
+            </figcaption>
+          </figure>
+          <figure class="screenshot-card">
+            <img src="assets/flow-stages.jpg" width="2880" height="2000" alt="Orchestrate settings flow panel binding roles and provider models to pipeline stages." loading="lazy">
+            <figcaption>
+              <strong>Flow and stage bindings</strong>
+              Every stage — planning, review, worker and fix — resolves its own role, provider, model and reasoning level.
+            </figcaption>
+          </figure>
+          <figure class="screenshot-card">
+            <img src="assets/coordinator-dialog.jpg" width="2880" height="2000" alt="Coordinator plan review dialog with annotations, general comment and verdict buttons." loading="lazy">
+            <figcaption>
+              <strong>Coordinator plan review</strong>
+              Select plan text to annotate, add a general comment, then Approve plan, Request changes or Cancel.
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <section id="install" aria-labelledby="install-title">
+        <h2 id="install-title">Install and start a goal</h2>
+        <p>Requires BB 0.52 or newer, plugin SDK 0.6.255 or newer, and Python 3 on the host for the bundled Kanvas scripts.</p>
+        <div class="grid grid-2">
+          <article class="card">
+            <h3>Install from a clone</h3>
+            <div class="code-block">
+              <pre><code id="install-code">npm install
+bb plugin build
+bb plugin install .
+bb plugin reload orchestrate</code></pre>
+              <button class="copy-button" type="button" data-copy-target="#install-code">Copy</button>
+            </div>
+            <p>Open <strong>Settings → Plugins → Orchestrate → Flow</strong> and bind roles to the <code>plan</code> and <code>worker</code> stages.</p>
+          </article>
+          <article class="card">
+            <h3>Start from the CLI</h3>
+            <div class="code-block">
+              <pre><code id="goal-code">bb orchestrate goal "Add CSV export to reports" --doneWhen "npm test"
+bb orchestrate goal-status</code></pre>
+              <button class="copy-button" type="button" data-copy-target="#goal-code">Copy</button>
+            </div>
+            <p><a href="cli.html">CLI reference</a> covers every command, and <a href="cli-ops.html">CLI ops</a> covers settings, boards and maintenance.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="demos" aria-labelledby="demos-title">
+        <h2 id="demos-title">Three offline interactive demos</h2>
+        <p class="lede">Each demo runs entirely in this page with deterministic in-memory state. Use the buttons or the keyboard, and reset at any time.</p>
+        <p><span class="local-simulation demo-badge">Local simulation — no live BB connection</span></p>
+
+        <div class="demo-stack">
+          <article class="demo-panel" data-demo="kanvas-board" aria-busy="false" aria-labelledby="demo-board-title">
+            <div class="demo-panel-header">
+              <div>
+                <h3 id="demo-board-title">Kanvas board simulation</h3>
+                <p>Select a card and advance it through Backlog, Doing, Review and Done. Arrow keys move between cards; Enter presses the focused card.</p>
+              </div>
+              <span class="badge badge-accent">Board</span>
+            </div>
+            <div class="demo-board" role="group" aria-label="Kanvas board columns">
+              <div class="demo-board-column">
+                <h4>Backlog</h4>
+                <ul class="demo-board-list" data-col="todo"></ul>
+              </div>
+              <div class="demo-board-column">
+                <h4>Doing</h4>
+                <ul class="demo-board-list" data-col="doing"></ul>
+              </div>
+              <div class="demo-board-column">
+                <h4>Review</h4>
+                <ul class="demo-board-list" data-col="review"></ul>
+              </div>
+              <div class="demo-board-column">
+                <h4>Done</h4>
+                <ul class="demo-board-list" data-col="done"></ul>
+              </div>
+            </div>
+            <p class="demo-state state-loading" data-demo-state="loading" hidden>Loading board…</p>
+            <p class="demo-state state-empty" data-demo-state="empty" hidden>Empty board — no cards yet.</p>
+            <p class="demo-state state-error" data-demo-state="error" hidden>Error: invalid transition.</p>
+            <div class="demo-controls">
+              <button class="button button-primary" type="button" data-action="advance-card">Advance selected card</button>
+              <button class="button" type="button" data-action="add-card">Add card</button>
+              <button class="button button-ghost" type="button" data-action="reset">Reset board demo</button>
+            </div>
+            <p class="demo-status" data-demo-status aria-live="polite">Board ready. Select a card to begin.</p>
+          </article>
+
+          <article class="demo-panel" data-demo="stage-pipeline" aria-busy="false" aria-labelledby="demo-pipeline-title">
+            <div class="demo-panel-header">
+              <div>
+                <h3 id="demo-pipeline-title">Stage pipeline simulation</h3>
+                <p>Start a run, then step through Shape, Plan, Review gate, Delegate, Verify and Done. Request changes only works at the Review gate.</p>
+              </div>
+              <span class="badge badge-accent">Pipeline</span>
+            </div>
+            <ol class="demo-pipeline" aria-label="Pipeline stages">
+              <li class="demo-stage" data-stage="shape" data-state="pending"><span class="demo-stage-dot" aria-hidden="true"></span>Shape</li>
+              <li class="demo-stage" data-stage="plan" data-state="pending"><span class="demo-stage-dot" aria-hidden="true"></span>Plan</li>
+              <li class="demo-stage" data-stage="review" data-state="pending"><span class="demo-stage-dot" aria-hidden="true"></span>Review gate</li>
+              <li class="demo-stage" data-stage="delegate" data-state="pending"><span class="demo-stage-dot" aria-hidden="true"></span>Delegate</li>
+              <li class="demo-stage" data-stage="verify" data-state="pending"><span class="demo-stage-dot" aria-hidden="true"></span>Verify</li>
+              <li class="demo-stage" data-stage="done" data-state="pending"><span class="demo-stage-dot" aria-hidden="true"></span>Done</li>
+            </ol>
+            <p class="demo-state state-loading" data-demo-state="loading" hidden>Loading stage transition…</p>
+            <p class="demo-state state-empty" data-demo-state="empty" hidden>Empty pipeline — no active run. Start the run to move through the stages.</p>
+            <p class="demo-state state-error" data-demo-state="error" hidden>Error: invalid step.</p>
+            <div class="demo-controls">
+              <button class="button button-primary" type="button" data-action="start-run">Start run</button>
+              <button class="button" type="button" data-action="next-stage">Next stage</button>
+              <button class="button" type="button" data-action="request-changes">Request changes</button>
+              <button class="button button-ghost" type="button" data-action="reset">Reset pipeline demo</button>
+            </div>
+            <p class="demo-status" data-demo-status aria-live="polite">Pipeline reset: no active run.</p>
+          </article>
+
+          <article class="demo-panel" data-demo="plan-review-gate" aria-busy="false" aria-labelledby="demo-gate-title">
+            <div class="demo-panel-header">
+              <div>
+                <h3 id="demo-gate-title">Coordinator plan-review gate</h3>
+                <p>Approve the plan, request changes, or clear it to see the empty and invalid review branches.</p>
+              </div>
+              <span class="badge badge-accent">Review gate</span>
+            </div>
+            <div class="demo-gate">
+              <div class="demo-plan" data-plan>
+                <h4>Draft plan — Add CSV export to reports</h4>
+                <ol>
+                  <li>Wire the reports exporter to the CSV formatter.</li>
+                  <li>Add regression tests for empty and large report inputs.</li>
+                  <li>Verify with <code>npm test</code> and attach observed output.</li>
+                </ol>
+              </div>
+              <p><span class="demo-gate-verdict" data-verdict="pending">Awaiting review</span></p>
+            </div>
+            <p class="demo-state state-loading" data-demo-state="loading" hidden>Loading verdict…</p>
+            <p class="demo-state state-empty" data-demo-state="empty" hidden>Plan is empty — nothing to review.</p>
+            <p class="demo-state state-error" data-demo-state="error" hidden>Error: invalid review state.</p>
+            <div class="demo-controls">
+              <button class="button button-primary" type="button" data-action="approve">Approve plan</button>
+              <button class="button" type="button" data-action="request-changes">Request changes</button>
+              <button class="button" type="button" data-action="clear-plan">Clear plan</button>
+              <button class="button button-ghost" type="button" data-action="reset">Reset review demo</button>
+            </div>
+            <p class="demo-status" data-demo-status aria-live="polite">Plan awaiting a verdict.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="reference-title">
+        <h2 id="reference-title">Exhaustive reference pages</h2>
+        <p class="lede">Every surface of the plugin has a local page: no remote fonts, no CDNs, no build step.</p>
+        <div class="grid grid-auto">
+          <article class="card card-interactive">
+            <h3><a href="reference.html">Reference hub</a></h3>
+            <p>Searchable index of every page, setting, command and route.</p>
+          </article>
+          <article class="card card-interactive">
+            <h3><a href="settings.html">Settings and config</a></h3>
+            <p>Config keys, defaults, prompt fields and editable prompt defaults.</p>
+          </article>
+          <article class="card card-interactive">
+            <h3><a href="workflow.html">Workflow and stages</a></h3>
+            <p>Lanes, stage bindings, planning modes and autonomy.</p>
+          </article>
+          <article class="card card-interactive">
+            <h3><a href="cli.html">CLI explorer</a></h3>
+            <p>Searchable commands with examples and cross-links.</p>
+          </article>
+          <article class="card card-interactive">
+            <h3><a href="cli-ops.html">CLI ops</a></h3>
+            <p>Board, settings, queue and maintenance commands.</p>
+          </article>
+          <article class="card card-interactive">
+            <h3><a href="tools.html">Agent tools</a></h3>
+            <p>The <code>orchestrate_*</code> tools and deferred activation guidance.</p>
+          </article>
+          <article class="card card-interactive">
+            <h3><a href="protocol.html">RPC and HTTP</a></h3>
+            <p>The RPC contract and the plugin's HTTP routes.</p>
+          </article>
+          <article class="card card-interactive">
+            <h3><a href="dashboard.html">Dashboard</a></h3>
+            <p>Overview, Kanvas, Goals and the Needs you queue.</p>
+          </article>
+          <article class="card card-interactive">
+            <h3><a href="lifecycle.html">Lifecycle</a></h3>
+            <p>Run and Goal states, transitions, review gates and retries.</p>
+          </article>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="workflow.html">Workflow</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+</body>
+</html>

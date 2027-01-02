@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Exhaustive Orchestrate lifecycle reference: Run statuses with labels, terminal and queue-holding rules, derived transitions and gates, Goal and card statuses, planning stages and statuses, coordinator proposals, digest outcomes and task-kind routing.">
+  <title>Run, Goal and card lifecycle — Orchestrate reference</title>
+  <link rel="stylesheet" href="assets/site.css">
+  <link rel="stylesheet" href="assets/demos.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li><a href="settings.html">Settings</a></li>
+          <li><a href="workflow.html">Workflow</a></li>
+          <li><a href="cli.html">CLI</a></li>
+          <li><a href="cli-ops.html">CLI Ops</a></li>
+          <li><a href="tools.html">Agent Tools</a></li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html">Dashboard</a></li>
+          <li><a href="lifecycle.html" aria-current="page">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li aria-current="page">Lifecycle</li>
+        </ol>
+      </nav>
+
+      <section class="reveal" aria-labelledby="lifecycle-title">
+        <p class="eyebrow">Reference · Lifecycle states</p>
+        <h1 id="lifecycle-title">Run, Goal, card and planning lifecycle states</h1>
+        <p class="lede">Every Run and Goal status comes from one switch in <code>statusLabel</code> (<code>lib/run-surface.ts:17-44</code>): <code>queued</code>, <code>planning</code>, <code>awaiting_approval</code>, <code>running</code>, <code>paused</code>, <code>awaiting_review</code>, <code>awaiting_acceptance</code>, <code>blocked</code>, <code>complete</code>, <code>failed</code> and <code>cancelled</code>. Terminal and queue-holding behaviour is defined by <code>isTerminalStatus</code> (<code>lib/run-surface.ts:71-73</code>) and <code>holdsQueue</code> (<code>lib/run-surface.ts:75-76</code>).</p>
+        <p>Adjacent lifecycle vocabularies come from typed unions in <code>lib/run.ts:8-11</code> (<code>RunLane</code>, <code>RunAutonomy</code>, <code>RunOrigin</code>, <code>RunCardStatus</code>), <code>lib/goal.ts:96-109</code> (<code>GoalStatus</code> and <code>GoalCardStatus</code>), <code>lib/planning.ts:17-28</code> (<code>PlanningStageName</code> and <code>PlanningSessionStatus</code>), <code>lib/coordinator.ts:10-16</code> (<code>CoordinatorProposalKind</code> and <code>CoordinatorProposalStatus</code>) and <code>lib/digest.ts:6</code> (<code>DigestStatus</code>).</p>
+        <p class="notice"><code>lib/team.ts</code> is never a lifecycle status source: it has no status matches. It is represented here only for its real content — task-kind routing (<code>TaskRoute</code>, <code>UiLensPolicy</code>, <code>escalateStage</code>, <code>reviewStage</code>, <code>verifyStage</code>, <code>acceptanceStage</code>) and review lenses (<code>ReviewLensDef</code>, <code>BUILTIN_REVIEW_LENSES</code>).</p>
+      </section>
+
+      <section aria-labelledby="run-states-title" class="reveal">
+        <h2 id="run-states-title">Run and Goal statuses</h2>
+        <p>The eleven statuses returned by <code>statusLabel</code> (<code>lib/run-surface.ts:17-44</code>) plus their derived phase, gate, transition, terminal and queue-holding facts. A status not listed falls through the <code>default</code> branch and is returned as-is. <code>GoalStatus</code> (<code>lib/goal.ts:96-109</code>) repeats the same eleven values for Goals.</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Status</th>
+                <th scope="col">Label</th>
+                <th scope="col">Terminal (<code>isTerminalStatus</code>)</th>
+                <th scope="col">Holds queue (<code>holdsQueue</code>)</th>
+                <th scope="col">Badge variant (<code>goalStatusBadgeVariant</code>)</th>
+                <th scope="col">Dot class (<code>goalStatusDotClass</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>queued</code></td>
+                <td>Queued</td>
+                <td>No</td>
+                <td>No</td>
+                <td><code>secondary</code></td>
+                <td><code>bg-muted-foreground</code></td>
+              </tr>
+              <tr>
+                <td><code>planning</code></td>
+                <td>Planning</td>
+                <td>No</td>
+                <td>Yes</td>
+                <td><code>secondary</code></td>
+                <td><code>bg-muted-foreground</code></td>
+              </tr>
+              <tr>
+                <td><code>awaiting_approval</code></td>
+                <td>Awaiting approval</td>
+                <td>No</td>
+                <td>Yes</td>
+                <td><code>secondary</code></td>
+                <td><code>bg-amber-500</code></td>
+              </tr>
+              <tr>
+                <td><code>running</code></td>
+                <td>Running</td>
+                <td>No</td>
+                <td>No</td>
+                <td><code>secondary</code></td>
+                <td><code>bg-primary</code></td>
+              </tr>
+              <tr>
+                <td><code>paused</code></td>
+                <td>Paused</td>
+                <td>No</td>
+                <td>No</td>
+                <td><code>secondary</code></td>
+                <td><code>bg-amber-500</code></td>
+              </tr>
+              <tr>
+                <td><code>awaiting_review</code></td>
+                <td>Awaiting review</td>
+                <td>No</td>
+                <td>No</td>
+                <td><code>secondary</code></td>
+                <td><code>bg-amber-500</code></td>
+              </tr>
+              <tr>
+                <td><code>awaiting_acceptance</code></td>
+                <td>Awaiting acceptance</td>
+                <td>No</td>
+                <td>Yes</td>
+                <td><code>secondary</code></td>
+                <td><code>bg-amber-500</code></td>
+              </tr>
+              <tr>
+                <td><code>blocked</code></td>
+                <td>Blocked</td>
+                <td>No</td>
+                <td>No</td>
+                <td><code>destructive</code></td>
+                <td><code>bg-destructive</code></td>
+              </tr>
+              <tr>
+                <td><code>complete</code></td>
+                <td>Complete</td>
+                <td>Yes</td>
+                <td>No</td>
+                <td><code>default</code></td>
+                <td><code>bg-emerald-500</code></td>
+              </tr>
+              <tr>
+                <td><code>failed</code></td>
+                <td>Failed</td>
+                <td>Yes</td>
+                <td>No</td>
+                <td><code>destructive</code></td>
+                <td><code>bg-destructive</code></td>
+              </tr>
+              <tr>
+                <td><code>cancelled</code></td>
+                <td>Cancelled</td>
+                <td>Yes</td>
+                <td>No</td>
+                <td><code>outline</code></td>
+                <td><code>bg-destructive</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid grid-2">
+          <article class="card">
+            <h3><code>isTerminalStatus</code> — <code>lib/run-surface.ts:71-73</code></h3>
+            <p><code>isTerminalStatus(status)</code> returns <code>true</code> only for <code>complete</code>, <code>failed</code> and <code>cancelled</code>. Every other status is non-terminal and still counts as active in the Run stack. The queue summary uses it to exclude terminal runs (<code>lib/run-surface.ts:501</code>) and to bucket finished runs into <code>done</code> (<code>lib/run-surface.ts:518</code>).</p>
+          </article>
+          <article class="card">
+            <h3><code>holdsQueue</code> — <code>lib/run-surface.ts:75-76</code></h3>
+            <p><code>holdsQueue(status)</code> returns <code>true</code> only for <code>planning</code>, <code>awaiting_approval</code> and <code>awaiting_acceptance</code>. Those statuses keep later queued runs waiting; the state line names the holding run as <code>waiting on "objective" (Label)</code> (<code>lib/run-surface.ts:546</code>).</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="transitions-title">
+        <h2 id="transitions-title">Derived transitions, gates and action rows</h2>
+        <p>These rows derive each status into its entry gate, likely next statuses and the actions exposed by <code>lineActions</code> (<code>lib/run-surface.ts:290-338</code>). Transitions are a derived reading of the state machine and gate meaning — the authoritative status predicates remain <code>statusLabel</code>, <code>isTerminalStatus</code> and <code>holdsQueue</code>.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Status</th>
+                <th scope="col">Phase / entry gate</th>
+                <th scope="col">Derived next states</th>
+                <th scope="col">Terminal</th>
+                <th scope="col">Holds queue</th>
+                <th scope="col">Line actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>queued</code></td>
+                <td>Created and waiting for the queue to clear</td>
+                <td><code>planning</code>, <code>running</code>, <code>cancelled</code></td>
+                <td>No</td>
+                <td>No</td>
+                <td>No primary or more actions (<code>default</code> branch)</td>
+              </tr>
+              <tr>
+                <td><code>planning</code></td>
+                <td>Planning workflow is shaping, planning, critiquing or waiting on a question/interface gate</td>
+                <td><code>awaiting_approval</code>, <code>running</code>, <code>failed</code>, <code>cancelled</code></td>
+                <td>No</td>
+                <td>Yes</td>
+                <td>Primary <code>review-plan</code> when a gate label exists; more <code>replan</code> when allowed, <code>stop</code></td>
+              </tr>
+              <tr>
+                <td><code>awaiting_approval</code></td>
+                <td>Plan is ready and waits for human approval</td>
+                <td><code>running</code>, <code>planning</code>, <code>cancelled</code></td>
+                <td>No</td>
+                <td>Yes</td>
+                <td>Primary <code>review-plan</code> (Review plan); more <code>replan</code> when allowed, <code>stop</code></td>
+              </tr>
+              <tr>
+                <td><code>running</code></td>
+                <td>Workers are executing the plan</td>
+                <td><code>paused</code>, <code>awaiting_review</code>, <code>blocked</code>, <code>complete</code>, <code>failed</code>, <code>cancelled</code></td>
+                <td>No</td>
+                <td>No</td>
+                <td>More <code>pause</code>, <code>replan</code> when allowed, <code>stop</code></td>
+              </tr>
+              <tr>
+                <td><code>paused</code></td>
+                <td>User paused the run</td>
+                <td><code>running</code>, <code>cancelled</code></td>
+                <td>No</td>
+                <td>No</td>
+                <td>Primary <code>resume</code>; more <code>replan</code> when allowed, <code>stop</code></td>
+              </tr>
+              <tr>
+                <td><code>awaiting_review</code></td>
+                <td>Card work waits for human review</td>
+                <td><code>running</code>, <code>complete</code>, <code>blocked</code>, <code>failed</code>, <code>cancelled</code></td>
+                <td>No</td>
+                <td>No</td>
+                <td>Primary <code>accept</code> (Accept card); more <code>reject</code>, <code>stop</code></td>
+              </tr>
+              <tr>
+                <td><code>awaiting_acceptance</code></td>
+                <td>Final result waits for human acceptance</td>
+                <td><code>complete</code>, <code>blocked</code>, <code>failed</code>, <code>cancelled</code></td>
+                <td>No</td>
+                <td>Yes</td>
+                <td>Primary <code>review-result</code> (Review result); more <code>send-back</code>, <code>replan</code> when allowed, <code>follow-ups</code>, <code>dismiss</code></td>
+              </tr>
+              <tr>
+                <td><code>blocked</code></td>
+                <td>A blocker needs retry or a fix request</td>
+                <td><code>running</code>, <code>failed</code>, <code>cancelled</code></td>
+                <td>No</td>
+                <td>No</td>
+                <td>Primary <code>retry</code> (blocked fact label); more <code>request-fix</code>, <code>follow-ups</code>, <code>stop</code></td>
+              </tr>
+              <tr>
+                <td><code>complete</code></td>
+                <td>Run finished successfully</td>
+                <td>None (terminal; <code>send-back</code> starts follow-up work)</td>
+                <td>Yes</td>
+                <td>No</td>
+                <td>More <code>send-back</code>, <code>replan</code> when allowed, <code>follow-ups</code>, <code>dismiss</code></td>
+              </tr>
+              <tr>
+                <td><code>failed</code></td>
+                <td>Run ended in failure</td>
+                <td>None (terminal)</td>
+                <td>Yes</td>
+                <td>No</td>
+                <td>More <code>follow-ups</code>, <code>dismiss</code></td>
+              </tr>
+              <tr>
+                <td><code>cancelled</code></td>
+                <td>Run was cancelled</td>
+                <td>None (terminal)</td>
+                <td>Yes</td>
+                <td>No</td>
+                <td>More <code>dismiss</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="explorer-title">
+        <h2 id="explorer-title">Status explorer</h2>
+        <p class="local-simulation">Local simulation — no live BB connection</p>
+        <p>Filter the eleven Run/Goal status cards by terminal, queue-holding or active behaviour. This reference aid reads no Run, Goal or server state; the count and empty state announce through a live region.</p>
+        <div class="filter-bar" role="group" aria-label="Filter lifecycle statuses">
+          <button type="button" class="button button-primary" data-lifecycle-filter="all" aria-pressed="true">All statuses</button>
+          <button type="button" class="button button-ghost" data-lifecycle-filter="terminal" aria-pressed="false">Terminal</button>
+          <button type="button" class="button button-ghost" data-lifecycle-filter="holds" aria-pressed="false">Holds queue</button>
+          <button type="button" class="button button-ghost" data-lifecycle-filter="active" aria-pressed="false">Active only</button>
+        </div>
+        <p class="result-count" id="lifecycle-count" aria-live="polite">11 of 11 statuses shown.</p>
+        <p class="state-empty" id="lifecycle-empty" hidden>No statuses match that filter. Choose <em>All statuses</em> to see every state.</p>
+
+        <div class="grid grid-2" id="lifecycle-grid">
+          <article class="card" data-lifecycle-card data-lifecycle-group="active">
+            <h3><code>queued</code> — Queued</h3>
+            <p>Waiting for the queue; neither terminal nor queue-holding. <code>lineActions</code> exposes no actions.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="holds">
+            <h3><code>planning</code> — Planning</h3>
+            <p>Non-terminal, <code>holdsQueue</code> true. Planning session works or pauses at a human gate; primary action <code>review-plan</code> when a gate label exists.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="holds">
+            <h3><code>awaiting_approval</code> — Awaiting approval</h3>
+            <p>Non-terminal, <code>holdsQueue</code> true. Plan approval gate; primary action <code>review-plan</code>.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="active">
+            <h3><code>running</code> — Running</h3>
+            <p>Non-terminal, queue free. Worker execution; <code>pause</code> and <code>stop</code> are available.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="active">
+            <h3><code>paused</code> — Paused</h3>
+            <p>Non-terminal, queue free. Primary action <code>resume</code>.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="active">
+            <h3><code>awaiting_review</code> — Awaiting review</h3>
+            <p>Non-terminal, queue free. Card review gate; primary actions <code>accept</code> and <code>reject</code>.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="holds">
+            <h3><code>awaiting_acceptance</code> — Awaiting acceptance</h3>
+            <p>Non-terminal, <code>holdsQueue</code> true. Result acceptance gate; primary action <code>review-result</code>.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="active">
+            <h3><code>blocked</code> — Blocked</h3>
+            <p>Non-terminal, queue free. Primary action <code>retry</code>; more actions include <code>request-fix</code>.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="terminal">
+            <h3><code>complete</code> — Complete</h3>
+            <p><code>isTerminalStatus</code> true; <code>holdsQueue</code> false. Badge variant <code>default</code>, dot <code>bg-emerald-500</code>.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="terminal">
+            <h3><code>failed</code> — Failed</h3>
+            <p><code>isTerminalStatus</code> true; <code>holdsQueue</code> false. Badge variant <code>destructive</code>.</p>
+          </article>
+          <article class="card" data-lifecycle-card data-lifecycle-group="terminal">
+            <h3><code>cancelled</code> — Cancelled</h3>
+            <p><code>isTerminalStatus</code> true; <code>holdsQueue</code> false. Badge variant <code>outline</code>.</p>
+          </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="unions-title">
+        <h2 id="unions-title">Typed unions across Run, Goal, planning, coordinator and digest</h2>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Type</th>
+                <th scope="col">Source</th>
+                <th scope="col">Values</th>
+                <th scope="col">Meaning</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>RunLane</code></td>
+                <td><code>lib/run.ts:8</code></td>
+                <td><code>lite</code> | <code>full</code></td>
+                <td>Run lane choosing lite planning or the full workflow including conditional plan review.</td>
+              </tr>
+              <tr>
+                <td><code>RunAutonomy</code></td>
+                <td><code>lib/run.ts:9</code></td>
+                <td><code>supervised</code> | <code>auto</code></td>
+                <td>Whether the Run waits for human gates (<code>supervised</code>) or proceeds automatically (<code>auto</code>).</td>
+              </tr>
+              <tr>
+                <td><code>RunOrigin</code></td>
+                <td><code>lib/run.ts:10</code></td>
+                <td><code>{ kind: "board" }</code> | <code>{ kind: "thread"; threadId: string }</code></td>
+                <td>Run origin: started from the board (<code>board</code>) or a thread (<code>thread</code> with <code>threadId</code>).</td>
+              </tr>
+              <tr>
+                <td><code>RunCardStatus</code></td>
+                <td><code>lib/run.ts:11</code></td>
+                <td><code>pending</code> | <code>running</code> | <code>green</code> | <code>awaiting_review</code> | <code>blocked</code></td>
+                <td>Per-card status inside a Run plan and board view.</td>
+              </tr>
+              <tr>
+                <td><code>GoalStatus</code></td>
+                <td><code>lib/goal.ts:96-109</code></td>
+                <td><code>queued</code>, <code>planning</code>, <code>awaiting_approval</code>, <code>running</code>, <code>paused</code>, <code>awaiting_review</code>, <code>awaiting_acceptance</code>, <code>blocked</code>, <code>complete</code>, <code>failed</code>, <code>cancelled</code></td>
+                <td>Goal lifecycle status mirroring the Run status vocabulary in <code>statusLabel</code>.</td>
+              </tr>
+              <tr>
+                <td><code>GoalCardStatus</code></td>
+                <td><code>lib/goal.ts:111</code></td>
+                <td><code>pending</code> | <code>running</code> | <code>green</code> | <code>blocked</code> | <code>awaiting_review</code></td>
+                <td>Per-card status tracked inside a Goal; <code>currentCardOf</code> picks <code>running</code> or <code>awaiting_review</code> (<code>lib/run-surface.ts:83-84</code>).</td>
+              </tr>
+              <tr>
+                <td><code>PlanningStageName</code></td>
+                <td><code>lib/planning.ts:17-28</code></td>
+                <td><code>one-shot</code>, <code>shape</code>, <code>plan</code>, <code>critique</code>, <code>lite-plan</code>, <code>questions</code>, <code>interface</code>, <code>lint</code>, <code>plan-review</code>, <code>done</code></td>
+                <td>Stages a structured planning session can report as its current stage.</td>
+              </tr>
+              <tr>
+                <td><code>PlanningSessionStatus</code></td>
+                <td><code>lib/planning.ts:29</code></td>
+                <td><code>running</code> | <code>waiting</code> | <code>complete</code> | <code>failed</code> | <code>cancelled</code></td>
+                <td>Planning session status; only <code>running</code> counts as working, <code>waiting</code> is a human input pause (<code>planningSessionIsWorking</code>, <code>lib/planning.ts:30-33</code>).</td>
+              </tr>
+              <tr>
+                <td><code>CoordinatorProposalKind</code></td>
+                <td><code>lib/coordinator.ts:11</code></td>
+                <td><code>goal</code> | <code>card</code></td>
+                <td>Whether a coordinator proposal introduces a Goal or a card.</td>
+              </tr>
+              <tr>
+                <td><code>CoordinatorProposalStatus</code></td>
+                <td><code>lib/coordinator.ts:12</code></td>
+                <td><code>pending</code> | <code>approved</code> | <code>dismissed</code></td>
+                <td>Review state of a coordinator proposal.</td>
+              </tr>
+              <tr>
+                <td><code>DigestStatus</code></td>
+                <td><code>lib/digest.ts:6</code></td>
+                <td><code>complete</code> | <code>blocked</code> | <code>failed</code></td>
+                <td>Outcome recorded for a past Run or Goal in the plugin-owned project digest.</td>
+              </tr>
+              <tr>
+                <td><code>UiLensPolicy</code></td>
+                <td><code>lib/team.ts:3</code></td>
+                <td><code>auto</code> | <code>always</code> | <code>never</code></td>
+                <td>When the built-in <code>ui</code> review lens runs: <code>auto</code> follows the task <code>ui</code> flag, <code>always</code> and <code>never</code> override it.</td>
+              </tr>
+              <tr>
+                <td><code>BUILTIN_REVIEW_LENSES</code></td>
+                <td><code>lib/team.ts:24</code></td>
+                <td><code>correctness</code>, <code>standards</code>, <code>ui</code></td>
+                <td>Built-in review lenses; custom lenses defined by <code>ReviewLensDef</code> extend them.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-labelledby="team-title">
+        <h2 id="team-title">Task-kind routing and review lenses (not lifecycle statuses)</h2>
+        <p><code>lib/team.ts</code> defines no statuses. Its routing contract chooses which stages run for a task kind through <code>TaskRoute</code>: <code>stage</code>, extra <code>lenses</code>, <code>uiLens</code> (<code>UiLensPolicy</code>) and the four stage-routing fields <code>escalateStage</code>, <code>reviewStage</code>, <code>verifyStage</code> and <code>acceptanceStage</code>. Stage defaults map to escalation, review, verification and acceptance stages (<code>lib/team.ts:138-141</code>).</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Type / constant</th>
+                <th scope="col">Source</th>
+                <th scope="col">Shape</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>TaskRoute</code></td>
+                <td><code>lib/team.ts:5-18</code></td>
+                <td><code>kind</code>, <code>description</code>, <code>stage</code>, <code>lenses</code>, <code>uiLens</code>, <code>escalateStage</code>, <code>reviewStage</code>, <code>verifyStage</code>, <code>acceptanceStage</code></td>
+              </tr>
+              <tr>
+                <td><code>ReviewLensDef</code></td>
+                <td><code>lib/team.ts:20</code></td>
+                <td><code>name</code>, <code>prompt</code> for a custom review lens</td>
+              </tr>
+              <tr>
+                <td><code>UiLensPolicy</code></td>
+                <td><code>lib/team.ts:3</code></td>
+                <td><code>auto</code> | <code>always</code> | <code>never</code></td>
+              </tr>
+              <tr>
+                <td><code>BUILTIN_REVIEW_LENSES</code></td>
+                <td><code>lib/team.ts:24</code></td>
+                <td><code>correctness</code>, <code>standards</code>, <code>ui</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Stage-routing helpers resolve these fields to stage names: <code>escalateStage</code> (escalation), <code>reviewStage</code> (review), <code>verifyStage</code> (verification) and <code>acceptanceStage</code> (acceptance). See <a href="workflow.html">Workflow, stages and lanes</a> for the full stage pipeline.</p>
+      </section>
+
+      <section aria-labelledby="reference-links-title">
+        <h2 id="reference-links-title">Related references</h2>
+        <div class="grid grid-2">
+          <article class="card">
+            <h3>Dashboard surfaces</h3>
+            <p>Where status labels, badges, actions and gates render in the Run bar, Run room and Kanvas board.</p>
+            <p><a href="dashboard.html">Open dashboard reference</a></p>
+          </article>
+          <article class="card">
+            <h3>Workflow and planning stages</h3>
+            <p>Planning stages, lanes, plan-lint and plan-review gates that drive <code>planning</code> and <code>awaiting_approval</code>.</p>
+            <p><a href="workflow.html">Open workflow reference</a></p>
+          </article>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="workflow.html">Workflow</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js"></script>
+  <script>
+    (function () {
+      var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-lifecycle-filter]"));
+      var cards = Array.prototype.slice.call(document.querySelectorAll("[data-lifecycle-card]"));
+      var count = document.getElementById("lifecycle-count");
+      var empty = document.getElementById("lifecycle-empty");
+      if (buttons.length === 0 || cards.length === 0) return;
+      var total = cards.length;
+      function apply(filter) {
+        var shown = 0;
+        cards.forEach(function (card) {
+          var group = card.getAttribute("data-lifecycle-group");
+          var match = filter === "all" || group === filter;
+          card.hidden = !match;
+          if (match) shown += 1;
+        });
+        buttons.forEach(function (button) {
+          var active = button.getAttribute("data-lifecycle-filter") === filter;
+          button.setAttribute("aria-pressed", active ? "true" : "false");
+          button.classList.toggle("button-primary", active);
+          button.classList.toggle("button-ghost", !active);
+        });
+        if (count) count.textContent = shown + " of " + total + " statuses shown.";
+        if (empty) empty.hidden = shown !== 0;
+      }
+      buttons.forEach(function (button) {
+        button.addEventListener("click", function () {
+          apply(button.getAttribute("data-lifecycle-filter"));
+        });
+      });
+      apply("all");
+    })();
+  </script>
+</body>
+</html>

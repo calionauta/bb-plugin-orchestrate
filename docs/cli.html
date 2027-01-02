@@ -1,0 +1,1611 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Exhaustive reference for the core Orchestrate CLI commands (roles, stages, routes, prompts, rules, goals, runs, planning and decisions) from the 64 defineCli keys in server.ts:19179-21655.">
+  <title>CLI commands: inspect, configure and plan — Orchestrate reference</title>
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header" data-nav-open="false">
+    <div class="container site-header-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-mark" aria-hidden="true">O</span>
+        Orchestrate
+      </a>
+      <div class="chrome-meta">
+        <span class="version-badge">v0.42.0</span>
+        <span class="baseline-badge">baseline 7bee025</span>
+      </div>
+      <button class="site-nav-toggle" type="button" data-nav-toggle aria-controls="site-nav" aria-expanded="false">Menu</button>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <ul>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li><a href="settings.html">Settings</a></li>
+          <li><a href="workflow.html">Workflow</a></li>
+          <li><a href="cli.html" aria-current="page">CLI</a></li>
+          <li><a href="cli-ops.html">CLI Ops</a></li>
+          <li><a href="tools.html">Agent Tools</a></li>
+          <li><a href="protocol.html">RPC &amp; HTTP</a></li>
+          <li><a href="dashboard.html">Dashboard</a></li>
+          <li><a href="lifecycle.html">Lifecycle</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="site-main">
+    <div class="container">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <ol>
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="reference.html">Reference</a></li>
+          <li aria-current="page">CLI</li>
+        </ol>
+      </nav>
+
+      <section class="reveal" aria-labelledby="cli-title">
+        <p class="eyebrow">Reference · CLI commands</p>
+        <h1 id="cli-title">CLI commands: inspect, configure and plan</h1>
+        <p>Every Orchestrate CLI command is registered through <code>defineCli</code> under <code>bb orchestrate</code> (<code>server.ts:19179-21655</code>). This page documents the 32 core commands for roles, stage bindings, routing, prompts, policy rules, Goals, Runs and planning; the 32 operational commands for proposals, check-ins, cards, archives and Goal lifecycle controls live on <a href="cli-ops.html">CLI Ops</a>.</p>
+        <p>Each entry below carries the source summary from <code>server.ts</code>, a usage line, a flags table (including the shared <code>--json</code> option when the command accepts it) and at least one copyable example. Entries are static HTML and need no network access.</p>
+      </section>
+
+      <section aria-labelledby="usage-title">
+        <h2 id="usage-title">Usage and flags</h2>
+        <p>Invoke every command as <code>bb orchestrate &lt;command&gt; [positionals...] [--flags...]</code>. Positional arguments are shown in angle brackets as &lt;name&gt; and optional positionals in square brackets; required flags appear without brackets and optional flags in brackets. Commands that declare the shared <code>jsonOption</code> accept <code>--json</code> to emit machine-readable JSON.</p>
+        <p class="notice">These 32 commands are part of the 64 <code>defineCli</code> command keys registered under the <code>orchestrate</code> CLI in <code>server.ts:19179-21655</code>. Continue to <a href="cli-ops.html">CLI Ops commands</a> for the remaining commands, or return to the <a href="reference.html">reference hub</a>.</p>
+      </section>
+
+      <section aria-labelledby="filter-title">
+        <h2 id="filter-title">Filter the commands</h2>
+        <div class="filter-bar" role="search" aria-label="Filter CLI commands">
+          <div class="field search-field">
+            <label for="cli-filter">Filter commands by name, summary or flag</label>
+            <input id="cli-filter" type="search" name="q" placeholder="e.g. goal-approve, --project, cards" autocomplete="off" aria-describedby="cli-count">
+          </div>
+          <button class="button button-ghost" type="button" id="cli-filter-clear" disabled>Clear filter</button>
+        </div>
+        <p class="result-count" id="cli-count" role="status" aria-live="polite" data-base-text="Showing all 32 core CLI commands (64 total across CLI and CLI Ops).">Showing all 32 core CLI commands (64 total across CLI and CLI Ops).</p>
+        <p class="state-empty" id="cli-empty" hidden>No commands match this filter. Clear the filter to show all 32 commands on this page.</p>
+      </section>
+
+      <section aria-labelledby="group-roles-title">
+        <h2 id="group-roles-title">Roles, stage bindings and topology</h2>
+        <p>Configure the roles that stages and spawns resolve to, bind stages, and read or set the thread topology lane.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-roles" data-filter-item data-command="roles">
+          <h3><code>roles</code> &mdash; List configured roles</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate roles [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate roles
+bb orchestrate roles --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate roles
+bb orchestrate roles --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-stages" data-filter-item data-command="stages">
+          <h3><code>stages</code> &mdash; List orchestration stages and the role bound to each</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate stages [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate stages
+bb orchestrate stages --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate stages
+bb orchestrate stages --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-role-set" data-filter-item data-command="role-set">
+          <h3><code>role-set</code> &mdash; Create or update a role (provider, model, reasoning, optional instructions)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate role-set &lt;name&gt; [--provider &lt;string&gt;] [--model &lt;string&gt;] [--reasoning &lt;string&gt;] [--inherit] [--instructions &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--provider &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Provider id, e.g. pi</td>
+              </tr>
+              <tr>
+                <td><code>--model &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Model id</td>
+              </tr>
+              <tr>
+                <td><code>--reasoning &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Reasoning level</td>
+              </tr>
+              <tr>
+                <td><code>--inherit</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Use the spawning thread&#x27;s provider/model/reasoning instead of a fixed tuple</td>
+              </tr>
+              <tr>
+                <td><code>--instructions &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Extra instructions prepended to the stage/spawn prompt and appended to the bound review/verify/acceptance workflow prompts</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate role-set worker --provider pi --model &lt;model-id&gt; --reasoning high --instructions &quot;Focus on tests&quot;
+bb orchestrate role-set reviewer --provider pi --model &lt;model-id&gt; --inherit</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate role-set worker --provider pi --model &lt;model-id&gt; --reasoning high --instructions &quot;Focus on tests&quot;
+bb orchestrate role-set reviewer --provider pi --model &lt;model-id&gt; --inherit">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-role-remove" data-filter-item data-command="role-remove">
+          <h3><code>role-remove</code> &mdash; Remove a role</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate role-remove &lt;name&gt; [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate role-remove worker</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate role-remove worker">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-stage-set" data-filter-item data-command="stage-set">
+          <h3><code>stage-set</code> &mdash; Bind a stage to a role (role &#x27;-&#x27; or &#x27;none&#x27; unbinds it)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate stage-set &lt;stage&gt; &lt;role&gt; [--reasoning &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--reasoning &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Optional reasoning override for this stage (empty clears it)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate stage-set worker worker-role
+bb orchestrate stage-set critique -
+bb orchestrate stage-set shape shape-role --reasoning high</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate stage-set worker worker-role
+bb orchestrate stage-set critique -
+bb orchestrate stage-set shape shape-role --reasoning high">Copy examples</button>
+          </div>
+          <p class="notice">Pass <code>-</code> or <code>none</code> as the role to unbind the stage; <code>--reasoning</code> overrides only that stage&rsquo;s reasoning level.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-spawn" data-filter-item data-command="spawn">
+          <h3><code>spawn</code> &mdash; Spawn a child thread using a configured role or a bound stage</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate spawn [&lt;role&gt;] [--stage &lt;string&gt;] --prompt &lt;string&gt; [--title &lt;string&gt;] [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--stage &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Bound stage name (instead of a role positional)</td>
+              </tr>
+              <tr>
+                <td><code>--prompt &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>Prompt for the new thread</td>
+              </tr>
+              <tr>
+                <td><code>--title &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Thread title</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate spawn worker --prompt &quot;Implement card BAE-17&quot; --title &quot;BAE-17&quot;
+bb orchestrate spawn --stage review --prompt &quot;Review the current diff&quot;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate spawn worker --prompt &quot;Implement card BAE-17&quot; --title &quot;BAE-17&quot;
+bb orchestrate spawn --stage review --prompt &quot;Review the current diff&quot;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-topology" data-filter-item data-command="topology">
+          <h3><code>topology</code> &mdash; Read or set this thread&#x27;s Orchestrate topology badge (direct, lite or full)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate topology &lt;lane&gt; [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate topology
+bb orchestrate topology lite</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate topology
+bb orchestrate topology lite">Copy examples</button>
+          </div>
+          <p class="notice">Lane values are <code>direct</code>, <code>lite</code> and <code>full</code>; omitting the lane reads the current badge.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-dod" data-filter-item data-command="dod">
+          <h3><code>dod</code> &mdash; Print the shared Definition of Done used by goals, Kanvas cards and /orchestrate</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate dod [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate dod
+bb orchestrate dod --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate dod
+bb orchestrate dod --json">Copy examples</button>
+          </div>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-routing-title">
+        <h2 id="group-routing-title">Task routes, lenses and the capability ledger</h2>
+        <p>Inspect how task kinds route to stages and lenses, and review or clear observed outcomes.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-routes" data-filter-item data-command="routes">
+          <h3><code>routes</code> &mdash; Show configured task-kind routes (kind -&gt; worker stage, UI lens policy, extra custom review lenses, escalation, review, verify and acceptance stages)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate routes [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate routes --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate routes --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-lenses" data-filter-item data-command="lenses">
+          <h3><code>lenses</code> &mdash; List custom review lenses available to task-kind routes</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate lenses [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate lenses
+bb orchestrate lenses --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate lenses
+bb orchestrate lenses --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-ledger" data-filter-item data-command="ledger">
+          <h3><code>ledger</code> &mdash; Show observed outcomes per task kind/stage/role/model (capability ledger) or clear it</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate ledger [--clear] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--clear</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Clear all recorded capability entries</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate ledger
+bb orchestrate ledger --clear --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate ledger
+bb orchestrate ledger --clear --json">Copy examples</button>
+          </div>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-config-title">
+        <h2 id="group-config-title">Prompts, rules and guardrails</h2>
+        <p>Workflow prompt overrides, project policy rules (constraints and runner-enforced checks), sync guard and follow-ups.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-prompts" data-filter-item data-command="prompts">
+          <h3><code>prompts</code> &mdash; Print the effective workflow prompts as JSON (used by the /orchestrate workflows)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate prompts [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate prompts --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate prompts --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-prompts-export" data-filter-item data-command="prompts-export">
+          <h3><code>prompts-export</code> &mdash; Export customized prompt overrides as JSON (stdout or --file)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate prompts-export [--file &lt;string&gt;]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--file &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Write the JSON to this file instead of stdout</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate prompts-export
+bb orchestrate prompts-export --file orchestrate-prompts.json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate prompts-export
+bb orchestrate prompts-export --file orchestrate-prompts.json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-prompts-import" data-filter-item data-command="prompts-import">
+          <h3><code>prompts-import</code> &mdash; Import prompt overrides from a JSON file exported by prompts-export</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate prompts-import --file &lt;string&gt; [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--file &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>Path to the JSON override map</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate prompts-import --file orchestrate-prompts.json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate prompts-import --file orchestrate-prompts.json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-rules" data-filter-item data-command="rules">
+          <h3><code>rules</code> &mdash; List this project&#x27;s typed policy rules (constraints and runner-enforced checks)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate rules [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate rules --project &lt;project-id&gt;
+bb orchestrate rules --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate rules --project &lt;project-id&gt;
+bb orchestrate rules --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-rules-export" data-filter-item data-command="rules-export">
+          <h3><code>rules-export</code> &mdash; Export this project&#x27;s typed policy rules as JSON (stdout or --file)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate rules-export [--project &lt;string&gt;] [--file &lt;string&gt;]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--file &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Write the JSON to this file instead of stdout</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate rules-export --file orchestrate-rules.json --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate rules-export --file orchestrate-rules.json --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-rules-import" data-filter-item data-command="rules-import">
+          <h3><code>rules-import</code> &mdash; Replace this project&#x27;s typed policy rules from a JSON file exported by rules-export</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate rules-import --file &lt;string&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--file &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>Path to the JSON rule file</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate rules-import --file orchestrate-rules.json --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate rules-import --file orchestrate-rules.json --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-rule-add" data-filter-item data-command="rule-add">
+          <h3><code>rule-add</code> &mdash; Add a project rule: a scoped constraint (advice) or check (runner-enforced command)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate rule-add --type &lt;string&gt; [--label &lt;string&gt;] [--text &lt;string&gt;] [--command &lt;string&gt;] [--scope &lt;string&gt;] [--disabled] [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--type &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>constraint or check</td>
+              </tr>
+              <tr>
+                <td><code>--label &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Short rule label</td>
+              </tr>
+              <tr>
+                <td><code>--text &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Constraint text (type=constraint)</td>
+              </tr>
+              <tr>
+                <td><code>--command &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Shell command (type=check)</td>
+              </tr>
+              <tr>
+                <td><code>--scope &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>always (default), kind:&lt;slug&gt;, or files:&lt;prefix&gt;</td>
+              </tr>
+              <tr>
+                <td><code>--disabled</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Add the rule disabled</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate rule-add --type constraint --label no-new-deps --text &quot;Do not add dependencies to the plugin package&quot; --scope always
+bb orchestrate rule-add --type check --label unit-tests --command &quot;npm test&quot; --scope kind:bugfix</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate rule-add --type constraint --label no-new-deps --text &quot;Do not add dependencies to the plugin package&quot; --scope always
+bb orchestrate rule-add --type check --label unit-tests --command &quot;npm test&quot; --scope kind:bugfix">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-rule-remove" data-filter-item data-command="rule-remove">
+          <h3><code>rule-remove</code> &mdash; Remove a project rule by id</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate rule-remove &lt;id&gt; [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate rule-remove &lt;rule-id&gt; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate rule-remove &lt;rule-id&gt; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-sync-guard" data-filter-item data-command="sync-guard">
+          <h3><code>sync-guard</code> &mdash; Inspect Goal Sync Guard state or record an audited manual override</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate sync-guard &lt;action&gt; [--project &lt;string&gt;] [--goal &lt;string&gt;] [--reason &lt;string&gt;] [--path &lt;string&gt;] [--mode &lt;enum&gt;] [--stop] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--goal &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Goal id (defaults to the project&#x27;s latest Goal or tracked scope)</td>
+              </tr>
+              <tr>
+                <td><code>--reason &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Required for override: why the drift is accepted or cancelled</td>
+              </tr>
+              <tr>
+                <td><code>--path &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Drifted path to record in the override audit (repeatable, max 50)</td>
+              </tr>
+              <tr>
+                <td><code>--mode &lt;enum&gt;</code></td>
+                <td><code>enum</code></td>
+                <td>No</td>
+                <td>Override mode: ack (default) or cancel_goal_and_cards</td>
+              </tr>
+              <tr>
+                <td><code>--stop</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Required with cancel_goal_and_cards while the Goal is active</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate sync-guard status --project &lt;project-id&gt;
+bb orchestrate sync-guard override --reason &quot;Drift accepted&quot; --path docs/cli.html --mode ack --project &lt;project-id&gt;
+bb orchestrate sync-guard override --goal &lt;goal-id&gt; --reason &quot;Cancel drifted work&quot; --mode cancel_goal_and_cards --stop</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate sync-guard status --project &lt;project-id&gt;
+bb orchestrate sync-guard override --reason &quot;Drift accepted&quot; --path docs/cli.html --mode ack --project &lt;project-id&gt;
+bb orchestrate sync-guard override --goal &lt;goal-id&gt; --reason &quot;Cancel drifted work&quot; --mode cancel_goal_and_cards --stop">Copy examples</button>
+          </div>
+          <p class="notice">The action is <code>status</code> or <code>override</code>. An override needs <code>--reason</code>; <code>cancel_goal_and_cards</code> additionally requires <code>--stop</code> while the Goal is active.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-digest" data-filter-item data-command="digest">
+          <h3><code>digest</code> &mdash; Show or clear this project&#x27;s Orchestrate digest (outcomes of past Runs/Goals injected into planners and the coordinator)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate digest [--project &lt;string&gt;] [--clear] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--clear</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Clear the project&#x27;s digest entries</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate digest --project &lt;project-id&gt;
+bb orchestrate digest --clear --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate digest --project &lt;project-id&gt;
+bb orchestrate digest --clear --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-followups" data-filter-item data-command="followups">
+          <h3><code>followups</code> &mdash; Propose follow-ups from a Run&#x27;s review backlog, blocked cards or run error (followUpMode: a grouped follow-up Goal proposal by default, or proposed Kanvas cards)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate followups [&lt;runId&gt;] [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate followups &lt;runId&gt;
+bb orchestrate followups --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate followups &lt;runId&gt;
+bb orchestrate followups --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="group-planning-title">
+        <h2 id="group-planning-title">Goals, runs, planning and decisions</h2>
+        <p>Start Goals, inspect status and coordination stats, read preflight advice, query the decision model, open the plan review form and operate thread-origin Runs.</p>
+        <p class="result-count" data-group-count hidden></p>
+        <div class="stack">
+        <article class="card detail-card" id="cmd-goal" data-filter-item data-command="goal">
+          <h3><code>goal</code> &mdash; Start a goal: a planner decomposes it into a reviewed plan and the runner executes every card until done (--start queue|parallel)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal &lt;objective&gt; [--project &lt;string&gt;] [--doneWhen &lt;string&gt;] [--limits &lt;string&gt;] [--planInput &lt;string&gt;] [--attachment &lt;string&gt;] [--start &lt;string&gt;] [--reviewPolicy &lt;string&gt;] [--autonomy &lt;string&gt;] [--planningMode &lt;string&gt;] [--gitCommit &lt;string&gt;] [--gitBranch &lt;string&gt;] [--gitPush &lt;string&gt;] [--grill] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--doneWhen &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Shell command that proves the whole goal (run from the project root)</td>
+              </tr>
+              <tr>
+                <td><code>--limits &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Constraints / non-goals for the planner (advisory)</td>
+              </tr>
+              <tr>
+                <td><code>--planInput &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Optional starting plan/spec text (planner refines it; never approved as-is)</td>
+              </tr>
+              <tr>
+                <td><code>--attachment &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Path to a text plan/spec file to attach (repeatable; max 5 files, 64 KB each, 128 KB total)</td>
+              </tr>
+              <tr>
+                <td><code>--start &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>startMode: queue (wait for the plan in progress) or parallel (start planning now)</td>
+              </tr>
+              <tr>
+                <td><code>--reviewPolicy &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Per-goal review policy override: commands-only or lenses (default from settings)</td>
+              </tr>
+              <tr>
+                <td><code>--autonomy &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Per-goal autonomy override: auto or supervised (default from settings)</td>
+              </tr>
+              <tr>
+                <td><code>--planningMode &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Per-goal planning mode override: one-shot or structured (default from settings)</td>
+              </tr>
+              <tr>
+                <td><code>--gitCommit &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Per-goal git commit policy override: off, per-card or per-goal (default from settings)</td>
+              </tr>
+              <tr>
+                <td><code>--gitBranch &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Per-goal git branch override: off or goal (default from settings)</td>
+              </tr>
+              <tr>
+                <td><code>--gitPush &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Per-goal git push override: off, branch or pr; requires gitBranch goal (default from settings)</td>
+              </tr>
+              <tr>
+                <td><code>--grill</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Run a short grill interview (AskUserQuestion) before planning starts</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal &quot;Ship the CLI reference pages&quot; --doneWhen &quot;test -s docs/cli.html &amp;&amp; test -s docs/cli-ops.html&quot; --start queue
+bb orchestrate goal &quot;Refactor auth&quot; --reviewPolicy lenses --autonomy supervised --gitCommit per-goal</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal &quot;Ship the CLI reference pages&quot; --doneWhen &quot;test -s docs/cli.html &amp;&amp; test -s docs/cli-ops.html&quot; --start queue
+bb orchestrate goal &quot;Refactor auth&quot; --reviewPolicy lenses --autonomy supervised --gitCommit per-goal">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-goal-status" data-filter-item data-command="goal-status">
+          <h3><code>goal-status</code> &mdash; Show the active Run/Goal, its progress and plan for the project</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate goal-status [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate goal-status --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate goal-status --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-coordination-stats" data-filter-item data-command="coordination-stats">
+          <h3><code>coordination-stats</code> &mdash; Show coordinator slot blocks, overlap blocks, Goal collisions, parked human escalations and planning-auto choices</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate coordination-stats [--project &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id (defaults to the invoker&#x27;s project)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate coordination-stats --project &lt;project-id&gt; --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate coordination-stats --project &lt;project-id&gt; --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-preflight-advice" data-filter-item data-command="preflight-advice">
+          <h3><code>preflight-advice</code> &mdash; Read the pending preflight decision-model advice (lane + autonomy) for this thread and request text</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate preflight-advice [--thread &lt;string&gt;] [--project &lt;string&gt;] [--request-file &lt;string&gt;] [--request &lt;string&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--thread &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Thread id (defaults to the invoker&#x27;s thread)</td>
+              </tr>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id for new-thread pending advice</td>
+              </tr>
+              <tr>
+                <td><code>--request-file &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>File holding the request text</td>
+              </tr>
+              <tr>
+                <td><code>--request &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Request text (instead of --request-file)</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate preflight-advice --thread &lt;thread-id&gt;
+bb orchestrate preflight-advice --request &quot;Add a dashboard card&quot; --project &lt;project-id&gt;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate preflight-advice --thread &lt;thread-id&gt;
+bb orchestrate preflight-advice --request &quot;Add a dashboard card&quot; --project &lt;project-id&gt;">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-decide" data-filter-item data-command="decide">
+          <h3><code>decide</code> &mdash; Ask the optional decision model to classify a prompt, plan or goal (advisory)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate decide &lt;kind&gt; [&lt;subject&gt;] [--context &lt;string&gt;] [--with-invocation] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--context &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Observed signals or extra context</td>
+              </tr>
+              <tr>
+                <td><code>--with-invocation</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>run-config: also ask invocation in the same call</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate decide prompt &quot;Add a CLI command&quot; --context &quot;Requests docs and tests&quot; --with-invocation
+bb orchestrate decide plan --context &quot;Six cards across two docs files&quot;</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate decide prompt &quot;Add a CLI command&quot; --context &quot;Requests docs and tests&quot; --with-invocation
+bb orchestrate decide plan --context &quot;Six cards across two docs files&quot;">Copy examples</button>
+          </div>
+          <p class="notice">Advisory only: the verdict never mutates plans, goals or cards.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-decide-check" data-filter-item data-command="decide-check">
+          <h3><code>decide-check</code> &mdash; Test the configured decision endpoint, model and API key</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate decide-check [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate decide-check</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate decide-check">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-plan-review" data-filter-item data-command="plan-review">
+          <h3><code>plan-review</code> &mdash; Open the plan review form in this thread and print the submitted verdict</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate plan-review --plan &lt;string&gt; [--title &lt;string&gt;]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--plan &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>Yes</td>
+                <td>Plan markdown (Mermaid fences allowed)</td>
+              </tr>
+              <tr>
+                <td><code>--title &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Form title</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate plan-review --plan &quot;# Plan\n- [ ] Ship CLI docs&quot; --title &quot;CLI docs plan&quot;
+bb orchestrate plan-review --plan plan.md</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate plan-review --plan &quot;# Plan\n- [ ] Ship CLI docs&quot; --title &quot;CLI docs plan&quot;
+bb orchestrate plan-review --plan plan.md">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-run" data-filter-item data-command="run">
+          <h3><code>run</code> &mdash; Operate a thread-origin Run (create, get, list, submit, approve, request-changes, pause, resume, cancel, retry-blocked, clear, lane, replan, accept, reject)</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate run &lt;action&gt; [&lt;target&gt;] [&lt;extra&gt;] [--project &lt;string&gt;] [--thread &lt;string&gt;] [--lane &lt;string&gt;] [--autonomy &lt;string&gt;] [--planningMode &lt;string&gt;] [--grill] [--doneWhen &lt;string&gt;] [--limits &lt;string&gt;] [--planInput &lt;string&gt;] [--attachment &lt;string&gt;] [--provenance-file &lt;string&gt;] [--planVersion &lt;string&gt;] [--comment &lt;string&gt;] [--plan-file &lt;string&gt;] [--generation &lt;integer&gt;] [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--project &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Project id</td>
+              </tr>
+              <tr>
+                <td><code>--thread &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Origin thread id (get, create)</td>
+              </tr>
+              <tr>
+                <td><code>--lane &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>lite or full (create/submit/replan); lite, full or direct (lane)</td>
+              </tr>
+              <tr>
+                <td><code>--autonomy &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>supervised or auto for create (default supervised)</td>
+              </tr>
+              <tr>
+                <td><code>--planningMode &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>one-shot or structured for create (default from settings)</td>
+              </tr>
+              <tr>
+                <td><code>--grill</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Opt into the grill interview before planning (create)</td>
+              </tr>
+              <tr>
+                <td><code>--doneWhen &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Shell command that proves the whole Run (create)</td>
+              </tr>
+              <tr>
+                <td><code>--limits &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Constraints / non-goals for create (advisory)</td>
+              </tr>
+              <tr>
+                <td><code>--planInput &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Optional starting plan/spec text recorded for planning (create)</td>
+              </tr>
+              <tr>
+                <td><code>--attachment &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Path to a text plan/spec file to attach to the Run (create; repeatable, max 5)</td>
+              </tr>
+              <tr>
+                <td><code>--provenance-file &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>JSON decision-advice file for create provenance</td>
+              </tr>
+              <tr>
+                <td><code>--planVersion &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Expected planVersion for approve</td>
+              </tr>
+              <tr>
+                <td><code>--comment &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Comment for request-changes or reject</td>
+              </tr>
+              <tr>
+                <td><code>--plan-file &lt;string&gt;</code></td>
+                <td><code>string</code></td>
+                <td>No</td>
+                <td>Plan JSON file for submit</td>
+              </tr>
+              <tr>
+                <td><code>--generation &lt;integer&gt;</code></td>
+                <td><code>integer</code></td>
+                <td>No</td>
+                <td>planGeneration for submit or approve</td>
+              </tr>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate run create --project &lt;project-id&gt; --thread &lt;thread-id&gt; --lane full --autonomy supervised --doneWhen &quot;npm test&quot;
+bb orchestrate run approve --planVersion 2 --generation 1 --project &lt;project-id&gt;
+bb orchestrate run lane lite --project &lt;project-id&gt;
+bb orchestrate run list --project &lt;project-id&gt; --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate run create --project &lt;project-id&gt; --thread &lt;thread-id&gt; --lane full --autonomy supervised --doneWhen &quot;npm test&quot;
+bb orchestrate run approve --planVersion 2 --generation 1 --project &lt;project-id&gt;
+bb orchestrate run lane lite --project &lt;project-id&gt;
+bb orchestrate run list --project &lt;project-id&gt; --json">Copy examples</button>
+          </div>
+          <p class="notice">Actions accepted as the first positional: <code>create</code>, <code>get</code>, <code>list</code>, <code>submit</code>, <code>approve</code>, <code>request-changes</code>, <code>pause</code>, <code>resume</code>, <code>cancel</code>, <code>retry-blocked</code>, <code>clear</code>, <code>lane</code>, <code>replan</code>, <code>accept</code>, <code>reject</code>.</p>
+        </article>
+
+        <article class="card detail-card" id="cmd-watch" data-filter-item data-command="watch">
+          <h3><code>watch</code> &mdash; List watched threads</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate watch [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate watch --json</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate watch --json">Copy examples</button>
+          </div>
+        </article>
+
+        <article class="card detail-card" id="cmd-watch-clear" data-filter-item data-command="watch-clear">
+          <h3><code>watch-clear</code> &mdash; Stop watching every tracked thread</h3>
+          <p><strong>Usage</strong>: <code>bb orchestrate watch-clear [--json]</code></p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Flag</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Required</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+              <tr>
+                <td><code>--json</code></td>
+                <td><code>boolean</code></td>
+                <td>No</td>
+                <td>Emit machine-readable JSON.</td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>Examples</strong></p>
+          <div class="code-block">
+            <pre><code>bb orchestrate watch-clear</code></pre>
+            <button class="copy-button" type="button" data-copy="bb orchestrate watch-clear">Copy examples</button>
+          </div>
+        </article>
+        </div>
+      </section>
+
+      <section aria-labelledby="related-title">
+        <h2 id="related-title">Related reference</h2>
+        <ul class="cross-links">
+          <li><a href="cli-ops.html">CLI Ops commands</a> — proposals, coordinator state, check-ins, cards, archives, Goal lifecycle controls and auto-follow.</li>
+          <li><a href="settings.html">Settings and configuration</a> — the config keys and prompt fields that commands such as <code>goal</code>, <code>role-set</code> and <code>auto-follow</code> read and override.</li>
+          <li><a href="workflow.html">Workflow, stages and lanes</a> — stage bindings, topology lanes and planning behavior behind <code>stages</code>, <code>stage-set</code> and <code>plan-review</code>.</li>
+          <li><a href="lifecycle.html">Lifecycle</a> — Run, Goal and card states and transitions operated by <code>goal-*</code> and <code>run</code> commands.</li>
+          <li><a href="protocol.html">RPC and HTTP</a> — the RPC surface behind the CLI commands.</li>
+          <li><a href="tools.html">Agent tools</a> — the <code>orchestrate_*</code> tools that mirror these CLI actions for agents.</li>
+          <li><a href="reference.html">Reference hub</a> — searchable index of every reference page.</li>
+        </ul>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer-inner">
+      <p>Orchestrate BB plugin · version 0.42.0 · baseline commit 7bee025 · static offline docs.</p>
+      <p><a href="index.html">Overview</a> · <a href="reference.html">Reference</a> · <a href="cli-ops.html">CLI Ops commands</a> · <a href="workflow.html">Workflow</a> · <a href="lifecycle.html">Lifecycle</a></p>
+    </div>
+  </footer>
+
+  <script src="assets/site.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      var input = document.getElementById("cli-filter");
+      var clear = document.getElementById("cli-filter-clear");
+      var count = document.getElementById("cli-count");
+      var empty = document.getElementById("cli-empty");
+      if (!input || !clear || !count || !empty) return;
+      var items = Array.prototype.slice.call(document.querySelectorAll("[data-filter-item]"));
+      var total = items.length;
+      var baseText = count.getAttribute("data-base-text");
+      var texts = items.map(function (item) {
+        return (item.getAttribute("data-command") + " " + item.textContent).toLowerCase();
+      });
+      function applyFilter() {
+        var query = input.value.trim().toLowerCase();
+        var terms = query.split(/\s+/).filter(function (t) { return t !== ""; });
+        var shown = 0;
+        for (var i = 0; i < items.length; i += 1) {
+          var hit = terms.every(function (t) { return texts[i].indexOf(t) !== -1; });
+          items[i].hidden = !hit;
+          if (hit) shown += 1;
+        }
+        clear.disabled = query === "";
+        count.textContent = terms.length === 0
+          ? baseText
+          : "Showing " + shown + " of " + total + " commands for \"" + input.value.trim() + "\".";
+        empty.hidden = shown !== 0;
+        var groups = document.querySelectorAll("[data-group-count]");
+        for (var g = 0; g < groups.length; g += 1) {
+          var section = groups[g].parentNode;
+          var cards = section ? section.querySelectorAll("[data-filter-item]") : [];
+          var visible = 0;
+          for (var c = 0; c < cards.length; c += 1) if (!cards[c].hidden) visible += 1;
+          groups[g].textContent = visible === 0
+            ? "No matching commands in this group."
+            : visible + " of " + cards.length + " commands shown";
+          groups[g].hidden = false;
+        }
+      }
+      input.addEventListener("input", applyFilter);
+      clear.addEventListener("click", function () {
+        input.value = "";
+        applyFilter();
+        input.focus();
+      });
+      applyFilter();
+    })();
+  </script>
+</body>
+</html>
