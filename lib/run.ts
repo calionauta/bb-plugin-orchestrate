@@ -404,7 +404,7 @@ export function lintRunPlan(
   if (plan.tasks.length === 0) add("tasks_empty", "the plan needs at least one task");
   if (plan.criteria.length === 0) add("criteria_empty", "the plan needs at least one criterion");
   const longRunningCommand =
-    /\b(?:python(?:3(?:\.\d+)?)?\s+-m\s+http\.server|http-server\b|npx\s+serve\b|npm\s+(?:run\s+)?(?:dev|serve)\b|pnpm\s+(?:run\s+)?(?:dev|serve)\b|yarn\s+(?:run\s+)?(?:dev|serve)\b|vite\b|webpack\s+serve\b|php\s+-S\b|ruby\s+-run\s+-e\s+httpd\b|uvicorn\b|gunicorn\b|flask\s+run\b|rails\s+s(?:erver)?\b|ng\s+serve\b|--watch\b)/i;
+    /\b(?:python(?:3(?:\.\d+)?)?\s+-m\s+(?:http\.server|SimpleHTTPServer)|http-server\b|npx\s+(?:serve|http-server)\b|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|serve|start)\b|deno\s+task\s+(?:dev|serve|start)\b|vite\b|webpack\s+serve\b|php\s+-S\b|ruby\s+-run\s+-e\s+httpd\b|uvicorn\b|gunicorn\b|flask\s+run\b|rails\s+s(?:erver)?\b|ng\s+serve\b|--watch\b)/i;
 
   const taskIds = new Set<string>();
   for (const task of plan.tasks) {
@@ -535,8 +535,10 @@ export function lintRunPlan(
             !pathCoveredBy(referenced, task.files) &&
             pathCoveredBy(referenced, other.files),
         );
+        const preexisting = args.knownFiles !== undefined && (args.knownFiles.has(referenced) || pathCoveredBy(referenced, args.knownFiles.keys()));
         if (
           owners.length > 0 &&
+          !preexisting &&
           !pathCoveredBy(referenced, protectedPaths) &&
           !owners.some((owner) => dependencyClosure.get(task.id)?.has(owner.id))
         ) {

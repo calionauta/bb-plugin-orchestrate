@@ -620,6 +620,46 @@ test("lint allows new task files, validates cited lines and protected paths when
   assert.ok(!issues.some((issue) => issue.message.includes('"tests"')), "an existing protected directory passes");
 });
 
+test("plan lint allows a criterion command reading a pre-existing file another task modifies", () => {
+  const plan = normalizeRunPlan(
+    {
+      planGeneration: 1,
+      tasks: [
+        { id: "T1", title: "Check", description: "Verify version", files: ["docs/page.html"], ui: false, criteriaIds: ["C1"], deps: [] },
+        { id: "T2", title: "Bump", description: "Update package.json", files: ["package.json"], ui: false, criteriaIds: ["C2"], deps: ["T1"] },
+      ],
+      criteria: [
+        { id: "C1", criterion: "Version reads", verify: "node reads package.json", command: "node package.json --check" },
+        { id: "C2", criterion: "Manifest valid", verify: "parse package.json", command: "node package.json --check" },
+      ],
+      protectedPaths: [],
+      notes: "",
+      finalChecks: [],
+    },
+    { autonomy: "supervised" },
+  );
+  const issues = lintRunPlan(plan, { autonomy: "supervised", knownFiles: new Map([["package.json", 30]]) });
+  assert.ok(!issues.some((issue) => issue.code === "criterion_command_unavailable"), JSON.stringify(issues));
+});
+
+test("plan lint rejects start/dev server starters as criterion commands", () => {
+  for (const command of ["npm start", "pnpm run dev", "deno task serve", "python3 -m SimpleHTTPServer 8000"]) {
+    const plan = normalizeRunPlan(
+      {
+        planGeneration: 1,
+        tasks: [{ id: "T1", title: "Demo", description: "Serve demo", files: ["docs/index.html"], ui: false, criteriaIds: ["C1"], deps: [] }],
+        criteria: [{ id: "C1", criterion: "Demo serves", verify: "serve manually", command }],
+        protectedPaths: [],
+        notes: "",
+        finalChecks: [],
+      },
+      { autonomy: "supervised" },
+    );
+    const issues = lintRunPlan(plan, { autonomy: "supervised" });
+    assert.ok(issues.some((issue) => issue.code === "verify_command_long_running"), `${command}: ${JSON.stringify(issues)}`);
+  }
+});
+
 test("plan lint rejects long-running server commands and criteria that need a later task's file", () => {
   const plan = normalizeRunPlan({
     planGeneration: 1,
